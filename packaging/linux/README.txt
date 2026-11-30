@@ -1,7 +1,9 @@
 SafePDF for Linux (x86_64)
 ==========================
 
-A read-only PDF viewer whose parsing and rendering core is written and proved in Lean 4.
+A PDF viewer and annotator whose parsing, decoding, text extraction and rendering core is
+written and proved in Lean 4. Highlights and notes are saved into the PDF as an incremental
+update: the original bytes stay unchanged at the start of the file.
 Source: https://github.com/Beneficial-AI-Foundation/safe-pdf
 
 Run

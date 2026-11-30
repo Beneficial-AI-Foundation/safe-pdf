@@ -31,16 +31,21 @@ that use the standard 14 fonts without embedding them.
 
 ## The recipe
 
-[`veriapps-build.toml`](../veriapps-build.toml) builds Tcl and Tk 9.0.4 from VeriLib's pinned
-source archives (the same pins LeanEdit uses), then runs
+[`veriapps-build.toml`](../veriapps-build.toml) unpacks the `jpeg2000` Lake dependency and
+builds Tcl and Tk 9.0.4, all from VeriLib's pinned source archives (Tcl/Tk: the same pins
+LeanEdit uses), then runs
 [`packaging/linux/build-release.sh`](../packaging/linux/build-release.sh), which:
 
-1. builds the default targets and `viewer` and `tests` with Lake (no network: the project has
-   no Lake dependencies), with `PKG_CONFIG_PATH` pointing at the bundled Tk;
-2. runs `lake exe tests` (every suite) and `scripts/check-hygiene.sh` (no `sorry`, `partial`,
+1. points Lake at the pinned source of the one Lake dependency, `jpeg2000`
+   ([jpeg2000-lean](https://github.com/Beneficial-AI-Foundation/jpeg2000-lean), unpacked from
+   `/deps/jpeg2000/`), by writing `.lake/package-overrides.json` — Lake reads it on top of
+   `lake-manifest.json`, so nothing is cloned and the build needs no network;
+2. builds the default targets and `viewer` and `tests` with Lake, with `PKG_CONFIG_PATH`
+   pointing at the bundled Tk;
+3. runs `lake exe tests` (every suite) and `scripts/check-hygiene.sh` (no `sorry`, `partial`,
    `unsafe` in the verified directories; every audited theorem depends only on `propext`,
    `Classical.choice`, `Quot.sound`) — a failure stops the release;
-3. stages `SafePDF/` and packs it deterministically from `SOURCE_DATE_EPOCH` (sorted names,
+4. stages `SafePDF/` and packs it deterministically from `SOURCE_DATE_EPOCH` (sorted names,
    owner 0, fixed mtime and modes, `gzip -n`).
 
 VeriLib runs the steps in a Debian 12 builder (pinned by digest) with the listed packages from
@@ -53,6 +58,12 @@ in `/deps/<name>/`. Nothing else is downloaded; the recipe holds no URLs.
 1. **VeriLib.** The repository must be registered on the VeriLib instance; note its
    repository id. Ask VeriLib to pin what the recipe needs if it is not pinned yet:
    - the Lean toolchain `leanprover/lean4:v4.36.0` (must match `lean-toolchain`);
+   - the `jpeg2000` source archive: GitHub's archive of jpeg2000-lean at the revision in
+     `lake-manifest.json`
+     (`https://github.com/Beneficial-AI-Foundation/jpeg2000-lean/archive/<rev>.tar.gz`, saved
+     as `jpeg2000-lean-<rev>.tar.gz`; its SHA-256 is in the recipe, and its files equal that
+     commit's). **When `lake-manifest.json` moves to a new revision, update the `[[source]]`
+     entry and the `tar` step in the recipe and ask VeriLib to pin the new archive**;
    - the Tcl/Tk 9.0.4 source archives (pinned for LeanEdit; the hashes in the recipe are those);
    - the Debian 12 packages `gcc`, `make`, `pkg-config`, `python3`, `libx11-dev`, `libxft-dev`.
 2. **Certifier.** The account whose key is used must be allowed to certify Lean; otherwise

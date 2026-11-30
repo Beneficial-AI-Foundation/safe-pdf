@@ -19,11 +19,14 @@ steps = [
   "mkdir -p /build/tcl /build/tk",
   "tar -xzf /deps/tcl/tcl9.0.4-src.tar.gz -C /build/tcl --strip-components=1",
   "tar -xzf /deps/tk/tk9.0.4-src.tar.gz -C /build/tk --strip-components=1",
+  "mkdir -p /build/jpeg2000",
+  "tar -xzf /deps/jpeg2000/jpeg2000-lean-9a8880a8604dbebf93b99253e7965d54673dc534.tar.gz -C /build/jpeg2000 --strip-components=1",
   "rm -rf /build/tcl/pkgs/*",
   "cd /build/tcl/unix && ./configure --prefix=/build/tcltk --disable-zipfs --without-system-libtommath && make && make install",
   "cd /build/tk/unix && ./configure --prefix=/build/tcltk --with-tcl=/build/tcltk/lib --disable-zipfs --enable-xft && make && make install",
-  # build, run every test suite and the proof-hygiene/axiom guard, then pack deterministically
-  "sh packaging/linux/build-release.sh /opt/lean /build/tcltk /build/tcl /build/tk /out/SafePDF-linux-x86_64.tar.gz",
+  # build (the jpeg2000 Lake dependency from /build/jpeg2000, not the network), run every test
+  # suite and the proof-hygiene/axiom guard, then pack deterministically
+  "sh packaging/linux/build-release.sh /opt/lean /build/jpeg2000 /build/tcltk /build/tcl /build/tk /out/SafePDF-linux-x86_64.tar.gz",
 ]
 
 [lean]                      # the Lean code the certificate is about
@@ -32,6 +35,16 @@ modules = ["SafePdf"]      # the umbrella module: the verified core and specs (n
 exe_root = "SafePdf.Shell.App.Main"
 
 [[source]]                  # third-party sources: name, version and hash only (pinned by VeriLib)
+# The one Lake dependency (lakefile.lean `require jpeg2000`), at the revision in
+# lake-manifest.json: GitHub's archive of that commit
+# (github.com/Beneficial-AI-Foundation/jpeg2000-lean/archive/<rev>.tar.gz). Change it together
+# with the manifest.
+name = "jpeg2000"
+version = "9a8880a8604dbebf93b99253e7965d54673dc534"
+file = "jpeg2000-lean-9a8880a8604dbebf93b99253e7965d54673dc534.tar.gz"
+sha256 = "42464be1c8224289e3bfa21cf2b37f5ee99554b91572b6869f21b1d04fad57c8"
+
+[[source]]
 name = "tcl"
 version = "9.0.4"
 file = "tcl9.0.4-src.tar.gz"
