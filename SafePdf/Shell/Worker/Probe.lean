@@ -189,8 +189,9 @@ def parent (pdf : String) : IO UInt32 := do
 
 end SafePdf.Shell.Worker.Probe
 
-/-- `worker-probe` (child mode) or `worker-probe --parent PDF`. -/
-def main (args : List String) : IO UInt32 := do
+/-- `worker-probe` (child mode) or `worker-probe --parent PDF`. The executable's `main`
+(`apps/SafePdfWorkerProbe.lean`) calls it. -/
+def SafePdf.Shell.Worker.Probe.main (args : List String) : IO UInt32 := do
   let code ← match args with
     | ["--parent", pdf] => SafePdf.Shell.Worker.Probe.parent pdf
     | args =>

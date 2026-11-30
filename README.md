@@ -162,6 +162,7 @@ limits.
 | `SafePdf/Api.lean` | The library API (`safe-pdf-core`) |
 | `SafePdf/Quarantine/` | Image decoders (JPEG, CCITT fax) whose output is re-validated |
 | `SafePdf/Shell/` | Unverified shell: inspector CLI, the Tk viewer, the sandboxed document worker, the C API exports |
+| `apps/` | The executables' root modules (`main` only), outside the `SafePdf` library so that VeriLib's probe-lean accepts the layout |
 | `macos/` | The native macOS app (Swift), its C API headers and C tests |
 | `c/` | Small C shims (Tk, worker sandbox) |
 | `Tests/` | Unit and property suites, golden files, fuzzing, adversarial inputs |

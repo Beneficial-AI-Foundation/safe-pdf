@@ -28,8 +28,9 @@ fences; a startup failure, the watchdog, `SIGXCPU` and `SIGABRT` each leave one 
 -/
 
 /-- The worker: confine, then serve requests on stdin/stdout until end of input, `quit` or an
-oversized frame. Exits through `IO.Process.exit` (no dedicated tasks to join). -/
-def main (args : List String) : IO UInt32 := do
+oversized frame. Exits through `IO.Process.exit` (no dedicated tasks to join). The
+executable's `main` (`apps/SafePdfWorker.lean`) calls it. -/
+def SafePdf.Shell.Worker.main (args : List String) : IO UInt32 := do
   match SafePdf.Shell.Worker.Protocol.StartConfig.ofArgs args with
   | .error m =>
     IO.eprintln s!"safe-pdf worker: {m}"
