@@ -1,0 +1,65 @@
+# VeriLib release (docs/release.md). A tag v* asks VeriLib to release that commit: VeriLib
+# re-clones it, certifies the Lean code, builds the archive from veriapps-build.toml on its
+# own machines (twice, offline, reproducibility checked), signs SHA256SUMS and hosts the
+# files. This job builds, signs and uploads nothing; it only makes the API call and polls once
+# a minute until VeriLib answers `requested` (about a minute).
+#
+# Needs, under Settings → Secrets and variables → Actions:
+#   secret   VERILIB_API_KEY   an API key of a VeriLib account allowed on the repository
+#   variable VERILIB_URL       the VeriLib instance (dev server or https://verilib.org)
+#   variable VERILIB_REPO_ID   this repository's id on that instance
+name: VeriLib release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verilib-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      VERILIB_URL: ${{ vars.VERILIB_URL }}
+      VERILIB_REPO_ID: ${{ vars.VERILIB_REPO_ID }}
+      VERILIB_API_KEY: ${{ secrets.VERILIB_API_KEY }}
+      COMMIT: ${{ github.sha }}
+      # Started by hand without a tag, VeriLib uses the first 12 characters of the commit.
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+    steps:
+      - name: Request the release from VeriLib
+        run: |
+          set -euo pipefail
+          test -n "$VERILIB_URL" && test -n "$VERILIB_REPO_ID" && test -n "$VERILIB_API_KEY" \
+            || { echo "::error::VERILIB_URL, VERILIB_REPO_ID and VERILIB_API_KEY must be set"; exit 1; }
+          body=$(jq -n --arg c "$COMMIT" --arg t "$TAG" '{commit: $c, tag: $t}')
+          api="$VERILIB_URL/v2/repo/$VERILIB_REPO_ID/releases"
+          state=new
+          for attempt in $(seq 1 100); do
+            resp=$(curl -sS --fail-with-body -X POST "$api" \
+              -H "Authorization: ApiKey $VERILIB_API_KEY" \
+              -H 'Content-Type: application/json' -H 'Accept: application/json' -d "$body")
+            state=$(jq -r '.data.state' <<<"$resp")
+            echo "$(date -u +%H:%M:%S) state=$state $(jq -r '.data.history[-1].message // ""' <<<"$resp")"
+            case "$state" in
+              requested) break ;;
+              atomize_failed) echo "::error::VeriLib could not atomize $COMMIT"; exit 1 ;;
+            esac
+            sleep 60
+          done
+          test "$state" = requested || { echo "::error::release not accepted in time (state=$state)"; exit 1; }
+          {
+            echo "### VeriLib release requested"
+            echo
+            echo "Commit \`$COMMIT\`${TAG:+, tag \`$TAG\`}. The certificate and the reproducible build"
+            echo "continue on VeriLib (about 10 minutes)."
+            echo
+            echo "Status: $VERILIB_URL/v2/repo/$VERILIB_REPO_ID/releases/$COMMIT"
+          } >> "$GITHUB_STEP_SUMMARY"

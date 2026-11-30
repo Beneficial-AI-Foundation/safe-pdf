@@ -4,7 +4,9 @@ How safe-pdf's guarantees (Plan.md §4: S1–S8 security, C1–C6 correctness) c
 other formal-methods work on PDF and with the deployed defenses that share our threat model
 (reading a hostile PDF safely). Status date: 2026-11-23 — milestones M0–M8 met their
 recorded exit criteria, a mix of machine-checked proofs and measurements (see progress.md
-for which is which); M9's remaining clause (Acrobat/Okular validation) is open.
+for which is which); M9's remaining clause (Acrobat/Okular validation) is open. Revised
+2026-11-30: the rows on features (annotations are saved) and compromise containment (the
+confined worker, Phase 12).
 
 Legend: **proven** = machine-checked proof; **by construction** = follows from the
 architecture or language, no separate proof artifact; **tested** = empirical evidence
@@ -36,10 +38,10 @@ architecture or language, no separate proof artifact; **tested** = empirical evi
 | Memory safety | Proven environment (Lean, hygiene CI) | Inherited from the JS runtime | — (decades of parser CVEs; mitigated by OSS-Fuzz + process sandbox) | Inherited from containment |
 | Termination / DoS | Proven total; cyclic files rejected in bounded time | — (ad hoc; hangs historically possible — the 2014 cyclic-xref file class) | — (ad hoc limits) | Bounded by sandbox timeouts |
 | Resource bounds | Proven limits, structured `limitExceeded` | Ad hoc | Ad hoc | Sandbox quotas |
-| Compromise containment | Core: nothing to contain (no IO by type); the viewer process (Tk, C shim, bib-lean token) is uncontained today — OS sandboxing is on the roadmap (safety.md) | Browser origin sandbox | OS process sandbox (Chrome) or none (library use) | **The** guarantee: compromise stays in the container/VM; trusts kernel/container runtime |
+| Compromise containment | Core: nothing to contain (no IO by type); document processing runs in a separate worker confined by the OS sandbox (macOS seatbelt, Linux seccomp) with an empty environment, killed on deadline or memory/CPU limits (safety.md §2.4); the GUI process itself (Tk or AppKit, file and clipboard access) is not sandboxed | Browser origin sandbox | OS process sandbox (Chrome) or none (library use) | **The** guarantee: compromise stays in the container/VM; trusts kernel/container runtime |
 | Fidelity & text | Extracted text provably from the rendering pass (C6, annotations off; invisible OCR text kept by default); positions proven (C3) | Text layer is a separate pass from rendering (poisoning mismatch possible) | High fidelity, no guarantees | Lossy: pixels only; text restored by OCR ≠ original text |
 | Scripting/forms | Excluded by design | AcroForm JS executed (sandboxed interpreter) — surface present | Optional JS engines (V8/mujs) — surface present | Stripped by reconstruction |
-| Features | Read-only academic/office corpus (target); no JS/forms/multimedia | Full-featured | Full-featured, fastest | Read-only output |
+| Features | Viewing plus annotations (highlights, notes, free text, ink) saved as an incremental update; academic/office corpus (target); no JS/forms/multimedia | Full-featured | Full-featured, fastest | Read-only output |
 | Evidence | Proofs + tests (above) | Massive deployment, fuzzing | Massive deployment, OSS-Fuzz | Audits of the sandbox |
 
 ## Methodology relatives (no table column — different formats)

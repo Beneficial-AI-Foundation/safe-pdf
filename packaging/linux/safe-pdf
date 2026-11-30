@@ -1,0 +1,10 @@
+#!/bin/sh
+# SafePDF launcher for the Linux release archive: runs the viewer with the bundled Tcl/Tk 9.
+#   ./safe-pdf [FILE.pdf]
+# The worker (bin/worker) is found next to the viewer and runs with an empty environment.
+here=$(dirname "$(readlink -f "$0")")
+LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+TCL_LIBRARY="$here/lib/tcl9.0"
+TK_LIBRARY="$here/lib/tk9.0"
+export LD_LIBRARY_PATH TCL_LIBRARY TK_LIBRARY
+exec "$here/bin/viewer" "$@"
