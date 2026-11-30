@@ -1,0 +1,44 @@
+# VeriLib release recipe (docs/release.md). It says what the build needs and how to run it,
+# never where to download anything: VeriLib takes the repository and commit from the release
+# request, pins every input itself, builds twice offline as the unprivileged user `builder`,
+# and publishes only if both archives are byte for byte equal.
+
+[app]
+slug = "safe-pdf"
+lean_toolchain = "leanprover/lean4:v4.36.0"   # must match lean-toolchain
+platform = "linux/amd64"
+output = "SafePDF-linux-x86_64.tar.gz"
+reproducible = true
+
+[build]
+# Debian 12 names. gcc: `cc` for c/worker_sandbox.c and c/tk_shim.c, and for Tcl/Tk;
+# make, libx11-dev, libxft-dev: Tcl/Tk; pkg-config: the lakefile's Tk flags;
+# python3: scripts/check-hygiene.sh.
+system_packages = ["gcc", "make", "pkg-config", "python3", "libx11-dev", "libxft-dev"]
+steps = [
+  "mkdir -p /build/tcl /build/tk",
+  "tar -xzf /deps/tcl/tcl9.0.4-src.tar.gz -C /build/tcl --strip-components=1",
+  "tar -xzf /deps/tk/tk9.0.4-src.tar.gz -C /build/tk --strip-components=1",
+  "rm -rf /build/tcl/pkgs/*",
+  "cd /build/tcl/unix && ./configure --prefix=/build/tcltk --disable-zipfs --without-system-libtommath && make && make install",
+  "cd /build/tk/unix && ./configure --prefix=/build/tcltk --with-tcl=/build/tcltk/lib --disable-zipfs --enable-xft && make && make install",
+  # build, run every test suite and the proof-hygiene/axiom guard, then pack deterministically
+  "sh packaging/linux/build-release.sh /opt/lean /build/tcltk /build/tcl /build/tk /out/SafePDF-linux-x86_64.tar.gz",
+]
+
+[lean]                      # the Lean code the certificate is about
+src_dir = "."
+modules = ["SafePdf"]      # the umbrella module: the verified core and specs (not read by VeriLib yet)
+exe_root = "SafePdf.Shell.App.Main"
+
+[[source]]                  # third-party sources: name, version and hash only (pinned by VeriLib)
+name = "tcl"
+version = "9.0.4"
+file = "tcl9.0.4-src.tar.gz"
+sha256 = "d0aed49230bc02a65c1e0229e65f34590a4b037ec40d546f32573b467f7551ea"
+
+[[source]]
+name = "tk"
+version = "9.0.4"
+file = "tk9.0.4-src.tar.gz"
+sha256 = "d7a146d2917eb8b5cc95276dbf0e3d03c7464d2b19c1675357857c989301dbb4"

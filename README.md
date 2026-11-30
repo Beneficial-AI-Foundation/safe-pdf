@@ -167,6 +167,7 @@ limits.
 * [docs/safety.md](docs/safety.md) — threat model and what the proofs do and do not cover
 * [docs/viewer.md](docs/viewer.md), [macos/README.md](macos/README.md), [docs/macos-design.md](docs/macos-design.md) — the viewers
 * [docs/comparison.md](docs/comparison.md), [docs/safedocs-comparison.md](docs/safedocs-comparison.md) — comparison with other projects
+* [docs/release.md](docs/release.md) — Linux releases built, certified and signed by VeriLib
 * [docs/proof-patterns.md](docs/proof-patterns.md) — reusable proof techniques
 * [docs/deviations-from-spec.md](docs/deviations-from-spec.md) — where the implementation knowingly differs from ISO 32000
 
