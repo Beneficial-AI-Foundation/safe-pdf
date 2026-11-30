@@ -120,7 +120,7 @@ that `lake build SafePdfCore` builds exactly what a client needs; clients import
 
 /-- Example client of the library API: `lake exe extract [--render] FILE [PAGE]`
 (`examples/Extract.lean`, `docs/api.md`). -/
-@[default_target] lean_exe extract where
+lean_exe extract where
   srcDir := "examples"
   root := `Extract
 
@@ -129,8 +129,9 @@ lean_lib Tests where
   globs := #[.submodules `Tests]
 
 /-- The inspector CLI. -/
-@[default_target] lean_exe inspect where
-  root := `SafePdf.Shell.Main
+lean_exe inspect where
+  srcDir := "apps"
+  root := `SafePdfInspect
 
 /-- `c/worker_sandbox.c` (task 12.2b): the worker's confinement (macOS seatbelt, Linux
 seccomp). Plain C with Lean's include directory; no pkg-config. Attached only to `worker`
@@ -151,18 +152,33 @@ target workerSandboxProbe pkg : FilePath := do
 
 /-- The document worker (tasks 12.2a, 12.2b): confines itself, then serves a document received
 as bytes over stdin/stdout. -/
-@[default_target] lean_exe worker where
-  root := `SafePdf.Shell.Worker.Main
+lean_exe worker where
+  srcDir := "apps"
+  root := `SafePdfWorker
   moreLinkObjs := #[workerSandbox]
 
 /-- Test-only (task 12.2b): the worker's startup and confinement followed by probes that must
 fail (open a file, connect to 127.0.0.1, read the parent's environment, spawn a process).
-A default target so that the `worker-confinement` suite always finds it after `lake build`;
+Built by the default target `executables` so that the `worker-confinement` suite always finds
+it after `lake build`;
 `scripts/worker-confinement-test.sh` runs it verbosely. Never shipped: it is not the
 `worker` the client starts. -/
-@[default_target] lean_exe «worker-probe» where
-  root := `SafePdf.Shell.Worker.Probe
+lean_exe «worker-probe» where
+  srcDir := "apps"
+  root := `SafePdfWorkerProbe
   moreLinkObjs := #[workerSandboxProbe]
+
+/-- The default executables, built by a plain `lake build`: `extract`, `inspect`, `worker` and
+`worker-probe`. They are not default targets themselves because probe-lean (VeriLib's
+atomizer) imports every default target into one Lean environment, and each executable root
+declares `main`; probe-lean skips a default target that is neither a library nor an executable,
+so it analyses the three libraries. -/
+@[default_target] target executables pkg : Unit := do
+  let names := #[`extract, `inspect, `worker, `«worker-probe»]
+  let jobs ← names.mapM fun n => do
+    let some exe := pkg.findLeanExe? n | error s!"executables: no lean_exe {n}"
+    exe.fetch
+  return Job.mixArray jobs
 
 /-- The test runner. -/
 lean_exe tests where
@@ -188,7 +204,8 @@ target tkShim pkg : FilePath := do
 
 /-- The native viewer (Tcl/Tk shell; `docs/viewer.md`). Links the Tk shim and Tk itself. -/
 lean_exe viewer where
-  root := `SafePdf.Shell.App.Main
+  srcDir := "apps"
+  root := `SafePdfViewer
   moreLinkObjs := #[tkShim]
   moreLinkArgs := tkLinkArgs
 

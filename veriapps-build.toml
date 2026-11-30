@@ -32,7 +32,7 @@ steps = [
 [lean]                      # the Lean code the certificate is about
 src_dir = "."
 modules = ["SafePdf"]      # the umbrella module: the verified core and specs (not read by VeriLib yet)
-exe_root = "SafePdf.Shell.App.Main"
+exe_root = "SafePdfViewer"   # apps/SafePdfViewer.lean
 
 [[source]]                  # third-party sources: name, version and hash only (pinned by VeriLib)
 # The one Lake dependency (lakefile.lean `require jpeg2000`), at the revision in

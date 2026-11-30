@@ -208,8 +208,8 @@ def bibleanMain (args : List String) : IO UInt32 := do
       IO.cancel text
     exitNow code
 
-/-- Entry point of the `viewer` executable. -/
-def main (args : List String) : IO UInt32 :=
+/-- Entry point of the `viewer` executable; its `main` (`apps/SafePdfViewer.lean`) calls it. -/
+def SafePdf.Shell.App.main (args : List String) : IO UInt32 :=
   match args with
   | "--biblean" :: rest => bibleanMain rest
   | _ => Viewer.main args
