@@ -48,9 +48,19 @@ jobs:
           api="$VERILIB_URL/v2/repo/$VERILIB_REPO_ID/releases"
           state=new
           for attempt in $(seq 1 100); do
-            resp=$(curl -sS --fail-with-body -X POST "$api" \
-              -H "Authorization: ApiKey $VERILIB_API_KEY" \
-              -H 'Content-Type: application/json' -H 'Accept: application/json' -d "$body")
+            # A step can outlast the proxy (the certificate request clones the whole repo): a 502/503/504
+            # or a timeout is not an answer, so ask again; VeriLib keeps the release's state between calls.
+            code=$(curl -sS -o resp.json -w '%{http_code}' --max-time 300 -X POST "$api" \
+              -H "Authorization: ApiKey $VERILIB_API_KEY" -H 'X-Requested-With: XMLHttpRequest' \
+              -H 'Content-Type: application/json' -H 'Accept: application/json' -d "$body") || code=000
+            case "$code" in
+              2??) ;;
+              000|502|503|504) echo "$(date -u +%H:%M:%S) VeriLib did not answer in time (HTTP $code); asking again"; sleep 60; continue ;;
+              *) echo "::error::VeriLib refused the release (HTTP $code)"; head -c 2000 resp.json; exit 1 ;;
+            esac
+            # dev VeriLib may append a debug dump after the JSON: keep the first JSON value only
+            resp=$(jq -c . resp.json 2>/dev/null) \
+              || resp=$(python3 -c 'import json; print(json.dumps(json.JSONDecoder().raw_decode(open("resp.json").read().lstrip())[0]))')
             state=$(jq -r '.data.state' <<<"$resp")
             echo "$(date -u +%H:%M:%S) state=$state $(jq -r '.data.history[-1].message // ""' <<<"$resp")"
             case "$state" in
