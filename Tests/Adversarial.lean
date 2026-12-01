@@ -65,6 +65,14 @@ def callBoundNs : Nat := 2000000000
 /-- Bound on all calls for one file or one mutation variant, in nanoseconds (5 s). -/
 def fileBoundNs : Nat := 5000000000
 
+/-- Multiplier for the two wall-clock bounds above: `SAFEPDF_TIME_SCALE` (a whole number, default 1).
+Slower or shared machines set it, e.g. VeriLib's release builders through
+`packaging/linux/build-release.sh`, so that timing noise there does not fail the suite. -/
+def timeScale : IO Nat := do
+  match (← IO.getEnv "SAFEPDF_TIME_SCALE") with
+  | some s => return max 1 (s.toNat?.getD 1)
+  | none => return 1
+
 /-! ## Rendering results -/
 
 /-- An error as one line. -/
@@ -289,8 +297,9 @@ def call {α : Type} (st : IO.Ref Acc) (ctx entry : String) (exp : Expect) (summ
   if !exp.accepts rs then
     IO.println s!"  FAIL {ctx} / {entry}: expected {exp.describe}, got {showR rs}"
     bad := bad + 1
-  if ns > callBoundNs then
-    IO.println s!"  FAIL {ctx} / {entry}: took {fmtMs ns} (bound {fmtMs callBoundNs})"
+  let callBound := callBoundNs * (← timeScale)
+  if ns > callBound then
+    IO.println s!"  FAIL {ctx} / {entry}: took {fmtMs ns} (bound {fmtMs callBound})"
     bad := bad + 1
   if (← IO.getEnv "SAFEPDF_ADV_VERBOSE").isSome then
     IO.println s!"    {ctx} / {entry}: {showR rs} [{fmtMs ns}]"
@@ -428,8 +437,9 @@ def runFile (name : String) (bytes : ByteArray) : IO Nat := do
       st.modify fun a => { a with failures := a.failures + 1 }
   let a ← st.get
   let mut f := a.failures
-  if a.totalNs > fileBoundNs then
-    IO.println s!"  FAIL {name}: total {fmtMs a.totalNs} (bound {fmtMs fileBoundNs})"
+  let fileBound := fileBoundNs * (← timeScale)
+  if a.totalNs > fileBound then
+    IO.println s!"  FAIL {name}: total {fmtMs a.totalNs} (bound {fmtMs fileBound})"
     f := f + 1
   IO.println s!"  {name}: {a.calls} calls, {rows.length} expectation rows, total {fmtMs a.totalNs}, max call {fmtMs a.maxCallNs}, {f} failures"
   return f
@@ -569,8 +579,9 @@ def runVariant (st : IO.Ref Acc) (file : String) (v : Variant) : IO Unit := do
         IO.println s!"  FAIL {ctx}: object {n} not in use in the xref"
         st.modify fun a => { a with failures := a.failures + 1 }
   let after ← st.get
-  if after.totalNs - before.totalNs > fileBoundNs then
-    IO.println s!"  FAIL {ctx}: total {fmtMs (after.totalNs - before.totalNs)} (bound {fmtMs fileBoundNs})"
+  let fileBound := fileBoundNs * (← timeScale)
+  if after.totalNs - before.totalNs > fileBound then
+    IO.println s!"  FAIL {ctx}: total {fmtMs (after.totalNs - before.totalNs)} (bound {fmtMs fileBound})"
     st.modify fun a => { a with failures := a.failures + 1 }
 
 /-- Run a mutation set and print its one-line summary. Returns the number of failures. -/
