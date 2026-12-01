@@ -1,14 +1,18 @@
-# VeriLib release (docs/release.md). A tag v* asks VeriLib to release that commit: VeriLib
-# re-clones it, certifies the Lean code, builds the archive from veriapps-build.toml on its
-# own machines (twice, offline, reproducibility checked), signs SHA256SUMS and hosts the
-# files. This job builds, signs and uploads nothing; it only makes the API call and polls once
-# a minute until VeriLib answers `requested` (about a minute).
-#
-# Needs, under Settings → Secrets and variables → Actions:
-#   secret   VERILIB_API_KEY   an API key of a VeriLib account allowed on the repository
-#   variable VERILIB_URL       the VeriLib instance (dev server or https://verilib.org)
-#   variable VERILIB_REPO_ID   this repository's id on that instance
 name: VeriLib release
+
+# Asks VeriLib to certify this commit and to build and sign it, for each platform, from the
+# veriapps-build.toml at this commit. Nothing is built on GitHub: this job only
+# calls the VeriLib API until the release is accepted. The certificate, the
+# on-chain anchor, the build and the signature all happen on VeriLib machines,
+# and VeriLib hosts the files; VeriApps lists the app and links them.
+#
+# Settings (repository → Settings → Secrets and variables → Actions):
+#   vars.VERILIB_URL       e.g. https://3-23-60-0.sslip.io (VeriLib dev)
+#   vars.VERILIB_REPO_ID   the repository's id on that VeriLib instance
+#   secrets.VERILIB_API_KEY  API key of a repo owner/editor (certifier for certificates)
+#   vars.VERILIB_PLATFORMS  platforms to build, comma separated (default: linux-x86_64,macos-arm64,windows-x86_64);
+#                           each needs a [platform.*] (or, for Linux, [app]/[build]) section in veriapps-build.toml
+#                           and a VeriLib build machine for it
 
 on:
   push:
@@ -31,15 +35,16 @@ jobs:
       VERILIB_REPO_ID: ${{ vars.VERILIB_REPO_ID }}
       VERILIB_API_KEY: ${{ secrets.VERILIB_API_KEY }}
       COMMIT: ${{ github.sha }}
-      # Started by hand without a tag, VeriLib uses the first 12 characters of the commit.
       TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+      PLATFORMS: ${{ vars.VERILIB_PLATFORMS || 'linux-x86_64,macos-arm64,windows-x86_64' }}
     steps:
       - name: Request the release from VeriLib
         run: |
           set -euo pipefail
           test -n "$VERILIB_URL" && test -n "$VERILIB_REPO_ID" && test -n "$VERILIB_API_KEY" \
             || { echo "::error::VERILIB_URL, VERILIB_REPO_ID and VERILIB_API_KEY must be set"; exit 1; }
-          body=$(jq -n --arg c "$COMMIT" --arg t "$TAG" '{commit: $c, tag: $t}')
+          body=$(jq -n --arg c "$COMMIT" --arg t "$TAG" --arg p "$PLATFORMS" \
+            '{commit: $c, tag: $t, platforms: ($p | split(",") | map(gsub("^ +| +$"; "")) | map(select(. != "")))}')
           api="$VERILIB_URL/v2/repo/$VERILIB_REPO_ID/releases"
           state=new
           for attempt in $(seq 1 100); do
@@ -58,8 +63,8 @@ jobs:
           {
             echo "### VeriLib release requested"
             echo
-            echo "Commit \`$COMMIT\`${TAG:+, tag \`$TAG\`}. The certificate and the reproducible build"
-            echo "continue on VeriLib (about 10 minutes)."
+            echo "Commit \`$COMMIT\`${TAG:+, tag \`$TAG\`}, platforms: $PLATFORMS."
+            echo "Certificate, build and signature continue on VeriLib machines."
             echo
             echo "Status: $VERILIB_URL/v2/repo/$VERILIB_REPO_ID/releases/$COMMIT"
           } >> "$GITHUB_STEP_SUMMARY"
