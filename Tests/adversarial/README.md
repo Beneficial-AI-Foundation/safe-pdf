@@ -34,3 +34,35 @@ Property names are from Plan.md §3 (S2 totality, S3 bounded resources); measure
 | `objstm-nested.pdf` | No xref data; container 4 lists classic container 6, an object-stream dictionary 5 that exists only inside 4, and a string holding the text of a third container 7 | R6: a classic hit beats a compressed entry; only classic containers are read (no container chain); a jumped-over container hides headers inside it | Opens repaired; 6 in use with its member 3 = `compressed 6 0`; 5 = `compressed 4 1`; 7 not found |
 | `objstm-huge-n.pdf` | No xref data; `/N 8388607` (= `maxObjects`) with a 2-pair header, and `/N 99999999` | S3: `/N ≤ maxObjects` (`limitExceeded`), header parse bounded by the decoded data, not by `/N` | Opens repaired; neither container adds members, in bounded time |
 | `deep-nesting.pdf` | Object 6 is an array nested 100,000 deep, referenced from the catalog (`/Deep 6 0 R`), about 200 KB | S3: stack/nesting depth limit (`Error.limitExceeded`); S1/S2: no native stack overflow | Rejected with Error (`limitExceeded`), in bounded time and memory |
+
+## Long-structure files (task 13.5)
+
+Long but **well-formed** structures (Plan.md §6 Phase 13, M13 part 1): each must open and then
+finish, or end in a documented `limitExceeded`, within the per-stage time budgets of
+`Tests/Adversarial.lean` (`longFiles`: stages open, interpret, text, render, plus partial render,
+links or outline where relevant; the measurements and the findings are in that file's doc
+comment). They are compressed with the generator's own deterministic DEFLATE encoder
+(`zdeflate`, independent of the zlib version) and mostly packed in object streams with a
+compressed cross-reference stream. `--check` also verifies every type-2 entry against its
+object stream's header and the SHA-256 table `MANIFEST` in `generate.py`.
+
+| File | Structure | Probe / task | Expected outcome |
+|---|---|---|---|
+| `long-path.pdf` | One fill of a path of 1,000,000 `l` segments (Flate, 71 KB) | 13.1 | Opens, interprets, extracts; render ends in `limitExceeded .renderWork` |
+| `wide-dict.pdf` | Catalog with 100,000 distinct keys, in an object stream | 13.2 | Opens and renders |
+| `wide-inline-dict.pdf` | Inline image whose dictionary has 100,000 distinct keys | 13.2 | Opens and renders |
+| `clip-stack.pdf` | 2,000 nested clips (quadrilaterals) under one `q`, then a full-page fill | 13.4b, 13.4c | Render ends in `limitExceeded .renderWork`; the partial render returns the page marked incomplete |
+| `full-fills.pdf` | 10,000 full-page fills | 13.4b | As `clip-stack.pdf` |
+| `page-tree-kids.pdf` | Root `/Pages` with 30,000 kids, in object streams of 100 | `page-tree-kids`, 13.22 | Opens with 30,000 pages; every page extracts and renders |
+| `many-revisions.pdf` | 4,000 incremental updates (limit 4,096), each rewriting object 6 and adding a new object | `revisions`, `revisions-new-objects`, 13.23, 13.30 | Opens strictly (4,001 sections) |
+| `lookups-font.pdf` | 30,000 `Tf` into a 30,000-entry `/Font` dictionary | `font-lookups`, 13.24 | Finishes |
+| `lookups-font-indirect.pdf` | The same with an indirect `/Font` dictionary, 1,000 entries | 13.31 (indirect categories) | Finishes (still quadratic, see the suite) |
+| `lookups-xobject.pdf` | 30,000 `Do` into a 30,000-entry `/XObject` dictionary | `xobject-lookups`, 13.24 | Finishes, 30,000 forms expanded |
+| `lookups-extgstate.pdf` | 30,000 `gs` into a 30,000-entry `/ExtGState` dictionary | `extgstate-lookups`, 13.24 | Finishes |
+| `lookups-colorspace.pdf` | 30,000 `cs` into a 30,000-entry `/ColorSpace` dictionary (CalGray) | `colorspace-lookups`, 13.24 | Finishes |
+| `distinct-fonts.pdf` | 10,000 distinct font objects, each selected once | `distinct-fonts`, 13.31 | Finishes |
+| `dests-names.pdf` | 1,000 links to names in a 30,000-entry catalog `/Dests` | `dests-names`, 13.24 | Finishes; every link resolves to page 1 |
+| `dests-name-tree.pdf` | 1,000 links to strings in a flat 10,000-entry `/Names /Dests` tree | `dests-name-tree`, 13.31 | Finishes; every link resolves to page 1 |
+| `objstm-annots.pdf` | 5,000 link annotations in object streams | `objstm-fetch`, 13.25 | Finishes; 4,096 links read (`Core.Annot.maxAnnots`) |
+| `flat-outline.pdf` | Outline of 30,000 sibling items, in object streams | `outline-items`, 13.26 | Finishes, 30,000 items |
+| `unclosed-brackets.pdf` | Two pages: 1,000,000 unclosed `[`, and 1,000,000 unclosed `<<` | 13.29 | Finishes (with warnings) |
