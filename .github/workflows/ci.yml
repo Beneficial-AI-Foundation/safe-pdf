@@ -73,14 +73,18 @@ jobs:
       - name: Adversarial corpus is up to date
         run: python3 -I Tests/adversarial/generate.py --check
 
+      # Tasks 0.6, 13.7: every fuzz target (parser, content, filters, fonts, repair, xfdf,
+      # worker, writer; docs/oss-fuzz.md), short inputs, about a minute.
       - name: Fuzz smoke
         run: scripts/fuzz.sh
+        timeout-minutes: 10
 
-      # Task 13.6: repetition inputs up to 4 MiB, every call held to a linear budget; a call
-      # over its budget fails the step. Bounded to 240 s plus the last iteration.
+      # Tasks 13.6, 13.7: long inputs up to 4 MiB, every call held to a linear budget; a call
+      # over its budget or a property violation fails the step. Bounded to 240 s for the
+      # parser and 45 s for each other target, plus the last iteration of each.
       - name: Fuzz long inputs
         run: scripts/fuzz.sh long
-        timeout-minutes: 10
+        timeout-minutes: 20
 
   # Task 8.2a: the native viewer (Tcl/Tk shim, `lake build viewer`) builds and
   # passes its headless smoke test (scripts/viewer-smoke.sh under xvfb-run).
