@@ -216,9 +216,10 @@ a, r = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 assert a["hl"]["rects"] == r["hl"]["rects"], (a["hl"], r["hl"])
 assert a["hl"]["sortIndex"] == "00000|000000|00082", a["hl"]["sortIndex"]
 assert r["hl"]["sortIndex"] == "00000|000000|00050", r["hl"]["sortIndex"]
-# The note was put 20 units inside the CropBox's upper-left corner: its icon is in the CropBox.
-assert a["note"]["rects"] == [[20, 752, 40, 772]], a["note"]["rects"]
-assert r["note"]["rects"] == [[70, 720, 90, 740]], r["note"]["rects"]
+# The note was put 20 units inside the CropBox's upper-left corner: its 14-unit icon (task
+# 16.1(b)) is in the CropBox.
+assert a["note"]["rects"] == [[20, 758, 34, 772]], a["note"]["rects"]
+assert r["note"]["rects"] == [[70, 726, 84, 740]], r["note"]["rects"]
 EOF
 check $? "A5 /Rotate 90 + CropBox [50 60 500 760]: same rectangles, sort key from the CropBox top, icon inside" \
   "exit $rc: $(cat "$work/a5.out" "$work/a5.err" "$work/a3.json" "$work/a5.json" 2>/dev/null)"

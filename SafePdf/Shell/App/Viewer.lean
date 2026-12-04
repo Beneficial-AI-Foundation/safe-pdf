@@ -5626,7 +5626,7 @@ def addNote (st : IO.Ref State) (pos : Option (Int × Int)) : IO Unit := do
   if let some (pg, pt) := click then
     -- A click on another page than the selection is never inside it.
     anchor := Marks.noteAnchor (if pg == selPage then selQs else []) (some pt)
-    page := if (anchor.map fun | .quads _ => true | _ => false) == some true then selPage else pg
+    page := if (anchor.map fun | .quads _ _ => true | _ => false) == some true then selPage else pg
   else if pos.isNone then
     anchor := Marks.noteAnchor selQs none
     page := selPage
@@ -5640,7 +5640,7 @@ def addNote (st : IO.Ref State) (pos : Option (Int × Int)) : IO Unit := do
           setStatus s!"page {m.page + 1}: comment of the {m.color.name} highlight"
           openNote st id
           return
-        anchor := some (.quads m.quads)
+        anchor := some (.quads m.quads none)
         page := m.page
         color := m.color
   if anchor.isNone then
@@ -8435,7 +8435,7 @@ def smokeR4 (st : IO.Ref State) (dir : String) : IO Unit := do
           let s ← st.get
           let added := s.marks.marks.toList.drop n0
           let anchored := added.any fun m => match m.kind with
-            | .note _ (.quads qs) => qs == quads && !qs.isEmpty
+            | .note _ (.quads qs _) => qs == quads && !qs.isEmpty
             | _ => false
           out := out.push s!"comment: added={added.length} note-on-selection={anchored} popup={← run ["winfo", "exists", ".note"]} bubble-after={s.bubble.isSome} sel-after={s.sel.isSome}"
           if let some m := added.head? then

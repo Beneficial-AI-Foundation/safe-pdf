@@ -1250,6 +1250,11 @@ import SafePdf.Shell.Worker.Protocol
 #print axioms SafePdf.Shell.App.Marks.History.record_bounded
 #print axioms SafePdf.Shell.App.Marks.History.undo_bounded
 #print axioms SafePdf.Shell.App.Marks.History.redo_bounded
+#print axioms SafePdf.Shell.App.Marks.Mark.moveIcon_keeps
+#print axioms SafePdf.Shell.App.Marks.Mark.moveIcon_not_note
+#print axioms SafePdf.Shell.App.Marks.Store.moveNote_ids
+#print axioms SafePdf.Shell.App.Marks.Store.moveNote_not_note
+#print axioms SafePdf.Shell.App.Marks.Store.moveNote_noteOn
 #print axioms SafePdf.Shell.App.Toolbar.Transient.mem_order
 #print axioms SafePdf.Shell.App.Toolbar.onEscape_sub
 #print axioms SafePdf.Shell.App.Toolbar.onEscape_nonempty

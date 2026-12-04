@@ -47,9 +47,11 @@ fallback), an RGB colour in `[0, 1]`, an opacity, the comment text, the stable i
   << /Type /ExtGState /BM /Multiply >> >> >>` (plus `/CA`, `/ca` when the opacity is below
   1); content `r g b rg /R0 gs`, then per quad `ul m ur l lr l ll l h`, then `f`.
   Multiply keeps black text black and tints the white paper.
-* A5. **Note appearance**: a speech bubble filled with the colour and stroked in black with
-  three dark text lines (`noteIcon`), drawn in `/BBox [0 0 20 20]` with the identity
-  `/Matrix`; §12.5.5 maps that box onto `/Rect`.
+* A5. **Note appearance** (task 16.1(b)): a rounded sticky note — a rounded square with its
+  upper-right corner folded, filled with the colour, outlined in `#3b3b44`, the fold in a
+  darker shade, two dark text lines (`noteIcon`, from the one geometry `noteGlyph` that the
+  shells draw too) — in `/BBox [0 0 14 14]` (`noteSide`) with the identity `/Matrix`;
+  §12.5.5 maps that box onto `/Rect`. (Before Phase 16: a speech bubble in a 20 × 20 box.)
 * A6. **Text strings** (§7.9.2.2; `textBytes`): bytes of the string when every character is
   printable ASCII, TAB, LF or CR (the same bytes in PDFDocEncoding), else `FE FF` and
   UTF-16BE (`utf16be`, surrogate pairs above U+FFFF), as pdf.js `stringToAsciiOrUTF16BE`.
@@ -342,6 +344,10 @@ structure Mark where
   created : String := ""
   /-- The id of the comment note this highlight's popup stands for (rule A11). -/
   commentId : Option Nat := none
+  /-- The popup's `/Rect` (rule A3): `none` for the highlight's own rect; a highlight whose
+  comment icon the reader moved (task 16.2) gives the icon's box, where readers then open the
+  popup and where the shell reads the icon's place back. -/
+  popupRect : Option Rect := none
   /-- Font size of a free-text mark (rule A12). -/
   fontSize : Rat := 10
   /-- The strokes of an ink mark (rule A14): points in page space, in drawing order. -/
@@ -498,7 +504,7 @@ def popupNm (m : Mark) : String :=
 
 /-- The popup of a highlight with comment (rule A3), with parent reference `parent`. -/
 def popupDictP (m : Mark) (parent : PdfObject) (page : PdfObject) : Dict :=
-  mkAnnot "Popup" (rectObj m.annotRect) (popupNm m)
+  mkAnnot "Popup" (rectObj (m.popupRect.getD m.annotRect)) (popupNm m)
     [(nm "Parent", parent), (nm "Open", .bool false), (nm "F", .int 4),
       (nm "M", asciiStr m.date), (nm "P", page)]
 
@@ -641,17 +647,91 @@ def highlightAp (m : Mark) : AuxStream :=
   ⟨formDict (rectObj m.annotRect) [(nm "ExtGState", .dict [(nm "R0", .dict gs)])],
     highlightContent m⟩
 
-/-- The speech-bubble icon in a 20 × 20 box (rule A5): a bubble with a tail, filled with the
-mark's colour and outlined in black, and three dark lines of "text". -/
+/-- Side of the note icon in page units (rule A5, task 16.1(b)): the appearance's `/BBox` is
+`[0 0 noteSide noteSide]`, and the shells draw the icon `noteSide` × `noteSide` page units. -/
+def noteSide : Rat := 14
+
+/-- A path segment of the note glyph, in the icon's box `[0, noteSide]²` with y up (PDF
+space). -/
+inductive GlyphSeg where
+  /-- Start a subpath at `(x, y)`. -/
+  | move (x y : Rat)
+  /-- A straight line to `(x, y)`. -/
+  | line (x y : Rat)
+  /-- A cubic Bézier curve with control points `(x1, y1)`, `(x2, y2)` to `(x, y)`. -/
+  | curve (x1 y1 x2 y2 x y : Rat)
+  /-- Close the subpath. -/
+  | close
+  deriving Repr, Inhabited, DecidableEq
+
+/-- **The note glyph** (rule A5, task 16.1(b)): the one geometry of the note icon, drawn by
+the saved appearance (`noteIcon`), the Tk viewer and the macOS app. Coordinates in the box
+`[0, noteSide]²`, y up. -/
+structure NoteGlyph where
+  /-- The body: a rounded square with its upper-right corner cut off by the fold. Filled with
+  the note's colour, outlined. -/
+  body : List GlyphSeg
+  /-- The folded corner (a triangle), filled with a darker shade of the colour, outlined. -/
+  fold : List GlyphSeg
+  /-- The "text" lines, each from one point to another, stroked dark. -/
+  lines : List ((Rat × Rat) × (Rat × Rat))
+  /-- Outline width (page units at `noteSide`). -/
+  outline : Rat
+  /-- Width of the text lines. -/
+  lineWidth : Rat
+  /-- The outline and line colour (`#3b3b44`), RGB components in `[0, 1]`. -/
+  ink : Rat × Rat × Rat
+  /-- The fold's shade: the fold is filled with the note colour times this factor. -/
+  foldShade : Rat
+  deriving Repr, Inhabited
+
+/-- The rounded sticky note in a 14 × 14 box: outline inset by half its width (`1/2`), corner
+radius `5/2` (0.18 of the side), fold `4` (0.3 of the side); the Bézier handles of the
+rounded corners are `11/10` from the corner along each side (≈ 0.447 · radius, the circular
+arc approximation). -/
+def noteGlyph : NoteGlyph :=
+  let lo : Rat := 1 / 2
+  let hi : Rat := 27 / 2
+  let r : Rat := 5 / 2
+  let k : Rat := 11 / 10
+  let f : Rat := 4
+  { body := [.move (lo + r) lo, .line (hi - r) lo, .curve (hi - k) lo hi (lo + k) hi (lo + r),
+             .line hi (hi - f), .line (hi - f) hi, .line (lo + r) hi,
+             .curve (lo + k) hi lo (hi - k) lo (hi - r), .line lo (lo + r),
+             .curve lo (lo + k) (lo + k) lo (lo + r) lo, .close]
+    fold := [.move (hi - f) hi, .line (hi - f) (hi - f), .line hi (hi - f), .close]
+    lines := [((3, 15 / 2), (17 / 2, 15 / 2)), ((3, 9 / 2), (11, 9 / 2))]
+    outline := 1
+    lineWidth := 6 / 5
+    ink := (59 / 255, 59 / 255, 68 / 255)
+    foldShade := 3 / 4 }
+
+/-- The glyph's path segments as content-stream operators (`m`, `l`, `c`, `h`). -/
+def glyphPath (segs : List GlyphSeg) : List UInt8 :=
+  segs.flatMap fun
+    | .move x y => op [coord x, coord y] "m"
+    | .line x y => op [coord x, coord y] "l"
+    | .curve x1 y1 x2 y2 x y => op [coord x1, coord y1, coord x2, coord y2, coord x, coord y] "c"
+    | .close => op [] "h"
+
+/-- **The note icon** in the `noteSide` box (rule A5): `noteGlyph` filled with the mark's
+colour `c` (the fold `foldShade` darker), outlined, and its text lines. -/
 def noteIcon (c : Rat × Rat × Rat) : List UInt8 :=
-  fillColor c ++ ascii
-    ("0 G\n1 w\n1 j\n" ++
-     "1.5 6 m\n1.5 18.5 l\n18.5 18.5 l\n18.5 6 l\n10 6 l\n4.5 1.5 l\n6 6 l\nh\nB\n" ++
-     "0.2 G\n1.5 w\n0 J\n4.5 15 m\n15.5 15 l\n4.5 12 m\n15.5 12 l\n4.5 9 m\n11.5 9 l\nS\n")
+  let g := noteGlyph
+  let sh (v : Rat) : Rat := v * g.foldShade
+  op [unitNum g.ink.1, unitNum g.ink.2.1, unitNum g.ink.2.2] "RG" ++
+    op [coord g.outline] "w" ++ op [.int 1] "j" ++
+    fillColor c ++ glyphPath g.body ++ op [] "B" ++
+    fillColor (sh c.1, sh c.2.1, sh c.2.2) ++ glyphPath g.fold ++ op [] "B" ++
+    op [coord g.lineWidth] "w" ++ op [.int 1] "J" ++
+    g.lines.flatMap (fun (a, b) => op (pt a) "m" ++ op (pt b) "l") ++ op [] "S"
 
 /-- The note appearance stream (rule A5). -/
 def noteAp (m : Mark) : AuxStream :=
-  ⟨formDict (.array [.int 0, .int 0, .int 20, .int 20]) [], noteIcon m.color⟩
+  ⟨formDict (.array [.int 0, .int 0, .int 14, .int 14]) [], noteIcon m.color⟩
+
+/-- The appearance's box is the glyph's box. -/
+theorem noteSide_eq : noteSide = 14 := rfl
 
 /-- The free-text content stream (rule A13): clip to the box, then one `Tj` per line. -/
 def freeTextContent (m : Mark) : List UInt8 :=

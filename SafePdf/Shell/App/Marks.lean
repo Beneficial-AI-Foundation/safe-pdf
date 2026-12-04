@@ -24,7 +24,13 @@ the PDF and restores them from it.
 * **Notes** are drawn as an icon of `noteSize` × `noteSize` page units (as a `/Text`
   annotation's icon; PDF.js scales it with the page): at a point anchor its upper-left corner
   is the point, at a quad anchor it sits right of the first quad's upper-right corner; it is
-  moved inside the page box when it would stick out (`Mark.iconBox`).
+  moved inside the page box when it would stick out (`Mark.iconBox`). Since task 16.2
+  (Decisions 16.1) the icon is 14 units (`Core.Write.Annots.noteSide`) and **notes move**
+  (`Store.moveNote`, dragging the icon): a point note moves its point; a quad note keeps its
+  quads, and so its tie to a highlight (`Mark.anchoredTo`, `Store.moveNote_noteOn`), and only
+  its icon moves (`Anchor.quads qs icon`, `none` on the default place `homeCorner`). A move
+  is a change Save writes (`Kind.same` compares the point and the icon place), and one drag
+  is one undo step (`History.record` with `merge` after a `seal`).
 * **Store** (`Store`): the marks of a document in creation order (later ones on top) and the
   next id; `Store.noteOn` finds the note anchored to a highlight's quads (its comment, 9.8). Ids are never reused (`Store.add_id`, `Store.add_next`); `Store.restore` keeps
   the ids of marks read back from a file and `Store.load` builds the store of a file's marks
@@ -138,8 +144,12 @@ def Color.ofName (s : String) : Option Color :=
 
 /-- What a note is attached to. -/
 inductive Anchor where
-  /-- The quads of a text selection (page space). -/
-  | quads (qs : List Box)
+  /-- The quads of a text selection (page space), and where the reader moved the note's icon
+  (task 16.2): `some p` puts the icon's upper-left corner at `p`; `none` keeps the default
+  place right of the first quad. The quads (and so a highlight's comment tie, `noteOn`) do not
+  change when the icon moves. An explicit argument, not an optParam: a pattern `.quads qs`
+  would then silently match only unmoved notes (Decisions 16.1). -/
+  | quads (qs : List Box) (icon : Option Pt)
   /-- A page point. -/
   | point (p : Pt)
   deriving Repr, Inhabited
@@ -225,7 +235,7 @@ def Mark.text (m : Mark) : String :=
 def Mark.quads (m : Mark) : List Box :=
   match m.kind with
   | .highlight qs => qs
-  | .note _ (.quads qs) => qs
+  | .note _ (.quads qs _) => qs
   | _ => []
 
 /-- The colour the viewer draws the mark in: the palette colour, or a free text's or ink's
@@ -249,8 +259,9 @@ def Mark.box (m : Mark) : Option Box :=
   | .ink ss w _ _ => (Core.Write.Annots.inkBox (ss.map (·.map ptPair)) w).map boxOfRect
   | _ => none
 
-/-- Side of a note icon in page units (a `/Text` annotation's usual 20 × 20 icon). -/
-def noteSize : Rat := 20
+/-- Side of a note icon in page units: the rounded sticky note of task 16.1(b), 14 × 14
+(`Core.Write.Annots.noteSide`; it was the usual 20 × 20 `/Text` icon before Phase 16). -/
+def noteSize : Rat := Core.Write.Annots.noteSide
 
 /-- Union of two boxes. -/
 def union (a b : Box) : Box :=
@@ -265,21 +276,74 @@ def unionAll : List Box → Option Box
 def clampInto (lo hi s v : Rat) : Rat :=
   if hi - lo < s then lo else max lo (min v (hi - s))
 
+/-- The note icon box whose upper-left corner is `(x, yTop)`, moved inside the page box `pb`
+(`clampInto`). -/
+def iconAt (pb : Box) (x yTop : Rat) : Box :=
+  let x := clampInto pb.llx pb.urx noteSize x
+  let y := clampInto pb.lly pb.ury noteSize (yTop - noteSize)
+  ⟨x, y, x + noteSize, y + noteSize⟩
+
 /-- The note icon's page-space box inside the page box `pb`: upper-left corner at a point
-anchor, right of the first quad's upper-right corner for a quad anchor; moved inside `pb`.
-`none` for a highlight. -/
+anchor, right of the first quad's upper-right corner for a quad anchor (at its moved place
+when the reader dragged it, task 16.2); moved inside `pb`. `none` for a highlight. -/
 def Mark.iconBox (pb : Box) (m : Mark) : Option Box :=
-  let place (x yTop : Rat) : Box :=
-    let x := clampInto pb.llx pb.urx noteSize x
-    let y := clampInto pb.lly pb.ury noteSize (yTop - noteSize)
-    ⟨x, y, x + noteSize, y + noteSize⟩
   match m.kind with
   | .highlight _ | .freeText .. | .ink .. => none
-  | .note _ (.point p) => some (place p.x p.y)
-  | .note _ (.quads qs) =>
+  | .note _ (.point p) => some (iconAt pb p.x p.y)
+  | .note _ (.quads qs icon) =>
     match qs with
-    | q :: _ => some (place q.urx q.ury)
+    | q :: _ => some (match icon with
+      | some p => iconAt pb p.x p.y
+      | none => iconAt pb q.urx q.ury)
     | [] => none
+
+/-- The upper-left corner of a box. -/
+def cornerOf (b : Box) : Pt := ⟨b.llx, b.ury⟩
+
+/-- The default icon corner of a note on the quads `qs` on page box `pb` (task 16.2): the
+upper-left corner of the unmoved icon right of the first quad, after the clamp into the page.
+`none` without quads. A moved icon at exactly this corner is the unmoved icon
+(`Store.moveNote` stores `none` there, and Save's read-back maps a `/Rect` there to `none`). -/
+def homeCorner (pb : Box) (qs : List Box) : Option Pt :=
+  qs.head?.map fun q => cornerOf (iconAt pb q.urx q.ury)
+
+/-- Tolerance of a read-back icon place (task 16.2): the writers round coordinates to 1/1000
+(`Save.tol` is the same). -/
+def placeTol : Rat := 1 / 500
+
+/-- Whether two points agree within `placeTol` in both coordinates. -/
+def nearPt (p q : Pt) : Bool :=
+  p.x - q.x ≤ placeTol && q.x - p.x ≤ placeTol && p.y - q.y ≤ placeTol && q.y - p.y ≤ placeTol
+
+/-- **The icon place of a note on the quads `qs`** read back from the box `r` its icon was
+saved at (a `/Text` note's `/Rect`, a highlight comment's popup `/Rect`, XFDF's `rect` and
+`<popup rect>`; task 16.2, Decisions 16.1(a)) on page box `pb`: `none` (the default place)
+when `r`'s upper-left corner is within `placeTol` of the default place (`homeCorner`), else
+that corner. -/
+def iconFromBox (pb : Box) (qs : List Box) (r : Box) : Option Pt :=
+  match homeCorner pb qs with
+  | some h => if nearPt (cornerOf r) h then none else some (cornerOf r)
+  | none => none
+
+/-- **The icon place of a highlight's comment** read back from its popup's box `popup` (the
+PDF's popup `/Rect`, XFDF's `<popup rect>`; task 16.2), `hl` the highlight's own box: only a
+popup box of the icon's size (`noteSize` square within `placeTol`) is a moved icon, as Save
+and XFDF export write it — the highlight's own box (every file before Phase 16), and the
+larger popup windows other tools place, often in the page margin (Acrobat: 180 × 120 right
+of the page), give `none` (the default place). Otherwise as `iconFromBox`. -/
+def iconFromPopup (pb : Box) (qs : List Box) (popup : Box) (hl : Option Box) : Option Pt :=
+  let sq := nearPt ⟨popup.urx - popup.llx, popup.ury - popup.lly⟩ ⟨noteSize, noteSize⟩
+  let isHl := hl.any fun h => nearPt (cornerOf popup) (cornerOf h) &&
+    nearPt ⟨popup.urx, popup.lly⟩ ⟨h.urx, h.lly⟩
+  if !sq || isHl then none else iconFromBox pb qs popup
+
+/-- Whether note `m` has an icon moved away from its default place (a quad-anchored note
+whose icon the reader dragged, task 16.2; the shells then draw a dashed leader line from the
+icon to the first quad). -/
+def Mark.iconMoved (m : Mark) : Bool :=
+  match m.kind with
+  | .note _ (.quads (_ :: _) (some _)) => true
+  | _ => false
 
 /-- The `/QuadPoints` of a mark: per quad `x1 y1 x2 y2 x3 y3 x4 y4` = upper-left,
 upper-right, lower-left, lower-right (the order PDF.js and Acrobat write and read). -/
@@ -346,11 +410,11 @@ selection's boxes, so a note on an empty spot never becomes a comment on far-awa
 `none`: no selection and no click (the caller picks the window centre). -/
 def noteAnchor (sel : List Box) (click : Option Pt) : Option Anchor :=
   match click with
-  | none => if sel.isEmpty then none else some (.quads sel)
-  | some p => if sel.any (boxHasPt · p) then some (.quads sel) else some (.point p)
+  | none => if sel.isEmpty then none else some (.quads sel none)
+  | some p => if sel.any (boxHasPt · p) then some (.quads sel none) else some (.point p)
 
 private def isQuads : Option Anchor → Bool
-  | some (.quads _) => true
+  | some (.quads _ _) => true
   | _ => false
 
 private def isPoint : Option Anchor → Bool
@@ -382,15 +446,15 @@ def Store.unsaved (s : Store) : List Mark :=
 def Store.find? (s : Store) (id : Nat) : Option Mark :=
   s.marks.find? (·.id == id)
 
-/-- Whether two kinds agree in everything Save writes: a highlight's quads; a note's text
-and quads; free text's text, position, size and colour; ink's strokes, thickness, opacity and
-colour. -/
+/-- Whether two kinds agree in everything Save writes: a highlight's quads; a note's text,
+quads, point and moved icon place (task 16.2: moving a note is a change); free text's text,
+position, size and colour; ink's strokes, thickness, opacity and colour. -/
 def Kind.same : Kind → Kind → Bool
   | .highlight a, .highlight b => a == b
   | .note t a, .note u b =>
     t == u && (match a, b with
-      | .quads x, .quads y => x == y
-      | .point _, .point _ => true
+      | .quads x i, .quads y j => x == y && i == j
+      | .point p, .point q => p == q
       | _, _ => false)
   | .freeText t p z c, .freeText u q y d => t == u && p == q && z == y && c == d
   | .ink s w o c, .ink t v p d => s == t && w == v && o == p && c == d
@@ -427,13 +491,17 @@ def Store.load (ms : List Mark) : Store :=
   let s := ms.foldl Store.restore {}
   { s with saved := (s.marks.map (·.id)).toList, base := s.marks.toList }
 
+/-- Whether `m` is a note anchored to exactly the quads `qs`, wherever its icon is (task
+16.2: a moved comment keeps its tie). -/
+def Mark.anchoredTo (qs : List Box) (m : Mark) : Bool :=
+  match m.kind with
+  | .note _ (.quads qs' _) => qs' == qs
+  | _ => false
+
 /-- The note of page `page` anchored to exactly the quads `qs` (the comment of a highlight
 over `qs`, task 9.8), the newest first. -/
 def Store.noteOn (s : Store) (page : Nat) (qs : List Box) : Option Nat :=
-  ((s.marks.filter (·.page == page)).toList.reverse.find? fun m =>
-    match m.kind with
-    | .note _ (.quads qs') => qs' == qs
-    | _ => false).map (·.id)
+  ((s.marks.filter (·.page == page)).toList.reverse.find? (Mark.anchoredTo qs)).map (·.id)
 
 /-- Removes the mark `id` (nothing when absent). -/
 def Store.remove (s : Store) (id : Nat) : Store :=
@@ -542,6 +610,91 @@ def Store.translate (s : Store) (id : Nat) (dx dy : Rat) : Store :=
     | .ink ss w o c => .ink (ss.map (·.map mv)) w o c
     | k => k
 
+/-- Moves the icon of note `m` by `(dx, dy)` page units on page box `pb` (task 16.2; see
+`Store.moveNote`). A quad note whose icon lands on its default place (`homeCorner`) gets
+`icon := none` again, so moving a note there and back leaves it as it was. -/
+def Mark.moveIcon (pb : Box) (dx dy : Rat) (m : Mark) : Mark :=
+  match m.iconBox pb, m.kind with
+  | some ib, .note t (.point _) => { m with kind := .note t (.point ⟨ib.llx + dx, ib.ury + dy⟩) }
+  | some ib, .note t (.quads qs _) =>
+    let p : Pt := ⟨ib.llx + dx, ib.ury + dy⟩
+    { m with kind := .note t (.quads qs (if homeCorner pb qs == some p then none else some p)) }
+  | _, _ => m
+
+/-- Moves note `id` by `(dx, dy)` page units (task 16.2, dragging its icon): the new upper-left
+corner is the icon's current corner on page box `pb` (`iconBox`, so after the clamp into the
+page — an icon stuck at the edge answers the drag at once) plus the delta. A point note moves
+its point; a quad-anchored note keeps its quads (and so its tie to a highlight, `noteOn`) and
+moves only its icon. Other marks, and a note without an icon, are left alone. -/
+def Store.moveNote (s : Store) (pb : Box) (id : Nat) (dx dy : Rat) : Store :=
+  { s with marks := s.marks.map fun m => if m.id == id then m.moveIcon pb dx dy else m }
+
+/-- **Moving an icon keeps what ties the note** (task 16.2): its id, page, colour, kind (a
+note stays a note), quads and text. -/
+theorem Mark.moveIcon_keeps (pb : Box) (dx dy : Rat) (m : Mark) :
+    (m.moveIcon pb dx dy).id = m.id ∧ (m.moveIcon pb dx dy).page = m.page ∧
+    (m.moveIcon pb dx dy).color = m.color ∧ (m.moveIcon pb dx dy).isNote = m.isNote ∧
+    (m.moveIcon pb dx dy).quads = m.quads ∧ (m.moveIcon pb dx dy).text = m.text := by
+  unfold Mark.moveIcon
+  split <;> simp_all [Mark.quads, Mark.text, Mark.isNote]
+
+/-- **Only notes move**: `moveIcon` leaves a highlight, free text or ink unchanged. -/
+theorem Mark.moveIcon_not_note (pb : Box) (dx dy : Rat) (m : Mark) (h : m.isNote = false) :
+    m.moveIcon pb dx dy = m := by
+  unfold Mark.moveIcon
+  split <;> simp_all [Mark.isNote]
+
+/-- `moveNote` changes no mark other than `id`, and keeps every mark's id (so the store's
+order, the ids and `nextId` stay). -/
+theorem Store.moveNote_ids (s : Store) (pb : Box) (id : Nat) (dx dy : Rat) :
+    (s.moveNote pb id dx dy).marks.map (·.id) = s.marks.map (·.id) ∧
+    (s.moveNote pb id dx dy).nextId = s.nextId := by
+  refine ⟨?_, rfl⟩
+  simp only [Store.moveNote, Array.map_map]
+  congr 1
+  funext m
+  simp only [Function.comp]
+  split
+  · exact (Mark.moveIcon_keeps pb dx dy m).1
+  · rfl
+
+/-- **Moving a non-note is the identity**: when no mark `id` is a note, `moveNote` leaves
+the store as it was. -/
+theorem Store.moveNote_not_note (s : Store) (pb : Box) (id : Nat) (dx dy : Rat)
+    (h : ∀ m ∈ s.marks, m.id = id → m.isNote = false) : s.moveNote pb id dx dy = s := by
+  cases s with
+  | mk marks nextId saved base =>
+    simp only [Store.moveNote, Store.mk.injEq, and_true]
+    conv => rhs; rw [← Array.map_id marks]
+    apply Array.map_congr_left
+    intro m hm
+    split
+    · next he => exact Mark.moveIcon_not_note pb dx dy m (h m hm (by simpa using he))
+    · rfl
+
+/-- **A moved comment keeps its tie** (Decisions 16.1(a)): `noteOn` (and so `commentOf`,
+`isComment` and `removeWithComment`'s choice of comment) is unchanged by `moveNote`. -/
+theorem Store.moveNote_noteOn (s : Store) (pb : Box) (id : Nat) (dx dy : Rat) (page : Nat)
+    (qs : List Box) : (s.moveNote pb id dx dy).noteOn page qs = s.noteOn page qs := by
+  have ha (m : Mark) : (m.moveIcon pb dx dy).anchoredTo qs = m.anchoredTo qs := by
+    unfold Mark.moveIcon
+    split <;> simp_all [Mark.anchoredTo]
+  have hk := fun m => Mark.moveIcon_keeps pb dx dy m
+  let f : Mark → Mark := fun m => if m.id == id then m.moveIcon pb dx dy else m
+  have hf (m : Mark) : (f m).anchoredTo qs = m.anchoredTo qs ∧ (f m).page = m.page ∧
+      (f m).id = m.id := by
+    simp only [f]; split
+    · exact ⟨ha m, (hk m).2.1, (hk m).1⟩
+    · exact ⟨rfl, rfl, rfl⟩
+  show (((s.marks.map f).filter (·.page == page)).toList.reverse.find? (Mark.anchoredTo qs)).map
+      (·.id) = _
+  have hp : ((·.page == page) ∘ f) = (·.page == page) := funext fun m => by
+    simp [Function.comp, (hf m).2.1]
+  have hq : (Mark.anchoredTo qs ∘ f) = Mark.anchoredTo qs := funext fun m => (hf m).1
+  have hi : ((·.id) ∘ f) = (·.id) := funext fun m => (hf m).2.2
+  simp only [Store.noteOn, Array.filter_map, hp, Array.toList_map, ← List.map_reverse,
+    List.find?_map, hq, Option.map_map, hi]
+
 /-- The marks of page `p`, oldest first. -/
 def Store.onPage (s : Store) (p : Nat) : List Mark :=
   (s.marks.filter (·.page == p)).toList
@@ -573,12 +726,9 @@ so an entry costs one pointer per mark — 100 entries of a document with a thou
 well under a megabyte, and 100 steps is more than a reader retraces (PDF.js keeps 128). -/
 def historyCap : Nat := 100
 
-/-- Whether two marks are identical (`Mark.same`, plus a point note's point, which
-`Kind.same` leaves out). -/
-def Mark.identical (a b : Mark) : Bool :=
-  a.same b && match a.kind, b.kind with
-    | .note _ (.point p), .note _ (.point q) => p == q
-    | _, _ => true
+/-- Whether two marks are identical (`Mark.same`; since task 16.2 `Kind.same` compares a
+note's point and icon place too, so nothing is left to add). -/
+def Mark.identical (a b : Mark) : Bool := a.same b
 
 /-- Whether two mark arrays are identical, mark by mark (`Mark.identical`). -/
 def sameMarks (a b : Array Mark) : Bool :=
@@ -785,7 +935,7 @@ private def sample : Store :=
   let (s, _) := (s.addHighlight 0 .yellow [q1, q2]).getD (s, 0)
   let (s, _) := s.addNote 0 .yellow "hello" (.point ⟨300, 400⟩)
   let (s, _) := (s.addHighlight 1 .green [q2]).getD (s, 0)
-  let (s, _) := s.addNote 0 .blue "on text" (.quads [q2])
+  let (s, _) := s.addNote 0 .blue "on text" (.quads [q2] none)
   s
 
 #guard sample.marks.map (·.id) == #[1, 2, 3, 4] && sample.nextId == 5
@@ -812,13 +962,13 @@ private def sample : Store :=
 #guard (Store.load [⟨2, 0, .red, .highlight [q1]⟩, ⟨2, 0, .green, .highlight [q1]⟩]).marks.size == 1
 #guard sample.dirty && sample.unsaved.length == 4 && !({} : Store).dirty
 -- Edits of saved marks make the store dirty (9.5g); undoing them makes it clean again.
-#guard let s := Store.load [⟨7, 0, .red, .highlight [q1]⟩, ⟨3, 0, .blue, .note "x" (.quads [q1])⟩]
+#guard let s := Store.load [⟨7, 0, .red, .highlight [q1]⟩, ⟨3, 0, .blue, .note "x" (.quads [q1] none)⟩]
   !s.dirty && (s.recolor 7 .green).dirty && !((s.recolor 7 .green).recolor 7 .red).dirty &&
   (s.setText 3 "y").dirty && (s.setText 3 "y").pending == 1 &&
   (s.remove 3).deletedSaved == [3] && (s.removeWithComment 7).marks.size == 0 &&
   (s.removeWithComment 7).pending == 2
 -- The comment of a highlight: the note on its quads with a text.
-#guard let s := Store.load [⟨7, 0, .red, .highlight [q1]⟩, ⟨3, 0, .blue, .note "x" (.quads [q1])⟩]
+#guard let s := Store.load [⟨7, 0, .red, .highlight [q1]⟩, ⟨3, 0, .blue, .note "x" (.quads [q1] none)⟩]
   ((s.find? 7).bind s.commentOf |>.map (·.id)) == some 3 &&
   ((s.find? 3).map s.isComment) == some true &&
   (((s.setText 3 "").find? 7).bind (s.setText 3 "").commentOf).isNone
@@ -831,7 +981,7 @@ private def sample : Store :=
 #guard sample.onUnsavedClose 1 "" == .keep && sample.onUnsavedClose 9 "" == .keep
 #guard ((sample.setText 4 "  ").onUnsavedClose 4 "") == .delete
 -- An empty comment goes with `remove`, its highlight stays (the Delete path, `removeWithComment`).
-#guard let s := Store.load [⟨7, 0, .red, .highlight [q1]⟩, ⟨3, 0, .blue, .note "" (.quads [q1])⟩]
+#guard let s := Store.load [⟨7, 0, .red, .highlight [q1]⟩, ⟨3, 0, .blue, .note "" (.quads [q1] none)⟩]
   s.onUnsavedClose 3 "" == .delete && ((s.removeWithComment 3).marks.map (·.id)) == #[7] &&
   (s.removeWithComment 3).dirty
 -- `/NM` names.
@@ -842,10 +992,11 @@ private def sample : Store :=
 #guard ((sample.find? 1).map Mark.quadPoints) ==
   some [100, 708, 166, 708, 100, 698, 166, 698, 100, 696, 111, 696, 100, 686, 111, 686]
 #guard ((sample.find? 1).bind (Mark.rect pb)) == some ⟨100, 686, 166, 708⟩
--- Note icons: at the point, right of the first quad, kept inside the page.
-#guard ((sample.find? 2).bind (Mark.iconBox pb)) == some ⟨300, 380, 320, 400⟩
-#guard ((sample.find? 4).bind (Mark.iconBox pb)) == some ⟨111, 676, 131, 696⟩
-#guard (Mark.iconBox pb ⟨9, 0, .yellow, .note "" (.point ⟨605, 5⟩)⟩) == some ⟨592, 0, 612, 20⟩
+-- Note icons (14 × 14 since task 16.1(b)): at the point, right of the first quad, kept
+-- inside the page.
+#guard ((sample.find? 2).bind (Mark.iconBox pb)) == some ⟨300, 386, 314, 400⟩
+#guard ((sample.find? 4).bind (Mark.iconBox pb)) == some ⟨111, 682, 125, 696⟩
+#guard (Mark.iconBox pb ⟨9, 0, .yellow, .note "" (.point ⟨605, 5⟩)⟩) == some ⟨598, 0, 612, 14⟩
 #guard ((sample.find? 1).bind (Mark.iconBox pb)).isNone
 -- The comment of a highlight: the note anchored to the same quads, on the same page.
 #guard sample.noteOn 0 [q2] == some 4 && sample.noteOn 1 [q2] == none &&
@@ -854,12 +1005,59 @@ private def sample : Store :=
 #guard sample.hitAt pb 0 ⟨310, 390⟩ == some 2
 #guard sample.hitAt pb 0 ⟨150, 700⟩ == some 1
 #guard sample.hitAt pb 0 ⟨105, 690⟩ == some 4
-#guard sample.hitAt pb 0 ⟨115, 680⟩ == some 4
+#guard sample.hitAt pb 0 ⟨115, 685⟩ == some 4 && sample.hitAt pb 0 ⟨115, 680⟩ == none
 #guard sample.hitAt pb 1 ⟨105, 690⟩ == some 3
 #guard sample.hitAt pb 0 ⟨500, 100⟩ == none
 -- A highlight's comment (same quads) does not hide the highlight; its icon selects it.
-#guard let s := (sample.addNote 1 .green "comment" (.quads [q2])).1
+#guard let s := (sample.addNote 1 .green "comment" (.quads [q2] none)).1
   s.hitAt pb 1 ⟨105, 690⟩ == some 3 && s.hitAt pb 1 ⟨120, 690⟩ == some 5
+-- Moving notes (task 16.2): a point note moves its point (from the icon's clamped corner), a
+-- quad note keeps its quads and its tie and moves only its icon; other marks stay.
+#guard ((sample.moveNote pb 2 10 (-5)).find? 2).map (·.kind.same (.note "hello" (.point ⟨310, 395⟩))) ==
+  some true
+#guard ((sample.moveNote pb 2 10 (-5)).find? 2).bind (Mark.iconBox pb) == some ⟨310, 381, 324, 395⟩
+#guard let s := sample.moveNote pb 4 20 30
+  ((s.find? 4).map Mark.quads) == some [q2] && ((s.find? 4).map Mark.iconMoved) == some true &&
+  ((s.find? 4).map (·.text)) == some "on text" &&
+  ((s.find? 4).bind (Mark.iconBox pb)) == some ⟨131, 712, 145, 726⟩ && s.noteOn 0 [q2] == some 4 &&
+  s.hitAt pb 0 ⟨140, 720⟩ == some 4 && s.hitAt pb 0 ⟨115, 685⟩ == none
+-- Back on the default place, a quad note's icon is unmoved again (`icon := none`).
+#guard let s := (sample.moveNote pb 4 20 30).moveNote pb 4 (-20) (-30)
+  ((s.find? 4).map Mark.iconMoved) == some false && sameMarks s.marks sample.marks
+#guard homeCorner pb [q2] == some ⟨111, 696⟩ && homeCorner pb [] == none &&
+  homeCorner pb [⟨600, 780, 611, 791⟩] == some ⟨598, 791⟩
+-- A comment's place from its popup's box (Save, XFDF): only an icon-sized box off the
+-- highlight is a moved icon; the highlight's own box and other tools' popup windows are not.
+#guard iconFromPopup pb [q1] ⟨200, 300, 214, 314⟩ (some q1) == some ⟨200, 314⟩ &&
+  iconFromPopup pb [q1] q1 (some q1) == none &&
+  iconFromPopup pb [q1] ⟨612, 595, 792, 715⟩ (some q1) == none &&
+  iconFromPopup pb [q1] ⟨166, 694, 180, 708⟩ none == none &&
+  iconFromPopup pb [q1] ⟨166.001, 693.999, 180.001, 708.001⟩ (some q1) == none
+-- An icon stuck at the page edge answers the drag at once (the clamped corner plus the delta).
+#guard let s := (Store.load [⟨9, 0, .yellow, .note "" (.point ⟨605, 5⟩)⟩]).moveNote pb 9 (-10) 0
+  ((s.find? 9).bind (Mark.iconBox pb)) == some ⟨588, 0, 602, 14⟩
+-- Highlights, free text, ink and missing ids are left alone.
+#guard sameMarks (sample.moveNote pb 1 5 5).marks sample.marks &&
+  sameMarks (sample.moveNote pb 99 5 5).marks sample.marks &&
+  sameMarks (sample.moveNote pb 3 5 5).marks sample.marks
+-- Moving a saved note is a change (dirty); moving it back makes the store clean again.
+private def savedNotes : Store :=
+  Store.load [⟨7, 0, .red, .highlight [q1]⟩, ⟨3, 0, .blue, .note "x" (.quads [q1] none)⟩,
+    ⟨5, 0, .yellow, .note "p" (.point ⟨300, 400⟩)⟩]
+
+#guard let s := savedNotes
+  !s.dirty && (s.moveNote pb 3 5 5).dirty && (s.moveNote pb 5 5 5).dirty &&
+  ((s.moveNote pb 3 5 5).changedSaved.map (·.id)) == [3] && (s.moveNote pb 3 5 5).pending == 1 &&
+  !((s.moveNote pb 3 5 5).moveNote pb 3 (-5) (-5)).dirty &&
+  !((s.moveNote pb 5 5 5).moveNote pb 5 (-5) (-5)).dirty
+-- A moved comment stays its highlight's comment (`noteOn` compares quads only), and goes with
+-- it (`removeWithComment`).
+#guard let s := savedNotes.moveNote pb 3 40 (-60)
+  ((s.find? 7).bind s.commentOf |>.map (·.id)) == some 3 &&
+  ((s.find? 3).map s.isComment) == some true && s.noteOn 0 [q1] == some 3 &&
+  ((s.removeWithComment 7).marks.map (·.id)) == #[5] &&
+  (s.removeWithComment 7).deletedSaved == [7, 3] &&
+  ((s.removeWithComment 3).marks.map (·.id)) == #[7, 5]
 -- Free text and ink (task 9.9): boxes from the Core layout, hit above highlights, edits.
 private def ed : Store :=
   let (s, _) := sample.add 0 .yellow (.freeText "Hi" ⟨100, 710⟩ 12 (255, 0, 0))
@@ -900,7 +1098,7 @@ private def redo? (hs : History × Store) : Option (History × Store) := hs.1.re
   ((undo? hs).map fun u => (applyEdit u (·.setText 2 "x")).1.canRedo) == some false
 -- Saved marks (9.5g): undoing an edit or a delete makes the document clean again, and the
 -- deleted saved mark comes back as saved; redo makes it dirty again.
-#guard let s0 := Store.load [⟨7, 0, .red, .highlight [q1]⟩, ⟨3, 0, .blue, .note "x" (.quads [q1])⟩]
+#guard let s0 := Store.load [⟨7, 0, .red, .highlight [q1]⟩, ⟨3, 0, .blue, .note "x" (.quads [q1] none)⟩]
   let hs := applyEdit (applyEdit (History.start s0.marks, s0) (·.recolor 7 .green))
     (·.removeWithComment 7)
   hs.2.dirty && hs.2.pending == 2 &&
@@ -922,6 +1120,23 @@ private def redo? (hs : History × Store) : Option (History × Store) := hs.1.re
   ((undo? hs).map fun (_, s) => (s.find? 5).map (·.kind.same (.ink [[⟨1, 1⟩, ⟨2, 2⟩]] 5 100 (0, 0, 0)))) ==
     some (some true) &&
   (((undo? hs).bind undo?).map fun (_, s) => sameMarks s.marks s0.marks) == some true
+-- One note drag (task 16.2: `seal` on press, every motion step recorded with `merge`) is one
+-- undo step; undoing it puts the saved note back and makes the store clean; redo moves it again.
+#guard let s0 := savedNotes
+  let hs := (History.start s0.marks, s0)
+  let hs := applyEdit (hs.1.seal, hs.2) (·.moveNote pb 3 2 1) true
+  let hs := applyEdit hs (·.moveNote pb 3 3 (-4)) true
+  let hs := applyEdit hs (·.moveNote pb 3 10 10) true
+  let hs := applyEdit (hs.1.seal, hs.2) (·.moveNote pb 5 (-7) 0) true
+  let hs := applyEdit hs (·.moveNote pb 5 (-7) 0) true
+  hs.1.past.length == 2 && hs.2.dirty &&
+  ((hs.2.find? 3).bind (Mark.iconBox pb)) == some ⟨181, 701, 195, 715⟩ &&
+  ((hs.2.find? 5).bind (Mark.iconBox pb)) == some ⟨286, 386, 300, 400⟩ &&
+  ((undo? hs).map fun (_, s) => s.dirty && (s.find? 5).map (·.same ⟨5, 0, .yellow, .note "p" (.point ⟨300, 400⟩)⟩) == some true) ==
+    some true &&
+  (((undo? hs).bind undo?).map fun (h, s) => !s.dirty && !h.canUndo) == some true &&
+  ((((undo? hs).bind undo?).bind redo?).map fun (_, s) =>
+    s.dirty && ((s.find? 3).bind (Mark.iconBox pb)) == some ⟨181, 701, 195, 715⟩) == some true
 -- A non-merge edit after a drag starts its own step.
 #guard let hs := applyEdit (History.start sample.marks, sample) (·.recolor 1 .red) true
   (applyEdit hs (·.recolor 1 .blue)).1.past.length == 2

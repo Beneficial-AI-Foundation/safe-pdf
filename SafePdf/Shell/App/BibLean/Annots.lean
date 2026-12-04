@@ -316,7 +316,7 @@ def element (id : String) (kind : String) (page : Nat) (rects : List Box)
 quads of a highlight on its page, and the newest such note: `Store.noteOn`). -/
 def isComment (s : Store) (m : Mark) : Bool :=
   match m.kind with
-  | .note _ (.quads qs) =>
+  | .note _ (.quads qs _) =>
     s.noteOn m.page qs == some m.id &&
       (s.onPage m.page).any fun h => !h.isNote && h.quads == qs
   | _ => false
@@ -341,7 +341,7 @@ def neutralOfMark (info : Nat → PageInfo) (s : Store) (m : Mark) : Option (Str
       | none => none
       | some ib =>
         let extra := match a with
-          | .quads qs => "{\"quads\":" ++ rectsText qs ++ "}"
+          | .quads qs _ => "{\"quads\":" ++ rectsText qs ++ "}"
           | .point _ => "null"
         let key := sortIndex m.page 0 top ib.ury
         some (key, element m.nm "note" m.page [ib] none (some t) (hexOf m.color) key extra)
@@ -452,7 +452,7 @@ def ownMark? (v : JVal) : Option (Mark × Option String) := do
   | some "note" =>
     let text := comment.getD ((v.get? "text" >>= JVal.str?).getD "")
     let quads := (getD v "extra").get? "quads" |>.bind boxesOf |>.getD []
-    if !quads.isEmpty then some (⟨id, page, color, .note text (.quads quads)⟩, none)
+    if !quads.isEmpty then some (⟨id, page, color, .note text (.quads quads none)⟩, none)
     else match rects with
       | r :: _ => some (⟨id, page, color, .note text (.point ⟨r.llx, r.ury⟩)⟩, none)
       | [] => none
@@ -473,7 +473,7 @@ def mergeStored (stored : Array JVal) (fileStore : Store) : Store × Array JVal 
       if let some t := c then comments := comments.push (m, t)
   for (m, t) in comments do
     if (s.noteOn m.page m.quads).isNone then
-      s := (s.addNote m.page m.color t (.quads m.quads)).1
+      s := (s.addNote m.page m.color t (.quads m.quads none)).1
   return (s, other)
 
 /-! ## Checks -/
@@ -503,14 +503,14 @@ private def store0 : Store :=
   let s : Store := {}
   let (s, _) := (s.addHighlight 0 .yellow [q1]).getD (s, 0)
   let (s, _) := s.addNote 0 .blue "a note" (.point ⟨300, 400⟩)
-  let (s, _) := s.addNote 0 .yellow "my comment" (.quads [q1])
-  let (s, _) := s.addNote 1 .green "on text" (.quads [q2])
+  let (s, _) := s.addNote 0 .yellow "my comment" (.quads [q1] none)
+  let (s, _) := s.addNote 1 .green "on text" (.quads [q2] none)
   s
 
 #guard neutralsOf info store0 ==
   ["{\"id\":\"safepdf-mark-1\",\"kind\":\"highlight\",\"pageIndex\":0,\"rects\":[[100,698,166,708]],\"text\":\"Hi you\",\"comment\":\"my comment\",\"color\":\"#ffff98\",\"sortIndex\":\"00000|000000|00084\",\"extra\":null}",
-   "{\"id\":\"safepdf-mark-2\",\"kind\":\"note\",\"pageIndex\":0,\"rects\":[[300,380,320,400]],\"text\":null,\"comment\":\"a note\",\"color\":\"#80ebff\",\"sortIndex\":\"00000|000000|00392\",\"extra\":null}",
-   "{\"id\":\"safepdf-mark-4\",\"kind\":\"note\",\"pageIndex\":1,\"rects\":[[111,676,131,696]],\"text\":null,\"comment\":\"on text\",\"color\":\"#53ffbc\",\"sortIndex\":\"00001|000000|00096\",\"extra\":{\"quads\":[[100,686,111,696]]}}"]
+   "{\"id\":\"safepdf-mark-2\",\"kind\":\"note\",\"pageIndex\":0,\"rects\":[[300,386,314,400]],\"text\":null,\"comment\":\"a note\",\"color\":\"#80ebff\",\"sortIndex\":\"00000|000000|00392\",\"extra\":null}",
+   "{\"id\":\"safepdf-mark-4\",\"kind\":\"note\",\"pageIndex\":1,\"rects\":[[111,682,125,696]],\"text\":null,\"comment\":\"on text\",\"color\":\"#53ffbc\",\"sortIndex\":\"00001|000000|00096\",\"extra\":{\"quads\":[[100,686,111,696]]}}"]
 
 /-- `bodyOf` parsed back as neutral elements. -/
 private def parsedBody (s : Store) (pt : Array JVal := #[]) : Array JVal :=
@@ -586,7 +586,7 @@ private def storeEd : Store :=
   let s := (({} : Store).addHighlight 0 .yellow [⟨100, 690, 160, 702⟩]).map (·.1) |>.getD {}
   let s := (s.addNote 0 .yellow "corner" (.point ⟨10, 790⟩)).1
   neutralsOf info' s ==
-    ["{\"id\":\"safepdf-mark-2\",\"kind\":\"note\",\"pageIndex\":0,\"rects\":[[50,740,70,760]],\"text\":null,\"comment\":\"corner\",\"color\":\"#ffff98\",\"sortIndex\":\"00000|000000|00000\",\"extra\":null}",
+    ["{\"id\":\"safepdf-mark-2\",\"kind\":\"note\",\"pageIndex\":0,\"rects\":[[50,746,64,760]],\"text\":null,\"comment\":\"corner\",\"color\":\"#ffff98\",\"sortIndex\":\"00000|000000|00000\",\"extra\":null}",
      "{\"id\":\"safepdf-mark-1\",\"kind\":\"highlight\",\"pageIndex\":0,\"rects\":[[100,690,160,702]],\"text\":null,\"comment\":null,\"color\":\"#ffff98\",\"sortIndex\":\"00000|000000|00058\",\"extra\":null}"]
 -- The screen transform is where rotation and the CropBox origin act: the same quad maps to
 -- different pixels for /Rotate 0 and 90, while its contract rectangle stays the same.
