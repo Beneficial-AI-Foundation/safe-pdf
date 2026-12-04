@@ -38,7 +38,7 @@ Wave 7 (phase 13, PR #25), started 2026-12-04: 13.5 (wt), 13.7 (wt), 13.19 (wt) 
 | 12 | `phase-11-macos-shell` (no separate branch: Phase 12 was built on the Phase 11 branch) | `origin/main` | [#16](https://github.com/Beneficial-AI-Foundation/safe-pdf/pull/16) | merged (2026-11-24, with Phase 11; M12 ticked) |
 | 13 | `phase-13-hardening-ii` | `origin/main` | [#25](https://github.com/Beneficial-AI-Foundation/safe-pdf/pull/25) | draft |
 | 14 | `phase-14-signatures` | `phase-16-notes-ux` | — | none (re-based behind Phase 16, 2026-12-04) |
-| 16 | `phase-16-notes-ux` | `phase-13-hardening-ii` | — | draft |
+| 16 | `phase-16-notes-ux` | `phase-13-hardening-ii` | [#33](https://github.com/Beneficial-AI-Foundation/safe-pdf/pull/33) | draft |
 States: none · draft · awaiting-ci · ready (<date>) · changes-requested · merged · closed.
 
 ## Phase 0 — Infrastructure
