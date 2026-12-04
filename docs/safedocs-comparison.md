@@ -2,7 +2,8 @@
 
 What each effort guarantees, and on what evidence. safe-pdf status as of 2026-11-23
 (milestones M0–M8 met their exit criteria in [progress.md](../progress.md); M9's
-Acrobat/Okular clause is open).
+Acrobat/Okular clause is open). Revised 2026-11-30: the rows on writes (annotations are
+saved into the PDF), broken-file repair (C4) and rendering faithfulness (M7).
 [Plan.md](../Plan.md) §2 already credits SafeDocs for the subset-first strategy and the
 format-description starting point; this compares the *guarantees*.
 
@@ -37,11 +38,11 @@ Legend: ✓ held today (with the evidence named) · ◐ partial / in progress ·
 | Unambiguous interpretation | Addressed at the *format* level: deterministic spec language, Arlington model, safe-subset definition | Proven at the *file* level: one winner per object id across incremental updates, newest-revision-wins | ✓ `Spec/Unambiguous.lean` (tasks 2.5, 2.12) |
 | Spec ↔ implementation | Parser *generated from* the spec; the generator is trusted, not verified | Denotational spec and efficient implementation are separate artifacts with machine-checked equivalence per layer (C5) | ✓ lexer + objects (`LexEquiv`, `ObjEquiv`, round-trip `parse (print o) = o`, M1); interpreter (`step_iff_exec`, `steps_iff_runOps`, M5) |
 | Functional correctness evidence | Empirical: red team found zero defects (only PDF parser so) | Theorems plus fuzzing plus differential testing | ✓ objects 71,854/71,854 agree with qpdf; page count/boxes 2,450/2,450 pages agree (M4); text similarity 0.974 vs MuPDF (M6 target 0.98, open) |
-| No ambient authority / read-only | — (ordinary programs in a host language) | The core's type contains no `IO`: cannot touch network, filesystem, processes; read-only by construction (user notes go to an XFDF sidecar, the PDF is never written) | ✓ compiler-checked (S4, S8) |
+| No ambient authority / conservative writes | — (ordinary programs in a host language) | The core's type contains no `IO`: cannot touch network, filesystem, processes. The only write is an explicit save of the user's annotations: the core writer emits `bytes ++ update` (an incremental update), saved to a new file or over the opened one after the user confirms; the original bytes are never rewritten (XFDF is import/export only) | ✓ compiler-checked (S4); C7 proven per writer rule (`c7`, `c7Value'`, `c7Update`), result strictly re-parsed before writing (S8) |
 | Failure behavior | Parse errors reported | Structured `Error` values, page-local failure, `repaired := true` flag, proven structured cycle errors | ✓ S7; `Error.cycle` theorems (2.13) |
-| Broken-file repair | — | Lenient path proven total and bounded; conservativity on valid files (C4) still to be proven | ◐ totality + bounds proven (2.6) |
+| Broken-file repair | — | Lenient path proven total and bounded; a successful strict parse always wins; C4 as first sketched is false (`Tests/golden/xref/repair-diff.pdf`), so agreement with the strict parser is proven under explicit hypotheses | ✓ totality + bounds (2.6); C4 with hypotheses (`Spec/RepairAgree*.lean`) |
 | Coordinates, text ↔ position, extracted = displayed | Out of scope | C2 zoom/rotate round-trips, C3 glyph provenance, C6 one interpreter pass feeds both raster and text | ✓ `toPage_toScreen`/`toScreen_toPage`, `glyph_provenance`, `pageText_glyphs` (`SafePdf.Api`) |
-| Rendering faithfulness | Out of scope | Tested, not proven: pixel differential vs MuPDF, perceptual threshold | ◐ M7 open (target ≥ 95% of corpus pages within threshold) |
+| Rendering faithfulness | Out of scope | Tested, not proven: pixel differential vs MuPDF, perceptual threshold | ✓ M7 met: 2,435 of 2,450 corpus pages within threshold (99.39%; target ≥ 95%) |
 
 ## Trusted computing base
 

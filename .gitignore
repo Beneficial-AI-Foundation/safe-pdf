@@ -1,5 +1,7 @@
 # cache and other artifacts produced by Lean's Lake build tool
 .lake/
+# probe-lean output (VeriLib's atomizer, run locally)
+.verilib/
 corpus/files/
 .claude/worktrees/
 __pycache__/

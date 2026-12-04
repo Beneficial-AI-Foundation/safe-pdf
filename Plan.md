@@ -16,7 +16,10 @@ of rendering. That is the gap this project fills.
 
 ### What we build
 
-A **read-only** PDF viewer whose core is a pure, total, resource-bounded Lean program:
+A PDF viewer and annotator whose core is a pure, total, resource-bounded Lean program. It
+never rewrites a file: the only write is an explicit save of the user's annotations, appended
+as an incremental update that keeps the original bytes as a prefix (S8, C7; annotations since
+Phase 9, wording revised 2026-11-30 with the human's agreement):
 
 ```
 bytes → Except Error Document            -- parse (untrusted input)
@@ -36,8 +39,9 @@ These are features in the negative — most historical PDF exploits lived here:
 - Interactive forms (AcroForm / XFA)
 - Launch actions, GoToR (links to other files), embedded file execution
 - Multimedia, 3D content
-- Any network access
-- Any modification of the file (strictly read-only)
+- Network access (the only socket is the optional loopback connection to a local bib-lean
+  server, Phase 10; shell code, never the core)
+- Rewriting or editing the file's existing bytes (saves only append, S8)
 
 ### Target corpus
 

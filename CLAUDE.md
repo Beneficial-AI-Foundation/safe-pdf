@@ -76,6 +76,11 @@ session start, so start Claude Code from the main checkout after adding it.
 * `SafePdf/Repair.lean` — lenient path; same rules (proven total and bounded).
 * `SafePdf/Quarantine/` — FFI decoders + revalidation.
 * `SafePdf/Shell/` — unverified shell and inspector; `IO` allowed, but still no `sorry`.
+* `apps/` — the executables' root modules: only `main`, calling into `SafePdf/Shell/`. A root
+  under `SafePdf/` would be both a module of `lean_lib SafePdf` and an executable root, and every
+  root declares `main`, so the executables are built by the default target `executables`, not
+  listed as default targets: probe-lean (VeriLib) imports every default target into one
+  environment and rejects both layouts. Check with probe-lean (`probe-lean extract .`).
 * `Tests/` — `golden/`, `fuzz/` (`Fuzz/`), `adversarial/`, `differential/`.
 * `scripts/` — guards, corpus tooling. `corpus/` holds downloaded PDFs and is git-ignored
   except for `corpus/manifest.json`.
