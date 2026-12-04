@@ -19,9 +19,76 @@ find a crash *in the proofs' model*. What it can find lies outside that model:
 * **Spec misreadings are out of scope** for a fuzzer: it checks robustness, not that we
   parse what Acrobat parses (that is the differential suites' job).
 
-The in-tree campaign (`Tests/Fuzz/Main.lean`, `scripts/fuzz.sh`) already drives the parser
-entry points deterministically in CI; OSS-Fuzz adds coverage guidance, scale (continuous,
-many cores), sanitizers on the C side, and triage.
+The in-tree campaign (`Tests/Fuzz/`, `scripts/fuzz.sh`; table below) already drives the
+parser, the content interpreter, the decoders, the font parsers, the repair path, XFDF import,
+the worker protocol and the writer deterministically in CI; OSS-Fuzz adds coverage guidance,
+scale (continuous, many cores), sanitizers on the C side, and triage.
+
+## In-tree targets (tasks 0.6, 13.6, 13.7)
+
+`lake exe fuzz` runs every target registered in `Tests/Fuzz/Main.lean` (`--target NAME` for
+one); `scripts/fuzz.sh` has two profiles, both in CI (`.github/workflows/ci.yml`, job `build`):
+**smoke** (short inputs, 2,000 iterations per target, 500 for `content`, 300 for `writer`, seed
+20260101; about a minute) and **long** (tasks 13.6/13.7: each target's long inputs up to 4 MiB,
+seed 20260128, 240 s for `parser` and 45 s for every other target; about 9 minutes). Every call
+is held to a **linear budget**: a fixed part (1,000 ms; `content` and `filters` 4,000 ms) plus a
+rate per KiB of the case's size; a call over its budget, abandoned after twice its budget, or
+violating its target's property is a failure (exit code 3). Seeds come from `Tests/golden` and
+`Tests/adversarial` plus the directories named below. Findings (problems a target found, kept
+out of the gating run by a narrow filter, reproduced with `--findings`) are in
+[`Tests/Fuzz/findings/`](../Tests/Fuzz/findings/README.md).
+
+| Target | Entry points | Property (besides totality and the budget) | Budget (µs/KiB) | Worst measured (µs/KiB, long run) |
+|---|---|---|---|---|
+| `parser` | `SafePdf.parse`; `parseObjectAt` at 0, at a random offset, with depth 8; `parseIndirectAt`; `Core.Lex.lexAll`; `Core.Content.runBytes` | — | 1,500 / 1,000 ×5 / 1,500 | 587 / 222 / 21 / 253 / 280 / 89 / 843 (worst call 46 % of its budget: `runBytes`, 500,000 `l` operators, 2.5 s) |
+| `content` | `Core.Content.interpBytes`; `runBytes` (no document); `runBytes` on a host page (its resources, `Text.docSource`); `Text.extractPage` on the host page | — | 1,500 / 1,500 / 1,500 / 6,000 (fixed part 4,000 ms) | 293 / 329 / 364 / 3,775 (worst call 37 %: `extractPage`, 4 MiB of `TJ` elements, 10.7 s) |
+| `filters` | `Filter.decodeOne` Flate (strict, lenient), LZW, ASCIIHex, ASCII85, RunLength; `Filter.predict`; `Filter.decodeStream` (chains); `Quarantine.CCITT.decode`, `DCT.decode`, `JPX.decode` | an unmutated encoding decodes to exactly the encoded data | 3,000 ×7 / 6,000 ×4 (fixed part 4,000 ms) | 70 / 69 / 128 / 42 / 36 / 41 / 19 / 100 / 3,426 / 4,498 / — (no JPX case of 64 KiB or more; worst call 38 %: DCT at the pixel cap, 3.1 s) |
+| `fonts` | `Font.TrueType.parse` / `parseFace` + `glyphOutline` of every glyph; `Font.CFF.parse` + `outline`; `Font.Type1.parse` + `outline`; `Font.CMap.parse` + `decode` | — | 1,000 / 2,000 / 2,000 / 3,000 | 39 / 428 / 291 / — (CMap inputs at most 32 KiB, findings F2, F3; worst call 21 %) |
+| `repair` | `Repair.repair`; `Open.repairOpen`; `Api.openBytes` | every in-use entry of a repaired section points at its own `num gen obj` header | 3,000 ×3 | 296 / 245 / 239 (worst call 9 %) |
+| `xfdf` | `Xfdf.parse`; `Xfdf.readXfdf`; import → `toXfdf` → `readXfdf` → import | importing the export of an import adds nothing | 1,000 / 3,000 / 6,000 | 267 / 212 / 801 (worst call 8 %) |
+| `worker` | `Protocol.decodeBody response`; `decodeFrame response`; `decodeStream response`; `decodeBody request` | a decoded message is valid and its encoding decodes back to it | 1,000 ×4 | 14 / 14 / 14 / 14 (no call over 100 ms) |
+| `writer` | `Write.Annots.writeMarks` (random Core marks); `Save.build` twice (random shell marks, then random edits of the read-back) | C7 at run time: output = original ++ update, strict reopen (not repaired), every mark reads back (`/NM` + `/Subtype`; `Save.verify`) | 20,000 / 40,000 (per KiB of host plus marks) | 4,007 / 5,904 (worst call 25 %) |
+
+Sizes a budget scales with: the input, except `filters` (input plus the encoded data, since
+decoding is linear in input and output) and `writer` (host document plus 64 bytes per mark, 16
+per point, plus texts). Limits: the defaults, except `filters` (16 MiB per stream, 4 Mpixel per
+image, so the fixed part covers a decompression bomb or a full-size image). Margins: in the recorded long run
+every call of the new targets stayed within 38 % of its budget (2.6 times or more; the
+`calibration` lines give the worst µs/KiB, which on 64 KiB cases include the fixed costs), the
+parser's within 46 %; the fixed parts cover what the limits allow independently of the input size (100,000 form
+expansions on a page with a form tree; a 4-Mpixel JPEG; 16 MiB of decoded data).
+
+Extra seed directories: `filters` `Tests/fixtures-type3`, `Tests/images`; `fonts` `Tests/fonts`,
+`Tests/fixtures-subst`; `repair` and `writer` `Tests/fixtures-write`; `xfdf` `Tests/xfdf`;
+`worker` none (generated messages); `parser` `corpus/` when present.
+
+Recorded runs (task 13.7; worktree build of 2026-12-04, Linux sandbox, aarch64, 8 cores shared
+with other builds, so the figures above are pessimistic; `elapsed-ms` is the fuzzer's monotonic
+clock). Both with no failure (exit 0). The last column names the recorded findings the run met,
+counted as `known` (not failures).
+
+| Profile | Target | Iterations | Seed | Time | Bytes | Input hash | Known |
+|---|---|---:|---|---:|---:|---|---|
+| smoke | `parser` | 2,000 | 20260101 | 1.2 s | 11.4 MB | `edc3504f5555c7c1` (as before 13.7) | — |
+| smoke | `content` | 500 | 20260101 | 6.6 s | 0.7 MB | `02bca55b07f1d86b` | — |
+| smoke | `filters` | 2,000 | 20260101 | 1.2 s | 3.4 MB | `8a182b90be428a30` | — |
+| smoke | `fonts` | 2,000 | 20260101 | 0.1 s | 2.6 MB | `b32183e5e6715155` | — |
+| smoke | `repair` | 2,000 | 20260101 | 1.6 s | 3.8 MB | `587e08064d33f0c0` | — |
+| smoke | `xfdf` | 2,000 | 20260101 | 0.2 s | 2.5 MB | `e8488f658ce3194e` | F1 |
+| smoke | `worker` | 2,000 | 20260101 | 0.05 s | 0.2 MB | `76eb7dec9f3d0609` | — |
+| smoke | `writer` | 300 | 20260101 | 6.0 s | 0.6 MB | `14cf81f099d8879b` | — |
+| long | `parser` | 860 | 20260128 | 240.9 s | 1,120 MB | `f1384ac9ef96b375` | — |
+| long | `content` | 38 | 20260128 | 46.0 s | 67 MB | `c1d53613ceb50391` | — |
+| long | `filters` | 614 | 20260128 | 45.8 s | 445 MB | `f1159ec1d5096a5c` | — |
+| long | `fonts` | 742 | 20260128 | 45.0 s | 890 MB | `d37c43ec6675cbb0` | — |
+| long | `repair` | 153 | 20260128 | 45.3 s | 293 MB | `646cf059cc42ced1` | — |
+| long | `xfdf` | 375 | 20260128 | 45.5 s | 642 MB | `3e4d9e15f84c8d62` | F1 |
+| long | `worker` | 108 | 20260128 | 45.4 s | 139 MB | `5ff30fa2e5f29f78` | — |
+| long | `writer` | 6 | 20260128 | 51.3 s | (host + marks) | `7a5c382816ad335b` | F5 |
+
+Smoke in all: 12,800 iterations, 17.9 s; long in all: 2,896 iterations, 566 s. In a long run the
+time limit ends each target, so its iteration counts and hashes depend on the machine's speed;
+the smoke hashes do not.
 
 ## What to fuzz
 
