@@ -19,6 +19,7 @@ import SafePdf.Shell.App.Select
 import SafePdf.Shell.App.Links
 import SafePdf.Shell.App.Toolbar
 import SafePdf.Shell.App.Budget
+import SafePdf.Shell.App.Note
 import SafePdf.Shell.Worker.Serve
 import SafePdf.Shell.Worker.Protocol
 
@@ -1429,3 +1430,18 @@ import SafePdf.Shell.Worker.Protocol
 #print axioms SafePdf.Shell.Worker.Serve.answerDocB_init
 #print axioms SafePdf.Shell.Worker.Serve.pageTextB_init
 #print axioms SafePdf.Shell.Worker.Serve.pageIndexB_init
+-- Phase 16, task 16.3: note-editor mode machine
+#print axioms SafePdf.Shell.App.Note.Mode.ofCode_code
+#print axioms SafePdf.Shell.App.Note.Event.ofCode_code
+#print axioms SafePdf.Shell.App.Note.Effect.ofCode_code
+#print axioms SafePdf.Shell.App.Note.step_closed
+#print axioms SafePdf.Shell.App.Note.step_saveButton
+#print axioms SafePdf.Shell.App.Note.step_cancelButton
+#print axioms SafePdf.Shell.App.Note.step_editButton
+#print axioms SafePdf.Shell.App.Note.step_target
+#print axioms SafePdf.Shell.App.Note.step_edit_escape_kept
+#print axioms SafePdf.Shell.App.Note.step_view_no_save
+#print axioms SafePdf.Shell.App.Note.step_clickAway_closed
+#print axioms SafePdf.Shell.App.Note.step_closeButton_closed
+#print axioms SafePdf.Shell.App.Note.step_deleteButton_closed
+#print axioms SafePdf.Shell.App.Note.step_open_note
