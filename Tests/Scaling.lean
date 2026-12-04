@@ -333,6 +333,26 @@ def revisionsDoc (n : Nat) : ByteArray := Id.run do
     prev := xo
   return out
 
+/-- The base document plus `n` incremental revisions each adding a new object: revision `i`
+adds object `4 + i` with `/Size 5 + i` (task 13.30). Every section lists a new object number,
+so a merge that folds each revision into the growing merged list costs `O(n²)` (the case that
+exposed the right fold of `mergeTwo` in `mergeChain`, 13.23); `revisionsDoc` rewrites one
+object, so its merged list stays at four entries. -/
+def revisionsNewDoc (n : Nat) : ByteArray := Id.run do
+  let (base, xr) := mkPdfX #[
+    "<< /Type /Catalog /Pages 2 0 R >>".toUTF8,
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".toUTF8,
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".toUTF8]
+  let mut out := base
+  let mut prev := xr
+  for i in [0:n] do
+    let off := out.size
+    out := out ++ objBytes (4 + i) s!"<< /R {i} >>".toUTF8
+    let xo := out.size
+    out := out ++ s!"xref\n{4 + i} 1\n{pad 10 off} 00000 n \ntrailer\n<< /Size {5 + i} /Root 1 0 R /Prev {prev} >>\nstartxref\n{xo}\n%%EOF\n".toUTF8
+    prev := xo
+  return out
+
 /-- The probes measured linear before 13.3 and the two wave-1 fixes (13.1, 13.2). -/
 def baseline : List Probe := [
   openP "objects" 2000 1000000 (fun n =>
@@ -343,6 +363,7 @@ def baseline : List Probe := [
   textP "long-string" 1000 4000000 (fun n => textPage s!"({String.ofList (List.replicate n 'a')}) Tj"),
   textP "bdc-emc" 1000 1000000 (fun n => textPage (gen n fun _ => "/Span <</MCID 0>> BDC (a) Tj EMC ")),
   openP "revisions" 100 100000 revisionsDoc (lim := { maxRevisions := 1000000 }),
+  openP "revisions-new-objects" 100 100000 revisionsNewDoc (lim := { maxRevisions := 1000000 }),
   onDoc "link-annots" "Api.pageLinks" 256 2048
     (fun n => page1 smallBox "" (pageExtra := s!"/Annots [{gen n fun i => s!"{i + 6} 0 R "}]")
       (extra := (Array.range n).map fun _ =>
