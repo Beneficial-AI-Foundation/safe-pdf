@@ -554,7 +554,7 @@ def newProbes : List Probe := [
   textP "distinct-fonts" 100 20000 (fun n =>
     textPage (gen n fun i => s!"/R{i} 10 Tf (a) Tj ")
       (resources := resDict "Font" n fun i => s!"{i + 6} 0 R") (extra := fontObjs n))
-    (expect := id) (known := some "13.24b"),
+    (expect := id),
   openP "objstm-members" 200 1000000 objStmDoc,
   onDoc "objstm-fetch" "Api.pageLinks" 256 2048 objStmLinksDoc fun n d =>
     match Api.pageLinks d 0 with

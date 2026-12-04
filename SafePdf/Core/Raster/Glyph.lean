@@ -412,34 +412,55 @@ def buildSource {σ : Type} (limits : Limits) (src : Source σ) (s0 : σ) (fontO
   else if subtype == "Type3" then ({ GlyphSource.none "Type3" with t3obj := some fontObj }, s0)
   else (orSubst (GlyphSource.none s!"{subtype} (not rendered)"), s0)
 
-/-- Glyph sources by font key (the keys of `Text.FontTable`). -/
-abbrev SourceTable := List (FontKey × GlyphSource)
+/-- Glyph sources by font key (the keys of `Text.FontTable`), with the ordered index of
+`Text.KeyTable` (task 13.31: `O(log n)` per lookup). -/
+abbrev SourceTable := Text.KeyTable GlyphSource
 
 /-- The source of a font reference: by its key, else the page's font of that name (as
-`Text.FontTable.get`). -/
+`Text.FontTable.get`). `O(log n)`; the list scan of the entries (`SourceTable.get_eq`). -/
 def SourceTable.get (t : SourceTable) (f : FontRef) : Option GlyphSource :=
-  match t.lookup (Text.fontKey f) with
+  match t.find? (Text.fontKey f) with
   | some g => some g
-  | .none => t.lookup (.res 0 f.name)
+  | .none => t.find? (.res 0 f.name)
+
+/-- **`SourceTable.get` is the list scan** of the table's entries (first entry of a key). -/
+theorem SourceTable.get_eq (t : SourceTable) (f : FontRef) :
+    t.get f =
+      match t.entries.lookup (Text.fontKey f) with
+      | some g => some g
+      | .none => t.entries.lookup (.res 0 f.name) := by
+  unfold SourceTable.get
+  rw [Text.KeyTable.find?_eq, Text.KeyTable.find?_eq]
+
+/-- **Specification of the glyph sources of a page** (a list scan per key): every font
+`Text.scanFonts` collects from the resources `res` of `owner`, each font object built once, at
+most `Text.maxFonts` (`Text.tableStep`, as `Text.loadFontsSpec`). -/
+def loadSourcesSpec {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict)
+    (owner : Nat := 0) (subst : Subst.SubstFonts := {}) : SourceTable × σ :=
+  let (es, s) := Text.scanFonts src (Text.maxFormFonts + 1) [(owner, res)] [] [] s
+  let (t, _, s) := es.foldl (Text.tableStep fun s o => buildSource limits src s o subst)
+    (([] : List (FontKey × GlyphSource)), 0, s)
+  (Text.KeyTable.ofList t, s)
 
 /-- **Glyph sources of a page**: every font `Text.scanFonts` collects from the page resources,
-each font object built once, at most `Text.maxFonts` (as `Text.loadFonts`). -/
+each font object built once, at most `Text.maxFonts` (as `Text.loadFonts`). Built with the
+ordered index of `Text.loadTable` (task 13.31); equal to `loadSourcesSpec`
+(`loadSources_eq`). -/
 def loadSources {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict)
     (owner : Nat := 0) (subst : Subst.SubstFonts := {}) : SourceTable × σ :=
   let (es, s) := Text.scanFonts src (Text.maxFormFonts + 1) [(owner, res)] [] [] s
-  let (t, _, s) := es.foldl (fun (acc : SourceTable × Nat × σ) (e : Text.FontEntry) =>
-    let (t, k, s) := acc
-    let (key, keys, o) := e
-    let add (g : GlyphSource) : SourceTable :=
-      t ++ (keys.filter fun k' => (t.lookup k').isNone).map fun k' => (k', g)
-    match t.lookup key with
-    | some g => (add g, k, s)
-    | .none =>
-      if Text.maxFonts ≤ k then acc
-      else
-        let (g, s') := buildSource limits src s o subst
-        (add g, k + 1, s')) (([] : SourceTable), 0, s)
-  (t, s)
+  Text.loadTable (fun s o => buildSource limits src s o subst) {} es s
+
+/-- **`loadSources` is `loadSourcesSpec`**: the ordered index changes the cost, not the
+table. -/
+theorem loadSources_eq {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict)
+    (owner : Nat) (subst : Subst.SubstFonts) :
+    loadSources limits src s res owner subst = loadSourcesSpec limits src s res owner subst := by
+  unfold loadSources loadSourcesSpec
+  obtain ⟨es, s1⟩ := Text.scanFonts src (Text.maxFormFonts + 1) [(owner, res)] [] [] s
+  simp only []
+  rw [Text.loadTable_eq]
+  rfl
 
 /-- The object key of an indirect font object. -/
 def objKey : PdfObject → Option (Nat × Nat)
@@ -452,29 +473,29 @@ budget `bud`); an indirect font object is loaded once for all its keys; at most
 `Type3.maxType3Fonts` fonts, numbered `0, 1, …` (`T3Font.uid`, the glyph cache's font key). Returns the table, the states and the budget left. -/
 def loadType3 {σ ω : Type} (env : Env σ ω) (s : σ) (obs : ω) (bud : Tiling.Budget)
     (pageRes : Dict) (t : SourceTable) : SourceTable × σ × ω × Tiling.Budget :=
-  let r := t.foldl (fun (acc : SourceTable × List ((Nat × Nat) × Option Type3.T3Font) × Nat × σ × ω ×
+  let r := t.entries.foldl (fun (acc : List (FontKey × GlyphSource) × List ((Nat × Nat) × Option Type3.T3Font) × Nat × σ × ω ×
       Tiling.Budget) e =>
     let (out, memo, k, s, obs, bud) := acc
     let (key, g) := e
     match g.t3obj, g.t3 with
     | some o, .none =>
       match (objKey o).bind fun ok => memo.lookup ok with
-      | some f => (out ++ [(key, { g with t3 := f })], memo, k, s, obs, bud)
+      | some f => ((key, { g with t3 := f }) :: out, memo, k, s, obs, bud)
       | .none =>
-        if Type3.maxType3Fonts ≤ k then (out ++ [e], memo, k, s, obs, bud) else
+        if Type3.maxType3Fonts ≤ k then (e :: out, memo, k, s, obs, bud) else
         let (f, s, obs, bud) := Type3.loadFont env s obs bud pageRes o
         let f := f.map fun f => { f with uid := k }
         let memo := match objKey o with
           | some ok => (ok, f) :: memo
           | .none => memo
-        (out ++ [(key, { g with t3 := f })], memo, k + 1, s, obs, bud)
-    | _, _ => (out ++ [e], memo, k, s, obs, bud)) ([], [], 0, s, obs, bud)
-  (r.1, r.2.2.2.1, r.2.2.2.2.1, r.2.2.2.2.2)
+        ((key, { g with t3 := f }) :: out, memo, k + 1, s, obs, bud)
+    | _, _ => (e :: out, memo, k, s, obs, bud)) ([], [], 0, s, obs, bud)
+  (Text.KeyTable.ofList r.1.reverse, r.2.2.2.1, r.2.2.2.2.1, r.2.2.2.2.2)
 
 /-- The items of every loaded Type 3 glyph of a source table (for the image and shading
 loaders). -/
 def type3Items (t : SourceTable) : DisplayList :=
-  t.foldl (fun acc e => match e.2.t3 with
+  t.entries.foldl (fun acc e => match e.2.t3 with
     | some f => acc ++ f.allItems
     | .none => acc) #[]
 
@@ -1444,7 +1465,7 @@ the glyph layout asks for an advance per glyph, and a font's `width` may be expe
 (a simple TrueType font whose `/Widths` leave codes unknown rebuilds its 256-code table on
 every call, ~1 ms). Same advances. -/
 def tabulateWidths (t : FontTable) : FontTable :=
-  t.map fun e => match e.2.split with
+  Text.KeyTable.ofList <| t.entries.map fun e => match e.2.split with
     | .one => (e.1, tabulatedFont e.2 (widthTable e.2))
     | _ => e
 

@@ -99,7 +99,7 @@ def extract (b : ByteArray) : Option (List (String × Int) × String × List Str
     | p :: _ =>
       match (extractDocPage {} d p (Filter.Budget.init {})).1 with
       | .ok t => some (t.glyphs.map (fun g => (g.text, g.x.raw / 1000)), t.text,
-          t.fonts.map (·.2.desc))
+          t.fonts.entries.map (·.2.desc))
       | .error _ => none
     | [] => none
   | .error _ => none
