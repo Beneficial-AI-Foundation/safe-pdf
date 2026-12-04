@@ -28,7 +28,9 @@ object shared under several names or by several forms is parsed once, and an Ext
 every form with its own `/Resources` (at most `maxFormFonts` resource dictionaries, each form
 once, at most `maxFormFonts` XObjects inspected per dictionary). A name a form's own resources
 do not define falls back to the page's font of that name (`FontTable.get`; sloppy producers
-rely on it); a name no resources define, or a font object that is not a dictionary, gets
+rely on it). The table keeps an ordered index beside its entry list (`KeyTable`, task 13.31), so
+a lookup is `O(log n)`; the specifications speak of the list (`FontTable.get_eq`,
+`loadFonts_eq`); a name no resources define, or a font object that is not a dictionary, gets
 MuPDF's substitute Times-Roman (`FontInfo.unknown`, task 6.12). Every collected font object becomes a `FontInfo`:
 
 * **Code splitting** (`SplitKind`): one byte for simple fonts; two bytes for Type0 with
