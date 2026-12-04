@@ -1,0 +1,57 @@
+# VeriLib release recipe (docs/release.md). It says what the build needs and how to run it,
+# never where to download anything: VeriLib takes the repository and commit from the release
+# request, pins every input itself, builds twice offline as the unprivileged user `builder`,
+# and publishes only if both archives are byte for byte equal.
+
+[app]
+slug = "safe-pdf"
+lean_toolchain = "leanprover/lean4:v4.36.0"   # must match lean-toolchain
+platform = "linux/amd64"
+output = "SafePDF-linux-x86_64.tar.gz"
+reproducible = true
+
+[build]
+# Debian 12 names. gcc: `cc` for c/worker_sandbox.c and c/tk_shim.c, and for Tcl/Tk;
+# make, libx11-dev, libxft-dev: Tcl/Tk; pkg-config: the lakefile's Tk flags;
+# python3: scripts/check-hygiene.sh.
+system_packages = ["gcc", "make", "pkg-config", "python3", "libx11-dev", "libxft-dev"]
+steps = [
+  "mkdir -p /build/tcl /build/tk",
+  "tar -xzf /deps/tcl/tcl9.0.4-src.tar.gz -C /build/tcl --strip-components=1",
+  "tar -xzf /deps/tk/tk9.0.4-src.tar.gz -C /build/tk --strip-components=1",
+  "mkdir -p /build/jpeg2000",
+  "tar -xzf /deps/jpeg2000/jpeg2000-lean-9a8880a8604dbebf93b99253e7965d54673dc534.tar.gz -C /build/jpeg2000 --strip-components=1",
+  "rm -rf /build/tcl/pkgs/*",
+  "cd /build/tcl/unix && ./configure --prefix=/build/tcltk --disable-zipfs --without-system-libtommath && make && make install",
+  "cd /build/tk/unix && ./configure --prefix=/build/tcltk --with-tcl=/build/tcltk/lib --disable-zipfs --enable-xft && make && make install",
+  # build (the jpeg2000 Lake dependency from /build/jpeg2000, not the network), run every test
+  # suite and the proof-hygiene/axiom guard, then pack deterministically
+  "sh packaging/linux/build-release.sh /opt/lean /build/jpeg2000 /build/tcltk /build/tcl /build/tk /out/SafePDF-linux-x86_64.tar.gz",
+]
+
+[lean]                      # the Lean code the certificate is about
+src_dir = "."
+modules = ["SafePdf"]      # the umbrella module: the verified core and specs (not read by VeriLib yet)
+exe_root = "SafePdfViewer"   # apps/SafePdfViewer.lean
+
+[[source]]                  # third-party sources: name, version and hash only (pinned by VeriLib)
+# The one Lake dependency (lakefile.lean `require jpeg2000`), at the revision in
+# lake-manifest.json: GitHub's archive of that commit
+# (github.com/Beneficial-AI-Foundation/jpeg2000-lean/archive/<rev>.tar.gz). Change it together
+# with the manifest.
+name = "jpeg2000"
+version = "9a8880a8604dbebf93b99253e7965d54673dc534"
+file = "jpeg2000-lean-9a8880a8604dbebf93b99253e7965d54673dc534.tar.gz"
+sha256 = "42464be1c8224289e3bfa21cf2b37f5ee99554b91572b6869f21b1d04fad57c8"
+
+[[source]]
+name = "tcl"
+version = "9.0.4"
+file = "tcl9.0.4-src.tar.gz"
+sha256 = "d0aed49230bc02a65c1e0229e65f34590a4b037ec40d546f32573b467f7551ea"
+
+[[source]]
+name = "tk"
+version = "9.0.4"
+file = "tk9.0.4-src.tar.gz"
+sha256 = "d7a146d2917eb8b5cc95276dbf0e3d03c7464d2b19c1675357857c989301dbb4"

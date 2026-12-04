@@ -1,0 +1,80 @@
+name: VeriLib release
+
+# Asks VeriLib to certify this commit and to build and sign it, for each platform, from the
+# veriapps-build.toml at this commit. Nothing is built on GitHub: this job only
+# calls the VeriLib API until the release is accepted. The certificate, the
+# on-chain anchor, the build and the signature all happen on VeriLib machines,
+# and VeriLib hosts the files; VeriApps lists the app and links them.
+#
+# Settings (repository → Settings → Secrets and variables → Actions):
+#   vars.VERILIB_URL       e.g. https://3-23-60-0.sslip.io (VeriLib dev)
+#   vars.VERILIB_REPO_ID   the repository's id on that VeriLib instance
+#   secrets.VERILIB_API_KEY  API key of a repo owner/editor (certifier for certificates)
+#   vars.VERILIB_PLATFORMS  platforms to build, comma separated (default: linux-x86_64,macos-arm64,windows-x86_64);
+#                           each needs a [platform.*] (or, for Linux, [app]/[build]) section in veriapps-build.toml
+#                           and a VeriLib build machine for it
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verilib-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      VERILIB_URL: ${{ vars.VERILIB_URL }}
+      VERILIB_REPO_ID: ${{ vars.VERILIB_REPO_ID }}
+      VERILIB_API_KEY: ${{ secrets.VERILIB_API_KEY }}
+      COMMIT: ${{ github.sha }}
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+      PLATFORMS: ${{ vars.VERILIB_PLATFORMS || 'linux-x86_64,macos-arm64,windows-x86_64' }}
+    steps:
+      - name: Request the release from VeriLib
+        run: |
+          set -euo pipefail
+          test -n "$VERILIB_URL" && test -n "$VERILIB_REPO_ID" && test -n "$VERILIB_API_KEY" \
+            || { echo "::error::VERILIB_URL, VERILIB_REPO_ID and VERILIB_API_KEY must be set"; exit 1; }
+          body=$(jq -n --arg c "$COMMIT" --arg t "$TAG" --arg p "$PLATFORMS" \
+            '{commit: $c, tag: $t, platforms: ($p | split(",") | map(gsub("^ +| +$"; "")) | map(select(. != "")))}')
+          api="$VERILIB_URL/v2/repo/$VERILIB_REPO_ID/releases"
+          state=new
+          for attempt in $(seq 1 100); do
+            # A step can outlast the proxy (the certificate request clones the whole repo): a 502/503/504
+            # or a timeout is not an answer, so ask again; VeriLib keeps the release's state between calls.
+            code=$(curl -sS -o resp.json -w '%{http_code}' --max-time 300 -X POST "$api" \
+              -H "Authorization: ApiKey $VERILIB_API_KEY" -H 'X-Requested-With: XMLHttpRequest' \
+              -H 'Content-Type: application/json' -H 'Accept: application/json' -d "$body") || code=000
+            case "$code" in
+              2??) ;;
+              000|502|503|504) echo "$(date -u +%H:%M:%S) VeriLib did not answer in time (HTTP $code); asking again"; sleep 60; continue ;;
+              *) echo "::error::VeriLib refused the release (HTTP $code)"; head -c 2000 resp.json; exit 1 ;;
+            esac
+            # dev VeriLib may append a debug dump after the JSON: keep the first JSON value only
+            resp=$(jq -c . resp.json 2>/dev/null) \
+              || resp=$(python3 -c 'import json; print(json.dumps(json.JSONDecoder().raw_decode(open("resp.json").read().lstrip())[0]))')
+            state=$(jq -r '.data.state' <<<"$resp")
+            echo "$(date -u +%H:%M:%S) state=$state $(jq -r '.data.history[-1].message // ""' <<<"$resp")"
+            case "$state" in
+              requested) break ;;
+              atomize_failed) echo "::error::VeriLib could not atomize $COMMIT"; exit 1 ;;
+            esac
+            sleep 60
+          done
+          test "$state" = requested || { echo "::error::release not accepted in time (state=$state)"; exit 1; }
+          {
+            echo "### VeriLib release requested"
+            echo
+            echo "Commit \`$COMMIT\`${TAG:+, tag \`$TAG\`}, platforms: $PLATFORMS."
+            echo "Certificate, build and signature continue on VeriLib machines."
+            echo
+            echo "Status: $VERILIB_URL/v2/repo/$VERILIB_REPO_ID/releases/$COMMIT"
+          } >> "$GITHUB_STEP_SUMMARY"

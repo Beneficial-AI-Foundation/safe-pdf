@@ -1391,10 +1391,32 @@ theorem renderItem_steps_le_room (cfg : Config) (m : Aff) (W H U : Nat) (stroke 
     · omega
   | _ => simp only [renderItem]; omega
 
-/-- Painting an item keeps the render work allowance. -/
+/-- `paintMask` keeps the render work allowance (it only updates `buf`, `cache`, `steps` and
+`smemo`). -/
+theorem paintMask_limit (W H : Nat) (st : RState) (cm : Option Mask) (fm : Mask) (color : Color)
+    (alpha : Comp) (cc : ClipCache) (s : Nat) :
+    (paintMask W H st cm fm color alpha cc s).limit = st.limit := by
+  -- `unfold` first: a bare `rfl` (or `simp only [paintMask]`) makes the kernel take about 20 s
+  -- on this projection; after the unfolding it checks at once.
+  unfold paintMask; rfl
+
+/-- Updating the stroke memo keeps the render work allowance. -/
+theorem with_smemo_limit (x : RState)
+    (v : Option ((Aff × IRect × Path × Content.LineStyle × Content.Matrix) × Mask)) :
+    ({ x with smemo := v }).limit = x.limit := rfl
+
+/-- Painting an item keeps the render work allowance.
+
+Proved case by case through `paintMask_limit` and `with_smemo_limit`, not by
+`simp [renderItem, paintMask]` or `rfl`: those proof terms make the kernel compare unfolded
+renders (about 35 s and 9.7 GB for the `simp` proof, about 20 s for `rfl` on the stroke case),
+more memory than a macOS CI runner has (2026-12-04). -/
 theorem renderItem_limit (cfg : Config) (m : Aff) (W H : Nat) (stroke : StrokeFn) (st : RState)
     (it : DisplayItem) : (renderItem cfg m W H stroke st it).limit = st.limit := by
-  cases it <;> simp [renderItem, paintMask]
+  cases it with
+  | fillPath => exact paintMask_limit ..
+  | strokePath => exact (with_smemo_limit _ _).trans (paintMask_limit ..)
+  | _ => rfl
 
 /-- `renderItemL` keeps the render work allowance. -/
 theorem renderItemL_limit (cfg : Config) (m : Aff) (W H : Nat) (stroke : StrokeFn)

@@ -2,13 +2,14 @@
 
 # safe-pdf
 
-**A formally verified, read-only PDF viewer, written in Lean 4.**
+**A PDF viewer and annotator in Lean 4, with a formally verified core.**
 
 Formally verified work on PDF has so far covered parsers only, usually for restricted subsets.
-safe-pdf goes further: parsing, cross-reference resolution, decompression, the
+safe-pdf goes further: parsing, cross-reference resolution, decompression, image decoding, the
 content-stream interpreter, fonts, text extraction and rasterization form a **pure, total,
-resource-bounded core** with machine-checked properties. A thin, unverified shell (window,
-scrolling, clipboard) drives it.
+resource-bounded core** with machine-checked properties, and so does the annotation writer
+that saves highlights and notes into the PDF. A thin, unverified shell (window, scrolling,
+clipboard) drives it.
 
 ```
 bytes → Except Error Document            -- parse (untrusted input)
@@ -28,16 +29,20 @@ In short:
 
 * **Security (proven):** memory safety (no `unsafe`, no FFI in the core); **totality** — every
   core function terminates on every byte string, including xref cycles, self-referencing
-  `/Length`, cyclic page trees and recursive XObjects; **bounded resources** — exceeding an
-  explicit limit returns `Error.limitExceeded` instead of slowing down; no ambient authority;
+  `/Length`, cyclic page trees and recursive XObjects; **bounded resources**, per operation —
+  exceeding an explicit limit returns `Error.limitExceeded` instead of slowing down; no ambient authority;
   unambiguous interpretation across incremental updates; local, visible failure (a bad page
   never breaks another, repaired files are flagged).
-* **Correctness (proven):** coordinate round-trips, text ↔ glyph-position correspondence,
-  repair conservativity on strictly valid files, efficient parser ≡ executable spec, extracted
-  text = displayed text, and saved annotations as a conservative incremental update (the
-  original bytes stay a prefix).
-* **Tested, not proven:** rendering faithfulness (pixel comparison against pdf.js, MuPDF and
-  others), font rasterization quality, and float-level behaviour of the rasterizer.
+* **Correctness (proven):** coordinate round-trips, text ↔ glyph-position correspondence;
+  the lexer, object parser and content-stream interpreter each ≡ an executable spec;
+  extracted text comes from the same interpreter pass that renders the page (a provenance
+  theorem: invisible text is kept, and the viewer flags it); saved annotations as a
+  conservative incremental update (the original bytes stay a prefix); repair agrees with the
+  strict parser under explicit hypotheses (a successful strict parse always wins; C4 as first
+  sketched is false, see `SafePdf/Spec/RepairAgree.lean`).
+* **Tested, not proven:** rendering faithfulness (pixel comparison against MuPDF: 2,435 of
+  2,450 corpus pages within threshold), font rasterization quality, float-level behaviour of
+  the rasterizer, and the cryptographic primitives (against published test vectors).
 
 Top-level theorems depend only on `propext`, `Classical.choice` and `Quot.sound`; the hygiene
 guard (`scripts/check-hygiene.sh`) checks this and the core's coding rules on every commit.
@@ -46,8 +51,11 @@ guard (`scripts/check-hygiene.sh`) checks this and the core's coding rules on ev
 ### Deliberately left out
 
 JavaScript, interactive forms (AcroForm/XFA), launch actions and links to other files,
-embedded-file execution, multimedia and 3D, and any network access. The viewer never modifies
-the opened file in place; annotations are saved as an incremental update.
+embedded-file execution, multimedia and 3D, and network access (the only socket is the
+optional loopback connection to a local bib-lean server). Annotations are saved as an
+incremental update, never by rewriting the file: to a new file, or over the opened file after
+the user confirms (a temporary file, then an atomic rename). The original bytes stay a prefix,
+so a deleted note's text remains recoverable from the earlier revision; the viewer says so.
 
 ## Status
 
@@ -154,6 +162,7 @@ limits.
 | `SafePdf/Api.lean` | The library API (`safe-pdf-core`) |
 | `SafePdf/Quarantine/` | Image decoders (JPEG, CCITT fax) whose output is re-validated |
 | `SafePdf/Shell/` | Unverified shell: inspector CLI, the Tk viewer, the sandboxed document worker, the C API exports |
+| `apps/` | The executables' root modules (`main` only), outside the `SafePdf` library so that VeriLib's probe-lean accepts the layout |
 | `macos/` | The native macOS app (Swift), its C API headers and C tests |
 | `c/` | Small C shims (Tk, worker sandbox) |
 | `Tests/` | Unit and property suites, golden files, fuzzing, adversarial inputs |
@@ -167,6 +176,7 @@ limits.
 * [docs/safety.md](docs/safety.md) — threat model and what the proofs do and do not cover
 * [docs/viewer.md](docs/viewer.md), [macos/README.md](macos/README.md), [docs/macos-design.md](docs/macos-design.md) — the viewers
 * [docs/comparison.md](docs/comparison.md), [docs/safedocs-comparison.md](docs/safedocs-comparison.md) — comparison with other projects
+* [docs/release.md](docs/release.md) — Linux releases built, certified and signed by VeriLib
 * [docs/proof-patterns.md](docs/proof-patterns.md) — reusable proof techniques
 * [docs/deviations-from-spec.md](docs/deviations-from-spec.md) — where the implementation knowingly differs from ISO 32000
 
