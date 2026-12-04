@@ -55,17 +55,17 @@ structure WAcc where
 
 /-- `clipMaskC` with the pixel total of the masks it builds: `(mask, cache, steps, pixels)`. -/
 def clipMaskP (cfg : Fill.Config) (m : Geom.Aff) (W H : Nat) (cc : ClipCache) :
-    Clip → Option Mask × ClipCache × Nat × Nat
-  | [] => (none, cc, 0, 0)
-  | cp :: rest =>
-    match cc.find? (cp :: rest) with
-    | some mk => (some mk, cc.touch (cp :: rest) mk, 0, 0)
+    Nat → Clip → Option Mask × ClipCache × Nat × Nat
+  | _, [] => (none, cc, 0, 0)
+  | d, c@(cp :: rest) =>
+    match cc.hit d c with
+    | some (mk, cc') => (some mk, cc', 0, 0)
     | none =>
-      let r1 := clipMaskP cfg m W H cc rest
+      let r1 := clipMaskP cfg m W H cc (d - 1) rest
       let win := clipWindow W H r1.1
       let f := fillCounted cfg m cp.path cp.rule win
       let res := combine f.1 r1.1
-      (some res, r1.2.1.insert cfg.clipCacheSize (cp :: rest) res,
+      (some res, r1.2.1.insert cfg.clipCacheSize d c res,
         r1.2.2.1 + f.2 + res.area, r1.2.2.2 + f.1.area + res.area)
 
 /-- The glyph-run, fill and stroke items are replayed with their own functions; any other item
@@ -83,7 +83,7 @@ def replayItem (cfg : Fill.Config) (m : Geom.Aff) (W H : Nat) (stroke : StrokeFn
         (pf.shadings.patternOf style.color style.pattern).isSome then
       { other a with approx := a.approx + 1 }
     else
-      let c := clipMaskP cfg m W H a.cc clip
+      let c := clipMaskP cfg m W H a.cc clip.length clip
       let f := fillCounted cfg m p rule (itemWindow W H c.1)
       let r := f.1.rect.inter (itemWindow W H c.1)
       { a with cc := c.2.1, steps := a.steps + c.2.2.1 + f.2 + r.width * r.height,
@@ -93,7 +93,7 @@ def replayItem (cfg : Fill.Config) (m : Geom.Aff) (W H : Nat) (stroke : StrokeFn
         (pf.shadings.patternOf style.color style.pattern).isSome then
       { other a with approx := a.approx + 1 }
     else
-      let c := clipMaskP cfg m W H a.cc clip
+      let c := clipMaskP cfg m W H a.cc clip.length clip
       let win := itemWindow W H c.1
       let fm := stroke cfg m win p style
       let r := fm.rect.inter win
@@ -103,7 +103,7 @@ def replayItem (cfg : Fill.Config) (m : Geom.Aff) (W H : Nat) (stroke : StrokeFn
     if !r.renderMode.paints then a else
     if ((pf.sources.get r.font).bind (·.t3)).isSome then { other a with approx := a.approx + 1 }
     else
-      let c := clipMaskP cfg m W H a.cc clip
+      let c := clipMaskP cfg m W H a.cc clip.length clip
       let win := itemWindow W H c.1
       let (ms, oc) := runMasks cfg m win pf a.oc r
       -- `paintAll`: the clip's work is charged once, with the first mask (or alone).

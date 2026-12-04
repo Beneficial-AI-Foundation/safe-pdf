@@ -255,6 +255,52 @@ def run : IO Nat := do
   if r12.exceeded != true || r12b.exceeded || r12.image.data.size != 4 * 100 * 100 then
     failures := failures + 1
     report s!"soft mask work: exceeded {r12.exceeded} (stacked), {r12b.exceeded} (small)"
+  -- 13. Stacked clips (task 13.4c). `clipEq` is `decide (a = b)` on equal, different and
+  -- shared-tail lists; an equal list rebuilt cell by cell is a hit; a different clip of the same
+  -- length is a miss.
+  let sq : Nat → ClipPath := fun k => ⟨rectP (k % 5) 0 64 64, .nonzero⟩
+  let shared : Clip := [sq 3, sq 2, sq 1]
+  let copyOf : Clip → Clip := fun l => l.map fun cp => ⟨⟨cp.path.segs.map id⟩, cp.rule⟩
+  if (clipEq shared shared).1 != true ||
+      (clipEq (sq 4 :: shared) (sq 4 :: copyOf shared)).1 != true ||
+      (clipEq (sq 4 :: shared) (sq 0 :: shared)).1 != false ||
+      (clipEq shared shared.tail).1 != false || (clipEq [] []).1 != true ||
+      (clipEq shared (sq 3 :: (copyOf shared).tail.reverse)).1 != false then
+    failures := failures + 1; report "clipEq"
+  let pg := 64
+  let stackItems : Nat → Bool → DisplayList := fun n fresh => Id.run do
+    let mut cl : Clip := []
+    let mut out : DisplayList := #[]
+    for k in [0:n] do
+      cl := sq k :: (if fresh then copyOf cl else cl)
+      out := out.push (fillI (rectP 0 0 4 4) black cl)
+    return out
+  let runS := fun (n : Nat) (fresh : Bool) =>
+    renderItemsCountedAt noLimit {} idm pg pg (stackItems n fresh)
+  let sA := runS 100 false
+  let sF := runS 100 true
+  -- sharing the tails or not: the same pixels, steps and hits
+  if sA.buf != sF.buf || sA.steps != sF.steps || sA.cache.hits != sF.cache.hits || sA.cache.hits != 99 then
+    failures := failures + 1
+    report s!"stacked clips shared/fresh: steps {sA.steps}/{sF.steps}, hits {sA.cache.hits}/{sF.cache.hits}"
+  -- the counted work is linear in the depth (the mask of cp :: rest is built from rest's)
+  let steps := fun n => (runS n false).steps
+  let (s1, s2, s4, s8) := (steps 100, steps 200, steps 400, steps 800)
+  IO.println s!"  raster-clip: stacked clips with a fill each: steps n=100/200/400/800: {s1}/{s2}/{s4}/{s8}"
+  if s2 * 10 > s1 * 21 || s4 * 10 > s2 * 21 || s8 * 10 > s4 * 21 then
+    failures := failures + 1; report s!"stacked clips: steps not linear {s1}/{s2}/{s4}/{s8}"
+  -- a stack of 2,000 clips and a second stack of the same depth, the same cells except the
+  -- bottom one (an empty intersection), built apart (no shared cells): never confused
+  let deep : Clip := (List.range 2000).foldl (fun cl k => sq k :: cl) []
+  let deepB : Clip := deep.dropLast ++ [⟨rectP 0 0 3 3, .nonzero⟩]
+  let big := rectP 0 0 64 64
+  let da := renderItemsCountedAt noLimit {} idm pg pg #[fillI big black deep]
+  let db := renderItemsCountedAt noLimit {} idm pg pg #[fillI big black deepB]
+  let dd := renderItemsCountedAt noLimit {} idm pg pg #[fillI big black deep, fillI big black deepB]
+  if da.buf == whiteBuf pg pg || db.buf != whiteBuf pg pg || dd.buf != da.buf ||
+      dd.cache.hits != 0 || deep.length != deepB.length then
+    failures := failures + 1
+    report s!"deep stacks: hits {dd.cache.hits}, steps {da.steps}/{db.steps}/{dd.steps}"
   if let some dir ← IO.getEnv "SAFEPDF_PPM_DIR" then
     IO.FS.createDirAll dir
     for (name, img) in dumps do

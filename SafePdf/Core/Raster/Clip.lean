@@ -28,10 +28,19 @@ CMYK → RGB conversion), §11.3.7.2 (constant alpha `CA`/`ca`).
   (`mul255_le_left`, `mul255_le_right`).
 * **Clip cache.** Display items of one page usually share a few clip lists (the persistent
   list of the interpreter). `ClipCache` keeps at most `Config.clipCacheSize`
-  (`Limits.clipCacheSize`, 16) `(Clip, Mask)` pairs, most recently used first (a hit moves to
-  the front, task 7.9; the least recently used is evicted). A miss on `cp :: rest` looks up
-  `rest` first (recursively), so a nested clip reuses the mask of its parent. Keys are
-  compared with the derived `DecidableEq` on paths (no pointer equality in pure code).
+  (`Limits.clipCacheSize`, 16) entries (clip list, its length, mask), most recently used first
+  (a hit moves to the front, task 7.9; the least recently used is evicted). A miss on
+  `cp :: rest` looks up `rest` first (recursively), so a nested clip reuses the mask of its
+  parent: a stack of `n` clips costs `n` levels, each built from the one below and charged as
+  built. **Lookup cost (task 13.4c).** The key is the list itself, compared with `clipEq`: only
+  entries of the same length are compared, and the comparison stops at the first cell the two
+  lists share (`withPtrEq`, the core's transparent pointer shortcut: logically `decide (a = b)`,
+  see `clipEq_eq`; the interpreter conses a clip onto the enclosing list, so consecutive items
+  share everything but the newest cell). The length is computed once per `clipMaskC` call and
+  carried down. No hash of the (attacker-controlled) paths is used; nothing is trusted: a hit is
+  an equality check. A lookup costs the unshared cells compared per same-length entry, and the
+  same-length entries compared while descending are charged against levels that are built (a
+  descent below a miss builds at least one counted level per cell it walks).
 * **Applying a clip** to a fill or stroke mask is the same product, evaluated per pixel at
   compositing time (`covAt`): `covAt_le_mask`, `covAt_le_clip`. Fill masks are computed over
   the clip's rectangle only (`itemWindow`).
@@ -333,32 +342,70 @@ theorem fillCounted_h_le (cfg : Config) (m : Aff) (p : Path) (rule : FillRule) (
 
 /-! ## 4. Clip masks with a bounded cache -/
 
-/-- Cached clip masks, most recently inserted first, at most `Config.clipCacheSize` entries
+/-- Structural equality of two clip lists, with a pointer-equality shortcut at every cell
+(task 13.4c). The value is `decide (a = b)` (the subtype says so, and `clipEq_eq` extracts it);
+`withPtrEq` is the core's logically transparent primitive: it returns `k ()` and, at run time,
+answers `true` at once when both tails are the same object, which `k` must then agree with
+(`a = b → k () = true`, discharged below). So the proofs see plain `decide (a = b)` and the
+compiled code skips the shared tails of persistent clip lists (the interpreter conses a new clip
+onto the list of the enclosing state, so consecutive items share all but their newest cells):
+comparing a clip with the cached clip of its parent costs one cell, not its depth. -/
+def clipEq : (a b : Clip) → { r : Bool // r = decide (a = b) }
+  | [], [] => ⟨true, by simp⟩
+  | [], _ :: _ => ⟨false, by simp⟩
+  | _ :: _, [] => ⟨false, by simp⟩
+  | x :: xs, y :: ys =>
+    ⟨decide (x = y) &&
+        withPtrEq xs ys (fun _ => (clipEq xs ys).1)
+          (by intro h; subst h; rw [(clipEq xs xs).2]; simp),
+      by
+        simp only [withPtrEq]
+        rw [(clipEq xs ys).2]
+        by_cases h1 : x = y <;> by_cases h2 : xs = ys <;> simp [h1, h2]⟩
+
+/-- `clipEq` is decidable equality. -/
+theorem clipEq_eq (a b : Clip) : (clipEq a b).1 = decide (a = b) := (clipEq a b).2
+
+/-- One cached clip mask: the clip list, its length (`depth`, a cheap filter: two clips of
+different length are different) and its mask. -/
+structure CEntry where
+  /-- Length of `clip`. -/
+  depth : Nat
+  /-- The clip list (newest first), the cache key. -/
+  clip : Clip
+  /-- Its mask. -/
+  mask : Mask
+  deriving Inhabited
+
+/-- Cached clip masks, most recently used first, at most `Config.clipCacheSize` entries
 (`Limits.clipCacheSize`). -/
 structure ClipCache where
-  /-- `(clip list, its mask)` pairs. -/
-  entries : List (Clip × Mask) := []
+  /-- Entries, most recently used first. -/
+  entries : List CEntry := []
   /-- Number of hits (for tests and statistics). -/
   hits : Nat := 0
   deriving Inhabited
 
-/-- Look `c` up in the cache. -/
-def ClipCache.find? (cc : ClipCache) (c : Clip) : Option Mask :=
-  (cc.entries.find? (fun e => decide (e.1 = c))).map (·.2)
+/-- Look `c` (of length `depth`) up in the cache (task 13.4c). Only an entry of the same length is
+compared, and `clipEq` stops at the first cell the two lists share, so a lookup costs a
+comparison of the unshared newest cells per entry of that length, not of the whole list. A
+hit moves the entry to the front, keyed by `c` itself (so the next lookup of the same list is
+one pointer check; task 7.9: the least recently *used* is evicted first). No hash is involved:
+the key is the list, compared for equality, so nothing about it is trusted. -/
+def ClipCache.hit (cc : ClipCache) (depth : Nat) (c : Clip) : Option (Mask × ClipCache) :=
+  match cc.entries.findIdx? (fun e => e.depth == depth && (clipEq e.clip c).1) with
+  | none => none
+  | some i =>
+    (cc.entries[i]?).map fun e =>
+      (e.mask, { entries := ⟨depth, c, e.mask⟩ :: cc.entries.eraseIdx i, hits := cc.hits + 1 })
 
 /-- Insert an entry, evicting the oldest beyond `cap` entries (`Config.clipCacheSize`). -/
-def ClipCache.insert (cc : ClipCache) (cap : Nat) (c : Clip) (m : Mask) : ClipCache :=
-  { cc with entries := ((c, m) :: cc.entries).take cap }
-
-/-- Move a hit to the front (task 7.9: least recently *used* is evicted first; with insertion
-order, a page clip shared by thousands of items with their own inner clips was evicted every
-`clipCacheSize` items and recomputed). -/
-def ClipCache.touch (cc : ClipCache) (c : Clip) (m : Mask) : ClipCache :=
-  { cc with entries := (c, m) :: cc.entries.filter (fun e => !decide (e.1 = c)), hits := cc.hits + 1 }
+def ClipCache.insert (cc : ClipCache) (cap : Nat) (depth : Nat) (c : Clip) (m : Mask) : ClipCache :=
+  { cc with entries := (⟨depth, c, m⟩ :: cc.entries).take cap }
 
 /-- The cache never holds more than `cap` entries after an insertion. -/
-theorem ClipCache.insert_length_le (cc : ClipCache) (cap : Nat) (c : Clip) (m : Mask) :
-    (cc.insert cap c m).entries.length ≤ cap := by
+theorem ClipCache.insert_length_le (cc : ClipCache) (cap : Nat) (depth : Nat) (c : Clip)
+    (m : Mask) : (cc.insert cap depth c m).entries.length ≤ cap := by
   simp only [ClipCache.insert, List.length_take]; exact Nat.min_le_left _ _
 
 /-- Cost bound for one path on a page of `W × H` pixels: flattening + scanline (7.2a's bound
@@ -437,8 +484,12 @@ theorem emptyMask_window_width (W H : Nat) : (clipWindow W H (some emptyMask)).w
   have h0 : emptyMask.rect.width = 0 := by simp [emptyMask, Mask.rect, IRect.width]
   omega
 
-/-- **Clip mask** of a clip list on a `W × H` page through the page → device matrix `m`
-(`none` = unclipped), with the updated cache and the counted work.
+/-- **Clip mask** of a clip list `c` of length `d` on a `W × H` page through the page → device matrix
+`m` (`none` = unclipped), with the updated cache and the counted work. The mask of `cp :: rest` is
+built from the mask of `rest` (a cache hit, or this function recursively), one level per call:
+`O(depth)` levels, each charged as built (task 13.4c). `d` is only the cache's length filter; the
+result never depends on it being right (a hit is verified by `clipEq`), so every theorem is for
+all `d`.
 
 **Render work allowance** (task 13.4b): `room` is what is left of the page's allowance when the
 clip is asked for (`RState.room`). The recursion builds the levels innermost first and stops as
@@ -449,21 +500,27 @@ nothing) and the returned work, which the caller charges, exceeds `room`
 (`clipMaskC_empty_of_over`): the page is over its allowance. The work is at most `room` plus one
 level's `pathCost` (`clipMaskC_steps_le_room`); with `clipCost ≤ room` nothing is ever cut
 (`clipMaskC_room_eq`). -/
-def clipMaskC (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) (cc : ClipCache) :
-    Clip → Option Mask × ClipCache × Nat
-  | [] => (none, cc, 0)
-  | cp :: rest =>
-    match cc.find? (cp :: rest) with
-    | some mk => (some mk, cc.touch (cp :: rest) mk, 0)
+def clipMaskK (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) :
+    Nat → ClipCache → Clip → Option Mask × ClipCache × Nat
+  | _, cc, [] => (none, cc, 0)
+  | d, cc, c@(cp :: rest) =>
+    match cc.hit d c with
+    | some (mk, cc') => (some mk, cc', 0)
     | none =>
-      let r1 := clipMaskC cfg m W H room cc rest
+      let r1 := clipMaskK cfg m W H room (d - 1) cc rest
       if room < r1.2.2 then (some emptyMask, r1.2.1, r1.2.2) else
       let win := clipWindow W H r1.1
       let f := fillCounted cfg m cp.path cp.rule win
       let res := combine f.1 r1.1
       let tot := r1.2.2 + f.2 + res.area
       if room < tot then (some emptyMask, r1.2.1, tot) else
-      (some res, r1.2.1.insert cfg.clipCacheSize (cp :: rest) res, tot)
+      (some res, r1.2.1.insert cfg.clipCacheSize d c res, tot)
+
+/-- **Clip mask** of a clip list (see `clipMaskK`; the length is computed once, here, and the
+recursion carries it down: `O(depth)` pointer steps, no comparison). -/
+def clipMaskC (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) (cc : ClipCache) (c : Clip) :
+    Option Mask × ClipCache × Nat :=
+  clipMaskK cfg m W H room c.length cc c
 
 /-- One clip level costs at most `pathCost`: the rasterizer's work plus the combined mask. -/
 theorem level_cost_le (cfg : Config) (m : Aff) (W H : Nat) (p : Path) (rule : FillRule)
@@ -487,19 +544,50 @@ theorem level_cost_le (cfg : Config) (m : Aff) (W H : Nat) (p : Path) (rule : Fi
   omega
 
 /-- **S3 for clips.** Computing a clip list's mask costs at most `clipCost` (cache hits cost
-nothing), whatever the allowance `room`. -/
-theorem clipMaskC_steps_le (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) (cc : ClipCache)
-    (c : Clip) : (clipMaskC cfg m W H room cc c).2.2 ≤ clipCost cfg W H c := by
-  induction c generalizing cc with
-  | nil => simp [clipMaskC]
+nothing), whatever the allowance `room` and the length filter `d`. -/
+theorem clipMaskK_steps_le (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) (c : Clip) :
+    ∀ (d : Nat) (cc : ClipCache), (clipMaskK cfg m W H room d cc c).2.2 ≤ clipCost cfg W H c := by
+  induction c with
+  | nil => intro d cc; simp [clipMaskK]
   | cons cp rest ih =>
-    simp only [clipMaskC]
+    intro d cc
+    simp only [clipMaskK]
     split
     · exact Nat.zero_le _
     · simp only [clipCost]
-      have h0 := ih cc
-      have h1 := level_cost_le cfg m W H cp.path cp.rule (clipMaskC cfg m W H room cc rest).1
-      generalize (clipMaskC cfg m W H room cc rest) = r1 at *
+      have h0 := ih (d - 1) cc
+      have h1 := level_cost_le cfg m W H cp.path cp.rule (clipMaskK cfg m W H room (d - 1) cc rest).1
+      generalize (clipMaskK cfg m W H room (d - 1) cc rest) = r1 at *
+      split
+      · simp only; omega
+      · split
+        · simp only; omega
+        · simp only; omega
+
+/-- **S3 for clips.** Computing a clip list's mask costs at most `clipCost` (cache hits cost
+nothing), whatever the allowance `room`. -/
+theorem clipMaskC_steps_le (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) (cc : ClipCache)
+    (c : Clip) : (clipMaskC cfg m W H room cc c).2.2 ≤ clipCost cfg W H c :=
+  clipMaskK_steps_le cfg m W H room c _ cc
+
+/-- **The allowance bound for clips** (task 13.4b). If every path of the clip costs at most
+`U` (`pathCost`), the clip's work is at most `room + U`: the levels are built innermost first and
+a level is only built while the work so far is within `room`, so the last level built adds at
+most `U` to at most `room`. -/
+theorem clipMaskK_steps_le_room (cfg : Config) (m : Aff) (W H : Nat) (room U : Nat)
+    (c : Clip) (hU : ∀ cp ∈ c, pathCost cfg W H cp.path ≤ U) :
+    ∀ (d : Nat) (cc : ClipCache), (clipMaskK cfg m W H room d cc c).2.2 ≤ room + U := by
+  induction c with
+  | nil => intro d cc; simp [clipMaskK]
+  | cons cp rest ih =>
+    intro d cc
+    have hcp : pathCost cfg W H cp.path ≤ U := hU cp (by simp)
+    have h0 := ih (fun x hx => hU x (by simp [hx])) (d - 1) cc
+    simp only [clipMaskK]
+    split
+    · exact Nat.zero_le _
+    · have h1 := level_cost_le cfg m W H cp.path cp.rule (clipMaskK cfg m W H room (d - 1) cc rest).1
+      generalize (clipMaskK cfg m W H room (d - 1) cc rest) = r1 at *
       split
       · simp only; omega
       · split
@@ -507,39 +595,24 @@ theorem clipMaskC_steps_le (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) (cc
         · simp only; omega
 
 /-- **The allowance bound for clips** (task 13.4b). If every path of the clip costs at most
-`U` (`pathCost`), the clip's work is at most `room + U`: the levels are built innermost first and
-a level is only built while the work so far is within `room`, so the last level built adds at
-most `U` to at most `room`. -/
+`U` (`pathCost`), the clip's work is at most `room + U`. -/
 theorem clipMaskC_steps_le_room (cfg : Config) (m : Aff) (W H : Nat) (room U : Nat)
     (cc : ClipCache) (c : Clip) (hU : ∀ cp ∈ c, pathCost cfg W H cp.path ≤ U) :
-    (clipMaskC cfg m W H room cc c).2.2 ≤ room + U := by
-  induction c generalizing cc with
-  | nil => simp [clipMaskC]
-  | cons cp rest ih =>
-    have hcp : pathCost cfg W H cp.path ≤ U := hU cp (by simp)
-    have h0 := ih cc (fun x hx => hU x (by simp [hx]))
-    simp only [clipMaskC]
-    split
-    · exact Nat.zero_le _
-    · have h1 := level_cost_le cfg m W H cp.path cp.rule (clipMaskC cfg m W H room cc rest).1
-      generalize (clipMaskC cfg m W H room cc rest) = r1 at *
-      split
-      · simp only; omega
-      · split
-        · simp only; omega
-        · simp only; omega
+    (clipMaskC cfg m W H room cc c).2.2 ≤ room + U :=
+  clipMaskK_steps_le_room cfg m W H room U c hU _ cc
 
 /-- A clip whose work exceeds the allowance is the empty mask (the converse of the allowance
 check: `emptyMask` is only returned when the clip's work is over `room`). -/
-theorem clipMaskC_empty_of_over (cfg : Config) (m : Aff) (W H : Nat) (room : Nat)
-    (cc : ClipCache) (c : Clip) (h : room < (clipMaskC cfg m W H room cc c).2.2) :
-    (clipMaskC cfg m W H room cc c).1 = some emptyMask := by
+theorem clipMaskK_empty_of_over (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) (c : Clip) :
+    ∀ (d : Nat) (cc : ClipCache), room < (clipMaskK cfg m W H room d cc c).2.2 →
+    (clipMaskK cfg m W H room d cc c).1 = some emptyMask := by
+  intro d cc h
   cases c with
-  | nil => simp [clipMaskC] at h
+  | nil => simp [clipMaskK] at h
   | cons cp rest =>
-    rcases hf : cc.find? (cp :: rest) with _ | mk
-    · simp only [clipMaskC, hf] at h ⊢
-      generalize (clipMaskC cfg m W H room cc rest) = r1 at h ⊢
+    rcases hf : cc.hit d (cp :: rest) with _ | ⟨mk, cc'⟩
+    · simp only [clipMaskK, hf] at h ⊢
+      generalize (clipMaskK cfg m W H room (d - 1) cc rest) = r1 at h ⊢
       by_cases h1 : room < r1.2.2
       · simp only [h1, ite_true]
       · simp only [h1, ite_false] at h ⊢
@@ -547,29 +620,45 @@ theorem clipMaskC_empty_of_over (cfg : Config) (m : Aff) (W H : Nat) (room : Nat
             (combine (fillCounted cfg m cp.path cp.rule (clipWindow W H r1.1)).1 r1.1).area
         · simp only [h2, ite_true]
         · (simp only [h2, ite_false] at h) <;> omega
-    · simp [clipMaskC, hf] at h
+    · simp [clipMaskK, hf] at h
+
+/-- A clip whose work exceeds the allowance is the empty mask. -/
+theorem clipMaskC_empty_of_over (cfg : Config) (m : Aff) (W H : Nat) (room : Nat)
+    (cc : ClipCache) (c : Clip) (h : room < (clipMaskC cfg m W H room cc c).2.2) :
+    (clipMaskC cfg m W H room cc c).1 = some emptyMask :=
+  clipMaskK_empty_of_over cfg m W H room c _ cc h
+
+/-- **No behaviour change when the allowance is not exceeded** (clips): if the allowance covers
+`clipCost`, `clipMaskK` is the same function whatever the allowance. -/
+theorem clipMaskK_room_eq (cfg : Config) (m : Aff) (W H : Nat) (room1 room2 : Nat) (c : Clip)
+    (h1 : clipCost cfg W H c ≤ room1) (h2 : clipCost cfg W H c ≤ room2) :
+    ∀ (d : Nat) (cc : ClipCache),
+    clipMaskK cfg m W H room1 d cc c = clipMaskK cfg m W H room2 d cc c := by
+  induction c generalizing room1 room2 with
+  | nil => intro d cc; simp [clipMaskK]
+  | cons cp rest ih =>
+    intro d cc
+    simp only [clipCost] at h1 h2
+    have e := ih (room1 := room1) (room2 := room2) (by omega) (by omega) (d - 1) cc
+    have b1 := clipMaskK_steps_le cfg m W H room2 rest (d - 1) cc
+    have lv := level_cost_le cfg m W H cp.path cp.rule
+      (clipMaskK cfg m W H room2 (d - 1) cc rest).1
+    rcases hf : cc.hit d (cp :: rest) with _ | ⟨mk, cc'⟩
+    · simp only [clipMaskK, hf, e]
+      generalize (clipMaskK cfg m W H room2 (d - 1) cc rest) = r1 at *
+      have c1 : ¬ room1 < r1.2.2 := by omega
+      have c2 : ¬ room2 < r1.2.2 := by omega
+      simp only [c1, c2, ite_false]
+      split <;> split <;> first | rfl | omega
+    · simp [clipMaskK, hf]
 
 /-- **No behaviour change when the allowance is not exceeded** (clips): if the allowance covers
 `clipCost`, `clipMaskC` is the same function whatever the allowance. -/
 theorem clipMaskC_room_eq (cfg : Config) (m : Aff) (W H : Nat) (room1 room2 : Nat)
     (cc : ClipCache) (c : Clip) (h1 : clipCost cfg W H c ≤ room1)
     (h2 : clipCost cfg W H c ≤ room2) :
-    clipMaskC cfg m W H room1 cc c = clipMaskC cfg m W H room2 cc c := by
-  induction c generalizing cc with
-  | nil => simp [clipMaskC]
-  | cons cp rest ih =>
-    simp only [clipCost] at h1 h2
-    have e := ih cc (by omega) (by omega)
-    have b1 := clipMaskC_steps_le cfg m W H room2 cc rest
-    have lv := level_cost_le cfg m W H cp.path cp.rule (clipMaskC cfg m W H room2 cc rest).1
-    rcases hf : cc.find? (cp :: rest) with _ | mk
-    · simp only [clipMaskC, hf, e]
-      generalize (clipMaskC cfg m W H room2 cc rest) = r1 at *
-      have c1 : ¬ room1 < r1.2.2 := by omega
-      have c2 : ¬ room2 < r1.2.2 := by omega
-      simp only [c1, c2, ite_false]
-      split <;> split <;> first | rfl | omega
-    · simp [clipMaskC, hf]
+    clipMaskC cfg m W H room1 cc c = clipMaskC cfg m W H room2 cc c :=
+  clipMaskK_room_eq cfg m W H room1 room2 c h1 h2 _ cc
 
 /-! ## 5. Colours and compositing -/
 
