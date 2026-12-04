@@ -1,13 +1,15 @@
 import SafePdf
 
 /-!
-# Adversarial regression suite (task 2.7)
+# Adversarial regression suite (tasks 2.7, 13.5)
 
 Plan.md §5.2 (last line: "Bogk & Schöpl's crafted DoS file and mutations of it become
 permanent regression tests"), §7 item 3 ("All must fail *fast and cleanly*"), §6 Phase 2 M2
-("Bogk-style cyclic files all rejected in bounded time").
+("Bogk-style cyclic files all rejected in bounded time"), §6 Phase 13 M13 part 1 (the
+long-structure files, last section).
 
-For every `Tests/adversarial/*.pdf` the suite runs the Phase 2 entry points:
+For every `Tests/adversarial/*.pdf` except the long-structure files the suite runs the Phase 2
+entry points:
 
 * `Core.Xref.Chain.loadChain` (the `/Prev` chain),
 * `Repair.repair` and `Repair.scanObjects` (the repair scan),
@@ -48,6 +50,81 @@ A deterministic set derived from the cyclic files, all length-preserving unless 
 * `length-self-ref.pdf`: the `/Length 4 0 R` reference renumbered to `k 0 R` (`k = 1..9`) and
   `4 1 R`; `parseIndirectResolved` of object 4 must fail with `Error.cycle` "cyclic /Length"
   exactly when `k = 4`.
+
+## Long-structure files (task 13.5; Plan.md §6 Phase 13, M13 part 1)
+
+The files of `longFiles` (written by `generate.py`, see `Tests/adversarial/README.md`) are long
+but well-formed structures: a 1,000,000-segment path, 100,000-key dictionaries (catalog and
+inline image), 2,000 stacked clips, 10,000 full-page fills, and one file per super-linear probe
+of the scaling suite (`Tests/Scaling.lean`): page-tree kids, revisions (each adding an object),
+`/Font`, `/XObject`, `/ExtGState` and `/ColorSpace` lookups, catalog `/Dests` and `/Names /Dests`
+destinations, object-stream annotations, a flat outline, distinct fonts, and unclosed brackets in
+content streams (13.29). They skip the per-object entry points above and run, through the public
+API, the stages
+* `open`: `Api.openBytes` (summary: pages, repaired);
+* `interpret`: every page's content through `Core.Content.runBytes` (`interpretDoc`);
+* `text`: `Api.pageText` of every page; `render`: `Api.renderPage` of every page at 72 dpi;
+* where the file is about them: `partial` (`Api.renderPagePartial`), `links` (`Api.pageLinks`),
+  `outline` (`Api.outline`).
+Each stage has an expected outcome and a **time budget** (one call, all pages), multiplied by
+`SAFEPDF_TIME_SCALE`. `clip-stack.pdf`, `full-fills.pdf` and `long-path.pdf` end their render
+in `limitExceeded .renderWork` (13.4b), the first two also with the partial page; everything
+else finishes. `SAFEPDF_ADV_LONG_REPEAT=k` times each stage `k` times and checks the minimum.
+
+**Budgets** = max(2 s, 4 × the local minimum of three runs, rounded up to a second). Measured
+2026-12-04 (`SAFEPDF_ADV_LONG_REPEAT=3`, release build, 8-core arm64 sandbox with other builds
+running, load 5–8), as `stage min-ms/budget-ms`:
+
+| File | Stages |
+|---|---|
+| `long-path.pdf` | open 0.12/2000 · interpret 813.4/4000 · text 783.6/4000 · render 68766.5/276000 |
+| `wide-dict.pdf` | open 88.2/2000 · interpret 0.05/2000 · text 17.7/2000 · render 24.6/2000 |
+| `wide-inline-dict.pdf` | open 0.13/2000 · interpret 113.4/2000 · text 112.4/2000 · render 124.7/2000 |
+| `clip-stack.pdf` | open 0.12/2000 · interpret 8.2/2000 · text 8.5/2000 · render 695.4/3000 · partial 695.5/3000 |
+| `full-fills.pdf` | open 0.13/2000 · interpret 22.7/2000 · text 23.2/2000 · render 155.4/2000 · partial 158.0/2000 |
+| `page-tree-kids.pdf` | open 91.8/2000 · interpret 2.4/2000 · text 3248.4/13000 · render 3444.1/14000 |
+| `many-revisions.pdf` | open 7.8/2000 · interpret 0.01/2000 · text 0.10/2000 · render 0.14/2000 |
+| `lookups-font.pdf` | open 14.1/2000 · interpret 55.6/2000 · text 399.5/2000 · render 672.7/3000 |
+| `lookups-font-indirect.pdf` | open 0.19/2000 · interpret 422.0/2000 · text 433.8/2000 · render 439.4/2000 |
+| `lookups-xobject.pdf` | open 13.4/2000 · interpret 178.2/2000 · text 196.3/2000 · render 226.9/2000 |
+| `lookups-extgstate.pdf` | open 15.8/2000 · interpret 109.8/2000 · text 128.4/2000 · render 175.4/2000 |
+| `lookups-colorspace.pdf` | open 34.2/2000 · interpret 120.9/2000 · text 155.6/2000 · render 212.3/2000 |
+| `distinct-fonts.pdf` | open 7.5/2000 · interpret 17.2/2000 · text 2158.9/9000 · render 4209.1/17000 |
+| `dests-names.pdf` | open 34.5/2000 · interpret 0.05/2000 · text 3861.3/16000 · render 3857.5/16000 · links 4.2/2000 |
+| `dests-name-tree.pdf` | open 1.1/2000 · interpret 0.05/2000 · text 801.7/4000 · render 818.5/4000 · links 3691.6/15000 |
+| `objstm-annots.pdf` | open 2.5/2000 · interpret 0.05/2000 · text 3436.6/14000 · render 3448.6/14000 · links 25.2/2000 |
+| `flat-outline.pdf` | open 7.7/2000 · interpret 0.07/2000 · text 2.6/2000 · render 4.9/2000 · outline 249.0/2000 |
+| `unclosed-brackets.pdf` | open 0.19/2000 · interpret 245.2/2000 · text 229.4/2000 · render 222.2/2000 |
+
+The inspector (`inspect --view V file`, wall clock with process start, min of three, same day)
+stays within the same budgets for every file and view (`summary`, `objects`, `pages`,
+`outline`, `ops`, `text`, `raster`; all exit 0). The slowest: `long-path.pdf` raster 60.0 s
+(render work limit reported), `page-tree-kids.pdf` text 3.8 s / raster 5.6 s,
+`objstm-annots.pdf` text 5.7 s / raster 5.5 s, `distinct-fonts.pdf` text 3.8 s / raster 4.7 s,
+`dests-names.pdf` text 4.3 s / raster 3.8 s; every other view of every file is under 1.4 s.
+
+**Findings** (not fixed here; the budgets document the current behaviour, which is bounded):
+* `long-path.pdf` (render): one fill of n segments costs 1.05 s at n = 62,000, 2.48 s at
+  125,000, 8.2 s at 250,000 (already `renderWork`) and 63–69 s at 1,000,000 before
+  `limitExceeded .renderWork`: super-linear, and the render work allowance does not bound the
+  wall-clock time of this path (`clip-stack.pdf` spends the whole allowance in 0.7 s).
+* Indirect `/Font` category dictionary (`/Resources << /Font 6 0 R >>`, `lookups-font-indirect.pdf`):
+  n `Tf` lookups are quadratic in `interpret`, `text` and `render` (0.50 / 2.06 / 7.7 s at
+  n = 1,000 / 2,000 / 4,000; 30,000 did not finish in 6 minutes). The direct dictionary
+  (`lookups-font.pdf`) is linear (text 0.10 / 0.22 / 0.41 s at 7,500 / 15,000 / 30,000).
+* Annotations in object streams, `text` (annotations included) and `render`: every annotation
+  fetch costs about the decode of its whole container. 4,000 links in containers of 100 / 1,000
+  members: 0.53 / 3.1 s; all in one container: 3.1 s at 2,000 links and 12 s at 4,000
+  (quadratic up to the 4,096-annotation cap). `dests-names.pdf` (1,000 links sharing containers
+  with a catalog of 30,000 `/Dests`) takes 3.9 s for the same reason. Pages in object streams
+  likewise: one `pageText`/`renderPage` per page of `page-tree-kids.pdf` decodes the page's
+  container, 0.11 ms per page with 100 members, 0.55 ms with 1,000, 4.5 ms with all 7,500 pages
+  in one container (34 s for a pass over the document).
+* `Api.pageLinks` with string-named destinations (`dests-name-tree.pdf`): one name-tree walk
+  per link; 4,096 links into trees of 7,500 / 15,000 / 30,000 names take 10 / 21 / 42 s. The
+  13.31 node cache serves `Core.Doc.Nav.pageLinks` (the scaling probe), not this path.
+* `distinct-fonts.pdf`: linear, but about 0.2 ms (text) and 0.4 ms (render) per distinct font
+  (20,000 fonts: 4.0 s and 7.8 s).
 
 Paths are relative to the current directory: run `lake exe tests` from the repo root.
 -/
@@ -355,10 +432,9 @@ def docSrc (lim : Limits) (doc : Core.Doc.Doc) : Core.Content.Source Core.Filter
      let r := Core.Doc.decodeBodyB doc.file lim b (Core.Doc.offsetOf doc.file n) (.stream st)
      (Core.Doc.contentData (Core.Doc.offsetOf doc.file n) r.1, r.2)⟩
 
-/-- Run every page's content with its resources (one document budget); summary of the
-totals. Pages whose contents do not decode count as such. -/
-def interpretAll (lim : Limits) (d : Core.Open.OpenDoc) : Except Error String := do
-  let doc ← Core.Doc.ofOpen lim d
+/-- Run every page's content of `doc` with its resources (one document budget); summary of
+the totals. Pages whose contents do not decode count as such. -/
+def interpretDoc (lim : Limits) (doc : Core.Doc.Doc) : String :=
   let env : Core.Content.Env Core.Filter.Budget Unit :=
     { cfg := { limits := lim }, src := docSrc lim doc, observe := fun u _ _ _ => u }
   let r := doc.pages.foldl (fun (acc : Core.Filter.Budget × Nat × Nat × Nat × Nat × Bool × Nat)
@@ -373,7 +449,12 @@ def interpretAll (lim : Limits) (d : Core.Open.OpenDoc) : Except Error String :=
         tr || st.truncated, bad)) (Core.Filter.Budget.init lim, 0, 0, 0, 0, false, 0)
   let (_, forms, ops, items, warns, tr, bad) := r
   let badS := if bad == 0 then "" else s!" undecodable={bad}"
-  return s!"pages={doc.pages.size} forms={forms} ops={ops} items={items} warnings={warns} truncated={tr}{badS}"
+  s!"pages={doc.pages.size} forms={forms} ops={ops} items={items} warnings={warns} truncated={tr}{badS}"
+
+/-- `interpretDoc` over the opened document `d`. -/
+def interpretAll (lim : Limits) (d : Core.Open.OpenDoc) : Except Error String := do
+  let doc ← Core.Doc.ofOpen lim d
+  return interpretDoc lim doc
 
 /-- A `lookup` for `parseIndirectResolved` and the fuel (object count) from a section. -/
 def lookupOf (sec : XrefSection) : (Nat → Option XrefEntry) × Nat :=
@@ -442,6 +523,239 @@ def runFile (name : String) (bytes : ByteArray) : IO Nat := do
     IO.println s!"  FAIL {name}: total {fmtMs a.totalNs} (bound {fmtMs fileBound})"
     f := f + 1
   IO.println s!"  {name}: {a.calls} calls, {rows.length} expectation rows, total {fmtMs a.totalNs}, max call {fmtMs a.maxCallNs}, {f} failures"
+  return f
+
+/-! ## Long-structure files (task 13.5) -/
+
+/-- An API error as a core error, for the expectation table: `Api.Error.pdf` unwraps, the
+others (page out of range, bad zoom, repair refused) become `unsupported` with their message. -/
+def apiErr : Api.Error → Error
+  | .pdf e => e
+  | e => .unsupported e.message
+
+/-- One stage of a long-structure file: the expected outcome and the time budget in
+milliseconds (multiplied by `SAFEPDF_TIME_SCALE`). -/
+structure StageRow where
+  /-- `open`, `interpret`, `text`, `render`, `partial`, `links` or `outline`. -/
+  stage : String
+  /-- Expected outcome (a summary as `runStage` prints it, or an error). -/
+  expect : Expect
+  /-- Time budget, ms. -/
+  budgetMs : Nat
+
+/-- Every page of `d` through `f`, folded with `step`; the first error stops the fold. -/
+def overPages {α β : Type} (d : Api.Document) (init : β) (f : Nat → Except Api.Error α)
+    (step : β → α → β) : Except Error β := Id.run do
+  let mut acc := init
+  for i in [0:d.pageCount] do
+    match f i with
+    | .ok a => acc := step acc a
+    | .error e => return .error (apiErr e)
+  return .ok acc
+
+/-- The work of one stage on an opened document, as a summary:
+* `interpret`: `interpretDoc` (every page's content through `Core.Content.runBytes`);
+* `text`: `Api.pageText` of every page (total glyphs);
+* `render`: `Api.renderPage` of every page at zoom 1 (72 dpi);
+* `partial`: `Api.renderPagePartial` of every page at zoom 1 (pages rendered completely);
+* `links`: `Api.pageLinks` of every page (links, and links whose target is a page);
+* `outline`: `Api.outline` (items). -/
+def runStage (d : Api.Document) : String → Except Error String
+  | "interpret" => .ok (interpretDoc d.limits d.doc)
+  | "text" => (overPages d 0 (fun i => Api.pageText d i) fun g t => g + t.glyphs.size).map
+      fun g => s!"pages={d.pageCount} glyphs={g}"
+  | "render" => (overPages d 0 (fun i => Api.renderPage d i 1) fun n _ => n + 1).map
+      fun n => s!"pages={n}"
+  | "partial" => (overPages d (0, 0) (fun i => Api.renderPagePartial d i 1)
+      fun (n, c) r => (n + 1, if r.complete then c + 1 else c)).map
+      fun (n, c) => s!"pages={n} complete={c}"
+  | "links" => (overPages d (0, 0) (fun i => Api.pageLinks d i) fun (n, k) ls =>
+      (n + ls.length, k + (ls.filter fun l => match l.target with
+        | .page _ _ => true
+        | _ => false).length)).map
+      fun (n, k) => s!"links={n} toPage={k}"
+  | "outline" => .ok s!"items={(Api.outline d).length}"
+  | s => .error (.unsupported s!"unknown stage {s}")
+
+/-- Summary of an opened API document. -/
+def apiDocS (d : Api.Document) : String :=
+  s!"pages={d.pageCount} repaired={d.repaired}"
+
+/-- Short rendering of a stage result for the per-file line. -/
+def shortR : Except Error String → String
+  | .ok _ => "ok"
+  | .error e => errS e
+
+/-- **The long-structure table** (task 13.5): per file, one row per stage. Every file has
+`open`, `interpret`, `text` and `render` rows; `partial`, `links` and `outline` where the file
+is about them. Budgets are set from local measurements (see the module doc). -/
+def longFiles : List (String × List StageRow) := [
+    ("long-path.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=1000003 items=1 warnings=0 truncated=false", 4000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 4000⟩,
+       ⟨"render", .errLimit .renderWork, 276000⟩]),
+    ("wide-dict.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=5", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩]),
+    ("wide-inline-dict.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=9 items=2 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=5", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩]),
+    ("clip-stack.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=14005 items=2001 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .errLimit .renderWork, 3000⟩,
+       ⟨"partial", .okEq "pages=1 complete=0", 3000⟩]),
+    ("full-fills.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=30000 items=10000 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .errLimit .renderWork, 2000⟩,
+       ⟨"partial", .okEq "pages=1 complete=0", 2000⟩]),
+    ("page-tree-kids.pdf",
+      [⟨"open", .okEq "pages=30000 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=30000 forms=0 ops=0 items=0 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=30000 glyphs=0", 13000⟩,
+       ⟨"render", .okEq "pages=30000", 14000⟩]),
+    ("many-revisions.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=5", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩]),
+    ("lookups-font.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=60003 items=30000 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=30000", 2000⟩,
+       ⟨"render", .okEq "pages=1", 3000⟩]),
+    ("lookups-font-indirect.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=2003 items=1000 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=1000", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩]),
+    ("lookups-xobject.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=30000 ops=90000 items=60000 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩]),
+    ("lookups-extgstate.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=90000 items=30000 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩]),
+    ("lookups-colorspace.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=120000 items=30000 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩]),
+    ("distinct-fonts.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=20003 items=10000 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=10000", 9000⟩,
+       ⟨"render", .okEq "pages=1", 17000⟩]),
+    ("dests-names.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=5", 16000⟩,
+       ⟨"render", .okEq "pages=1", 16000⟩,
+       ⟨"links", .okEq "links=1000 toPage=1000", 2000⟩]),
+    ("dests-name-tree.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=5", 4000⟩,
+       ⟨"render", .okEq "pages=1", 4000⟩,
+       ⟨"links", .okEq "links=1000 toPage=1000", 15000⟩]),
+    ("objstm-annots.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=5", 14000⟩,
+       ⟨"render", .okEq "pages=1", 14000⟩,
+       ⟨"links", .okEq "links=4096 toPage=4096", 2000⟩]),
+    ("flat-outline.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=5", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩,
+       ⟨"outline", .okEq "items=30000", 2000⟩]),
+    ("unclosed-brackets.pdf",
+      [⟨"open", .okEq "pages=2 repaired=false", 2000⟩,
+       ⟨"interpret", .ok, 2000⟩,
+       ⟨"text", .okEq "pages=2 glyphs=10", 2000⟩,
+       ⟨"render", .okEq "pages=2", 2000⟩])]
+
+/-- The stages of a file run in this order (`open` first: the others need the document). -/
+def stageOrder : List String :=
+  ["interpret", "text", "render", "partial", "links", "outline"]
+
+/-- Number of timed runs per stage (`SAFEPDF_ADV_LONG_REPEAT`, default 1); the minimum is
+reported and checked. -/
+def longRepeat : IO Nat := do
+  match (← IO.getEnv "SAFEPDF_ADV_LONG_REPEAT") with
+  | some s => return max 1 (s.toNat?.getD 1)
+  | none => return 1
+
+/-- `f` timed `k` times (`k ≥ 1`): the last result and the minimum time. -/
+def timeMin {α : Type} (k : Nat) (f : Unit → Except Error α) : IO (Except Error α × Nat) := do
+  let (r0, t0) ← timeIt f
+  let mut r := r0
+  let mut best := t0
+  for _ in [1:k] do
+    let (r', t) ← timeIt f
+    r := r'
+    best := min best t
+  return (r, best)
+
+/-- Check one stage result against its row; returns the failures (0 to 2) and the part of the
+per-file line. -/
+def checkStage (name : String) (row : StageRow) (r : Except Error String) (ns : Nat) :
+    IO (Nat × String) := do
+  let mut bad := 0
+  if !row.expect.accepts r then
+    IO.println s!"  FAIL {name} / {row.stage}: expected {row.expect.describe}, got {showR r}"
+    bad := bad + 1
+  let budget := row.budgetMs * 1000000 * (← timeScale)
+  if ns > budget then
+    IO.println s!"  FAIL {name} / {row.stage}: took {fmtMs ns} (budget {fmtMs budget})"
+    bad := bad + 1
+  if (← IO.getEnv "SAFEPDF_ADV_VERBOSE").isSome then
+    IO.println s!"    {name} / {row.stage}: {showR r} [{fmtMs ns}]"
+  return (bad, s!"{row.stage} {shortR r} {fmtMs ns}/{budget / 1000000} ms")
+
+/-- Run the stages of one long-structure file. Returns the number of failures. -/
+def runLong (name : String) (rows : List StageRow) (bytes : ByteArray) : IO Nat := do
+  let k ← longRepeat
+  let mut f := 0
+  let mut parts : List String := []
+  let used ← IO.mkRef ([] : List String)
+  let openRow := (rows.find? (·.stage == "open")).getD ⟨"open", .ok, 0⟩
+  used.modify ("open" :: ·)
+  let (od, ns) ← timeMin k fun _ => (Api.openBytes bytes).mapError apiErr
+  let (b, p) ← checkStage name openRow (od.map apiDocS) ns
+  f := f + b
+  parts := parts ++ [p]
+  match od with
+  | .error _ => pure ()
+  | .ok d =>
+    for st in stageOrder do
+      match rows.find? (·.stage == st) with
+      | none => pure ()
+      | some row =>
+        used.modify (st :: ·)
+        let (r, ns) ← timeMin k fun _ => runStage d st
+        let (b, p) ← checkStage name row r ns
+        f := f + b
+        parts := parts ++ [p]
+  let u ← used.get
+  for row in rows do
+    if !u.contains row.stage then
+      IO.println s!"  FAIL {name} / {row.stage}: stage not run (the file did not open)"
+      f := f + 1
+  IO.println s!"  {name}: {", ".intercalate parts}{if k > 1 then s!" (min of {k})" else ""}; {f} failures"
+  (← IO.getStdout).flush
   return f
 
 /-! ## Mutations -/
@@ -611,9 +925,15 @@ def run : IO Nat := do
     if !names.contains k then
       IO.println s!"  FAIL {k}: listed in the expectations table but missing from {advDir}"
       failures := failures + 1
+  for (k, _) in longFiles do
+    if !names.contains k then
+      IO.println s!"  FAIL {k}: listed in the long-structure table but missing from {advDir}"
+      failures := failures + 1
   for name in names do
     let bytes ← IO.FS.readBinFile (advDir / name)
-    failures := failures + (← runFile name bytes)
+    match longFiles.lookup name with
+    | some rows => failures := failures + (← runLong name rows bytes)
+    | none => failures := failures + (← runFile name bytes)
   -- mutations of the cyclic files
   for (name, minCycles) in [("xref-prev-cycle.pdf", 4), ("xref-prev-self.pdf", 1)] do
     if names.contains name then
