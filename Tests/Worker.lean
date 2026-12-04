@@ -53,7 +53,7 @@ executable (`.lake/build/bin/worker`, a default build target) through
   allowance; the worker answers with an `image` of the pixels painted so far (equal to the
   in-process `renderDocPagePartial`) and `complete = false`; a normal page, and the same page
   under a larger allowance, answer `complete = true`; a tiny allowance (passed with `--limits`)
-  stops `latin.pdf`; the flag round-trips through the framing, a corrupted flag byte, a cut frame
+  stops the fills page; the flag round-trips through the framing, a corrupted flag byte, a cut frame
   and an oversized frame are refused (`partialPage`).
 -/
 
@@ -615,7 +615,8 @@ back with the image. A page of 600 full-page fills spends the default allowance:
 answers with an image (`4 · w · h` bytes, the pixels painted before the stop, equal to the
 in-process `renderDocPagePartial`) and `complete = false`; a normal page (`latin.pdf`) answers
 `complete = true`; a worker started with a larger allowance completes the stopped page, one with
-a tiny allowance stops `latin.pdf` (the `Limits` fields travel on the command line). The
+a tiny allowance stops the fills page (the `Limits` fields travel on the command line; not
+`latin.pdf`, whose glyph runs are skipped when no substitute fonts are installed, as in CI). The
 response carries the flag through the framing (round trip, a corrupted flag byte is refused, a
 cut frame is incomplete, an oversized header is refused); the in-process `Serve.answer` gives the
 same answers. -/
@@ -663,11 +664,13 @@ def partialPage (exe : System.FilePath) : IO Nat := do
   | .ok (.image _ _ _ complete) => f := f + (← check "a normal page is complete" complete)
   | r => f := f + (← check s!"normal page render ({describe r})" false)
   c.close
+  -- The tiny-allowance case uses the fills page, not `latin.pdf`: without substitute fonts
+  -- (CI) `latin.pdf`'s glyph runs are skipped and its counted work can stay within 1 step.
   let c ← spawn exe { limits with renderStepFactor := 0, renderStepFloor := 1 }
-  discard <| c.request (.openDoc latin true) (some 10000)
+  discard <| c.request (.openDoc fills false) (some 10000)
   match ← c.request (.render 0 1 0 none) (some 20000) with
   | .ok (.image w h data complete) =>
-    f := f + (← check "a tiny allowance stops latin.pdf (complete = false, full-size image)"
+    f := f + (← check "a tiny allowance (--limits) stops the fills page (complete = false, full-size image)"
       (!complete && data.size == 4 * w * h && w > 0))
   | r => f := f + (← check s!"tiny allowance render ({describe r})" false)
   c.close
