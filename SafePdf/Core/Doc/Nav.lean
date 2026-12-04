@@ -30,7 +30,9 @@ counted in a `warnings` field (where the result has one), never an `Error`.
 * N3. **Lookup** (`treeLookup`) uses the same walk with a wanted key: a node whose `/Limits`
   (two valid keys) exclude the key is skipped with its subtree, entries with other keys are
   dropped, and the walk stops at the first match. Name keys compare as raw bytes (§7.9.6);
-  name-tree keys may also be names (lenient).
+  name-tree keys may also be names (lenient). Several lookups in one call (`pageLinks`) share a
+  node cache (`treeLookupC`, `NameCache`, task 13.31): the same walk, but each node's `/Limits`,
+  `/Kids` and an ordered index of its entries are read once per call, not once per lookup.
 * N4. **Destinations** (§12.3.2). An explicit destination `[page /Fit …]` keeps its page
   reference (or integer page index, which some producers write) as data and resolves it to a
   page index of the document when it is one of its pages (`pageIndex`); otherwise the index
@@ -70,19 +72,25 @@ each, plus one-level resolutions of a bounded number of keys per node). Every ou
 link may look up one named destination (one tree walk, pruned by `/Limits`), so the outline
 costs at most `objectCount · (objectCount + c)` fetches in the worst case (an unpruned
 adversarial name tree); with valid `/Limits` a lookup fetches the kids of the nodes on one
-root-to-leaf path only (each kid is fetched to read its `/Limits`). `pageIndex` is linear in the
-page count.
+root-to-leaf path only (each kid is fetched to read its `/Limits`). Within one `pageLinks`
+call the node cache reads each node once, and a lookup costs `O(log n)` per node it walks
+(`n` links into a flat tree of `n` entries: `O(n log n)`, not `O(n²)`). The visited tests of
+both walks use a `VSet` (`O(log n)`). `pageIndex` is linear in the page count.
 
 ## Theorems
 
 * Totality: by construction (structural recursion on fuel, lists, and pairs).
-* `popFresh_fresh`, `popOutline_fresh`: a popped reference was not visited.
+* `popFresh_fresh`, `popOutline_fresh`: a popped reference was not visited. The tree walk
+  tests visited references in a `VSet` mirroring `visited` (`popFreshV_eq`, task 13.31).
   The outline walk tests visited references in a `VSet` that mirrors `visited ++ root`
   (`O(log n)`; task 13.26: a list scan made a flat outline of n items quadratic); the list
   stays the specification.
 * `treeLoop_inv`, `treeLoop_nil`: the loop keeps the visited list duplicate-free and adds at
   most one node per unit of fuel; `visitTree_visited`; `treeWalk_visited_le` (**nodes visited ≤ objectCount**), `treeWalk_nodup`
   (**no node visited twice**); `treeLookup` and `treeEntries` are projections of `treeWalk`.
+* `treeLookupC_eq` (the cached lookup is `treeLookup`, for every cache; via `lookupLoop_eq`,
+  `nodeStep_kids`, `nodeStep_first`, `entIdx_get`), `namedValueC_eq`, `resolveDestC_eq`,
+  `resolveActionC_eq`, `targetOfC_eq`, `linkOfC_eq`, `pageLinks_eq` (task 13.31).
 * `outlineLoop_inv`, `outline_ofState_inv`, `outline_inv`; `outline_visited_le`, `outline_nodup`, `outline_items_le` (**items ≤
   objectCount**), `outline_items_le_visited`.
 * `labelTable_visited_le`, `labelTable_nodup`, `destsTree_visited_le`.
@@ -183,6 +191,9 @@ structure TreeState (K : Type) where
   stack : List PdfObject
   /-- Object numbers of the visited nodes, newest first. -/
   visited : List Nat
+  /-- An ordered set mirroring `visited` (the visited test in `O(log n)`; task 13.31, as the
+  outline walk of 13.26: a list scan made a flat tree of n kids quadratic). -/
+  seen : VSet visited
   /-- Entries found, newest first. -/
   out : List (K × PdfObject)
   /-- Problems skipped (rule N2). -/
@@ -230,6 +241,35 @@ def popFresh (visited : List Nat) :
     if n ∈ visited then popFresh visited rest (w + 1) else (some (n, g, rest), w)
   | _ :: rest, w => popFresh visited rest (w + 1)
 
+/-- `popFresh` with the visited test in the ordered set `seen` (`O(log n)` per test); equal to
+`popFresh` (`popFreshV_eq`). -/
+def popFreshV (visited : List Nat) (seen : VSet visited) :
+    List PdfObject → Nat → Option (Nat × Nat × List PdfObject) × Nat
+  | [], w => (none, w)
+  | .ref n g :: rest, w =>
+    if seen.has n then popFreshV visited seen rest (w + 1) else (some (n, g, rest), w)
+  | _ :: rest, w => popFreshV visited seen rest (w + 1)
+
+/-- **`popFreshV` is `popFresh`**: the set answers the list's membership test. -/
+theorem popFreshV_eq (visited : List Nat) (seen : VSet visited) (s : List PdfObject) (w : Nat) :
+    popFreshV visited seen s w = popFresh visited s w := by
+  induction s generalizing w with
+  | nil => rfl
+  | cons o rest ih =>
+    cases o with
+    | ref n g =>
+      unfold popFreshV popFresh
+      by_cases h : n ∈ visited
+      · have hs : seen.has n = true := (VSet.has_iff seen n).2 h
+        simp only [hs, h, ↓reduceIte]
+        exact ih (w + 1)
+      · have hs : seen.has n = false := by
+          cases hh : seen.has n
+          · rfl
+          · exact absurd ((VSet.has_iff seen n).1 hh) h
+        simp only [hs, h, Bool.false_eq_true, ↓reduceIte]
+    | _ => unfold popFreshV popFresh; exact ih (w + 1)
+
 /-- The tree loop (rules N2, N3): one fresh node per unit of fuel. -/
 def treeLoop {K : Type} (doc : Doc) (limits : Limits) (spec : TreeSpec K) (want : Option K) :
     Nat → TreeState K → TreeState K
@@ -237,27 +277,29 @@ def treeLoop {K : Type} (doc : Doc) (limits : Limits) (spec : TreeSpec K) (want 
   | f + 1, st =>
     if want.isSome && !st.out.isEmpty then st
     else
-      match popFresh st.visited st.stack st.warnings with
+      match popFreshV st.visited st.seen st.stack st.warnings with
       | (none, w) => { st with stack := [], warnings := w }
       | (some (n, g, rest), w) =>
         match fetchDict doc limits n g with
         | some nd =>
           treeLoop doc limits spec want f
             (visitTree doc limits spec want nd
-              { st with stack := rest, visited := n :: st.visited, warnings := w })
+              { st with stack := rest, visited := n :: st.visited, seen := st.seen.insert n,
+                        warnings := w })
         | none =>
           treeLoop doc limits spec want f
-            { st with stack := rest, visited := n :: st.visited, warnings := w + 1 }
+            { st with stack := rest, visited := n :: st.visited, seen := st.seen.insert n,
+                      warnings := w + 1 }
 
 /-- The empty tree state with `w` warnings. -/
-def TreeState.empty {K : Type} (w : Nat) : TreeState K := ⟨[], [], [], w⟩
+def TreeState.empty {K : Type} (w : Nat) : TreeState K := ⟨[], [], VSet.empty, [], w⟩
 
 /-- **Walk a tree** from its root value (a reference, or a direct dictionary): fuel
 `objectCount` (rule N2). -/
 def treeWalk {K : Type} (doc : Doc) (limits : Limits) (spec : TreeSpec K) (want : Option K)
     (root : PdfObject) : TreeState K :=
   match root with
-  | .ref _ _ => treeLoop doc limits spec want doc.file.objectCount ⟨[root], [], [], 0⟩
+  | .ref _ _ => treeLoop doc limits spec want doc.file.objectCount ⟨[root], [], VSet.empty, [], 0⟩
   | .dict nd =>
     treeLoop doc limits spec want doc.file.objectCount
       (visitTree doc limits spec want nd (TreeState.empty 0))
@@ -273,6 +315,442 @@ def treeEntries {K : Type} (doc : Doc) (limits : Limits) (spec : TreeSpec K)
 def treeLookup {K : Type} (doc : Doc) (limits : Limits) (spec : TreeSpec K)
     (root : PdfObject) (k : K) : Option PdfObject :=
   ((treeWalk doc limits spec (some k) root).out.reverse.head?).map Prod.snd
+
+/-! ### Name-tree lookups through a node cache (task 13.31)
+
+`treeLookup` walks the tree once per key and, at every node it does not prune, reads and
+scans the node's whole `/Names` array: `n` string-named destinations of a flat tree (one node
+of `n` entries) cost `O(n²)`. `treeLookupC` makes the same walk (same pruning, same visited
+references, same fuel) but takes each node's `/Limits`, `/Kids` and an ordered index of its
+entries (`NodeIdx`, first entry of a key wins) from a cache (`NameCache`) that is filled the
+first time a node is reached and reused by every later lookup of the same call
+(`pageLinksWith`). The cache only ever holds the value of the node it is keyed by
+(`NameCache.hnodes`), so `treeLookupC_eq` holds for every cache. -/
+
+/-- Byte order is reflexive. -/
+theorem bytesLe_refl : ∀ a : List UInt8, bytesLe a a = true
+  | [] => rfl
+  | x :: xs => by
+    unfold bytesLe
+    simp only [UInt8.lt_irrefl, ↓reduceIte]
+    exact bytesLe_refl xs
+
+/-- Byte order is antisymmetric. -/
+theorem bytesLe_antisymm : ∀ a b : List UInt8, bytesLe a b = true → bytesLe b a = true → a = b
+  | [], [], _, _ => rfl
+  | [], _ :: _, _, h => by simp [bytesLe] at h
+  | _ :: _, [], h, _ => by simp [bytesLe] at h
+  | x :: xs, y :: ys, h1, h2 => by
+    unfold bytesLe at h1 h2
+    by_cases hxy : x < y
+    · have hyx : ¬ y < x := fun h => absurd (UInt8.lt_trans hxy h) (UInt8.lt_irrefl x)
+      simp only [hxy, hyx, ↓reduceIte] at h2
+      exact absurd h2 Bool.false_ne_true
+    · by_cases hyx : y < x
+      · simp only [hxy, hyx, ↓reduceIte] at h1
+        exact absurd h1 Bool.false_ne_true
+      · simp only [hxy, hyx, ↓reduceIte] at h1 h2
+        have hx : x = y := by
+          rw [UInt8.lt_iff_toNat_lt] at hxy hyx
+          exact UInt8.toNat_inj.mp (by omega)
+        rw [hx, bytesLe_antisymm xs ys h1 h2]
+
+/-- Name-tree keys are equal exactly when they are equal as byte strings. -/
+theorem keyEq_nameTree (a b : List UInt8) : keyEq nameTree a b = true ↔ a = b := by
+  unfold keyEq
+  simp only [nameTree, Bool.and_eq_true]
+  constructor
+  · rintro ⟨h1, h2⟩
+    exact bytesLe_antisymm a b h1 h2
+  · rintro rfl
+    exact ⟨bytesLe_refl a, bytesLe_refl a⟩
+
+/-- The ordered index of a node's entries: each key mapped to its first value. -/
+def entIdx (l : List (List UInt8 × PdfObject)) : Std.TreeMap (List UInt8) PdfObject compare :=
+  l.foldl (fun m kv => m.insertIfNew kv.1 kv.2) ∅
+
+private theorem entIdx_fold_get (k : List UInt8) :
+    ∀ (l : List (List UInt8 × PdfObject)) (m : Std.TreeMap (List UInt8) PdfObject compare),
+      (l.foldl (fun m kv => m.insertIfNew kv.1 kv.2) m)[k]? =
+        (match m[k]? with
+          | some v => some v
+          | none => ((l.filter fun p => keyEq nameTree p.1 k).head?).map Prod.snd)
+  | [], m => by cases h : m[k]? <;> simp [h]
+  | (k', v) :: rest, m => by
+      simp only [List.foldl_cons]
+      rw [entIdx_fold_get k rest, Std.TreeMap.getElem?_insertIfNew]
+      by_cases hk : k' = k
+      · subst hk
+        have hkey : keyEq nameTree k' k' = true := (keyEq_nameTree k' k').2 rfl
+        cases hm : m[k']? with
+        | some v0 =>
+          have hmem : k' ∈ m := by
+            have h1 : (m[k']?).isSome = true := by simp [hm]
+            rw [Std.TreeMap.isSome_getElem?_eq_contains] at h1
+            exact Std.TreeMap.contains_iff_mem.mp h1
+          simp [hmem]
+        | none =>
+          have hmem : ¬ k' ∈ m := by
+            intro hin
+            have h1 := Std.TreeMap.contains_iff_mem.mpr hin
+            rw [← Std.TreeMap.isSome_getElem?_eq_contains] at h1
+            simp [hm] at h1
+          simp [hmem, hkey]
+      · have hc : ¬ compare k' k = Ordering.eq := fun h => hk (by simpa using h)
+        have hkey : keyEq nameTree k' k = false := by
+          cases h : keyEq nameTree k' k
+          · rfl
+          · exact absurd ((keyEq_nameTree k' k).1 h) hk
+        simp [hc, hkey]
+
+/-- **The node index finds the first entry of a key** (the first entry the lookup's filter
+keeps). -/
+theorem entIdx_get (l : List (List UInt8 × PdfObject)) (k : List UInt8) :
+    (entIdx l)[k]? = ((l.filter fun p => keyEq nameTree p.1 k).head?).map Prod.snd := by
+  unfold entIdx
+  rw [entIdx_fold_get]
+  simp
+
+/-- What a lookup needs of a name-tree node: `/Limits` and `/Kids` (resolved one level, rule
+N1) and the index of its `/Names` entries (built on first use). -/
+structure NodeIdx where
+  /-- `/Limits`, resolved one level. -/
+  lim : PdfObject
+  /-- The `/Kids` array (empty if it is not an array). -/
+  kids : List PdfObject
+  /-- First value of each key of the `/Names` pairs. -/
+  idx : Thunk (Std.TreeMap (List UInt8) PdfObject compare)
+
+/-- The index of a node dictionary. -/
+def NodeIdx.of (doc : Doc) (limits : Limits) (nd : Dict) : NodeIdx :=
+  ⟨getL doc limits nd "Limits",
+   (match getL doc limits nd "Kids" with
+    | .array xs => xs
+    | _ => []),
+   Thunk.mk fun _ => match getL doc limits nd "Names" with
+    | .array xs => entIdx (pairs nameTree xs).1
+    | _ => ∅⟩
+
+/-- The kids a lookup step pushes (rule N3): the node's kids unless `/Limits` exclude the
+key. -/
+theorem nodeStep_kids (doc : Doc) (limits : Limits) (k : List UInt8) (nd : Dict) :
+    (nodeStep doc limits nameTree (some k) nd).1 =
+      if inLimits nameTree k (NodeIdx.of doc limits nd).lim then (NodeIdx.of doc limits nd).kids
+      else [] := by
+  unfold nodeStep NodeIdx.of
+  simp only []
+  by_cases h : inLimits nameTree k (getL doc limits nd "Limits") = true
+  · simp only [h, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    cases getL doc limits nd "Kids" <;> rfl
+  · simp only [h, Bool.not_false, ↓reduceIte, Bool.false_eq_true]
+
+/-- The first entry a lookup step keeps: the node index's value of the key unless `/Limits`
+exclude it. -/
+theorem nodeStep_first (doc : Doc) (limits : Limits) (k : List UInt8) (nd : Dict) :
+    ((nodeStep doc limits nameTree (some k) nd).2.1.head?).map Prod.snd =
+      if inLimits nameTree k (NodeIdx.of doc limits nd).lim then
+        (NodeIdx.of doc limits nd).idx.get[k]?
+      else none := by
+  unfold nodeStep NodeIdx.of
+  simp only [thunk_get_mk]
+  by_cases h : inLimits nameTree k (getL doc limits nd "Limits") = true
+  · simp only [h, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    have he : nameTree.entries = "Names" := rfl
+    rw [he]
+    cases getL doc limits nd "Names" with
+    | array xs => rw [entIdx_get]
+    | _ => simp
+  · simp only [h, Bool.not_false, ↓reduceIte, Bool.false_eq_true]
+    rfl
+
+/-- A list is empty exactly when its first element (mapped) is `none`. -/
+private theorem head?_map_none {α β : Type} (f : α → β) (l : List α) :
+    (l.head?).map f = none ↔ l = [] := by
+  cases l <;> simp
+
+/-- The node cache of a lookup call for the tree with root `root`: per object number, the
+generation and the node's index (`none`: not a dictionary), and the root's index when the root
+is a direct dictionary. Every stored value is that of its node (`hnodes`, `hroot`). -/
+structure NameCache (doc : Doc) (limits : Limits) (root : PdfObject) where
+  /-- Fetched nodes by object number. -/
+  nodes : Std.TreeMap Nat (Nat × Option NodeIdx) compare
+  /-- A stored node is the node of its reference. -/
+  hnodes : ∀ n g o, nodes[n]? = some (g, o) → o = (fetchDict doc limits n g).map (NodeIdx.of doc limits)
+  /-- The index of a direct root dictionary, once built. -/
+  rootNode : Option NodeIdx
+  /-- The stored root index is that of the root. -/
+  hroot : ∀ nd ni, root = .dict nd → rootNode = some ni → ni = NodeIdx.of doc limits nd
+
+/-- The empty cache. -/
+def NameCache.empty {doc : Doc} {limits : Limits} {root : PdfObject} : NameCache doc limits root :=
+  ⟨∅, fun n g o h => by simp at h, none, fun _ _ _ h => by simp at h⟩
+
+/-- Fetch node `n g` and store it. -/
+def NameCache.add {doc : Doc} {limits : Limits} {root : PdfObject} (c : NameCache doc limits root)
+    (n g : Nat) : Option NodeIdx × NameCache doc limits root :=
+  let o := (fetchDict doc limits n g).map (NodeIdx.of doc limits)
+  (o, ⟨c.nodes.insert n (g, o), fun n' g' o' h => by
+      rw [Std.TreeMap.getElem?_insert] at h
+      by_cases hn : n = n'
+      · subst hn
+        simp only [Std.ReflCmp.compare_self, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨h1, h2⟩ := h
+        rw [← h1, ← h2]
+      · have hc : ¬ compare n n' = Ordering.eq := fun h => hn (by simpa using h)
+        simp only [hc, ↓reduceIte] at h
+        exact c.hnodes n' g' o' h,
+    c.rootNode, c.hroot⟩)
+
+/-- The node `n g`: from the cache, else fetched and stored. -/
+def NameCache.node {doc : Doc} {limits : Limits} {root : PdfObject} (c : NameCache doc limits root)
+    (n g : Nat) : Option NodeIdx × NameCache doc limits root :=
+  match c.nodes[n]? with
+  | some (g', o) => if g' = g then (o, c) else c.add n g
+  | none => c.add n g
+
+/-- The cache returns the node of the reference. -/
+theorem NameCache.node_fst {doc : Doc} {limits : Limits} {root : PdfObject}
+    (c : NameCache doc limits root) (n g : Nat) :
+    (c.node n g).1 = (fetchDict doc limits n g).map (NodeIdx.of doc limits) := by
+  unfold NameCache.node
+  split
+  · next g' o h =>
+    split
+    · next hg => subst hg; exact c.hnodes n g' o h
+    · rfl
+  · rfl
+
+/-- The index of the direct root dictionary `nd`: from the cache, else built and stored. -/
+def NameCache.rootOf {doc : Doc} {limits : Limits} {root : PdfObject} (c : NameCache doc limits root)
+    (nd : Dict) (hr : root = .dict nd) : NodeIdx × NameCache doc limits root :=
+  match c.rootNode with
+  | some ni => (ni, c)
+  | none =>
+    let ni := NodeIdx.of doc limits nd
+    (ni, ⟨c.nodes, c.hnodes, some ni, fun nd' ni' h' h => by
+      rw [hr] at h'
+      cases h'
+      simp only [Option.some.injEq] at h
+      exact h.symm⟩)
+
+/-- The cache returns the root's index. -/
+theorem NameCache.rootOf_fst {doc : Doc} {limits : Limits} {root : PdfObject}
+    (c : NameCache doc limits root) (nd : Dict) (hr : root = .dict nd) :
+    (c.rootOf nd hr).1 = NodeIdx.of doc limits nd := by
+  unfold NameCache.rootOf
+  split
+  · next ni h => exact c.hroot nd ni hr h
+  · rfl
+
+/-- The tree loop of a lookup of key `k` (rules N2, N3) through the node cache: the walk of
+`treeLoop` with `want = some k`, stopping at the first node with an entry of the key. -/
+def lookupLoop (doc : Doc) (limits : Limits) (root : PdfObject) (k : List UInt8) :
+    Nat → List PdfObject → (visited : List Nat) → VSet visited → NameCache doc limits root →
+      Option PdfObject × NameCache doc limits root
+  | 0, _, _, _, c => (none, c)
+  | f + 1, stack, visited, seen, c =>
+    match (popFreshV visited seen stack 0).1 with
+    | none => (none, c)
+    | some (n, g, rest) =>
+      match c.node n g with
+      | (some ni, c) =>
+        if inLimits nameTree k ni.lim then
+          match ni.idx.get[k]? with
+          | some v => (some v, c)
+          | none => lookupLoop doc limits root k f (ni.kids ++ rest) (n :: visited) (seen.insert n) c
+        else lookupLoop doc limits root k f rest (n :: visited) (seen.insert n) c
+      | (none, c) => lookupLoop doc limits root k f rest (n :: visited) (seen.insert n) c
+
+/-- The popped reference does not depend on the warning count. -/
+private theorem popFreshV_fst (visited : List Nat) (seen : VSet visited) (s : List PdfObject)
+    (w w' : Nat) : (popFreshV visited seen s w).1 = (popFreshV visited seen s w').1 := by
+  rw [popFreshV_eq, popFreshV_eq]
+  induction s generalizing w w' with
+  | nil => rfl
+  | cons o rest ih =>
+    cases o with
+    | ref n g =>
+      unfold popFresh
+      split
+      · exact ih _ _
+      · rfl
+    | _ => unfold popFresh; exact ih _ _
+
+/-- Once a lookup has found its key, the loop stops (the entries are kept). -/
+theorem treeLoop_found (doc : Doc) (limits : Limits) (k : List UInt8) :
+    ∀ (f : Nat) (st : TreeState (List UInt8)), st.out ≠ [] →
+      (treeLoop doc limits nameTree (some k) f st).out = st.out
+  | 0, st, _ => by
+    unfold treeLoop
+    split <;> rfl
+  | f + 1, st, h => by
+    unfold treeLoop
+    have hne : st.out.isEmpty = false := by
+      cases hh : st.out with
+      | nil => exact absurd hh h
+      | cons _ _ => rfl
+    simp only [Option.isSome_some, hne, Bool.not_false, Bool.and_self, ↓reduceIte]
+
+/-- **The cached loop is the tree loop** (for a state with no entry found yet, any cache). -/
+theorem lookupLoop_eq (doc : Doc) (limits : Limits) (root : PdfObject) (k : List UInt8) :
+    ∀ (f : Nat) (st : TreeState (List UInt8)) (stack : List PdfObject)
+      (c : NameCache doc limits root), st.out = [] → st.stack = stack →
+      (lookupLoop doc limits root k f stack st.visited st.seen c).1 =
+        ((treeLoop doc limits nameTree (some k) f st).out.reverse.head?).map Prod.snd
+  | 0, st, stack, c, hout, _ => by
+    unfold treeLoop lookupLoop
+    split <;> simp [hout]
+  | f + 1, st, stack, c, hout, hst => by
+    subst hst
+    unfold treeLoop
+    have hne : st.out.isEmpty = true := by rw [hout]; rfl
+    simp only [Option.isSome_some, hne, Bool.not_true, Bool.and_false, Bool.false_eq_true,
+      ↓reduceIte]
+    unfold lookupLoop
+    rw [popFreshV_fst st.visited st.seen st.stack 0 st.warnings]
+    rcases hp : popFreshV st.visited st.seen st.stack st.warnings with ⟨_ | ⟨n, g, rest⟩, w⟩
+    · simp [hout]
+    · simp only []
+      have hn := NameCache.node_fst c n g
+      rcases hc : c.node n g with ⟨o, c'⟩
+      rw [hc] at hn
+      simp only [] at hn
+      subst hn
+      cases hf : fetchDict doc limits n g with
+      | none =>
+        simp only [Option.map_none]
+        exact lookupLoop_eq doc limits root k f
+          { st with stack := rest, visited := n :: st.visited, seen := st.seen.insert n,
+                    warnings := w + 1 } rest c' hout rfl
+      | some nd =>
+        simp only [Option.map_some]
+        have hk := nodeStep_kids doc limits k nd
+        have h1 := nodeStep_first doc limits k nd
+        by_cases hin : inLimits nameTree k (NodeIdx.of doc limits nd).lim = true
+        · simp only [hin, ↓reduceIte] at hk h1 ⊢
+          cases hv : (NodeIdx.of doc limits nd).idx.get[k]? with
+          | some v =>
+            simp only []
+            rw [hv] at h1
+            have hsel : (nodeStep doc limits nameTree (some k) nd).2.1 ≠ [] := by
+              intro he
+              rw [he] at h1
+              simp at h1
+            rw [treeLoop_found doc limits k f _ (by
+              simp only [visitTree, hout, List.append_nil]
+              intro he
+              exact hsel (List.reverse_eq_nil_iff.mp he))]
+            simp only [visitTree, hout, List.append_nil, List.reverse_reverse]
+            exact h1.symm
+          | none =>
+            simp only []
+            rw [hv] at h1
+            have hsel : (nodeStep doc limits nameTree (some k) nd).2.1 = [] :=
+              (head?_map_none _ _).1 h1
+            exact lookupLoop_eq doc limits root k f
+              (visitTree doc limits nameTree (some k) nd
+                { st with stack := rest, visited := n :: st.visited, seen := st.seen.insert n,
+                          warnings := w })
+              _ c' (by simp only [visitTree, hsel, hout]; rfl) (by simp only [visitTree, hk])
+        · simp only [hin, Bool.false_eq_true, ↓reduceIte] at hk h1 ⊢
+          have hsel : (nodeStep doc limits nameTree (some k) nd).2.1 = [] :=
+            (head?_map_none _ _).1 h1
+          exact lookupLoop_eq doc limits root k f
+            (visitTree doc limits nameTree (some k) nd
+              { st with stack := rest, visited := n :: st.visited, seen := st.seen.insert n,
+                        warnings := w })
+            _ c' (by simp only [visitTree, hsel, hout]; rfl) (by simp only [visitTree, hk]; rfl)
+
+/-- The dictionary of a direct root. -/
+def rootDict? : PdfObject → Option Dict
+  | .dict nd => some nd
+  | _ => none
+
+/-- A root with a dictionary is that dictionary. -/
+theorem rootDict?_eq {r : PdfObject} {nd : Dict} (h : rootDict? r = some nd) : r = .dict nd := by
+  cases r <;> simp_all [rootDict?]
+
+/-- Whether a root is a reference. -/
+def isRefObj : PdfObject → Bool
+  | .ref _ _ => true
+  | _ => false
+
+/-- **Lookup of key `k` through the node cache** `c` of the tree with root `root`: the walk of
+`treeLookup` (`treeLookupC_eq`), each node read once per cache. Returns the cache extended
+with the nodes this walk reached. -/
+def treeLookupC (doc : Doc) (limits : Limits) (root : PdfObject) (c : NameCache doc limits root)
+    (k : List UInt8) : Option PdfObject × NameCache doc limits root :=
+  match h : rootDict? root with
+  | some nd =>
+    let (ni, c) := c.rootOf nd (rootDict?_eq h)
+    if inLimits nameTree k ni.lim then
+      match ni.idx.get[k]? with
+      | some v => (some v, c)
+      | none => lookupLoop doc limits root k doc.file.objectCount ni.kids [] VSet.empty c
+    else lookupLoop doc limits root k doc.file.objectCount [] [] VSet.empty c
+  | none =>
+    if isRefObj root then lookupLoop doc limits root k doc.file.objectCount [root] [] VSet.empty c
+    else (none, c)
+
+/-- **`treeLookupC` is `treeLookup`** (rule N3) on a name tree, for every cache. -/
+theorem treeLookupC_eq (doc : Doc) (limits : Limits) (root : PdfObject)
+    (c : NameCache doc limits root) (k : List UInt8) :
+    (treeLookupC doc limits root c k).1 = treeLookup doc limits nameTree root k := by
+  unfold treeLookupC treeLookup treeWalk
+  cases root with
+  | ref n g =>
+    simp only [rootDict?, isRefObj, ↓reduceIte]
+    exact lookupLoop_eq doc limits (.ref n g) k _ ⟨[.ref n g], [], VSet.empty, [], 0⟩ [.ref n g] c
+      rfl rfl
+  | dict nd =>
+    simp only [rootDict?]
+    have hn := NameCache.rootOf_fst c nd rfl
+    rcases hc : c.rootOf nd rfl with ⟨ni, c'⟩
+    rw [hc] at hn
+    simp only [] at hn
+    subst hn
+    simp only []
+    have hk := nodeStep_kids doc limits k nd
+    have h1 := nodeStep_first doc limits k nd
+    by_cases hin : inLimits nameTree k (NodeIdx.of doc limits nd).lim = true
+    · simp only [hin, ↓reduceIte] at hk h1 ⊢
+      cases hv : (NodeIdx.of doc limits nd).idx.get[k]? with
+      | some v =>
+        simp only []
+        rw [hv] at h1
+        have hsel : (nodeStep doc limits nameTree (some k) nd).2.1 ≠ [] := by
+          intro he
+          rw [he] at h1
+          simp at h1
+        rw [treeLoop_found doc limits k _ _ (by
+          simp only [visitTree, TreeState.empty, List.append_nil]
+          intro he
+          exact hsel (List.reverse_eq_nil_iff.mp he))]
+        simp only [visitTree, TreeState.empty, List.append_nil, List.reverse_reverse]
+        exact h1.symm
+      | none =>
+        simp only []
+        rw [hv] at h1
+        have hsel : (nodeStep doc limits nameTree (some k) nd).2.1 = [] :=
+          (head?_map_none _ _).1 h1
+        exact lookupLoop_eq doc limits (.dict nd) k _
+          (visitTree doc limits nameTree (some k) nd (TreeState.empty 0)) _ c'
+          (by simp only [visitTree, TreeState.empty, hsel]; rfl)
+          (by simp only [visitTree, TreeState.empty, hk, List.append_nil])
+    · simp only [hin, Bool.false_eq_true, ↓reduceIte] at hk h1 ⊢
+      have hsel : (nodeStep doc limits nameTree (some k) nd).2.1 = [] :=
+        (head?_map_none _ _).1 h1
+      exact lookupLoop_eq doc limits (.dict nd) k _
+        (visitTree doc limits nameTree (some k) nd (TreeState.empty 0)) _ c'
+        (by simp only [visitTree, TreeState.empty, hsel]; rfl)
+        (by simp only [visitTree, TreeState.empty, hk]; rfl)
+  | null => simp [rootDict?, isRefObj, TreeState.empty]
+  | bool _ => simp [rootDict?, isRefObj, TreeState.empty]
+  | int _ => simp [rootDict?, isRefObj, TreeState.empty]
+  | real _ => simp [rootDict?, isRefObj, TreeState.empty]
+  | string _ => simp [rootDict?, isRefObj, TreeState.empty]
+  | name _ => simp [rootDict?, isRefObj, TreeState.empty]
+  | array _ => simp [rootDict?, isRefObj, TreeState.empty]
 
 /-! ## Destinations (rule N4) -/
 
@@ -495,6 +973,137 @@ def targetOf (doc : Doc) (limits : Limits) (nd : Dict) : Target doc.pages.size :
     | some a => resolveAction doc limits a
     | none => .none
 
+/-! ### Destinations through the name-tree cache (task 13.31) -/
+
+/-- The node cache of the document's `/Names /Dests` tree. -/
+abbrev DestsCache (doc : Doc) (limits : Limits) : Type := NameCache doc limits (destsRoot doc limits)
+
+/-- `namedValue` through the name-tree cache `c` (`namedValueC_eq`). -/
+def namedValueC (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (isName : Bool)
+    (s : List UInt8) : Option PdfObject × DestsCache doc limits :=
+  if isName then
+    match destsLookup doc limits ⟨s⟩ with
+    | some v => (some v, c)
+    | none => treeLookupC doc limits _ c s
+  else
+    match treeLookupC doc limits _ c s with
+    | (some v, c) => (some v, c)
+    | (none, c) => (destsLookup doc limits ⟨s⟩, c)
+
+/-- **`namedValueC` is `namedValue`**, for every cache. -/
+theorem namedValueC_eq (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (isName : Bool)
+    (s : List UInt8) : (namedValueC doc limits c isName s).1 = namedValue doc limits isName s := by
+  have ht := treeLookupC_eq doc limits _ c s
+  unfold namedValueC namedValue
+  cases isName with
+  | true =>
+    simp only [↓reduceIte]
+    cases destsLookup doc limits ⟨s⟩ with
+    | some v => rfl
+    | none => simp only [Option.orElse, ht]
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rcases hc : treeLookupC doc limits (destsRoot doc limits) c s with ⟨r, c'⟩
+    rw [hc] at ht
+    simp only [] at ht
+    rw [← ht]
+    cases r <;> rfl
+
+/-- `resolveDest` through the name-tree cache `c` (`resolveDestC_eq`). -/
+def resolveDestC (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (o : PdfObject) :
+    Target doc.pages.size × DestsCache doc limits :=
+  let named (isName : Bool) (s : List UInt8) : Target doc.pages.size × DestsCache doc limits :=
+    match namedValueC doc limits c isName s with
+    | (some v, c) => (namedTarget doc limits s v, c)
+    | (none, c) => (.unresolved s, c)
+  match res doc limits o with
+  | .array xs =>
+    (match explicitDest doc none xs with
+      | some d => .dest d
+      | none => .none, c)
+  | .name nm => named true nm.bytes
+  | .string s => named false s
+  | _ => (.none, c)
+
+/-- **`resolveDestC` is `resolveDest`**, for every cache. -/
+theorem resolveDestC_eq (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (o : PdfObject) :
+    (resolveDestC doc limits c o).1 = resolveDest doc limits o := by
+  have hn : ∀ (isName : Bool) (s : List UInt8),
+      (match namedValueC doc limits c isName s with
+        | (some v, c) => ((namedTarget doc limits s v, c) : Target doc.pages.size × DestsCache doc limits)
+        | (none, c) => (.unresolved s, c)).1 =
+      (match namedValue doc limits isName s with
+        | some v => namedTarget doc limits s v
+        | none => .unresolved s) := by
+    intro isName s
+    have h := namedValueC_eq doc limits c isName s
+    rcases hc : namedValueC doc limits c isName s with ⟨r, c'⟩
+    rw [hc] at h
+    simp only [] at h
+    rw [← h]
+    cases r <;> rfl
+  unfold resolveDestC resolveDest
+  cases res doc limits o with
+  | name nm => exact hn true nm.bytes
+  | string s => exact hn false s
+  | array xs => rfl
+  | _ => rfl
+
+/-- `resolveAction` through the name-tree cache `c` (`resolveActionC_eq`). -/
+def resolveActionC (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (a : PdfObject) :
+    Target doc.pages.size × DestsCache doc limits :=
+  match res doc limits a with
+  | .dict ad =>
+    match getL doc limits ad "S" with
+    | .name s =>
+      if s = Name.ofString "GoTo" then resolveDestC doc limits c ((raw ad "D").getD .null)
+      else if s = Name.ofString "URI" then
+        match getL doc limits ad "URI" with
+        | .string u => (if u.length ≤ maxUriBytes then .uri u else .action s.bytes, c)
+        | _ => (.action s.bytes, c)
+      else (.action s.bytes, c)
+    | _ => (.none, c)
+  | _ => (.none, c)
+
+/-- **`resolveActionC` is `resolveAction`**, for every cache. -/
+theorem resolveActionC_eq (doc : Doc) (limits : Limits) (c : DestsCache doc limits)
+    (a : PdfObject) : (resolveActionC doc limits c a).1 = resolveAction doc limits a := by
+  unfold resolveActionC resolveAction
+  cases res doc limits a with
+  | dict ad =>
+    simp only []
+    cases getL doc limits ad "S" with
+    | name s =>
+      simp only []
+      split
+      · exact resolveDestC_eq doc limits c _
+      · split
+        · cases getL doc limits ad "URI" <;> rfl
+        · rfl
+    | _ => rfl
+  | _ => rfl
+
+/-- `targetOf` through the name-tree cache `c` (`targetOfC_eq`). -/
+def targetOfC (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (nd : Dict) :
+    Target doc.pages.size × DestsCache doc limits :=
+  match raw nd "Dest" with
+  | some d => resolveDestC doc limits c d
+  | none =>
+    match raw nd "A" with
+    | some a => resolveActionC doc limits c a
+    | none => (.none, c)
+
+/-- **`targetOfC` is `targetOf`**, for every cache. -/
+theorem targetOfC_eq (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (nd : Dict) :
+    (targetOfC doc limits c nd).1 = targetOf doc limits nd := by
+  unfold targetOfC targetOf
+  cases raw nd "Dest" with
+  | some d => exact resolveDestC_eq doc limits c d
+  | none =>
+    cases raw nd "A" with
+    | some a => exact resolveActionC_eq doc limits c a
+    | none => rfl
+
 /-! ## Outline (rule N6) -/
 
 /-- An outline item (§12.3.3), in a flat preorder list. -/
@@ -657,7 +1266,74 @@ def linkOf (doc : Doc) (limits : Limits) (a : PdfObject) : Option (LinkAnnot doc
     else none
   | _ => none
 
-/-- **The links of page `i`** (rule N7), in `/Annots` order. -/
+/-- The link annotation of one `/Annots` element through the name-tree cache `c`
+(`linkOfC_eq`). -/
+def linkOfC (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (a : PdfObject) :
+    Option (LinkAnnot doc.pages.size) × DestsCache doc limits :=
+  match res doc limits a with
+  | .dict ad =>
+    if isLink doc limits ad then
+      match rectOf (getL doc limits ad "Rect") with
+      | some r =>
+        let (t, c) := targetOfC doc limits c ad
+        (some ⟨r, t⟩, c)
+      | none => (none, c)
+    else (none, c)
+  | _ => (none, c)
+
+/-- **`linkOfC` is `linkOf`**, for every cache. -/
+theorem linkOfC_eq (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (a : PdfObject) :
+    (linkOfC doc limits c a).1 = linkOf doc limits a := by
+  unfold linkOfC linkOf
+  cases res doc limits a with
+  | dict ad =>
+    simp only []
+    split
+    · cases rectOf (getL doc limits ad "Rect") with
+      | some r =>
+        simp only [Option.map_some]
+        have h := targetOfC_eq doc limits c ad
+        rcases hc : targetOfC doc limits c ad with ⟨t, c'⟩
+        rw [hc] at h
+        simp only [] at h
+        rw [h]
+      | none => rfl
+    · rfl
+  | _ => rfl
+
+/-- The links of `/Annots` elements, one name-tree cache for all of them (`linksAux_eq`). -/
+def linksAux (doc : Doc) (limits : Limits) :
+    List PdfObject → DestsCache doc limits → List (LinkAnnot doc.pages.size) →
+      List (LinkAnnot doc.pages.size)
+  | [], _, acc => acc.reverse
+  | a :: rest, c, acc =>
+    match linkOfC doc limits c a with
+    | (some l, c) => linksAux doc limits rest c (l :: acc)
+    | (none, c) => linksAux doc limits rest c acc
+
+/-- **`linksAux` is `filterMap linkOf`**, for every cache. -/
+theorem linksAux_eq (doc : Doc) (limits : Limits) :
+    ∀ (xs : List PdfObject) (c : DestsCache doc limits) (acc : List (LinkAnnot doc.pages.size)),
+      linksAux doc limits xs c acc = acc.reverse ++ xs.filterMap (linkOf doc limits)
+  | [], _, acc => by simp [linksAux]
+  | a :: rest, c, acc => by
+    unfold linksAux
+    have h := linkOfC_eq doc limits c a
+    rcases hc : linkOfC doc limits c a with ⟨l, c'⟩
+    rw [hc] at h
+    simp only [] at h
+    cases l with
+    | some l =>
+      simp only []
+      rw [linksAux_eq doc limits rest c' (l :: acc), List.filterMap_cons, ← h]
+      simp
+    | none =>
+      simp only []
+      rw [linksAux_eq doc limits rest c' acc, List.filterMap_cons, ← h]
+
+/-- **The links of page `i`** (rule N7), in `/Annots` order: `filterMap linkOf` of the
+page's `/Annots` (`pageLinks_eq`), with one name-tree node cache for all its links (task 13.31:
+`n` links to string-named destinations of a flat tree were quadratic). -/
 def pageLinks (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
     List (LinkAnnot doc.pages.size) :=
   let p := doc.pages[i]
@@ -665,8 +1341,27 @@ def pageLinks (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
   | none => []
   | some pd =>
     match getL doc limits pd "Annots" with
-    | .array xs => xs.filterMap (linkOf doc limits)
+    | .array xs => linksAux doc limits xs NameCache.empty []
     | _ => []
+
+/-- **`pageLinks` is the specification** (`linkOf` on each `/Annots` element). -/
+theorem pageLinks_eq (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
+    pageLinks doc limits i =
+      (match fetchDict doc limits doc.pages[i].num doc.pages[i].gen with
+        | none => []
+        | some pd =>
+          match getL doc limits pd "Annots" with
+          | .array xs => xs.filterMap (linkOf doc limits)
+          | _ => []) := by
+  unfold pageLinks
+  simp only []
+  cases fetchDict doc limits doc.pages[i].num doc.pages[i].gen with
+  | none => rfl
+  | some pd =>
+    simp only []
+    cases getL doc limits pd "Annots" with
+    | array xs => exact (linksAux_eq doc limits xs NameCache.empty []).trans (by simp)
+    | _ => rfl
 
 /-! ## Page labels (rule N8) -/
 
@@ -858,17 +1553,20 @@ theorem treeLoop_inv {K : Type} (doc : Doc) (limits : Limits) (spec : TreeSpec K
     · split
       · exact ⟨h, by simp⟩
       · next n g rest w hp =>
+        rw [popFreshV_eq] at hp
         have hf := popFresh_fresh hp
         have hnd : (n :: st.visited).Nodup := List.nodup_cons.2 ⟨hf, h⟩
         split
         · next nd _ =>
           have := treeLoop_inv doc limits spec want f
             (visitTree doc limits spec want nd
-              { st with stack := rest, visited := n :: st.visited, warnings := w }) hnd
+              { st with stack := rest, visited := n :: st.visited, seen := st.seen.insert n,
+                        warnings := w }) hnd
           simp only [visitTree_visited, List.length_cons] at this
           exact ⟨this.1, by omega⟩
         · have := treeLoop_inv doc limits spec want f
-            { st with stack := rest, visited := n :: st.visited, warnings := w + 1 } hnd
+            { st with stack := rest, visited := n :: st.visited, seen := st.seen.insert n,
+                      warnings := w + 1 } hnd
           simp only [List.length_cons] at this
           exact ⟨this.1, by omega⟩
 

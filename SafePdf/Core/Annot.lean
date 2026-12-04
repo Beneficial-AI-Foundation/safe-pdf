@@ -2460,25 +2460,37 @@ def apRoots {σ : Type} (src : Source σ) (s : σ) (ds : List Drawable) : List (
     | ((rd, ow), s) => if ow = d.apNum ∧ d.apNum ≠ 0 then (acc.1 ++ [(d.apNum, rd)], s)
       else (acc.1, s)) ([], s)
 
+/-- **Specification of the fonts of the appearances** (a list scan per key): every font
+`Text.scanFonts` collects from `roots` (and the forms they use), added to the page's table
+`pageFonts` (a font already there is not built again); at most `Text.maxFonts` new font objects
+(`Text.loadStep`, as `Text.loadFontsSpec`). `loadAnnotFonts` computes the same table with an
+ordered index (`loadAnnotFonts_eq`). -/
+def loadAnnotFontsSpec {σ : Type} (limits : Limits) (src : Source σ) (s : σ)
+    (pageFonts : Text.FontTable) (roots : List (Nat × Dict)) : Text.FontTable × σ :=
+  let (es, s) := Text.scanFonts src (Text.maxFormFonts + 1 + roots.length) roots [] [] s
+  let (t, _, s) := es.foldl (Text.loadStep limits src) (pageFonts.entries, 0, s)
+  (Text.KeyTable.ofList t, s)
+
 /-- **Fonts of the appearances**: every font `Text.scanFonts` collects from `roots` (and the
 forms they use), added to the page's table `pageFonts` (a font already there is not built
-again); at most `Text.maxFonts` new font objects (as `Text.loadFonts`). -/
+again); at most `Text.maxFonts` new font objects (as `Text.loadFonts`). Built with the ordered
+index of `Text.loadTable` (task 13.31: a list scan and an append per entry made `n` fonts
+quadratic); equal to `loadAnnotFontsSpec` (`loadAnnotFonts_eq`). -/
 def loadAnnotFonts {σ : Type} (limits : Limits) (src : Source σ) (s : σ)
     (pageFonts : Text.FontTable) (roots : List (Nat × Dict)) : Text.FontTable × σ :=
   let (es, s) := Text.scanFonts src (Text.maxFormFonts + 1 + roots.length) roots [] [] s
-  let (t, _, s) := es.foldl (fun (acc : Text.FontTable × Nat × σ) (e : Text.FontEntry) =>
-    let (t, k, s) := acc
-    let (key, keys, o) := e
-    let add (fi : Text.FontInfo) : Text.FontTable :=
-      t ++ (keys.filter fun k' => (t.lookup k').isNone).map fun k' => (k', fi)
-    match t.lookup key with
-    | some fi => (add fi, k, s)
-    | none =>
-      if Text.maxFonts ≤ k then acc
-      else
-        let (fi, s') := Text.buildFont limits src s o
-        (add fi, k + 1, s')) (pageFonts, 0, s)
-  (t, s)
+  Text.loadTable (Text.buildFont limits src) pageFonts es s
+
+/-- **`loadAnnotFonts` is `loadAnnotFontsSpec`**: the ordered index changes the cost, not the
+table (same entries, same order, first entry of a key wins, same source state). -/
+theorem loadAnnotFonts_eq {σ : Type} (limits : Limits) (src : Source σ) (s : σ)
+    (pageFonts : Text.FontTable) (roots : List (Nat × Dict)) :
+    loadAnnotFonts limits src s pageFonts roots = loadAnnotFontsSpec limits src s pageFonts roots := by
+  unfold loadAnnotFonts loadAnnotFontsSpec
+  obtain ⟨es, s1⟩ := Text.scanFonts src (Text.maxFormFonts + 1 + roots.length) roots [] [] s
+  simp only []
+  rw [Text.loadTable_eq]
+  rfl
 
 /-- The annotations of a page, run. -/
 structure AnnotPage where

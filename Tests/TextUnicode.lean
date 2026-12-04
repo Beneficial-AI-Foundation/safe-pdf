@@ -144,7 +144,7 @@ def extract (b : ByteArray) : Option (List String × String × List String) :=
     match d.pages.toList with
     | p :: _ =>
       match (extractDocPage {} d p (Filter.Budget.init {})).1 with
-      | .ok t => some (t.glyphs.map (·.text), t.text, t.fonts.map (·.2.desc))
+      | .ok t => some (t.glyphs.map (·.text), t.text, t.fonts.entries.map (·.2.desc))
       | .error _ => none
     | [] => none
   | .error _ => none

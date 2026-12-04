@@ -575,7 +575,7 @@ def newProbes : List Probe := [
   textP "distinct-fonts" 100 20000 (fun n =>
     textPage (gen n fun i => s!"/R{i} 10 Tf (a) Tj ")
       (resources := resDict "Font" n fun i => s!"{i + 6} 0 R") (extra := fontObjs n))
-    (expect := id) (known := some "13.24b"),
+    (expect := id),
   openP "objstm-members" 200 1000000 objStmDoc,
   onDoc "objstm-fetch" "Api.pageLinks" 256 2048 objStmLinksDoc fun n d =>
     match Api.pageLinks d 0 with
@@ -593,6 +593,22 @@ def newProbes : List Probe := [
     (fun n d => match Api.pageLinks d 0 with
       | .ok ls => (ls.length == n, ls.length + 1)
       | .error _ => (false, 0)),
+  -- 13.31: n links to string-named destinations of a flat `/Names /Dests` tree (one
+  -- lookup each; `Nav.pageLinks` shares one name-tree node cache between them)
+  onDoc "dests-name-tree" "Nav.pageLinks" 256 65536
+    (fun n => page1 smallBox "" (pageExtra := s!"/Annots [{gen n fun i => s!"{i + 7} 0 R "}]")
+      (catalogExtra := "/Names << /Dests 6 0 R >>")
+      (extra := #[s!"<< /Names [{gen n fun i => s!"(N{i}) [3 0 R /Fit] "}] >>".toUTF8] ++
+        (Array.range n).map fun i =>
+          s!"<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest (N{i}) >>".toUTF8))
+    (fun n d =>
+      if h : 0 < d.doc.pages.size then
+        let ls := Doc.Nav.pageLinks d.doc d.limits ⟨0, h⟩
+        let found := ls.filter fun l => match l.target with
+          | .dest _ => true
+          | _ => false
+        (ls.length == n && found.length == n, ls.length + found.length + 1)
+      else (false, 0)),
   searchCellsP, searchNormP, searchHitsP,
   renderP "inline-images" 200 100000 (fun n =>
     paintPage (gen n fun i => s!"q 5 0 0 5 {gx i} {gy i} cm BI /W 1 /H 1 /BPC 8 /CS /G ID \x00 EI Q ")),

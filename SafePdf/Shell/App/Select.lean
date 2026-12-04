@@ -582,7 +582,7 @@ private def sampleCells : Array Cell := cellsOf {} (Text.layout {} sample).1
 
 /-- The extraction result of `sample`. -/
 private def samplePT : Text.PageText :=
-  { fonts := [], items := #[], glyphs := sample, shown := sample,
+  { fonts := {}, items := #[], glyphs := sample, shown := sample,
     lines := (Text.layout {} sample).1, text := "",
     warnings := 0 }
 

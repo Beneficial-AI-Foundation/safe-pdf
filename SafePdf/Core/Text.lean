@@ -28,7 +28,9 @@ object shared under several names or by several forms is parsed once, and an Ext
 every form with its own `/Resources` (at most `maxFormFonts` resource dictionaries, each form
 once, at most `maxFormFonts` XObjects inspected per dictionary). A name a form's own resources
 do not define falls back to the page's font of that name (`FontTable.get`; sloppy producers
-rely on it); a name no resources define, or a font object that is not a dictionary, gets
+rely on it). The table keeps an ordered index beside its entry list (`KeyTable`, task 13.31), so
+a lookup is `O(log n)`; the specifications speak of the list (`FontTable.get_eq`,
+`loadFonts_eq`); a name no resources define, or a font object that is not a dictionary, gets
 MuPDF's substitute Times-Roman (`FontInfo.unknown`, task 6.12). Every collected font object becomes a `FontInfo`:
 
 * **Code splitting** (`SplitKind`): one byte for simple fonts; two bytes for Type0 with
@@ -315,16 +317,173 @@ def fontKey (f : FontRef) : FontKey :=
   | .ref n g => .obj n g
   | .res o => .res o f.name
 
+/-- An injective encoding of a font key as a list of numbers (the key of the ordered index). -/
+def FontKey.enc : FontKey → List Nat
+  | .obj n g => [0, n, g]
+  | .res o nm => 1 :: o :: nm.bytes.map UInt8.toNat
+
+private theorem map_toNat_inj : ∀ (l l' : List UInt8), l.map UInt8.toNat = l'.map UInt8.toNat → l = l'
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+  | a :: l, b :: l', h => by
+      simp only [List.map_cons, List.cons.injEq] at h
+      rw [UInt8.toNat_inj.mp h.1, map_toNat_inj l l' h.2]
+
+/-- The encoding is injective. -/
+theorem FontKey.enc_inj {a b : FontKey} (h : a.enc = b.enc) : a = b := by
+  cases a with
+  | obj n g =>
+    cases b with
+    | obj n' g' => simp only [FontKey.enc, List.cons.injEq, and_true, true_and] at h; obtain ⟨h1, h2⟩ := h; subst h1; subst h2; rfl
+    | res o nm => simp [FontKey.enc] at h
+  | res o nm =>
+    cases b with
+    | obj n' g' => simp [FontKey.enc] at h
+    | res o' nm' =>
+      simp only [FontKey.enc, List.cons.injEq, true_and] at h
+      obtain ⟨h1, h2⟩ := h
+      subst h1
+      have : nm.bytes = nm'.bytes := by
+        exact map_toNat_inj _ _ h2
+      cases nm; cases nm'; simp_all
+
+/-! ### Keyed tables with an ordered index (task 13.31)
+
+A font table (and the glyph-source table of `Raster.Glyph`) is a list of entries by `FontKey`,
+looked up by its **first** entry of a key (`List.lookup`). `n` lookups into a list of `n`
+entries are quadratic (a page that uses the last of `n` fonts `n` times), so the table carries
+an ordered index (`Std.TreeMap`, balanced: `O(log n)` per lookup in the worst case) built by
+inserting the entries in order with `insertIfNew` (the first entry of a key wins, as in
+`List.lookup`). The index is a function of the list (`KeyTable.idx_eq`), so two tables with the
+same entries are equal (`KeyTable.ext`) and every specification can keep speaking of the list
+(`KeyTable.find?_eq`). -/
+
+/-- The ordered index of a keyed list: each encoded key mapped to the value of its first
+entry. -/
+def keyIdx {α : Type} (l : List (FontKey × α)) : Std.TreeMap (List Nat) α compare :=
+  l.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) ∅
+
+/-- Inserting a list of entries (first wins) into an index: the index's own value, else the
+list's first entry of the key. -/
+theorem keyIdx_fold_get {α : Type} (key : FontKey) :
+    ∀ (new : List (FontKey × α)) (m : Std.TreeMap (List Nat) α compare),
+      (new.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) m)[key.enc]? =
+        (match m[key.enc]? with | some v => some v | none => new.lookup key)
+  | [], m => by cases h : m[key.enc]? <;> simp [List.lookup, h]
+  | (k', v) :: rest, m => by
+      simp only [List.foldl_cons]
+      rw [keyIdx_fold_get key rest, Std.TreeMap.getElem?_insertIfNew]
+      by_cases hk : k' = key
+      · subst hk
+        cases hm : m[k'.enc]? with
+        | some v0 =>
+          have hmem : k'.enc ∈ m := by
+            have h1 : (m[k'.enc]?).isSome = true := by simp [hm]
+            rw [Std.TreeMap.isSome_getElem?_eq_contains] at h1
+            exact Std.TreeMap.contains_iff_mem.mp h1
+          simp [hmem]
+        | none =>
+          have hmem : ¬ k'.enc ∈ m := by
+            intro hin
+            have h1 := Std.TreeMap.contains_iff_mem.mpr hin
+            rw [← Std.TreeMap.isSome_getElem?_eq_contains] at h1
+            simp [hm] at h1
+          simp [hmem, List.lookup]
+      · have hc : ¬ compare k'.enc key.enc = Ordering.eq := fun h => hk (FontKey.enc_inj (by simpa using h))
+        have hb : (key == k') = false := by simpa [beq_iff_eq] using Ne.symm hk
+        simp [hc, List.lookup, hb]
+
+/-- **The index finds the first entry of a key**: `List.lookup`, for every list (repeated keys
+included). -/
+theorem keyIdx_get {α : Type} (l : List (FontKey × α)) (key : FontKey) :
+    (keyIdx l)[key.enc]? = l.lookup key := by
+  unfold keyIdx
+  rw [keyIdx_fold_get]
+  simp
+
+/-- The index of a concatenation: the second list's entries inserted into the first's index. -/
+theorem keyIdx_append {α : Type} (l u : List (FontKey × α)) :
+    keyIdx (l ++ u) = u.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) (keyIdx l) := by
+  unfold keyIdx
+  rw [List.foldl_append]
+
+/-- A table of values by `FontKey` (first entry of a key wins), with its ordered index. -/
+structure KeyTable (α : Type) where
+  /-- The entries, in table order (the specification's list). -/
+  entries : List (FontKey × α)
+  /-- The ordered index of `entries`. -/
+  idx : Std.TreeMap (List Nat) α compare
+  /-- The index is that of the entries. -/
+  idx_eq : idx = keyIdx entries
+
+/-- The table of a list of entries. -/
+def KeyTable.ofList {α : Type} (l : List (FontKey × α)) : KeyTable α := ⟨l, keyIdx l, rfl⟩
+
+/-- The empty table. -/
+instance {α : Type} : EmptyCollection (KeyTable α) := ⟨KeyTable.ofList []⟩
+
+/-- A list of entries is a table (`KeyTable.ofList`). -/
+instance {α : Type} : Coe (List (FontKey × α)) (KeyTable α) := ⟨KeyTable.ofList⟩
+
+/-- The empty list literal is the empty table (`fonts := []`). -/
+instance {α β : Type} : CoeDep (List β) [] (KeyTable α) := ⟨KeyTable.ofList []⟩
+
+/-- Tables with the same entries are equal (the index is a function of the entries). -/
+theorem KeyTable.ext {α : Type} {a b : KeyTable α} (h : a.entries = b.entries) : a = b := by
+  obtain ⟨ea, ia, ha⟩ := a
+  obtain ⟨eb, ib, hb⟩ := b
+  simp only at h
+  subst h
+  subst ha
+  subst hb
+  rfl
+
+/-- The value of the first entry of `key`, through the index (`O(log n)`). -/
+def KeyTable.find? {α : Type} (t : KeyTable α) (key : FontKey) : Option α := t.idx[key.enc]?
+
+/-- **`find?` is the list scan** `List.lookup` of the entries (first entry of the key). -/
+theorem KeyTable.find?_eq {α : Type} (t : KeyTable α) (key : FontKey) :
+    t.find? key = t.entries.lookup key := by
+  unfold KeyTable.find?
+  rw [t.idx_eq, keyIdx_get]
+
+/-- Concatenation: the entries of `a` then those of `b` (`a`'s first entries win); `b`'s
+entries are inserted into `a`'s index (`O(|b| log n)` for the index). -/
+def KeyTable.append {α : Type} (a b : KeyTable α) : KeyTable α :=
+  ⟨a.entries ++ b.entries, b.entries.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) a.idx, by
+    rw [keyIdx_append, a.idx_eq]⟩
+
+instance {α : Type} : Append (KeyTable α) := ⟨KeyTable.append⟩
+
+/-- The entries of a concatenation. -/
+@[simp] theorem KeyTable.append_entries {α : Type} (a b : KeyTable α) :
+    (a ++ b).entries = a.entries ++ b.entries := rfl
+
+/-- The entries of a table built from a list. -/
+@[simp] theorem KeyTable.ofList_entries {α : Type} (l : List (FontKey × α)) :
+    (KeyTable.ofList l).entries = l := rfl
+
 /-- Fonts by key; a referenced font is also listed under its resource names (`.res`), so the
-fallback of `get` finds page fonts by name. -/
-abbrev FontTable := List (FontKey × FontInfo)
+fallback of `get` finds page fonts by name. Looked up through an ordered index (task 13.31);
+`entries` is the list the specifications speak of. -/
+abbrev FontTable := KeyTable FontInfo
 
 /-- The font of a font reference: by its key, else (a name a form's resources do not define)
-the page's font of that name, else `FontInfo.unknown`. -/
+the page's font of that name, else `FontInfo.unknown`. `O(log n)` (`FontTable.get_eq`). -/
 def FontTable.get (t : FontTable) (f : FontRef) : FontInfo :=
-  match t.lookup (fontKey f) with
+  match t.find? (fontKey f) with
   | some fi => fi
-  | none => (t.lookup (.res 0 f.name)).getD FontInfo.unknown
+  | none => (t.find? (.res 0 f.name)).getD FontInfo.unknown
+
+/-- **`FontTable.get` is the list scan** of the table's entries (first entry of a key). -/
+theorem FontTable.get_eq (t : FontTable) (f : FontRef) :
+    t.get f =
+      match t.entries.lookup (fontKey f) with
+      | some fi => fi
+      | none => (t.entries.lookup (.res 0 f.name)).getD FontInfo.unknown := by
+  unfold FontTable.get
+  rw [KeyTable.find?_eq, KeyTable.find?_eq]
 
 /-- Whether word spacing applies to a code (§9.3.3: the single-byte code 32). -/
 def isSpaceCode (c : List UInt8) : Bool := c == [32]
@@ -793,22 +952,29 @@ def scanFonts {σ : Type} (src : Source σ) :
       if acc.2.contains n then acc else (acc.1 ++ [(n, d)], n :: acc.2)) ([], seen)
     scanFonts src f (rest ++ new) seen (acc ++ es) s
 
-/-- One step of the font table construction (the specification, a list scan per key): the font
-entry `e` is added under every key not yet in the table; its font object is built once
-(`buildFont`) the first time its key is seen, at most `maxFonts` objects. -/
-def loadStep {σ : Type} (limits : Limits) (src : Source σ) (acc : FontTable × Nat × σ)
-    (e : FontEntry) : FontTable × Nat × σ :=
+/-- One step of the construction of a keyed table (the specification, a list scan per key): the
+entry `e` is added under every key not yet in the table; its object is built once (`build`)
+the first time its key is seen, at most `maxFonts` objects. -/
+def tableStep {α σ : Type} (build : σ → PdfObject → α × σ) (acc : List (FontKey × α) × Nat × σ)
+    (e : FontEntry) : List (FontKey × α) × Nat × σ :=
   let (t, k, s) := acc
   let (key, keys, o) := e
-  let add (fi : FontInfo) : FontTable :=
+  let add (fi : α) : List (FontKey × α) :=
     t ++ (keys.filter fun k' => (t.lookup k').isNone).map fun k' => (k', fi)
   match t.lookup key with
   | some fi => (add fi, k, s)
   | none =>
     if maxFonts ≤ k then acc
     else
-      let (fi, s') := buildFont limits src s o
+      let (fi, s') := build s o
       (add fi, k + 1, s')
+
+/-- One step of the font table construction (the specification, a list scan per key): the font
+entry `e` is added under every key not yet in the table; its font object is built once
+(`buildFont`) the first time its key is seen, at most `maxFonts` objects. -/
+def loadStep {σ : Type} (limits : Limits) (src : Source σ) (acc : List (FontKey × FontInfo) × Nat × σ)
+    (e : FontEntry) : List (FontKey × FontInfo) × Nat × σ :=
+  tableStep (buildFont limits src) acc e
 
 /-- **Specification of the font table of a page** (a list scan per key, quadratic in the number
 of entries): `loadStep` over the entries `scanFonts` collects. `loadFonts` computes the same
@@ -816,179 +982,135 @@ table with an ordered index (`loadFonts_eq`). -/
 def loadFontsSpec {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict) :
     FontTable × σ :=
   let (es, s) := scanFonts src (maxFormFonts + 1) [(0, res)] [] [] s
-  let (t, _, s) := es.foldl (loadStep limits src) (([] : FontTable), 0, s)
-  (t, s)
+  let (t, _, s) := es.foldl (loadStep limits src) (([] : List (FontKey × FontInfo)), 0, s)
+  (KeyTable.ofList t, s)
 
-/-- An injective encoding of a font key as a list of numbers (the key of the ordered index). -/
-def FontKey.enc : FontKey → List Nat
-  | .obj n g => [0, n, g]
-  | .res o nm => 1 :: o :: nm.bytes.map UInt8.toNat
-
-private theorem map_toNat_inj : ∀ (l l' : List UInt8), l.map UInt8.toNat = l'.map UInt8.toNat → l = l'
-  | [], [], _ => rfl
-  | [], _ :: _, h => by simp at h
-  | _ :: _, [], h => by simp at h
-  | a :: l, b :: l', h => by
-      simp only [List.map_cons, List.cons.injEq] at h
-      rw [UInt8.toNat_inj.mp h.1, map_toNat_inj l l' h.2]
-
-/-- The encoding is injective. -/
-theorem FontKey.enc_inj {a b : FontKey} (h : a.enc = b.enc) : a = b := by
-  cases a with
-  | obj n g =>
-    cases b with
-    | obj n' g' => simp only [FontKey.enc, List.cons.injEq, and_true, true_and] at h; obtain ⟨h1, h2⟩ := h; subst h1; subst h2; rfl
-    | res o nm => simp [FontKey.enc] at h
-  | res o nm =>
-    cases b with
-    | obj n' g' => simp [FontKey.enc] at h
-    | res o' nm' =>
-      simp only [FontKey.enc, List.cons.injEq, true_and] at h
-      obtain ⟨h1, h2⟩ := h
-      subst h1
-      have : nm.bytes = nm'.bytes := by
-        exact map_toNat_inj _ _ h2
-      cases nm; cases nm'; simp_all
-
-/-- The font table under construction, with an ordered index mirroring it: `rev` is the table
-reversed (so adding entries is a cons), `idx` maps the encoded key to the font of the first
-entry of that key, `k` counts the font objects built. -/
-structure FontAcc (σ : Type) where
+/-- A keyed table under construction, with its ordered index: `rev` is the table reversed (so
+adding entries is a cons), `idx` the index of the table (`inv`), `k` counts the objects
+built. -/
+structure TableAcc (α σ : Type) where
   /-- The table so far, reversed. -/
-  rev : List (FontKey × FontInfo)
-  /-- First font of each key, by encoded key. -/
-  idx : Std.TreeMap (List Nat) FontInfo compare
-  /-- Font objects built. -/
+  rev : List (FontKey × α)
+  /-- First value of each key, by encoded key. -/
+  idx : Std.TreeMap (List Nat) α compare
+  /-- The index is that of the table. -/
+  inv : idx = keyIdx rev.reverse
+  /-- Objects built. -/
   k : Nat
   /-- Source state. -/
   s : σ
 
-/-- `loadStep` with the ordered index: `O(log n)` per key instead of a scan of the table. -/
-def loadStepFast {σ : Type} (limits : Limits) (src : Source σ) (a : FontAcc σ) (e : FontEntry) :
-    FontAcc σ :=
+/-- The table of an accumulator. -/
+def TableAcc.table {α σ : Type} (a : TableAcc α σ) : KeyTable α := ⟨a.rev.reverse, a.idx, a.inv⟩
+
+/-- Add the entries `new` to an accumulator's table and index. -/
+def TableAcc.push {α σ : Type} (a : TableAcc α σ) (new : List (FontKey × α)) (k : Nat) (s : σ) :
+    TableAcc α σ :=
+  ⟨new.reverse ++ a.rev, new.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) a.idx, by
+    rw [List.reverse_append, List.reverse_reverse, keyIdx_append, a.inv], k, s⟩
+
+/-- `tableStep` with the ordered index: `O(log n)` per key instead of a scan of the table. -/
+def tableStepFast {α σ : Type} (build : σ → PdfObject → α × σ) (a : TableAcc α σ)
+    (e : FontEntry) : TableAcc α σ :=
   let (key, keys, o) := e
-  let add (fi : FontInfo) : List (FontKey × FontInfo) × Std.TreeMap (List Nat) FontInfo compare :=
-    let new := (keys.filter fun k' => (a.idx[k'.enc]?).isNone).map fun k' => (k', fi)
-    (new.reverse ++ a.rev, new.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) a.idx)
+  let new (fi : α) : List (FontKey × α) :=
+    (keys.filter fun k' => (a.idx[k'.enc]?).isNone).map fun k' => (k', fi)
   match a.idx[key.enc]? with
-  | some fi => let r := add fi; ⟨r.1, r.2, a.k, a.s⟩
+  | some fi => a.push (new fi) a.k a.s
   | none =>
     if maxFonts ≤ a.k then a
     else
-      let (fi, s') := buildFont limits src a.s o
-      let r := add fi
-      ⟨r.1, r.2, a.k + 1, s'⟩
+      let (fi, s') := build a.s o
+      a.push (new fi) (a.k + 1) s'
 
-/-- **Font table of a page**: every font collected by `scanFonts` from the page's resources
-(owner 0), each font object built once (`buildFont`); at most `maxFonts` objects. Built with
-an ordered index (`Std.TreeMap`), `O(n log n)` for `n` entries; equal to the list-scan
-specification `loadFontsSpec` (`loadFonts_eq`). -/
-def loadFonts {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict) :
-    FontTable × σ :=
-  let (es, s) := scanFonts src (maxFormFonts + 1) [(0, res)] [] [] s
-  let a := es.foldl (loadStepFast limits src) (⟨[], ∅, 0, s⟩ : FontAcc σ)
-  (a.rev.reverse, a.s)
+/-- **Build a keyed table** from the table `t0` and the entries `es` (each object built once,
+at most `maxFonts` new objects): `O(n log n)` with the ordered index; equal to the list-scan
+specification `es.foldl (tableStep build)` (`loadTable_eq`). -/
+def loadTable {α σ : Type} (build : σ → PdfObject → α × σ) (t0 : KeyTable α)
+    (es : List FontEntry) (s : σ) : KeyTable α × σ :=
+  let a := es.foldl (tableStepFast build)
+    ⟨t0.entries.reverse, t0.idx, by rw [List.reverse_reverse]; exact t0.idx_eq, 0, s⟩
+  (a.table, a.s)
 
-/-- The index mirrors the table: `rev` is the table reversed and `idx` finds the first entry of
-each key, as `List.lookup` does. -/
-def FontAcc.Rel {σ : Type} (a : FontAcc σ) (t : FontTable) : Prop :=
-  a.rev.reverse = t ∧ ∀ key : FontKey, a.idx[key.enc]? = t.lookup key
+/-- The index of an accumulator finds the first entry of its table. -/
+private theorem TableAcc.idx_get {α σ : Type} (a : TableAcc α σ) (key : FontKey) :
+    a.idx[key.enc]? = a.rev.reverse.lookup key := by
+  rw [a.inv, keyIdx_get]
 
-private theorem lookup_append (t u : FontTable) (key : FontKey) :
-    (t ++ u).lookup key = (match t.lookup key with | some v => some v | none => u.lookup key) := by
-  induction t with
-  | nil => simp [List.lookup]
-  | cons e rest ih =>
-    obtain ⟨k', v'⟩ := e
-    simp only [List.cons_append, List.lookup]
-    cases key == k' <;> simp [ih]
-
-private theorem fold_insert_get (key : FontKey) :
-    ∀ (new : List (FontKey × FontInfo)) (m : Std.TreeMap (List Nat) FontInfo compare),
-      (new.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) m)[key.enc]? =
-        (match m[key.enc]? with | some v => some v | none => new.lookup key)
-  | [], m => by cases h : m[key.enc]? <;> simp [List.lookup, h]
-  | (k', v) :: rest, m => by
-      simp only [List.foldl_cons]
-      rw [fold_insert_get key rest, Std.TreeMap.getElem?_insertIfNew]
-      by_cases hk : k' = key
-      · subst hk
-        cases hm : m[k'.enc]? with
-        | some v0 =>
-          have hmem : k'.enc ∈ m := by
-            have h1 : (m[k'.enc]?).isSome = true := by simp [hm]
-            rw [Std.TreeMap.isSome_getElem?_eq_contains] at h1
-            exact Std.TreeMap.contains_iff_mem.mp h1
-          simp [hmem]
-        | none =>
-          have hmem : ¬ k'.enc ∈ m := by
-            intro hin
-            have h1 := Std.TreeMap.contains_iff_mem.mpr hin
-            rw [← Std.TreeMap.isSome_getElem?_eq_contains] at h1
-            simp [hm] at h1
-          simp [hmem, List.lookup]
-      · have hc : ¬ compare k'.enc key.enc = Ordering.eq := fun h => hk (FontKey.enc_inj (by simpa using h))
-        have hb : (key == k') = false := by simpa [beq_iff_eq] using Ne.symm hk
-        simp [hc, List.lookup, hb]
-
-/-- Adding entries to the table and to the index keeps the mirror. -/
-private theorem rel_add {σ : Type} (a : FontAcc σ) (t : FontTable) (h : a.Rel t)
-    (keys : List FontKey) (fi : FontInfo) :
-    let new := (keys.filter fun k' => (a.idx[k'.enc]?).isNone).map fun k' => (k', fi)
-    (new.reverse ++ a.rev).reverse = t ++ (keys.filter fun k' => (t.lookup k').isNone).map (fun k' => (k', fi)) ∧
-    ∀ key : FontKey, (new.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) a.idx)[key.enc]? =
-      (t ++ (keys.filter fun k' => (t.lookup k').isNone).map (fun k' => (k', fi))).lookup key := by
-  intro new
-  obtain ⟨h1, h2⟩ := h
-  have hf : (keys.filter fun k' => (a.idx[k'.enc]?).isNone) = (keys.filter fun k' => (t.lookup k').isNone) := by
+/-- A step keeps the fast table equal to the specification's. -/
+private theorem tableStep_rel {α σ : Type} (build : σ → PdfObject → α × σ) (a : TableAcc α σ)
+    (e : FontEntry) :
+    (tableStepFast build a e).rev.reverse = (tableStep build (a.rev.reverse, a.k, a.s) e).1 ∧
+    (tableStepFast build a e).k = (tableStep build (a.rev.reverse, a.k, a.s) e).2.1 ∧
+    (tableStepFast build a e).s = (tableStep build (a.rev.reverse, a.k, a.s) e).2.2 := by
+  obtain ⟨key, keys, o⟩ := e
+  have hf : ∀ fi : α, (keys.filter fun k' => (a.idx[k'.enc]?).isNone).map (fun k' => (k', fi)) =
+      (keys.filter fun k' => (a.rev.reverse.lookup k').isNone).map (fun k' => (k', fi)) := by
+    intro fi
+    congr 1
     apply List.filter_congr
     intro k' _
-    rw [h2 k']
-  have hnew : new = (keys.filter fun k' => (t.lookup k').isNone).map (fun k' => (k', fi)) := by
-    simp only [new, hf]
-  refine ⟨?_, ?_⟩
-  · rw [List.reverse_append, List.reverse_reverse, h1, ← hnew]
-  · intro key
-    rw [fold_insert_get, lookup_append, h2 key, ← hnew]
-
-/-- A step keeps the mirror between the fast and the specification state. -/
-private theorem loadStep_rel {σ : Type} (limits : Limits) (src : Source σ) (a : FontAcc σ)
-    (t : FontTable) (h : a.Rel t) (e : FontEntry) :
-    (loadStepFast limits src a e).Rel (loadStep limits src (t, a.k, a.s) e).1 ∧
-    (loadStepFast limits src a e).k = (loadStep limits src (t, a.k, a.s) e).2.1 ∧
-    (loadStepFast limits src a e).s = (loadStep limits src (t, a.k, a.s) e).2.2 := by
-  obtain ⟨key, keys, o⟩ := e
-  have h2 := h.2 key
-  have ha := rel_add a t h keys
-  unfold loadStepFast loadStep
+    rw [TableAcc.idx_get]
+  have hp : ∀ (new : List (FontKey × α)) (k : Nat) (s : σ),
+      (a.push new k s).rev.reverse = a.rev.reverse ++ new := by
+    intro new k s
+    simp only [TableAcc.push, List.reverse_append, List.reverse_reverse]
+  have h2 := TableAcc.idx_get a key
+  unfold tableStepFast tableStep
   simp only []
-  cases hl : t.lookup key with
+  cases hl : a.rev.reverse.lookup key with
   | some fi =>
     rw [hl] at h2
     simp only [h2]
-    exact ⟨⟨(ha fi).1, (ha fi).2⟩, trivial, trivial⟩
+    refine ⟨?_, rfl, rfl⟩
+    rw [hp, hf]
   | none =>
     rw [hl] at h2
     simp only [h2]
     by_cases hm : maxFonts ≤ a.k
     · simp only [hm, ↓reduceIte]
-      exact ⟨h, trivial, trivial⟩
+      refine ⟨?_, ?_, ?_⟩ <;> first | trivial | rfl
     · simp only [hm, ↓reduceIte]
-      exact ⟨⟨(ha (buildFont limits src a.s o).1).1, (ha (buildFont limits src a.s o).1).2⟩, trivial, trivial⟩
+      refine ⟨?_, rfl, rfl⟩
+      rw [hp, hf]
 
-private theorem foldl_rel {σ : Type} (limits : Limits) (src : Source σ) :
-    ∀ (es : List FontEntry) (a : FontAcc σ) (t : FontTable), a.Rel t →
-      (es.foldl (loadStepFast limits src) a).rev.reverse =
-          (es.foldl (loadStep limits src) (t, a.k, a.s)).1 ∧
-      (es.foldl (loadStepFast limits src) a).s =
-          (es.foldl (loadStep limits src) (t, a.k, a.s)).2.2
-  | [], a, t, h => ⟨h.1, rfl⟩
-  | e :: rest, a, t, h => by
+private theorem tableFold_rel {α σ : Type} (build : σ → PdfObject → α × σ) :
+    ∀ (es : List FontEntry) (a : TableAcc α σ),
+      (es.foldl (tableStepFast build) a).rev.reverse =
+          (es.foldl (tableStep build) (a.rev.reverse, a.k, a.s)).1 ∧
+      (es.foldl (tableStepFast build) a).s =
+          (es.foldl (tableStep build) (a.rev.reverse, a.k, a.s)).2.2
+  | [], _ => ⟨rfl, rfl⟩
+  | e :: rest, a => by
       simp only [List.foldl_cons]
-      obtain ⟨h1, h2, h3⟩ := loadStep_rel limits src a t h e
-      have ih := foldl_rel limits src rest (loadStepFast limits src a e) _ h1
-      rw [h2, h3] at ih
+      obtain ⟨h1, h2, h3⟩ := tableStep_rel build a e
+      have ih := tableFold_rel build rest (tableStepFast build a e)
+      rw [h1, h2, h3] at ih
       exact ih
+
+/-- **`loadTable` is the list-scan specification**: the ordered index changes the cost, not
+the table (same entries, same order, first entry of a key wins, same source state). -/
+theorem loadTable_eq {α σ : Type} (build : σ → PdfObject → α × σ) (t0 : KeyTable α)
+    (es : List FontEntry) (s : σ) :
+    loadTable build t0 es s =
+      (KeyTable.ofList (es.foldl (tableStep build) (t0.entries, 0, s)).1,
+        (es.foldl (tableStep build) (t0.entries, 0, s)).2.2) := by
+  unfold loadTable
+  have h := tableFold_rel build es
+    ⟨t0.entries.reverse, t0.idx, by rw [List.reverse_reverse]; exact t0.idx_eq, 0, s⟩
+  simp only [List.reverse_reverse] at h
+  rw [← h.1, ← h.2]
+  exact Prod.ext (KeyTable.ext rfl) rfl
+
+/-- **Font table of a page**: every font collected by `scanFonts` from the page's resources
+(owner 0), each font object built once (`buildFont`); at most `maxFonts` objects. Built with
+an ordered index (`Std.TreeMap`, `loadTable`), `O(n log n)` for `n` entries; equal to the
+list-scan specification `loadFontsSpec` (`loadFonts_eq`). The table keeps its index, so every
+lookup (`FontTable.get`) is `O(log n)` too (task 13.31). -/
+def loadFonts {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict) :
+    FontTable × σ :=
+  let (es, s) := scanFonts src (maxFormFonts + 1) [(0, res)] [] [] s
+  loadTable (buildFont limits src) {} es s
 
 /-- **`loadFonts` is `loadFontsSpec`**: the ordered index changes the cost, not the table (same
 entries, same order, first entry of a key wins, same source state). -/
@@ -997,9 +1119,8 @@ theorem loadFonts_eq {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (r
   unfold loadFonts loadFontsSpec
   obtain ⟨es, s1⟩ := scanFonts src (maxFormFonts + 1) [(0, res)] [] [] s
   simp only []
-  have := foldl_rel limits src es ⟨[], ∅, 0, s1⟩ [] ⟨by simp, by intro key; simp [List.lookup]⟩
-  simp only [] at this
-  rw [this.1, this.2]
+  rw [loadTable_eq]
+  rfl
 
 /-! ## Glyphs -/
 
