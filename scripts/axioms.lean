@@ -1454,3 +1454,6 @@ import SafePdf.Shell.Worker.Protocol
 #print axioms SafePdf.Core.Doc.Nav.treeLookupC_eq
 #print axioms SafePdf.Core.Doc.Nav.targetOfC_eq
 #print axioms SafePdf.Core.Doc.Nav.pageLinks_eq
+-- Task 13.29: content tokenizer resumes after the depth limit.
+#print axioms SafePdf.Core.Content.Ops.runK_ops_le
+#print axioms SafePdf.Core.Content.Ops.runK_ops_le_max
