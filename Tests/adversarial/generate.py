@@ -605,15 +605,16 @@ HELLO = b"BT /F1 24 Tf 72 700 Td (Hello) Tj ET\n"
 
 
 def page_doc(content, resources="<< /Font << /F1 5 0 R >> >>", catalog_extra="", page_extra="",
-             extra=(), box=LETTER, hints=()):
+             extra=(), box=LETTER, hints=(), chunk=OBJSTM_CHUNK):
     """One Letter page: catalog 1, pages 2, page 3 and font 5 packed in an object stream,
-    the content 4 a Flate stream, then `extra` [(num, body text)] packed too."""
+    the content 4 a Flate stream, then `extra` [(num, body text)] packed too (object streams
+    of at most `chunk` members)."""
     packed = [(1, "<< /Type /Catalog /Pages 2 0 R %s>>" % catalog_extra),
               (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
               (3, "<< /Type /Page /Parent 2 0 R /MediaBox %s /Contents 4 0 R /Resources %s %s>>"
                % (box, resources, page_extra)),
               (5, HELV)] + list(extra)
-    return xs_doc([(4, zstream(4, "", content, hints))], packed)
+    return xs_doc([(4, zstream(4, "", content, hints))], packed, chunk=chunk)
 
 
 def keys(n):
@@ -684,6 +685,20 @@ def page_tree_kids():
               (2, "<< /Type /Pages /MediaBox [0 0 10 10] /Count %d /Kids [%s] >>" % (PAGE_KIDS, kids))]
     packed += [(3 + i, "<< /Type /Page /Parent 2 0 R >>") for i in range(PAGE_KIDS)]
     return xs_doc([], packed, chunk=100)
+
+
+OBJSTM_PAGES = 7500
+
+
+def objstm_pages():
+    # 7,500 pages, the catalog and the page tree all in one object stream (13.37: every page
+    # fetch on the text and render paths decoded the whole container, 34 s for a pass).
+    kids = " ".join("%d 0 R" % (3 + i) for i in range(OBJSTM_PAGES))
+    packed = [(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+              (2, "<< /Type /Pages /MediaBox [0 0 10 10] /Count %d /Kids [%s] >>"
+               % (OBJSTM_PAGES, kids))]
+    packed += [(3 + i, "<< /Type /Page /Parent 2 0 R >>") for i in range(OBJSTM_PAGES)]
+    return xs_doc([], packed, chunk=len(packed))
 
 
 REVISIONS = 4000
@@ -822,9 +837,11 @@ def dests_name_tree():
 
 
 def objstm_annots():
-    # 5,000 link annotations packed in object streams, fetched one by one (13.25).
+    # 5,000 link annotations, with the catalog, page tree, page and font, all in one object
+    # stream, fetched one by one (13.25; 13.37: one container decode per fetch on the text
+    # and render paths made this quadratic).
     objs, annots = links(OBJSTM_LINKS, lambda i: "[3 0 R /Fit]")
-    return page_doc(HELLO, page_extra=annots, extra=objs)
+    return page_doc(HELLO, page_extra=annots, extra=objs, chunk=OBJSTM_LINKS + 4)
 
 
 OUTLINE_ITEMS = 30_000
@@ -892,6 +909,7 @@ LONG_FILES = {
     "clip-stack.pdf": clip_stack,
     "full-fills.pdf": full_fills,
     "page-tree-kids.pdf": page_tree_kids,
+    "objstm-pages.pdf": objstm_pages,
     "many-revisions.pdf": many_revisions,
     "lookups-font.pdf": lookups_font,
     "lookups-font-indirect.pdf": lookups_font_indirect,
@@ -928,11 +946,12 @@ f71d9a0a8c4f924fd16c31a8378ac80e2bbb60ce7af33a42a6000a726a7e8294  4830  lookups-
 523ee84c2b47660fc35e78de8fb1f7015050bb2cb05b41076cf542a371d9847b  149026  lookups-xobject.pdf
 18ed504b49dc7a8fb8b09ed223e4a05f3b2971b828eb9e91ca6d8d0401653633  590380  many-revisions.pdf
 051e33086b33287a6f147b65dd61f99f1f269ec90bce4a6ba9bdafd4de4c4d84  587  minimal-valid.pdf
-cbf9497e3bd021dd1779f8cbe0a21e7b1dd9e23c15c8e09b87f5f26f1c978923  54623  objstm-annots.pdf
+482efa3404cded4eee3b38619c8f8eec1e0288d011bb0c242851f690a118fa25  55092  objstm-annots.pdf
 31e51495eb527f5fac624fe9fbce925887260bcf2ba67d555bca5bb83280ff55  428  objstm-dup-claim.pdf
 71dfbad2cc405915967dfd64b25c7ff512a10cbeb81865f50adeb255f9fd608f  369  objstm-huge-n.pdf
 ea84aea344b6d346689ca3c216df24ae9ce99c5758be800964ebb38b99e204c9  276  objstm-n-overflow.pdf
 d3c8f9ffc428f7a205fdb080c67645f15dad5832d7bf8a1ef65a4f5a45d54c7a  527  objstm-nested.pdf
+db63fb1905e2170f4ff65fec7b8c0514031507f36cc87090edd53309ac5d22c6  75510  objstm-pages.pdf
 91dcdb06dec2ad7dd9841f2b59ddb33902f483fcbe89b63b253dcc7f3b3a41ea  378  objstm-self-container.pdf
 a8837412f0c666c13e097870289dd192be0c3a0499dfb6897cbf3bf4927b0d29  327120  page-tree-kids.pdf
 b02a01238508b0ca2d7277a31c4c2477704e8862c0da649773f4284c5659fb4c  593  pages-kids-cycle.pdf

@@ -2061,11 +2061,13 @@ theorem extractPage_items {σ : Type} (limits : Limits) (src : Source σ) (res :
 open SafePdf.Core.Doc
 open SafePdf.Core.Filter (Budget)
 
-/-- Document access for the runner: `OpenDoc.getObject`, and stream decoding under the
+/-- Document access for the runner: `OpenDoc.getObject` through the document's container
+cache (`Doc.getObjectC`, equal to it by `Doc.getObjectC_eq`; task 13.37: an object-stream
+member no longer inflates its whole container on every fetch), and stream decoding under the
 document budget (`decodeBodyB`, rules D1–D2, as `Doc.decodeStreamOf` without a second fetch;
 an image codec is an error, rule D3). Shared with the inspector's `svg`/`ops` views. -/
 def docSource (limits : Limits) (doc : Doc) : Source Budget :=
-  ⟨fun b n g => (doc.file.getObject limits n g, b),
+  ⟨fun b n g => (doc.getObjectC limits n g, b),
    fun b n st =>
      let r := decodeBodyB doc.file limits b (offsetOf doc.file n) (.stream st)
      (contentData (offsetOf doc.file n) r.1, r.2)⟩

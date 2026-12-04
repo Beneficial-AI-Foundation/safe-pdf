@@ -54,6 +54,7 @@ object stream's header and the SHA-256 table `MANIFEST` in `generate.py`.
 | `clip-stack.pdf` | 2,000 nested clips (quadrilaterals) under one `q`, then a full-page fill | 13.4b, 13.4c | Render ends in `limitExceeded .renderWork`; the partial render returns the page marked incomplete |
 | `full-fills.pdf` | 10,000 full-page fills | 13.4b | As `clip-stack.pdf` |
 | `page-tree-kids.pdf` | Root `/Pages` with 30,000 kids, in object streams of 100 | `page-tree-kids`, 13.22 | Opens with 30,000 pages; every page extracts and renders |
+| `objstm-pages.pdf` | 7,500 pages, catalog and page tree in one object stream | 13.37 | Opens with 7,500 pages; every page extracts and renders, the container decoded once |
 | `many-revisions.pdf` | 4,000 incremental updates (limit 4,096), each rewriting object 6 and adding a new object | `revisions`, `revisions-new-objects`, 13.23, 13.30 | Opens strictly (4,001 sections) |
 | `lookups-font.pdf` | 30,000 `Tf` into a 30,000-entry `/Font` dictionary | `font-lookups`, 13.24 | Finishes |
 | `lookups-font-indirect.pdf` | The same with an indirect `/Font` dictionary, 1,000 entries | 13.31 (indirect categories) | Finishes (still quadratic, see the suite) |
@@ -63,6 +64,6 @@ object stream's header and the SHA-256 table `MANIFEST` in `generate.py`.
 | `distinct-fonts.pdf` | 10,000 distinct font objects, each selected once | `distinct-fonts`, 13.31 | Finishes |
 | `dests-names.pdf` | 1,000 links to names in a 30,000-entry catalog `/Dests` | `dests-names`, 13.24 | Finishes; every link resolves to page 1 |
 | `dests-name-tree.pdf` | 1,000 links to strings in a flat 10,000-entry `/Names /Dests` tree | `dests-name-tree`, 13.31 | Finishes; every link resolves to page 1 |
-| `objstm-annots.pdf` | 5,000 link annotations in object streams | `objstm-fetch`, 13.25 | Finishes; 4,096 links read (`Core.Annot.maxAnnots`) |
+| `objstm-annots.pdf` | 5,000 link annotations, catalog, page tree, page and font in one object stream | `objstm-fetch`, 13.25, 13.37 | Finishes; 4,096 links read (`Core.Annot.maxAnnots`); each container decoded once |
 | `flat-outline.pdf` | Outline of 30,000 sibling items, in object streams | `outline-items`, 13.26 | Finishes, 30,000 items |
 | `unclosed-brackets.pdf` | Two pages: 1,000,000 unclosed `[`, and 1,000,000 unclosed `<<` | 13.29 | Finishes (with warnings) |

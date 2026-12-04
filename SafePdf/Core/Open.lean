@@ -138,7 +138,10 @@ a budget and an `ObjStm.Cache`: an object in an object stream through
 through `Length.parseIndirectResolvedB` (task 4.5: the object streams decoded while resolving
 an indirect `/Length`, rule L6, are charged too, on every resolution: they are not cached).
 `Session` bundles a document, its budget and its cache; `Session.open` starts from
-`Budget.init limits`. The unbudgeted functions above are unchanged.
+`Budget.init limits`. The unbudgeted functions above are unchanged. Task 13.37: the cache is
+an ordered map of indexed decodes (`ObjStm.Cache`), the empty cache is `∅` (it was `[]` in the
+statements of `cacheExact_nil`, `repairOpenB_ok` and `openFileB_root`, which otherwise keep
+their wording).
 
 * `openFileB_le`, `getObjectB_le`, `Session.getObject_le`: the budget never grows.
 * `getObjectB_cost`, `validateB_cost`: a fetch costs at most `(objectCount + 1) · allowance`
@@ -1063,24 +1066,24 @@ theorem validateB_eq {limits : Limits} {budget : Budget} {cache : Cache} {d : Op
 def strictOpenB (limits : Limits) (budget : Budget) (bytes : ByteArray) :
     (Except Error OpenDoc) × Budget × Cache :=
   match Core.Xref.Chain.loadChainB limits budget bytes with
-  | (.error e, b1) => (.error e, b1, [])
+  | (.error e, b1) => (.error e, b1, ∅)
   | (.ok revs, b1) =>
     match checkSize revs with
-    | .error e => (.error e, b1, [])
+    | .error e => (.error e, b1, ∅)
     | .ok () =>
       match ofChain limits bytes revs with
-      | .error e => (.error e, b1, [])
-      | .ok d => validateB limits b1 [] d
+      | .error e => (.error e, b1, ∅)
+      | .ok d => validateB limits b1 ∅ d
 
 /-- The budgeted repair path (rule P3), with an empty cache. -/
 def repairOpenB (limits : Limits) (budget : Budget) (bytes : ByteArray) :
     (Except Error OpenDoc) × Budget × Cache :=
   match SafePdf.Repair.repair limits bytes with
-  | .error e => (.error e, budget, [])
+  | .error e => (.error e, budget, ∅)
   | .ok (sec, tr) =>
     match (OpenDoc.mk' bytes sec tr 0 true).withCrypt limits with
-    | .error e => (.error e, budget, [])
-    | .ok d => validateB limits budget [] (d.withObjStmEnc limits)
+    | .error e => (.error e, budget, ∅)
+    | .ok d => validateB limits budget ∅ (d.withObjStmEnc limits)
 
 /-- **Budgeted entry point** (task 3.13): `openFile` with the xref-stream decodes of the chain
 and the object-stream decode of the root validation charged against `budget`. The cache of the
@@ -1091,11 +1094,11 @@ def openFileB (limits : Limits) (budget : Budget) (bytes : ByteArray) :
   match strictOpenB limits budget bytes with
   | (.ok d, b1, c1) => (.ok d, b1, c1)
   | (.error e, b1, _) =>
-    if e.isFinal then (.error e, b1, [])
+    if e.isFinal then (.error e, b1, ∅)
     else
       match repairOpenB limits b1 bytes with
       | (.ok d, b2, c2) => (.ok d, b2, c2)
-      | (.error e', b2, _) => (.error (bothFailed e e'), b2, [])
+      | (.error e', b2, _) => (.error (bothFailed e e'), b2, ∅)
 
 /-- `strictOpenB` never increases the budget. -/
 theorem strictOpenB_le (limits : Limits) (budget : Budget) (bytes : ByteArray) :
@@ -1130,7 +1133,7 @@ theorem repairOpenB_ok {limits : Limits} {budget : Budget} {bytes : ByteArray} {
     (h : (repairOpenB limits budget bytes).1 = .ok d) :
     ∃ sec tr d0, SafePdf.Repair.repair limits bytes = .ok (sec, tr) ∧
       (OpenDoc.mk' bytes sec tr 0 true).withCrypt limits = .ok d0 ∧
-      d = d0.withObjStmEnc limits ∧ (validateB limits budget [] d).1 = .ok d := by
+      d = d0.withObjStmEnc limits ∧ (validateB limits budget ∅ d).1 = .ok d := by
   unfold repairOpenB at h
   split at h
   · cases h
@@ -1202,7 +1205,7 @@ dictionary (fetched from an empty cache with the budget left at validation). -/
 theorem openFileB_root {limits : Limits} {budget : Budget} {bytes : ByteArray} {d : OpenDoc}
     (h : (openFileB limits budget bytes).1 = .ok d) :
     ∃ n g dict b, d.trailer.root? = some (n, g) ∧
-      (d.getObjectB limits b [] n g).1 = .ok (.obj (.dict dict)) := by
+      (d.getObjectB limits b ∅ n g).1 = .ok (.obj (.dict dict)) := by
   unfold openFileB at h
   rcases hs : strictOpenB limits budget bytes with ⟨r1, b1, c1⟩
   rw [hs] at h
@@ -1233,7 +1236,7 @@ theorem openFileB_root {limits : Limits} {budget : Budget} {bytes : ByteArray} {
       · split at hs
         · cases hs
         · rename_i d2 _
-          have hv : (validateB limits b0 [] d2).1 = .ok d0 := by rw [hs]
+          have hv : (validateB limits b0 ∅ d2).1 = .ok d0 := by rw [hs]
           have := validateB_eq_self hv
           subst this
           obtain ⟨n, g, dict, h1, h2⟩ := validateB_root hv
@@ -1291,7 +1294,7 @@ theorem openFileB_repaired {limits : Limits} {budget : Budget} {bytes : ByteArra
 /-- An opened document (unbudgeted) never comes with a non-empty cache requirement: the empty
 cache is exact for every document. -/
 theorem cacheExact_nil (d : OpenDoc) (limits : Limits) :
-    CacheExact d.pre d.lookup limits d.bytes d.objectCount [] :=
+    CacheExact d.pre d.lookup limits d.bytes d.objectCount ∅ :=
   Xref.ObjStm.cacheExact_nil _ _ _ _ _
 
 /-- Budget large enough ⇒ `strictOpenB` is `strictOpen` (*restated by task 4.5*): with
@@ -1328,7 +1331,7 @@ theorem strictOpenB_eq {limits : Limits} {budget : Budget} {bytes : ByteArray}
           unfold ofChain at hd; split at hd
           · cases hd
           · obtain ⟨c, rfl⟩ := withCrypt_ok hd; rfl
-        have hal : d.allowance limits ≤ (validateB limits b1 [] d).2.1.remaining := by
+        have hal : d.allowance limits ≤ (validateB limits b1 ∅ d).2.1.remaining := by
           unfold OpenDoc.allowance; rw [hbytes]; exact hf
         obtain ⟨hv, hcx⟩ := validateB_eq_post (cacheExact_nil d limits) hal
         refine ⟨hv, fun d' hd' => ?_⟩
@@ -1358,7 +1361,7 @@ theorem repairOpenB_eq {limits : Limits} {budget : Budget} {bytes : ByteArray}
         rw [(withObjStmEnc_fields d0 limits).1]
         obtain ⟨c, rfl⟩ := withCrypt_ok hw; rfl
       have hal : (d0.withObjStmEnc limits).allowance limits ≤
-          (validateB limits budget [] (d0.withObjStmEnc limits)).2.1.remaining := by
+          (validateB limits budget ∅ (d0.withObjStmEnc limits)).2.1.remaining := by
         unfold OpenDoc.allowance; rw [hb]; exact h
       obtain ⟨hv, hcx⟩ := validateB_eq_post (cacheExact_nil (d0.withObjStmEnc limits) limits) hal
       refine ⟨hv, fun d hd => ?_⟩
@@ -1445,7 +1448,7 @@ def Session.open (limits : Limits) (bytes : ByteArray) : Except Error Session :=
   | (.error e, _, _) => .error e
 
 /-- A session for an already opened document: the full budget, an empty cache. -/
-def Session.ofDoc (limits : Limits) (d : OpenDoc) : Session := ⟨d, Budget.init limits, []⟩
+def Session.ofDoc (limits : Limits) (d : OpenDoc) : Session := ⟨d, Budget.init limits, ∅⟩
 
 /-- **Budgeted fetch** in a session: `getObjectB` with the session's budget and cache. -/
 def Session.getObject (s : Session) (limits : Limits) (num gen : Nat) :
@@ -1684,12 +1687,12 @@ def openFileBLogged (limits : Limits) (budget : Budget) (bytes : ByteArray)
   match strictOpenB limits budget bytes with
   | (.ok d, b1, c1) => ((.ok d, b1, c1), ⟨0, false⟩)
   | (.error e, b1, _) =>
-    if e.isFinal then ((.error e, b1, []), ⟨0, false⟩)
-    else if !allowRepair then ((.error e, b1, []), ⟨0, true⟩)
+    if e.isFinal then ((.error e, b1, ∅), ⟨0, false⟩)
+    else if !allowRepair then ((.error e, b1, ∅), ⟨0, true⟩)
     else
       match repairOpenB limits b1 bytes with
       | (.ok d, b2, c2) => ((.ok d, b2, c2), ⟨1, false⟩)
-      | (.error e', b2, _) => ((.error (bothFailed e e'), b2, []), ⟨1, false⟩)
+      | (.error e', b2, _) => ((.error (bothFailed e e'), b2, ∅), ⟨1, false⟩)
 
 /-- With repair on, the logged budgeted open is `openFileB`. -/
 theorem openFileBLogged_true (limits : Limits) (budget : Budget) (bytes : ByteArray) :
@@ -1877,7 +1880,7 @@ private def minimalOverSize : ByteArray :=
 /-- Test helper: summary of a budgeted open from a budget of `n` bytes. -/
 private def osb (n : Nat) (b : ByteArray) : String :=
   match openFileB Limits.default ⟨n⟩ b with
-  | (.ok d, bud, c) => s!"ok repaired={d.repaired} left={bud.remaining} cached={c.length}"
+  | (.ok d, bud, c) => s!"ok repaired={d.repaired} left={bud.remaining} cached={c.size}"
   | (.error (.cycle o m), bud, _) => s!"cycle@{o} {m} left={bud.remaining}"
   | (.error _, bud, _) => s!"err left={bud.remaining}"
 

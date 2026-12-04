@@ -502,6 +502,9 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Xref.ObjStm.cacheExact_nil
 #print axioms SafePdf.Core.Xref.ObjStm.fetchCompressedB_eq
 #print axioms SafePdf.Core.Xref.ObjStm.fetchCompressedB_depth
+-- task 13.37: the budgeted cache is an ordered map of indexed decodes (ObjStm.lean)
+#print axioms SafePdf.Core.Xref.ObjStm.Cache.find?_empty
+#print axioms SafePdf.Core.Xref.ObjStm.Cache.find?_insert
 #print axioms SafePdf.Core.Open.getObjectB_le
 #print axioms SafePdf.Core.Open.getObjectB_cost
 #print axioms SafePdf.Core.Open.getObjectB_eq
