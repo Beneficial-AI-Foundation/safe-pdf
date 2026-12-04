@@ -1444,3 +1444,13 @@ import SafePdf.Shell.Worker.Protocol
 #print axioms SafePdf.Shell.Worker.Serve.answerDocB_init
 #print axioms SafePdf.Shell.Worker.Serve.pageTextB_init
 #print axioms SafePdf.Shell.Worker.Serve.pageIndexB_init
+-- Task 13.31: indexed font/source tables, Annot font table, cached name-tree lookups.
+#print axioms SafePdf.Core.Text.loadTable_eq
+#print axioms SafePdf.Core.Text.FontTable.get_eq
+#print axioms SafePdf.Core.Text.KeyTable.find?_eq
+#print axioms SafePdf.Core.Annot.loadAnnotFonts_eq
+#print axioms SafePdf.Core.Raster.Glyph.loadSources_eq
+#print axioms SafePdf.Core.Doc.Nav.popFreshV_eq
+#print axioms SafePdf.Core.Doc.Nav.treeLookupC_eq
+#print axioms SafePdf.Core.Doc.Nav.targetOfC_eq
+#print axioms SafePdf.Core.Doc.Nav.pageLinks_eq
