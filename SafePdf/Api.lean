@@ -23,11 +23,11 @@ it inherits. `docs/api.md` is the user guide (Lake `require`, examples, stabilit
 | Function | Delegates to | Guarantees |
 |---|---|---|
 | `openBytes`, `openFile` | `SafePdf.parseWith`, `Core.Doc.ofSession` | S1 totality, S3 limits, S7 strict/repair flag (`openBytes_strict`) |
-| `Document.pageCount`, `pageInfo` | `Core.Doc.Doc.pages`, `Core.Doc.Nav.pageLabel` | total page access (Phase 4); CropBox ⊆ MediaBox |
+| `Document.pageCount`, `pageInfo` | `Core.Doc.Doc.pages`, `Core.Doc.Nav.pageLabel` (through the document's label index, `Document.pageLabel_eq`) | total page access (Phase 4); CropBox ⊆ MediaBox |
 | `pageText` | `Core.Annot.extractDocPageAnnots` / `Core.Text.extractDocPage` | C6 extracted = displayed, C3 text ↔ position (`glyph_provenance`, `glyph_codes`, `pageText_glyphs`) |
 | `renderPage` | `Core.Raster.Glyph.renderDocPage` | total, bounded (`Limits`), RGBA shape (`renderPage_size`) |
 | `optionalContent`, `ocState` | `Core.Doc.OptionalContent.read`, `stateOf` | total, bounded (`Limits.maxOCGroups`, `maxOCDepth`); no `/OCProperties` → nothing hidden (`isVisible_inactive`, `Run.runOps_oc_visible`) |
-| `outline`, `pageLinks`, `pageAnnotations` | `Core.Doc.Nav.outline`, `Nav.targetOf`, `/Annots` | cycle-safe walks (`outline_bounded`) |
+| `outline`, `pageLinks`, `pageAnnotations` | `Core.Doc.Nav.outline`, `Nav.targetOfC` (= `Nav.targetOf`), `/Annots` | cycle-safe walks (`outline_bounded`); `outline_eq`, `pageAnnotations_eq` |
 | `toScreen`, `toPage` | `Core.Raster.Geom.toScreenView`/`toPageView` | C2 round trips (`toPage_toScreen`, `toScreen_toPage`) |
 
 Every per-page call runs with a **fresh** decoded-bytes budget (`Filter.Budget.init`, as the
@@ -137,6 +137,12 @@ structure Document where
   parsed : SafePdf.Document
   /-- The page tree, flattened (`Core.Doc.Doc`). -/
   doc : Doc.Doc
+  /-- The page-label index (task 13.33), built on the first `pageInfo` and reused by every
+  later one: the `/PageLabels` tree is walked once per document, not once per page, and the
+  range of every page is found in one sweep (`Core.Doc.Nav.LabelIdx`). -/
+  labels : Thunk Doc.Nav.LabelIdx
+  /-- The index is that of the document's label table. -/
+  hlabels : labels.get.table = Doc.Nav.labelTable doc limits
 
 /-- **Open a PDF from its bytes.** Size check (`Limits.maxInputBytes`), header, strict xref
 chain else the repair path (`SafePdf.parseWith`), decryption (empty user password), page
@@ -150,7 +156,9 @@ def openBytes (bytes : ByteArray) (o : OpenOptions := {}) : Except Error Documen
   | (.ok d, _) =>
     match (Doc.ofSession d.session o.limits).1 with
     | .error e => .error (.pdf e)
-    | .ok doc => .ok ⟨o.limits, d, doc⟩
+    | .ok doc => .ok ⟨o.limits, d, doc,
+        Thunk.mk fun _ => Doc.Nav.LabelIdx.of (Doc.Nav.labelTable doc o.limits) doc.pages.size,
+        by rw [thunk_get_mk]; rfl⟩
 
 /-- **Open a PDF file** (the only `IO` in this module): the capped read `Shell.Read.readFile`
 (at most `Limits.maxInputBytes + 1` bytes through a handle, so a file that grows while it is
@@ -180,6 +188,15 @@ def version (d : Document) : Option (Nat × Nat) := d.parsed.version
 def page (d : Document) (i : Nat) : Except Error Doc.Page :=
   if h : i < d.doc.pages.size then .ok d.doc.pages[i] else .error (.pageOutOfRange i d.pageCount)
 
+/-- The raw label of page `i` through the document's label index (`pageLabel_eq`). -/
+def pageLabel (d : Document) (i : Nat) : List UInt8 := d.labels.get.label i
+
+/-- **The indexed label is `Core.Doc.Nav.pageLabel`** (task 13.33). -/
+theorem pageLabel_eq (d : Document) (i : Nat) :
+    d.pageLabel i = Doc.Nav.pageLabel d.doc d.limits i := by
+  unfold pageLabel Doc.Nav.pageLabel
+  rw [Doc.Nav.LabelIdx.label_eq, d.hlabels]
+
 end Document
 
 /-- **Strict mode (S7)**: a document opened with `allowRepair := false` was not repaired. -/
@@ -207,6 +224,14 @@ theorem openBytes_strict_no_repair {bytes : ByteArray} {o : OpenOptions}
   rw [hs]
   exact (SafePdf.parseLogged_strictOnly o.limits bytes).1
 
+/-- **The document's content source fetches without touching its budget** (task 13.33):
+`Text.docSource` is `Content.Source.PureFetch`, so the content runner's per-frame cache of
+category dictionaries given by reference reads exactly what `Content.Run.resEntry` reads
+(`Content.Run.resEntryF_eq`; with the per-page form cache: `FormCache.source_pureFetch`). -/
+theorem docSource_pureFetch (limits : Limits) (doc : Doc.Doc) :
+    (Text.docSource limits doc).PureFetch :=
+  fun _ _ _ _ => rfl
+
 /-! ## Pages -/
 
 /-- What a page looks like before rendering. -/
@@ -229,10 +254,11 @@ structure PageInfo where
 
 /-- **Page information** of page `i` (0-based): boxes, rotation, label. Total page access
 (Plan.md §6 Phase 4; `Core.Doc.cropBox_sub_media`: CropBox ⊆ MediaBox). The label walk is
-cycle-safe (`Core.Doc.Nav.labelTable_nodup`). -/
+cycle-safe (`Core.Doc.Nav.labelTable_nodup`) and runs once per document: the label comes
+from the document's label index (`Document.pageLabel_eq`: it is `Core.Doc.Nav.pageLabel`). -/
 def pageInfo (d : Document) (i : Nat) : Except Error PageInfo := do
   let p ← d.page i
-  let lbl := Doc.Nav.pageLabel d.doc d.limits i
+  let lbl := d.pageLabel i
   let crop := Raster.Geom.Box.ofRect p.cropBox
   return { index := i
            label := if lbl.isEmpty then toString (i + 1) else textString lbl
@@ -606,14 +632,32 @@ structure OutlineItem where
 
 /-- **The document outline** in preorder with depths (`Core.Doc.Nav.outline`, rule N6):
 cycles and repeated items are cut, the walk visits each object at most once and at most
-`objectCount` items are returned (`outline_bounded`). Empty when there is none. -/
+`objectCount` items are returned (`outline_bounded`). Empty when there is none. Each item's
+target is the one the outline walk computed (`outline_eq`: the target of its dictionary;
+task 13.33, the walk shares one name-tree cache between all items). -/
 def outline (d : Document) : List OutlineItem :=
   (Doc.Nav.outline d.doc d.limits).items.map fun it =>
     { title := textString it.title, depth := it.depth
-      target := match Doc.Nav.fetchDict d.doc d.limits it.num it.gen with
-        | some nd => targetOfDict d nd
-        | Option.none => Target.ofCore it.target
+      target := Target.ofCore it.target
       count := it.count }
+
+/-- **`outline` refetches nothing**: it equals the outline whose targets are recomputed from
+each item's dictionary (`targetOfDict`), the definition before task 13.33. -/
+theorem outline_eq (d : Document) :
+    outline d = (Doc.Nav.outline d.doc d.limits).items.map fun it =>
+      { title := textString it.title, depth := it.depth
+        target := match Doc.Nav.fetchDict d.doc d.limits it.num it.gen with
+          | some nd => targetOfDict d nd
+          | Option.none => Target.ofCore it.target
+        count := it.count } := by
+  unfold outline
+  apply List.map_congr_left
+  intro it hit
+  have hok := Doc.Nav.outline_target d.doc d.limits it hit
+  cases hf : Doc.Nav.fetchDict d.doc d.limits it.num it.gen with
+  | none => rfl
+  | some nd =>
+    simp only [targetOfDict, hok nd hf]
 
 /-- **Outline work bound** (re-export of `Core.Doc.Nav.outline_items_le`). -/
 theorem outline_bounded (d : Document) : (outline d).length ≤ d.doc.file.objectCount := by
@@ -655,46 +699,97 @@ def strOf : SafePdf.PdfObject → Option String
 def ratOf (o : SafePdf.PdfObject) : Option Rat := (Doc.numOf o).map Raster.Geom.decimalToRat
 
 
+/-- The annotation of dictionary `ad` (the `/Annots` element `a`) with rectangle `r` and
+target `t`. -/
+def annotWith (d : Document) (a : SafePdf.PdfObject) (ad : SafePdf.Dict) (r : Doc.Rect)
+    (t : Target) : Annotation :=
+  let get := Doc.Nav.getL d.doc d.limits ad
+  { subtype := match get "Subtype" with
+      | .name s => String.fromUTF8? ⟨s.bytes.toArray⟩ |>.getD "?"
+      | _ => ""
+    rect := Raster.Geom.Box.ofRect r
+    contents := strOf (get "Contents")
+    name := strOf (get "NM")
+    author := strOf (get "T")
+    flags := match get "F" with
+      | .int f => f.toNat
+      | _ => 0
+    quadPoints := match get "QuadPoints" with
+      | .array xs => xs.filterMap ratOf
+      | _ => []
+    ref := match a with
+      | .ref n g => some (n, g)
+      | _ => none
+    target := t }
+
 /-- The annotation of one `/Annots` element; `none` when it is not a dictionary with a valid
 `/Rect`. -/
 def annotOf (d : Document) (a : SafePdf.PdfObject) : Option Annotation :=
-  let ref := match a with
-    | .ref n g => some (n, g)
-    | _ => none
   match Doc.Nav.res d.doc d.limits a with
   | .dict ad =>
-    let get := Doc.Nav.getL d.doc d.limits ad
-    (Doc.rectOf (get "Rect")).map fun r =>
-      { subtype := match get "Subtype" with
-          | .name s => String.fromUTF8? ⟨s.bytes.toArray⟩ |>.getD "?"
-          | _ => ""
-        rect := Raster.Geom.Box.ofRect r
-        contents := strOf (get "Contents")
-        name := strOf (get "NM")
-        author := strOf (get "T")
-        flags := match get "F" with
-          | .int f => f.toNat
-          | _ => 0
-        quadPoints := match get "QuadPoints" with
-          | .array xs => xs.filterMap ratOf
-          | _ => []
-        ref
-        target := targetOfDict d ad }
+    (Doc.rectOf (Doc.Nav.getL d.doc d.limits ad "Rect")).map fun r =>
+      annotWith d a ad r (targetOfDict d ad)
   | _ => none
+
+/-- `annotOf` through the name-tree node cache `c` of the document (`annotOfC_eq`). -/
+def annotOfC (d : Document) (c : Doc.Nav.DestsCache d.doc d.limits) (a : SafePdf.PdfObject) :
+    Option Annotation × Doc.Nav.DestsCache d.doc d.limits :=
+  match Doc.Nav.res d.doc d.limits a with
+  | .dict ad =>
+    match Doc.rectOf (Doc.Nav.getL d.doc d.limits ad "Rect") with
+    | some r =>
+      match Doc.Nav.targetOfC d.doc d.limits c ad with
+      | (t, c) => (some (annotWith d a ad r (Target.ofCore t)), c)
+    | none => (none, c)
+  | _ => (none, c)
+
+/-- **`annotOfC` is `annotOf`**, for every cache. -/
+theorem annotOfC_eq (d : Document) (c : Doc.Nav.DestsCache d.doc d.limits)
+    (a : SafePdf.PdfObject) : (annotOfC d c a).1 = annotOf d a := by
+  unfold annotOfC annotOf
+  cases Doc.Nav.res d.doc d.limits a with
+  | dict ad =>
+    simp only []
+    cases Doc.rectOf (Doc.Nav.getL d.doc d.limits ad "Rect") with
+    | some r =>
+      have h := Doc.Nav.targetOfC_eq d.doc d.limits c ad
+      rcases hc : Doc.Nav.targetOfC d.doc d.limits c ad with ⟨t, c'⟩
+      rw [hc] at h
+      simp only [] at h
+      simp only [Option.map_some, targetOfDict, h]
+    | none => rfl
+  | _ => rfl
 
 /-- **The annotations of page `i`** in `/Annots` order (at most `maxAnnots`): subtype,
 rectangle, contents, author, flags, quad points, object reference and link target. Lenient
 (rule N1): an entry that is not a dictionary with a valid `/Rect` is skipped. Fetches are
 bounded by `Limits`; nothing is followed or executed. For drawing them use `renderPage`
-(appearance streams). -/
+(appearance streams). The targets of all annotations of the page share one name-tree node
+cache (task 13.33: `n` links to string-named destinations of a flat tree of `n` entries were
+quadratic); `pageAnnotations_eq`: the result is `filterMap annotOf`. -/
 def pageAnnotations (d : Document) (i : Nat) : Except Error (List Annotation) := do
   let p ← d.page i
   match Doc.Nav.fetchDict d.doc d.limits p.num p.gen with
   | none => return []
   | some pd =>
     match Doc.Nav.getL d.doc d.limits pd "Annots" with
-    | .array xs => return (xs.take maxAnnots).filterMap (annotOf d)
+    | .array xs => return Doc.Nav.filterMapSt (annotOfC d) (xs.take maxAnnots) Doc.Nav.NameCache.empty []
     | _ => return []
+
+/-- **`pageAnnotations` is `annotOf` on each `/Annots` element** (the definition before task
+13.33). -/
+theorem pageAnnotations_eq (d : Document) (i : Nat) :
+    pageAnnotations d i = (do
+      let p ← d.page i
+      match Doc.Nav.fetchDict d.doc d.limits p.num p.gen with
+      | none => return []
+      | some pd =>
+        match Doc.Nav.getL d.doc d.limits pd "Annots" with
+        | .array xs => return (xs.take maxAnnots).filterMap (annotOf d)
+        | _ => return []) := by
+  unfold pageAnnotations
+  simp only [Doc.Nav.filterMapSt_eq (annotOfC d) (annotOf d) (annotOfC_eq d), List.reverse_nil,
+    List.nil_append]
 
 /-- A link of a page. -/
 structure Link where

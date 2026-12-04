@@ -188,6 +188,27 @@ structure Env (σ ω : Type) where
   extracted. The default (no groups) shows everything, as before optional content existed. -/
   oc : Doc.OptionalContent.State := {}
 
+/-- The ordered index of a resolved category dictionary (`Dict.index`). -/
+abbrev SubIdx : Type := Std.TreeMap (List UInt8) PdfObject compare
+
+/-- The per-frame cache of resource categories given by reference (task 13.33; `/Font 5 0 R`
+instead of `/Font << … >>`): for each category the runner looks up (`Run.catNames`), the
+index of the dictionary the reference resolves to, or `none` when the category is not given
+by reference. The list is built on the first lookup and each index on the first lookup in its
+category (`Run.CatCache.build`). -/
+structure CatCache where
+  /-- Category name and its lazily built index. -/
+  ents : Thunk (List (String × Thunk (Option SubIdx)))
+
+/-- The empty cache: every lookup goes through the source (`Run.resEntryI`). -/
+def CatCache.empty : CatCache := ⟨Thunk.mk fun _ => []⟩
+
+/-- The cached index of category `cat`, if any. -/
+def CatCache.find (c : CatCache) (cat : String) : Option SubIdx :=
+  match c.ents.get.find? (fun p => p.1 == cat) with
+  | some p => p.2.get
+  | none => none
+
 /-- The resource context of the content being run. -/
 structure Frame where
   /-- The current resource dictionary. -/
@@ -207,12 +228,15 @@ structure Frame where
   /-- The ordered index of `res` (task 13.24): built on the first lookup and reused by every
   later lookup in this frame, so `n` resource lookups into an `n`-entry dictionary cost
   `O(n log n)` in all, not `O(n²)`. `ResIdx` carries the proof that lookups through it equal
-  `Dict.lookup res`; frames are built with `Frame.mk'`. -/
+  `Dict.lookup res`; frames are built with `Frame.mk'` or `Frame.mkC`. -/
   idx : ResIdx res
+  /-- The categories of `res` given by reference, resolved and indexed on first use (task
+  13.33; `Run.resEntryF`). Empty for frames built with `Frame.mk'`. -/
+  cats : CatCache
 
-/-- A frame with the index of its resources. -/
+/-- A frame with the index of its resources and no category cache. -/
 def Frame.mk' (res : Dict) (visited : List Nat) (owner ownerGen : Nat) (base : Matrix) : Frame :=
-  ⟨res, visited, owner, ownerGen, base, ResIdx.of res⟩
+  ⟨res, visited, owner, ownerGen, base, ResIdx.of res, CatCache.empty⟩
 
 /-- Runner state. -/
 structure St (σ ω : Type) where
@@ -304,6 +328,156 @@ theorem resEntryI_eq {σ : Type} (src : Source σ) (s : σ) (res : Dict) (ix : R
       rfl
     | _ => simp [dictOf, resolve]
 
+/-! ### Categories given by reference (task 13.33)
+
+`resEntryI` resolves a category given by reference (`/Font 5 0 R`) through the source and
+scans it on every lookup, so `n` lookups into a referenced category of `n` entries cost
+`n²`. A frame built by `Frame.mkC src s0` keeps a `CatCache`: the category is resolved once
+(through `src`, in the state `s0` the frame was created in) and indexed, and later lookups
+in that frame (`resEntryF`) read the index and leave the state alone.
+
+**Accounting: the fetch is state-independent for the cached value.** `resEntryF_eq`: when the
+source's fetch does not depend on the state and does not change it (`Source.PureFetch`), a
+lookup through the cache is `resEntry`, result and state. This is the case for the
+document's source `Text.docSource` (`fetch b n g = (OpenDoc.getObject …, b)`: fetches are not
+charged to the decode budget; `Api.docSource_pureFetch`) and for the per-page form cache's
+`FormCache.source` over it (`FormCache.source_pureFetch`). For a source whose fetch reads or
+charges its state, a cached category is the one fetched in the state the frame was created in
+and its later lookups are not charged. -/
+
+/-- A source whose fetch neither depends on nor changes its state. -/
+def _root_.SafePdf.Core.Content.Source.PureFetch {σ : Type} (src : Source σ) : Prop :=
+  ∀ (s s' : σ) (n g : Nat), src.fetch s n g = ((src.fetch s' n g).1, s)
+
+/-- Resolving a reference through a pure source: the dictionary of any state, the state
+unchanged. -/
+theorem dictOf_pure {σ : Type} {src : Source σ} (hp : src.PureFetch) (s s' : σ) (n g : Nat) :
+    dictOf src s (.ref n g) = ((dictOf src s' (.ref n g)).1, s) := by
+  unfold dictOf resolve
+  simp only []
+  rw [hp s s' n g]
+  rcases src.fetch s' n g with ⟨r, s2⟩
+  rcases r with e | b
+  · rfl
+  · cases b with
+    | obj o => cases o <;> rfl
+    | stream st => rfl
+
+/-- The categories the runner caches. -/
+def catNames : List String :=
+  ["Font", "XObject", "ExtGState", "ColorSpace", "Pattern", "Shading", "Properties"]
+
+/-- The cached index of category `c` of `res`: the index of the dictionary its entry resolves
+to (in state `s0`) when the entry is a reference, else `none`. -/
+def catEntry {σ : Type} (src : Source σ) (s0 : σ) (res : Dict) (ix : ResIdx res) (c : String) :
+    Option SubIdx :=
+  match ix.top.get[(nm c).bytes]? with
+  | some e =>
+    match e.val with
+    | .ref n g => some (Dict.index (dictOf src s0 (.ref n g)).1)
+    | _ => none
+  | none => none
+
+/-- The category cache of `res` (index `ix`) over `src`, resolving in state `s0`. -/
+def _root_.SafePdf.Core.Content.CatCache.build {σ : Type} (src : Source σ) (s0 : σ) (res : Dict) (ix : ResIdx res) :
+    CatCache :=
+  ⟨Thunk.mk fun _ => catNames.map fun c => (c, Thunk.mk fun _ => catEntry src s0 res ix c)⟩
+
+/-- A cache of `res` over `src`: every cached index is that of a category given by reference,
+resolved in some state. -/
+def _root_.SafePdf.Core.Content.CatCache.Valid {σ : Type} (c : CatCache) (src : Source σ) (res : Dict) : Prop :=
+  ∀ cat m, c.find cat = some m → ∃ n g s0, Dict.get? res (nm cat) = some (.ref n g) ∧
+    m = Dict.index (dictOf src s0 (.ref n g)).1
+
+/-- The empty cache is valid. -/
+theorem _root_.SafePdf.Core.Content.CatCache.empty_valid {σ : Type} (src : Source σ) (res : Dict) :
+    CatCache.empty.Valid src res := by
+  intro cat m h
+  simp [CatCache.find, CatCache.empty, thunk_get_mk] at h
+
+/-- The first pair of the built list with name `cat` holds `catEntry … cat`. -/
+private theorem find_build {σ : Type} (src : Source σ) (s0 : σ) (res : Dict) (ix : ResIdx res)
+    (cat : String) :
+    ∀ (l : List String) (p : String × Thunk (Option SubIdx)),
+      (l.map fun c => (c, Thunk.mk fun _ => catEntry src s0 res ix c)).find?
+        (fun p => p.1 == cat) = some p → p.2.get = catEntry src s0 res ix cat
+  | [], p, h => by simp at h
+  | c :: t, p, h => by
+    simp only [List.map_cons, List.find?_cons] at h
+    by_cases hc : (c == cat) = true
+    · simp only [hc] at h
+      cases h
+      have hce : c = cat := by simpa using hc
+      rw [thunk_get_mk, hce]
+    · simp only [hc] at h
+      exact find_build src s0 res ix cat t p h
+
+/-- **A built cache is valid.** -/
+theorem _root_.SafePdf.Core.Content.CatCache.build_valid {σ : Type} (src : Source σ) (s0 : σ) (res : Dict) (ix : ResIdx res) :
+    (CatCache.build src s0 res ix).Valid src res := by
+  intro cat m h
+  unfold CatCache.find CatCache.build at h
+  rw [thunk_get_mk] at h
+  split at h
+  · rename_i p hp
+    rw [find_build src s0 res ix cat _ p hp] at h
+    have ht := ix.htop (nm cat)
+    unfold catEntry at h
+    split at h
+    · rename_i e he
+      rw [he] at ht
+      split at h
+      · rename_i n g hv
+        cases h
+        refine ⟨n, g, s0, ?_, rfl⟩
+        simp only [Option.map_some, hv] at ht
+        unfold Dict.get?
+        rw [← ht]
+      · cases h
+    · cases h
+  · cases h
+
+/-- **Lookup of entry `name` of category `cat` in frame `fr`**: through the frame's category
+cache when the category is given by reference (`O(log n)`, no fetch), else `resEntryI`. -/
+def resEntryF {σ : Type} (src : Source σ) (s : σ) (fr : Frame) (cat : String) (name : Name) :
+    Option PdfObject × σ :=
+  match fr.cats.find cat with
+  | some m => (Dict.getIdx m name, s)
+  | none => resEntryI src s fr.res fr.idx cat name
+
+/-- **`resEntryF` is `resEntry`** (result and state) for a pure source and a valid cache. -/
+theorem resEntryF_eq {σ : Type} {src : Source σ} (hp : src.PureFetch) (s : σ) (fr : Frame)
+    (hv : fr.cats.Valid src fr.res) (cat : String) (name : Name) :
+    resEntryF src s fr cat name = resEntry src s fr.res cat name := by
+  unfold resEntryF
+  cases hf : fr.cats.find cat with
+  | none => exact resEntryI_eq src s fr.res fr.idx cat name
+  | some m =>
+    obtain ⟨n, g, s0, hget, hm⟩ := hv cat m hf
+    unfold resEntry
+    rw [hget]
+    simp only []
+    rw [dictOf_pure hp s s0 n g, hm, Dict.getIdx_index]
+
+/-- A frame with the index of its resources and their category cache over `src` (resolving
+in state `s0`). -/
+def _root_.SafePdf.Core.Content.Frame.mkC {σ : Type} (src : Source σ) (s0 : σ) (res : Dict) (visited : List Nat)
+    (owner ownerGen : Nat) (base : Matrix) : Frame :=
+  let ix := ResIdx.of res
+  ⟨res, visited, owner, ownerGen, base, ix, CatCache.build src s0 res ix⟩
+
+/-- The cache of a `Frame.mkC` frame is valid. -/
+theorem _root_.SafePdf.Core.Content.Frame.mkC_valid {σ : Type} (src : Source σ) (s0 : σ) (res : Dict) (visited : List Nat)
+    (owner ownerGen : Nat) (base : Matrix) :
+    (Frame.mkC src s0 res visited owner ownerGen base).cats.Valid src res :=
+  CatCache.build_valid src s0 res _
+
+/-- The cache of a `Frame.mk'` frame is valid (it is empty). -/
+theorem _root_.SafePdf.Core.Content.Frame.mk'_valid {σ : Type} (src : Source σ) (res : Dict) (visited : List Nat)
+    (owner ownerGen : Nat) (base : Matrix) :
+    (Frame.mk' res visited owner ownerGen base).cats.Valid src res :=
+  CatCache.empty_valid src res
+
 /-- A number. -/
 def numOf (o : PdfObject) : Option Fixed := num? o
 
@@ -326,9 +500,9 @@ inductive XObj where
   | missing
 
 /-- Look up and classify XObject `name`. -/
-def xobjectOf {σ : Type} (src : Source σ) (s : σ) (res : Dict) (ix : ResIdx res) (name : Name) :
+def xobjectOf {σ : Type} (src : Source σ) (s : σ) (fr : Frame) (name : Name) :
     XObj × σ :=
-  match resEntryI src s res ix "XObject" name with
+  match resEntryF src s fr "XObject" name with
   | (some (.ref n g), s) =>
     match src.fetch s n g with
     | (.ok (.stream st), s) =>
@@ -679,9 +853,9 @@ def CSInfo.initial (info : CSInfo) : Color :=
   | .lab => info.color [Fixed.zero, Fixed.zero, Fixed.zero]
 
 /-- Resolve colour-space resource `name`. -/
-def namedCS {σ : Type} (src : Source σ) (s : σ) (res : Dict) (ix : ResIdx res) (name : Name) :
+def namedCS {σ : Type} (src : Source σ) (s : σ) (fr : Frame) (name : Name) :
     Option CSInfo × σ :=
-  match resEntryI src s res ix "ColorSpace" name with
+  match resEntryF src s fr "ColorSpace" name with
   | (some o, s) => csInfo src s o
   | (none, s) => (none, s)
 
@@ -696,7 +870,7 @@ none at all) the resources of the frame's owner (`.page` for the page, `.form` f
 with its own `/Resources`). -/
 def resRefOf {σ : Type} (src : Source σ) (s : σ) (fr : Frame) (cat : String) (name : Name) :
     ResRef × σ :=
-  match resEntryI src s fr.res fr.idx cat name with
+  match resEntryF src s fr cat name with
   | (some (.ref n g), s) => (.ref n g, s)
   | (_, s) => (if fr.owner = 0 then .page else .form fr.owner fr.ownerGen, s)
 
@@ -792,7 +966,7 @@ def annotInline {σ : Type} (src : Source σ) (s : σ) (fr : Frame) (d : Dict) :
   match Dict.get? d (nm "ColorSpace") with
   | some (.name n) =>
     if (deviceOfName n).isSome || n = nm "Pattern" then (d, s) else
-    match resEntryI src s fr.res fr.idx "ColorSpace" n with
+    match resEntryF src s fr "ColorSpace" n with
     | (some entry, s) =>
       let (raw, s) := resolve src s entry
       let (space, s) := if inlineTint d raw then (some raw, s) else
@@ -866,7 +1040,7 @@ def gsStep {σ : Type} (src : Source σ) (fr : Frame) (m : Machine) (s : σ) (op
   match lastName? op.operands with
   | none => (m, [], 1, 0, s)
   | some n =>
-    match resEntryI src s fr.res fr.idx "ExtGState" n with
+    match resEntryF src s fr "ExtGState" n with
     | (some o, s) =>
       match resolve src s o with
       | (.dict d, s) =>
@@ -879,7 +1053,7 @@ def gsStep {σ : Type} (src : Source σ) (fr : Frame) (m : Machine) (s : σ) (op
 referenced object when the `/Font` entry is a reference, else the entry of that name in the
 frame owner's resources. -/
 def fontIdOf {σ : Type} (src : Source σ) (s : σ) (fr : Frame) (name : Name) : FontId × σ :=
-  match resEntryI src s fr.res fr.idx "Font" name with
+  match resEntryF src s fr "Font" name with
   | (some (.ref n g), s) => (.ref n g, s)
   | (_, s) => (.res fr.owner, s)
 
@@ -914,7 +1088,7 @@ def csStep {σ ω : Type} (env : Env σ ω) (fr : Frame) (stroke : Bool) (m : Ma
   | some n =>
     match spaceOfName n with
     | .other .. =>
-      match namedCS env.src s fr.res fr.idx n with
+      match namedCS env.src s fr n with
       | (some info, s) =>
         ({ m with core := setColor m.core stroke (info.space n) info.initial }, [], 0, 0, s)
       | (none, s) =>
@@ -931,7 +1105,7 @@ def scStepIn {σ ω : Type} (env : Env σ ω) (fr : Frame) (stroke : Bool) (sp :
   | .other key k _ =>
     if k = 0 then viaExec env.cfg m s op
     else
-      match namedCS env.src s fr.res fr.idx key with
+      match namedCS env.src s fr key with
       | (some info, s) =>
         if info.space key = sp then
           match nums k op.operands with
@@ -961,7 +1135,7 @@ def bdcProps {σ : Type} (src : Source σ) (s : σ) (fr : Frame) (o : List PdfOb
   match lastN 2 o with
   | some [.name tag, .dict d] => withText tag d s
   | some [.name tag, .name p] =>
-    match resEntryI src s fr.res fr.idx "Properties" p with
+    match resEntryF src s fr "Properties" p with
     | (some e, s) =>
       match resolve src s e with
       | (.dict d, s) => withText tag d s
@@ -1039,6 +1213,11 @@ on the nesting path, the form's start CTM as base matrix. -/
 def FormJob.frame (j : FormJob) (fr : Frame) : Frame :=
   Frame.mk' j.res (j.num :: fr.visited) j.owner j.ownerGen j.gs.ctm
 
+/-- `FormJob.frame` with the category cache of the form's resources over `src`, resolving in
+state `s0` (the state at the form's `Do`; task 13.33). -/
+def FormJob.frameC {σ : Type} (src : Source σ) (s0 : σ) (j : FormJob) (fr : Frame) : Frame :=
+  Frame.mkC src s0 j.res (j.num :: fr.visited) j.owner j.ownerGen j.gs.ctm
+
 /-- A form adds at most two items of its own (`Paint.maxItems`, charged to its `Do`). -/
 theorem FormJob.pre_post_le (j : FormJob) : j.pre.length + j.post.length ≤ 2 := by
   unfold FormJob.pre FormJob.post
@@ -1096,7 +1275,7 @@ def bdcVisible {σ ω : Type} (env : Env σ ω) (fr : Frame) (s : σ) (o : List 
   match lastN 2 o with
   | some [.name tag, .name p] =>
     if tag = nm "OC" then
-      match resEntryI env.src s fr.res fr.idx "Properties" p with
+      match resEntryF env.src s fr "Properties" p with
       | (some e, s) => ocVisible env s e
       | (none, s) => (true, s)
     else (true, s)
@@ -1209,7 +1388,7 @@ def doStep {σ ω : Type} (env : Env σ ω) (nest : Bool) (fr : Frame) (m : Mach
   match lastName? op.operands with
   | none => .done none 1 s
   | some name =>
-    match xobjectOf env.src s fr.res fr.idx name with
+    match xobjectOf env.src s fr name with
     | (.missing, s) => .done none 1 s
     | (.ignored, s) => .done none 0 s
     | (.image n g d, s) =>
@@ -1254,7 +1433,7 @@ def gsDict? {σ : Type} (src : Source σ) (fr : Frame) (s : σ) (op : Op) : Opti
   match lastName? op.operands with
   | none => (none, s)
   | some n =>
-    match resEntryI src s fr.res fr.idx "ExtGState" n with
+    match resEntryF src s fr "ExtGState" n with
     | (some o, s) =>
       match resolve src s o with
       | (.dict d, s) => (some d, s)
@@ -1325,7 +1504,7 @@ def gsR {σ ω : Type} (env : Env σ ω) (inner : Option (Frame → St σ ω →
       match inner with
       | none => ⟨m1, items, warnings + w + 1, unsupported, ops + 1, forms, truncated, s2, obs1⟩
       | some run =>
-        match run (job.frame fr)
+        match run (job.frameC env.src s2 fr)
             ⟨job.machine, #[], warnings + w + (job.w + job.tokW), unsupported, ops + 1,
               forms + 1, truncated, s2, obs1⟩ job.ops with
         | ⟨_, items2, w2, u2, ops2, forms2, tr2, s3, obs3⟩ =>
@@ -1342,9 +1521,9 @@ def csBook (sp : ColorSpace) (op : Op) : PatState :=
   | _, _ => {}
 
 /-- The underlying space of pattern colour space resource `key` (`[/Pattern base]`). -/
-def underOf {σ : Type} (src : Source σ) (s : σ) (res : Dict) (ix : ResIdx res) (key : Name) :
+def underOf {σ : Type} (src : Source σ) (s : σ) (fr : Frame) (key : Name) :
     Option CSInfo × σ :=
-  match resEntryI src s res ix "ColorSpace" key with
+  match resEntryF src s fr "ColorSpace" key with
   | (some o, s) =>
     match resolve src s o with
     | (.array [.name p, b], s) => if p = nm "Pattern" then csInfo src s b else (none, s)
@@ -1362,7 +1541,7 @@ def scnBook {σ : Type} (src : Source σ) (fr : Frame) (p : PatState) (sp : Colo
     let xs := op.operands.filterMap num?
     if xs.isEmpty then ({ p with under := none }, s) else
     let (info, s) := match p.space with
-      | some key => underOf src s fr.res fr.idx key
+      | some key => underOf src s fr key
       | none => (none, s)
     let col := match info with
       | some i => i.color xs
@@ -1403,7 +1582,7 @@ def stepR {σ ω : Type} (env : Env σ ω) (inner : Option (Frame → St σ ω �
         match inner with
         | some run =>
           let w := job.w + job.tokW
-          match run (job.frame fr)
+          match run (job.frameC env.src s' fr)
               ⟨job.machine, pushAll items job.pre,
                 warnings + w, unsupported, ops + 1, forms + 1, truncated, s',
                 env.observe obs op w 0⟩ job.ops with
@@ -1602,9 +1781,9 @@ theorem gsR_good {σ ω : Type} (env : Env σ ω)
           ↓reduceIte,
           Paint.maxItems, List.size_toArray, List.length_nil] at h ⊢
         omega
-      have h2 := hin run rfl _ (job.frame fr) _ job.ops h1
+      have h2 := hin run rfl _ (job.frameC env.src s2 fr) _ job.ops h1
       revert h2
-      rcases run (job.frame fr)
+      rcases run (job.frameC env.src s2 fr)
           ⟨job.machine, #[], warnings + w + (job.w + job.tokW), unsupported, ops + 1,
             forms + 1, truncated, s2, env.observe obs op w 0⟩ job.ops with
         ⟨m2, items2, w2, u2, ops2, forms2, tr2, s3, obs3⟩
@@ -1651,9 +1830,9 @@ theorem stepR_good {σ ω : Type} (env : Env σ ω)
               Bool.false_eq_true, ↓reduceIte, Paint.maxItems] at h hcl ⊢
             omega
           have h2 := hin run hrun (pendBit m + k + job.post.length)
-            (job.frame fr) _ job.ops h1
+            (job.frameC env.src s' fr) _ job.ops h1
           revert h2
-          rcases run (job.frame fr)
+          rcases run (job.frameC env.src s' fr)
               ⟨job.machine, pushAll items job.pre,
                 warnings + (job.w + job.tokW), unsupported, ops + 1, forms + 1, truncated, s',
                 env.observe obs op (job.w + job.tokW) 0⟩ job.ops with
@@ -1879,6 +2058,13 @@ def source (src : Source σ) (lim : Limits) : Source (σ × FormCache src lim) :
   ⟨fun p n g => let r := src.fetch p.1 n g; (r.1, (r.2, p.2)),
    fun p n st => let r := src.decode p.1 n st; (r.1, (r.2, p.2))⟩
 
+/-- The form cache's source keeps a pure fetch pure (`Source.PureFetch`, task 13.33). -/
+theorem source_pureFetch (hp : src.PureFetch) : (source src lim).PureFetch := by
+  intro p p' n g
+  unfold source
+  simp only []
+  rw [hp p.1 p'.1 n g]
+
 /-- A hit is the entry of the same form and stream. -/
 theorem find?_spec {c : FormCache src lim} {num gen : Nat} {st : Stream} {e : FormEntry}
     (h : c.find? num gen st = some e) :
@@ -1972,7 +2158,8 @@ def St.init {σ ω : Type} (s : σ) (obs : ω) : St σ ω :=
 from the initial machine. Total; never fails. The reference for `runPage`. -/
 def runPageUncached {σ ω : Type} (env : Env σ ω) (res : Dict) (ops : Array Op) (s : σ)
     (obs : ω) : St σ ω :=
-  Run.runOps env env.cfg.limits.maxXObjectDepth (Frame.mk' res [] 0 0 Matrix.identity) (St.init s obs) ops
+  Run.runOps env env.cfg.limits.maxXObjectDepth (Frame.mkC env.src s res [] 0 0 Matrix.identity)
+    (St.init s obs) ops
 
 /-- Forget the second component of the source state. -/
 def St.fstState {σ κ ω : Type} (st : St (σ × κ) ω) : St σ ω :=
@@ -2007,7 +2194,8 @@ theorem runPageUncached_items_le {σ ω : Type} (env : Env σ ω) (res : Dict) (
     (s : σ) (obs : ω) :
     (runPageUncached env res ops s obs).items.size ≤
       Paint.maxItems * (runPageUncached env res ops s obs).ops := by
-  have := (runOps_good env env.cfg.limits.maxXObjectDepth 0 (Frame.mk' res [] 0 0 Matrix.identity)
+  have := (runOps_good env env.cfg.limits.maxXObjectDepth 0
+    (Frame.mkC env.src s res [] 0 0 Matrix.identity)
     (St.init s obs) ops (St.init_good _ s obs)).1
   unfold runPageUncached
   omega
