@@ -797,12 +797,17 @@ import SafePdf.Shell.Worker.Protocol
 #print axioms SafePdf.Core.Raster.Clip.covAt_le_mask
 #print axioms SafePdf.Core.Raster.Clip.covAt_le_clip
 #print axioms SafePdf.Core.Raster.Clip.covAt_le_255
+#print axioms SafePdf.Core.Raster.Clip.clipEq_eq
 #print axioms SafePdf.Core.Raster.Clip.ClipCache.insert_length_le
 #print axioms SafePdf.Core.Raster.Clip.clipMaskC_steps_le
 #print axioms SafePdf.Core.Raster.Clip.renderItemsCounted_steps_le
 #print axioms SafePdf.Core.Raster.Clip.clipMaskC_steps_le_room
 #print axioms SafePdf.Core.Raster.Clip.clipMaskC_empty_of_over
 #print axioms SafePdf.Core.Raster.Clip.clipMaskC_room_eq
+#print axioms SafePdf.Core.Raster.Clip.clipMaskK_steps_le
+#print axioms SafePdf.Core.Raster.Clip.clipMaskK_steps_le_room
+#print axioms SafePdf.Core.Raster.Clip.clipMaskK_empty_of_over
+#print axioms SafePdf.Core.Raster.Clip.clipMaskK_room_eq
 #print axioms SafePdf.Core.Raster.Clip.renderItem_steps_le_room
 #print axioms SafePdf.Core.Raster.Clip.renderItemsCountedAt_steps_le_limit
 #print axioms SafePdf.Core.Raster.Clip.renderItemsCountedAt_eq_of_le
