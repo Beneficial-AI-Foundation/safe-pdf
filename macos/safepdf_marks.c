@@ -49,6 +49,8 @@ extern lean_object *safepdf_marks_lean_set_opacity(lean_object *h, size_t id, ui
                                                    uint8_t merge);
 extern lean_object *safepdf_marks_lean_translate(lean_object *h, size_t id, double dx, double dy,
                                                  uint8_t merge);
+extern lean_object *safepdf_marks_lean_move_note(lean_object *h, size_t id, double dx, double dy,
+                                                 uint8_t merge);
 extern lean_object *safepdf_marks_lean_seal(lean_object *h);
 extern lean_object *safepdf_marks_lean_begin_group(lean_object *h);
 extern lean_object *safepdf_marks_lean_end_group(lean_object *h);
@@ -103,6 +105,10 @@ extern uint8_t safepdf_marks_lean_close_goes_on(uint8_t dirty, uint8_t answer, u
 extern lean_object *safepdf_marks_lean_dialog_dir(lean_object *dir, uint8_t usable, lean_object *home);
 extern lean_object *safepdf_marks_lean_one_line(lean_object *s);
 extern lean_object *safepdf_marks_lean_tmp_name(lean_object *base, uint64_t stamp);
+extern lean_object *safepdf_marks_lean_note_event(lean_object *h, uint8_t code, size_t id,
+                                                  lean_object *text);
+extern lean_object *safepdf_marks_lean_note_mode(lean_object *h);
+extern lean_object *safepdf_marks_lean_note_glyph(uint8_t u);
 
 struct safepdf_marks {
     atomic_size_t refs;
@@ -317,6 +323,10 @@ static int decode_list(lean_object *r, safepdf_mark_list *out) {
         k->points = calloc(pts ? pts : 1, sizeof(safepdf_point));
         if (!k->points) return -1;
         for (size_t p = 0; p < pts; p++) { k->points[p].x = NEXT(); k->points[p].y = NEXT(); }
+        k->icon_moved = NEXT() != 0;
+        k->has_leader = NEXT() != 0;
+        k->leader_from.x = NEXT(); k->leader_from.y = NEXT();
+        k->leader_to.x = NEXT(); k->leader_to.y = NEXT();
         lean_object *t = lean_array_get_core(texts, i);
         k->text_len = lean_string_size(t) - 1;
         k->text = dup_lean_string(t);
@@ -446,6 +456,11 @@ int safepdf_marks_set_opacity(safepdf_marks *m, uint64_t id, uint32_t opacity, i
 int safepdf_marks_translate(safepdf_marks *m, uint64_t id, double dx, double dy, int merge,
                             char **error) {
     EDIT(m, NULL, error, safepdf_marks_lean_translate(h, id, dx, dy, merge != 0));
+}
+
+int safepdf_marks_move_note(safepdf_marks *m, uint64_t id, double dx, double dy, int merge,
+                            char **error) {
+    EDIT(m, NULL, error, safepdf_marks_lean_move_note(h, id, dx, dy, merge != 0));
 }
 
 void safepdf_marks_seal(safepdf_marks *m) {
@@ -964,4 +979,118 @@ char *safepdf_marks_one_line(const char *s) {
 char *safepdf_marks_tmp_name(const char *base, uint64_t stamp) {
     if (!marks_initialised) return NULL;
     return take_string(safepdf_marks_lean_tmp_name(mk_str(base), stamp));
+}
+
+/* ---- Notes: the editor's modes and the icon (task 16.5) -------------------------------- */
+
+void safepdf_free_note_step(safepdf_note_step *s) {
+    if (!s) return;
+    for (size_t i = 0; i < s->count; i++) free(s->effects[i].text);
+    free(s->effects);
+    memset(s, 0, sizeof *s);
+}
+
+int safepdf_marks_note_event(safepdf_marks *m, int event, uint64_t id, const char *text,
+                             safepdf_note_step *out, char **error) {
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    if (event < 0 || event > 255) {
+        set_error(error, strdup("unknown note event"));
+        return -1;
+    }
+    lock(m);
+    /* `Except String (Handle × Array USize × Array String)`: the numbers are the mode, its note
+       and per effect its code and note (FfiMarks.noteEvent); the texts one per effect. */
+    lean_object *r = safepdf_marks_lean_note_event(h_arg(m), (uint8_t)event, id, mk_str(text));
+    if (lean_obj_tag(r) == 0) {
+        unlock(m);
+        set_error(error, dup_lean_string(lean_ctor_get(r, 0)));
+        lean_dec(r);
+        return -1;
+    }
+    lean_object *v = lean_ctor_get(r, 0);
+    lean_object *h = lean_ctor_get(v, 0);
+    lean_inc(h);
+    lean_dec(m->handle);
+    m->handle = h;
+    unlock(m);
+    lean_object *rest = lean_ctor_get(v, 1);
+    lean_object *nums = lean_ctor_get(rest, 0);
+    lean_object *texts = lean_ctor_get(rest, 1);
+    size_t nn = lean_array_size(nums), k = lean_array_size(texts);
+    if (nn < 2 || nn != 2 + 2 * k) {
+        lean_dec(r);
+        set_error(error, strdup("malformed note step"));
+        return -1;
+    }
+    out->mode = (int)lean_unbox_usize(lean_array_get_core(nums, 0));
+    out->id = lean_unbox_usize(lean_array_get_core(nums, 1));
+    out->effects = calloc(k ? k : 1, sizeof(safepdf_note_effect));
+    if (!out->effects) goto oom;
+    for (size_t i = 0; i < k; i++) {
+        safepdf_note_effect *e = &out->effects[i];
+        e->effect = (int)lean_unbox_usize(lean_array_get_core(nums, 2 + 2 * i));
+        e->id = lean_unbox_usize(lean_array_get_core(nums, 3 + 2 * i));
+        lean_object *t = lean_array_get_core(texts, i);
+        e->text_len = lean_string_size(t) - 1;
+        e->text = dup_lean_string(t);
+        if (!e->text) goto oom;
+        out->count = i + 1;
+    }
+    lean_dec(r);
+    return 0;
+oom:
+    /* The mode has stepped (as the import's store); only the effects are lost. */
+    lean_dec(r);
+    safepdf_free_note_step(out);
+    set_error(error, strdup("out of memory (the note editor's mode stepped; its effects were lost)"));
+    return -1;
+}
+
+int safepdf_marks_note_mode(safepdf_marks *m, uint64_t *id) {
+    lock(m);
+    lean_object *a = safepdf_marks_lean_note_mode(h_arg(m));
+    unlock(m);
+    int mode = SAFEPDF_NOTE_MODE_CLOSED;
+    uint64_t nid = 0;
+    if (lean_array_size(a) >= 2) {
+        mode = (int)lean_unbox_usize(lean_array_get_core(a, 0));
+        nid = lean_unbox_usize(lean_array_get_core(a, 1));
+    }
+    lean_dec(a);
+    if (id) *id = nid;
+    return mode;
+}
+
+void safepdf_free_note_glyph(safepdf_note_glyph *g) {
+    if (!g) return;
+    free(g->body);
+    free(g->fold);
+    free(g->lines);
+    memset(g, 0, sizeof *g);
+}
+
+int safepdf_marks_note_glyph(safepdf_note_glyph *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    if (!marks_initialised) return -1;
+    /* `FloatArray × Array String` (FfiMarks.noteGlyph): 7 numbers, 3 path texts. */
+    lean_object *r = safepdf_marks_lean_note_glyph(0);
+    lean_object *nums = lean_ctor_get(r, 0), *paths = lean_ctor_get(r, 1);
+    int rc = -1;
+    if (lean_sarray_size(nums) == 7 && lean_array_size(paths) == 3) {
+        const double *d = lean_float_array_cptr(nums);
+        out->side = d[0];
+        out->outline_width = d[1];
+        out->line_width = d[2];
+        out->ink_r = d[3]; out->ink_g = d[4]; out->ink_b = d[5];
+        out->fold_shade = d[6];
+        out->body = dup_lean_string(lean_array_get_core(paths, 0));
+        out->fold = dup_lean_string(lean_array_get_core(paths, 1));
+        out->lines = dup_lean_string(lean_array_get_core(paths, 2));
+        if (out->body && out->fold && out->lines) rc = 0;
+    }
+    lean_dec(r);
+    if (rc != 0) safepdf_free_note_glyph(out);
+    return rc;
 }

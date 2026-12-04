@@ -202,16 +202,27 @@ final class BubbleView: NSView {
 
 // MARK: - the note editor
 
-/// The note editor: an NSPopover anchored at the note's icon, with the text, Delete, Cancel and
-/// Save (⌘Return). Closing it without Save (Escape, ⌘., a click away) reports the text shown.
+/// The note editor (task 16.5): an NSPopover anchored at the note's icon, driven by the mode
+/// machine of the Tk viewer's note popup (Shell.App.Note through safepdf_marks_note_event). It
+/// opens read-only (the text selectable; buttons Edit and Delete); a double click or Edit
+/// enters edit (the text editable; buttons Save and Cancel); Return saves and goes back to
+/// read-only, ⌘Return inserts a newline, Escape or ⌘. is Cancel; a click away (the transient
+/// dismissal) reports the text shown. The view decides nothing: it reports what the user did
+/// (`onEvent`: SAFEPDF_NOTE_EV_* with the text shown) and the controller carries out the
+/// machine's effects (`text`, `setEditing`, `insertNewline`, `show`, `close`).
 @MainActor final class NoteEditor: NSObject, NSPopoverDelegate {
-    var onSave: ((String) -> Void)?
-    var onClose: ((String) -> Void)?
-    var onDelete: (() -> Void)?
+    /// A user action on the editor: the event (SAFEPDF_NOTE_EV_*) and the text shown.
+    var onEvent: ((Int32, String) -> Void)?
     private var popover: NSPopover?
-    private let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 260, height: 120))
+    private let textView = NoteTextView(frame: NSRect(x: 0, y: 0, width: 260, height: 120))
     private let titleLabel = NSTextField(labelWithString: "Note")
+    private var editButton: NSButton?
+    private var deleteButton: NSButton?
+    private var saveButton: NSButton?
+    private var cancelButton: NSButton?
     private var closingQuietly = false
+    /// Whether the text is editable (edit mode; else read-only, view mode).
+    private(set) var isEditing = false
 
     /// The text shown (kept also while no popover is shown: the headless self-test).
     var text: String {
@@ -221,10 +232,14 @@ final class BubbleView: NSView {
 
     var isShown: Bool { popover?.isShown ?? false }
 
+    /// Reports user action `event` (SAFEPDF_NOTE_EV_*) with the text shown (the buttons, keys
+    /// and clicks call it; the self-test too).
+    func report(_ event: Int32) { onEvent?(event, text) }
+
     private func makePopover() -> NSPopover {
         if let p = popover { return p }
         let vc = NoteEditorController()
-        vc.onCancel = { [weak self] in self?.closeWithoutSave() }
+        vc.onCancel = { [weak self] in self?.report(Int32(SAFEPDF_NOTE_EV_ESCAPE)) }
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 284, height: 190))
         titleLabel.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
         let scroll = NSScrollView()
@@ -236,15 +251,26 @@ final class BubbleView: NSView {
         textView.isVerticallyResizable = true
         textView.autoresizingMask = [.width]
         textView.setAccessibilityLabel("Note text")
+        textView.isEditable = isEditing
+        textView.isSelectable = true
+        textView.onDoubleClick = { [weak self] in self?.report(Int32(SAFEPDF_NOTE_EV_DOUBLE_CLICK)) }
+        textView.onReturn = { [weak self] in self?.report(Int32(SAFEPDF_NOTE_EV_ENTER)) }
+        textView.onCommandReturn = { [weak self] in self?.report(Int32(SAFEPDF_NOTE_EV_NEWLINE)) }
+        textView.onEscape = { [weak self] in self?.report(Int32(SAFEPDF_NOTE_EV_ESCAPE)) }
         scroll.documentView = textView
-        let save = NSButton(title: "Save", target: self, action: #selector(saveClicked))
-        save.keyEquivalent = "\r"
-        save.keyEquivalentModifierMask = [.command]
-        save.toolTip = "Save (⌘Return)"
-        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelClicked))
-        cancel.keyEquivalent = "\u{1b}"
+        let edit = NSButton(title: "Edit", target: self, action: #selector(editClicked))
+        edit.toolTip = "Edit (or double-click the text)"
         let delete = NSButton(title: "Delete", target: self, action: #selector(deleteClicked))
-        let buttons = NSStackView(views: [delete, NSView(), cancel, save])
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelClicked))
+        cancel.toolTip = "Cancel (Escape)"
+        let save = NSButton(title: "Save", target: self, action: #selector(saveClicked))
+        save.toolTip = "Save (Return; ⌘Return inserts a new line)"
+        editButton = edit
+        deleteButton = delete
+        cancelButton = cancel
+        saveButton = save
+        applyButtons()
+        let buttons = NSStackView(views: [delete, NSView(), edit, cancel, save])
         buttons.orientation = .horizontal
         let stack = NSStackView(views: [titleLabel, scroll, buttons])
         stack.orientation = .vertical
@@ -270,49 +296,122 @@ final class BubbleView: NSView {
         return p
     }
 
-    /// Shows the editor next to `rect` (canvas points) of `view`. Never called headless.
+    /// The buttons of the mode: view Edit + Delete, edit Save + Cancel.
+    private func applyButtons() {
+        editButton?.isHidden = isEditing
+        deleteButton?.isHidden = isEditing
+        saveButton?.isHidden = !isEditing
+        cancelButton?.isHidden = !isEditing
+    }
+
+    /// Shows view mode (`false`: read-only, selectable) or edit mode (editable, focused).
+    func setEditing(_ on: Bool) {
+        isEditing = on
+        textView.isEditable = on
+        textView.isSelectable = true
+        applyButtons()
+        if let p = popover, p.isShown {
+            p.contentViewController?.view.window?.makeFirstResponder(textView)
+        }
+    }
+
+    /// Inserts a newline at the insertion point (the machine's newline effect, ⌘Return).
+    func insertNewline() {
+        let r = textView.selectedRange()
+        guard textView.shouldChangeText(in: r, replacementString: "\n") else { return }
+        textView.replaceCharacters(in: r, with: "\n")
+        textView.didChangeText()
+        textView.setSelectedRange(NSRange(location: r.location + 1, length: 0))
+    }
+
+    /// Shows the editor next to `rect` (canvas points) of `view`, or moves it there and brings it
+    /// to the front when it is shown. Never called headless.
     func show(relativeTo rect: CGRect, of view: NSView, title: String) {
         guard view.window != nil else { return }
         let p = makePopover()
         titleLabel.stringValue = title
-        if !p.isShown { p.show(relativeTo: rect, of: view, preferredEdge: .maxX) }
+        if p.isShown { p.positioningRect = rect } else { p.show(relativeTo: rect, of: view, preferredEdge: .maxX) }
         p.contentViewController?.view.window?.makeFirstResponder(textView)
     }
 
-    /// Closes the popover without reporting anything (the controller already acted).
+    /// Closes the popover without reporting anything (the controller already acted). The flag
+    /// stays set until the popover reports its close (which may come after the animation).
     func close() {
         guard let p = popover, p.isShown else { return }
         closingQuietly = true
         p.performClose(nil)
-        closingQuietly = false
     }
 
-    private func closeWithoutSave() {
-        let shown = text
-        close()
-        onClose?(shown)
-    }
+    @objc private func editClicked() { report(Int32(SAFEPDF_NOTE_EV_EDIT_BUTTON)) }
 
-    @objc private func saveClicked() {
-        let t = text
-        onSave?(t)
-    }
+    @objc private func saveClicked() { report(Int32(SAFEPDF_NOTE_EV_SAVE_BUTTON)) }
 
-    @objc private func cancelClicked() { closeWithoutSave() }
+    @objc private func cancelClicked() { report(Int32(SAFEPDF_NOTE_EV_CANCEL_BUTTON)) }
 
-    @objc private func deleteClicked() { onDelete?() }
+    @objc private func deleteClicked() { report(Int32(SAFEPDF_NOTE_EV_DELETE_BUTTON)) }
 
-    /// A click away (or the system) closes the popover: as closing without Save.
+    /// A click away (or the system) closed the popover: the transient dismissal (10.6), a
+    /// click-away for the machine.
     func popoverDidClose(_ notification: Notification) {
-        if !closingQuietly { onClose?(text) }
+        if closingQuietly {
+            closingQuietly = false
+        } else {
+            report(Int32(SAFEPDF_NOTE_EV_CLICK_AWAY))
+        }
     }
 }
 
-/// The note editor's view controller: ⌘. (cancelOperation) closes without Save.
+/// The note editor's view controller: ⌘. (cancelOperation) is Escape.
 final class NoteEditorController: NSViewController {
     var onCancel: (() -> Void)?
 
     override func cancelOperation(_ sender: Any?) { onCancel?() }
+}
+
+/// The note editor's text view: reports a double click while read-only, Return and ⌘Return
+/// (the machine tells saving from a new line) and Escape / ⌘. (Escape would otherwise ask for
+/// completions, `complete:`).
+final class NoteTextView: NSTextView {
+    var onDoubleClick: (() -> Void)?
+    var onReturn: (() -> Void)?
+    var onCommandReturn: (() -> Void)?
+    var onEscape: (() -> Void)?
+
+    /// Return or the keypad's Enter.
+    private static func isReturn(_ e: NSEvent) -> Bool { e.keyCode == 36 || e.keyCode == 76 }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 && !isEditable {
+            onDoubleClick?()
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, window?.firstResponder === self, Self.isReturn(event),
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command) {
+            onCommandReturn?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if Self.isReturn(event) && !hasMarkedText() {
+            if event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command) {
+                onCommandReturn?()
+            } else {
+                onReturn?()
+            }
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) { onEscape?() }
+
+    override func complete(_ sender: Any?) { onEscape?() }
 }
 
 // MARK: - the free-text box
