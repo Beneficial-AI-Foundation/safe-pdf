@@ -290,10 +290,29 @@ def saveOnce (orig : ByteArray) (doc : Doc.Doc) (s : Store) (date : String) (see
         | some why => .error s!"read-back: {why} ({got.length} marks read)"
         | none => .ok (some (out, d.doc))
 
-/-- The `save` entry: a save, then a second save after edits of the read-back store. -/
-def runSave (h : Host) (s : Store) (g : Rng) (date : String) (seed : ByteArray) : Outcome :=
+/-- The most `/Annots` elements on any page of a host. -/
+def maxPageAnnots (doc : Doc.Doc) : Nat :=
+  doc.pages.foldl (init := 0) fun acc p =>
+    match Doc.Nav.fetchDict doc lim p.num p.gen with
+    | none => acc
+    | some pd => match Doc.Nav.getL doc lim pd "Annots" with
+      | .array xs => max acc xs.length
+      | _ => acc
+
+/-- The `save` entry: a save, then a second save after edits of the read-back store.
+
+Finding F5 (as in `runWriteMarks`): on a host that already has a page with more annotations
+than the readers look at (`Annot.maxAnnots`), `Save.build` correctly refuses a save whose marks
+would not read back ("is missing after the write"); that refusal is counted as known, not as a
+violation, unless `--findings`. -/
+def runSave (findings : Bool) (h : Host) (s : Store) (g : Rng) (date : String) (seed : ByteArray) :
+    Outcome :=
   match saveOnce h.bytes h.doc s date seed with
-  | .error why => ⟨0, some why, none⟩
+  | .error why =>
+    let n := maxPageAnnots h.doc
+    if !findings && Annot.maxAnnots < n && (why.splitOn "is missing after the write").length > 1 then
+      ⟨0, none, some s!"F5 (a page of the host has {n} > {Annot.maxAnnots} annotations): {why}"⟩
+    else ⟨0, some why, none⟩
   | .ok none => ⟨1, none, none⟩
   | .ok (some (out, doc2)) =>
     let s2 := Store.load (Save.readMarks doc2 lim)
@@ -337,7 +356,7 @@ def genCase (cfg : Config) (hosts : Array Host) (g : Rng) : Case × Rng :=
   let run (k : Nat) : Option Outcome :=
     host?.map fun h => match k with
       | 0 => runWriteMarks cfg.findings h cms seed
-      | _ => runSave h s ⟨g2⟩ date seed
+      | _ => runSave cfg.findings h s ⟨g2⟩ date seed
   ({ input := orig ++ summary.toUTF8, work := orig.size + max storeSize coreMarksSize,
      workOf := some fun k => orig.size + (if k == 0 then coreMarksSize else storeSize),
      desc := s!"host {(host?.map (·.file)).getD "-"} ({orig.size} bytes), {summary}", run }, g)
