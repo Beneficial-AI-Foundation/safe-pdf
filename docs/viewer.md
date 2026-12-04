@@ -105,7 +105,8 @@ instead of a plain Command twin of the Ctrl key (task 10.9). "10.7" marks keys o
 | highlight the selection | `h` | **⌃⌘H** (Preview); `h` |
 | delete the selected mark | `Delete`; more keys: 10.7 | `Delete` (fn+⌫); ⌫: 10.7 |
 | undo / redo a mark change | 10.7: `Ctrl+Z` / `Ctrl+Shift+Z` | 10.7: ⌘Z / ⇧⌘Z |
-| save / cancel the note popup | `Ctrl+Return` / `Escape` | **⌘Return** / `Escape`, **⌘.** |
+| note popup (16.4): save and back to view / new line (edit mode) | `Return` / `Ctrl+Return` | `Return` / **⌘Return** |
+| note popup: edit (view mode) / discard the edits (edit) / close (view) | double-click / `Escape` / `Escape` | same; **⌘.** as Cancel |
 | finish the text-box editor | `Escape` (or a click elsewhere) | same |
 | dialogs (external link, Save / Don't Save / Cancel): press the focused button / cancel | `Return` / `Escape` | `Return` / `Escape`, **⌘.** |
 | selection bubble, Highlight pop-over, tools | mouse; `Escape` (its rules: task 10.6) | same |
@@ -910,15 +911,46 @@ back from a file with its own id).
   from the selection never turns the selection into a comment, task 10.17,
   `Marks.noteAnchor`; the selection bubble's Add comment has no click position, so it
   comments on the selection) adds a yellow note and opens its
-  popup (a small window: text, Delete, Save (Ctrl+Return), Cancel/Escape; closing it is
-  described below). A note shows as a
-  speech-bubble icon of 20 × 20 page units (the size of a `/Text` annotation icon; it scales
-  with the zoom as in PDF.js), its upper-left corner at the point, or right of the first
-  quad for a note on text (whose quads get a dashed outline); the icon is kept inside the page.
-  The text enters Tk by variable substitution and comes back as one event word, never parsed
-  as script.
-* **Closing a note popup without Save** (9.r12) — Escape (also while the cursor is in the
-  text), Cancel or the window's close button — follows one rule (`Marks.Store.onUnsavedClose`):
+  popup in edit mode (modes: *Note editor modes* below). A note shows as a
+  rounded sticky note of 14 × 14 page units (task 16.1(b); it scales with the zoom as in
+  PDF.js), its upper-left corner at the point, or right of the first quad for a note on text
+  (whose quads get a dashed outline) unless its icon was dragged elsewhere; the icon is kept
+  inside the page. The text enters Tk by variable substitution and comes back as one event
+  word, never parsed as script.
+* **The icon** (16.4): drawn from `Core.Write.Annots.noteGlyph`, the one geometry of the saved
+  appearance (`noteAp`) and the macOS app: a rounded square with its upper-right corner
+  folded (fill the note colour, the fold `foldShade` = ¾ of it), outlined `#3b3b44`, two text
+  lines. `Viewer.drawNoteIcon` maps every glyph point through the page transform (so on a
+  rotated page the icon turns with the page, as the renderer turns the saved one) and draws
+  the Bézier paths as Tk `-smooth raw` polygons (`glyphKnots`: knot, control, control, knot,
+  …; a straight segment gets control points equal to its ends). A note on text whose icon was
+  moved has a dashed leader line from the icon to its first quad (`Mark.iconMoved`,
+  `Viewer.leaderEnds`: between the facing edges).
+* **Moving notes** (16.4): pressing on a note icon and dragging moves the note. Past 4 pixels
+  (`noteDragPx`) the note's canvas items follow the pointer under a move cursor (`fleur`;
+  a saved note, drawn by the renderer, gets a canvas icon while dragged); on release
+  `Marks.Store.moveNote` moves it by the distance dragged in page space — a point note its
+  point, a note on text only its icon (it keeps its quads, so a highlight's comment stays
+  its comment) — as one undo step, and the status line says what moved. Saved notes are then
+  drawn from the preview, as edited saved marks are (9.5g). Less movement is a click: the note
+  is selected and its popup opens; a double click on the icon opens it in edit mode. A press
+  on the icon of the note whose popup is open does not close the popup. Save writes the moved
+  place (`/Rect`, or a comment's popup `/Rect`) and the reopen reads it back (16.2).
+* **Note editor modes** (16.4; the Tk-free mode machine `Note.step`, decisions 16.1(c) and
+  16.3): the popup opens **read-only** (view mode: the text is selectable but not editable,
+  buttons Edit and Delete); a just-created note opens in **edit** mode (buttons Save and
+  Cancel). Double-click in the text or Edit → edit. In edit, **Return** (or Save) saves and
+  goes back to view, **Ctrl+Return** (⌘Return on macOS) inserts a newline, **Escape** (or
+  Cancel, ⌘.) discards the edits and goes back to view; in view Escape closes. A **click
+  away** (a press elsewhere in the main window, 10.6) saves an edit and closes (a note left
+  blank is removed); in view it closes. The window's close button follows 9.r12 (below).
+  Opening another note is a click-away for the open one. A delete elsewhere and undo/redo
+  tell the editor (`changed`): it closes when its note is gone and shows the restored text in
+  view mode. The shell only shows: every event goes to `Viewer.noteStep` (`emit noteEv WORD
+  [TEXT]`, `Note.Event.ofWords`), which runs `Note.step` and carries out its effects in order
+  (`noteApply`: save, delete, reload, newline, close, open, raise, view, edit).
+* **Closing a note popup without Save** (9.r12; since 16.4 the window's close button, and
+  Escape or Cancel on a note without a stored text) follows one rule (`Marks.Store.onUnsavedClose`):
   a note that already has a text keeps it and the popup's edits are discarded, even when the
   popup was cleared; a note without a stored text (new, or saved empty) gets the popup's text
   when that has more than white space (as Save), and is otherwise **deleted**, through the
@@ -931,19 +963,21 @@ back from a file with its own id).
 * **Selecting, recolouring, deleting**: a click (press and release in place) on a mark selects
   it (icons before highlights, the newest first, except that a highlight wins over its comment
   on its quads (9.8); marks before links) and a note's click
-  opens its popup; a right click on a mark selects it, on empty paper deselects. A colour
+  opens its popup (a press on a note icon that moves is a drag, above); a right click on a mark selects it, on empty paper deselects. A colour
   entry recolours the selected highlight; **Delete**, Edit → Delete mark or the context menu's
   Delete mark removes it (the note popup's Delete removes its note).
 * Marks are stored in page space, so they follow zoom, rotation and page changes; a page's
   marks are drawn whenever it is shown.
 
-Not done here: free (drawn) highlights, undo. Saving: next section (9.5c). The selected-mark outline
+Not done here: free (drawn) highlights (undo: 10.7). Saving: next section (9.5c). The selected-mark outline
 is drawn per quad (PDF.js outlines the union shape).
 
 | Key / mouse | Action |
 |---|---|
 | `h`, toolbar Highlight | highlight the selection in the current colour (toolbar without a selection: Highlight tool on/off, 9.8) |
-| click on a mark | select it (a note opens its popup) |
+| click on a mark | select it (a note opens its popup, read-only) |
+| drag a note icon | move the note (16.4) |
+| double-click a note icon | open its popup in edit mode |
 | `Delete` | delete the selected mark |
 | right button | menu: … Highlight ▸ colours, Add note…, Delete mark |
 
@@ -1446,7 +1480,8 @@ or as variables inside constant procs, never as script): document and outline ti
 (`wm title`, `.ol.t insert` in `fillOutline`), link URIs (`::safepdf::askUri` inserts them into
 a text widget by variable; `clipboard append --`), file names (title, status line, dialogs'
 `-initialdir`/`-initialfile` through `::safepdf::askSavePath`/`askXfdf*` arguments), note and
-comment text (`::safepdf::noteEdit` inserts it by variable; it comes back as one `emit` word),
+comment text (`::safepdf::noteOpen`/`noteReload` insert it by variable; it comes back as one
+`emit noteEv` word),
 XFDF content (parsed in Lean, `Xfdf.readFile`; only marks reach Tk, as above), search and
 go-to text (`emit … $::safepdf::query` is one word), render errors (`-text` of a canvas item).
 Every `after`/`-command`/`bind` script is a constant (`Menu.Cmd.script`, `Toolbar` tool
@@ -1832,13 +1867,32 @@ first thumbnail 192 ms, all visible 360 ms, VmHWM 82 MiB.
 The `noteclose` case (9.r12, `Viewer.smokeNoteClose`, case 1t) runs on the text PDF and
 closes note popups without Save: a new note + Escape generated on the text widget (which has
 the focus) leaves no note and no canvas icon; typed text + Escape keeps the note with that
-text; the same note made saved, reopened by a click, cleared + Escape keeps its text and the
-document clean; an empty saved note reopened + Escape is removed and the title gets `* `; an
+text (shown in view mode since 16.4); the same note made saved, reopened by a click
+(read-only, so the clear does nothing) + Escape keeps its text and the document clean; an empty saved note reopened + Escape is removed and the title gets `* `; an
 empty comment on a highlight (Edit → Add note… with the highlight selected) is removed, the
 highlight stays; white space only on a selection is removed; the Cancel button and the
 `WM_DELETE_WINDOW` script behave as Escape (empty → removed, typed → saved); Add note… while
 an empty note's popup is open removes that note; Edit → Delete mark with the popup open
-closes it and a stale `noteClose` is ignored.
+closes it and stale `noteEv` events are ignored.
+
+The `notemove` case (16.4, `Viewer.smokeNoteMove`, case 16.4) runs on a copy of the text PDF.
+Editor modes: a new note (context menu) opens in edit (text state `normal`, packed buttons
+Cancel and Save); Return (a generated `<Key-Return>` on the text) saves and shows view
+(`disabled`, Edit and Delete); Return in view does nothing; a double click in the text (two
+timed presses 100 ms apart) edits; `<Control-Key-Return>` adds a line without saving; Escape
+discards and shows view; Edit + typing + Save saves; Edit + typing + a press on the page
+saves and closes; a click on the icon opens view, a double click on it edits, Escape twice
+closes. Moving: a press on the icon with 2 px of movement is a click (the editor opens,
+nothing moves, no undo step); a 60 × 40 px drag (press, four `<Motion>` events with
+`-state 256`, release, each with `-time`) moves the note's canvas items by that much under a
+`fleur` cursor before the release, and after it the note's point by (60, −40) / zoom page units,
+as one undo step that undo and redo step over; the `world` highlight's comment dragged away
+stays its comment (`Store.commentOf`) and gets a leader line (tag `leader`). Save (Overwrite)
+and a reopen from disk (`openFile`) keep the note's point and the comment's moved icon (still
+the comment); the now saved note — drawn by the renderer, no canvas items — dragged 50 px down
+gets a canvas icon while dragged, then the page is rendered from the preview (`State.view`)
+with the note's fill at the new place and paper at the old one; saved and reopened again it
+stays there.
 
 The `attach` case (9.r10, `Viewer.smokeAttach`, case 1v) generates `att.pdf`
 (`/PageMode /UseAttachments`, an outline, an `/EmbeddedFiles` tree with kids holding a plain
