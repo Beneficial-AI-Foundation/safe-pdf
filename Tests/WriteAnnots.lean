@@ -64,6 +64,14 @@ new strings in the clear when encrypted. Then one update moves and re-words the 
 (superseded under its own number, W11) and removes the green drawing: read back moved and
 re-worded, the green gone, the blue kept; `qpdf --check`.
 
+Moved notes (task 16.2, `runMoves`, Plan.md §6 Phase 16): the shell's store (a highlight with
+its comment, a point note, a note on a selection, an unmoved note) goes through `Save.build`
+and the strict reader (`Save.readMarks`) three times — unmoved, moved, moved back — checking
+the icon places read back, the `/Text` and popup `/Rect`s, the comment tie, that only moved
+marks are rewritten, and that a file in the older form (20-unit icons, popup at the
+highlight's rect) reads back unmoved and is not rewritten. The note appearance's `/BBox` is
+`[0 0 14 14]` (task 16.1(b)).
+
 Environment: `SAFEPDF_WRITEANNOTS_CORPUS=FILE` also writes a highlight over the first text
 line of page 1 of `FILE` plus a note, and checks reopen, read-back and our render;
 `SAFEPDF_WRITE_OUT=DIR` keeps the written files (`DIR/annots-*.pdf`).
@@ -296,8 +304,8 @@ def readBack (out : ByteArray) : IO Nat := do
             (contains (Print.printObj (.dict s1.dict)) (ascii "/BM /Multiply")))
           f := f + (← check "highlight AP content fills the quad"
             (contains s1.data.toList (ascii "38. 136. m")))
-          f := f + (← check "note AP is a form with /BBox [0 0 20 20]"
-            (Dict.get? s3.dict (nm "BBox") == some (.array [.int 0, .int 0, .int 20, .int 20])))
+          f := f + (← check "note AP is a form with /BBox [0 0 14 14]"
+            (Dict.get? s3.dict (nm "BBox") == some (.array [.int 0, .int 0, .int 14, .int 14])))
         | _, _ => f := f + (← check "appearance streams resolve" false)
       | _, _, _, _, _ => f := f + (← check "raw annotation dictionaries" false)
     | _, _ => f := f + (← check "pageAnnotations" false)
@@ -683,6 +691,132 @@ def runEditors (ctx : String) (orig : System.FilePath) (enc : Bool) : IO Nat := 
   | _, _ => f := f + (← check s!"{ctx}: references of the free text / ink" false)
   return f
 
+/-- The store of the moved-notes run (task 16.2): highlight 1 with its comment 2 on page 1, a
+point note 3, and on page 2 a note 4 on a selection and an unmoved note 5. -/
+def moveStore (_ : Unit) : Shell.App.Marks.Store :=
+  let s : Shell.App.Marks.Store := {}
+  let (s, _) := (s.addHighlight 0 .yellow [⟨38, 114, 210, 136⟩]).getD (s, 0)
+  let (s, _) := s.addNote 0 .yellow "the comment" (.quads [⟨38, 114, 210, 136⟩] none)
+  let (s, _) := s.addNote 0 .green "at a point" (.point ⟨250, 180⟩)
+  let (s, _) := s.addNote 1 .blue "on a selection" (.quads [⟨28, 146, 130, 166⟩] none)
+  let (s, _) := s.addNote 1 .pink "unmoved" (.quads [⟨28, 120, 100, 130⟩] none)
+  s
+
+/-- The icon box of mark `id` among `ms` on page box `pb`. -/
+def iconOf (pb : Raster.Geom.Box) (ms : List Shell.App.Marks.Mark) (id : Nat) :
+    Option Raster.Geom.Box :=
+  (ms.find? (·.id == id)).bind (·.iconBox pb)
+
+/-- Whether mark `id` among `ms` has a moved icon. -/
+def movedOf (ms : List Shell.App.Marks.Mark) (id : Nat) : Bool :=
+  (ms.find? (·.id == id)).any (·.iconMoved)
+
+/-- **Moved notes through Save and the strict reader** (task 16.2, Decisions 16.1(a)): the
+store of `moveStore` saved into the fixture (`Save.build`), reopened and read back
+(`Save.readMarks`, `Store.load`): nothing moved and nothing to rewrite; then the comment, the
+point note and the selection note moved (`Store.moveNote`) and saved: only those are written
+(the unmoved note is not), the `/Text` `/Rect` and the popup's `/Rect` are the new icon boxes,
+the read-back gives the same places and the comment its highlight; then both quad icons moved
+back: they read back unmoved and the popup's `/Rect` is the highlight's again. Also a file in
+the form older builds wrote (20-unit `/Text` `/Rect` on the default corner, the popup at the
+highlight's rect) reads back unmoved and is not rewritten. -/
+def runMoves : IO Nat := do
+  let lim := Limits.default
+  let bytes ← IO.FS.readBinFile fixture
+  let .ok d := Api.openBytes bytes | check "moves: open" false
+  let mut f := 0
+  let some pb0 := Shell.App.Save.pageBox d.doc 0 | check "moves: page box" false
+  let some pb1 := Shell.App.Save.pageBox d.doc 1 | check "moves: page box" false
+  let .ok (out1, got1, _) := Shell.App.Save.build lim d.doc (moveStore ()) date ByteArray.empty
+    | check "moves: first save" false
+  f := f + (← check "moves: first save reads back unmoved" (got1.length == 5 &&
+    [2, 3, 4, 5].all (!movedOf got1 ·)) (reprStr (got1.map (·.kind))))
+  let .ok d1 := Api.openBytes out1 | check "moves: reopen 1" false
+  let s1 := Shell.App.Marks.Store.load (Shell.App.Save.readMarks d1.doc lim)
+  let plan1 := Shell.App.Save.edits d1.doc (Shell.App.Save.scan d1.doc lim) s1 date2
+  f := f + (← check "moves: nothing to rewrite after reopen" (!s1.dirty &&
+    (match plan1 with | .ok p => p.isEmpty | .error _ => false)))
+  -- move the comment, the point note and the selection note
+  let s2 := ((s1.moveNote pb0 2 60 (-40)).moveNote pb0 3 (1 / 3) (25 / 2)).moveNote pb1 4 (-20) 30
+  f := f + (← check "moves: moved saved notes are changes" (s2.dirty &&
+    s2.changedSaved.map (·.id) == [2, 3, 4]) (reprStr (s2.changedSaved.map (·.id))))
+  let .ok (out2, got2, n2) := Shell.App.Save.build lim d1.doc s2 date2 ByteArray.empty
+    | check "moves: second save" false (match Shell.App.Save.build lim d1.doc s2 date2 ByteArray.empty with
+        | .error e => e | .ok _ => "")
+  f := f + (← check "moves: second save is an update of the first" (out2.extract 0 out1.size == out1))
+  f := f + (← check "moves: only the moved marks are written (highlight 1 with comment 2, 3, 4)"
+    (n2 == 4) s!"{n2}")
+  let close (a b : Option Raster.Geom.Box) : Bool :=
+    Shell.App.Save.close ((a.map Shell.App.Save.boxNums).getD [])
+      ((b.map Shell.App.Save.boxNums).getD [1])
+  f := f + (← check "moves: read back at the new places"
+    (close (iconOf pb0 got2 2) (some ⟨270, 82, 284, 96⟩) &&
+     close (iconOf pb0 got2 3) (some ⟨250 + 1 / 3, 178.5, 264 + 1 / 3, 192.5⟩) &&
+     close (iconOf pb1 got2 4) (some ⟨110, 182, 124, 196⟩) &&
+     movedOf got2 2 && movedOf got2 4 && !movedOf got2 5)
+    (reprStr (got2.map (·.kind))))
+  let .ok d2 := Api.openBytes out2 | check "moves: reopen 2" false
+  let s2r := Shell.App.Marks.Store.load (Shell.App.Save.readMarks d2.doc lim)
+  f := f + (← check "moves: the moved comment is still the highlight's"
+    (((s2r.find? 1).bind s2r.commentOf).map (·.id) == some 2))
+  let rectIs (page : Nat) (n : String) (b : Raster.Geom.Box) : Bool :=
+    (rawByNm d2.doc lim page n).any fun dd =>
+      Dict.get? dd kRect == some (rectObj (Shell.App.Save.rectOfBox b))
+  f := f + (← check "moves: /Text /Rect and popup /Rect are the icon boxes"
+    (rectIs 1 "safepdf-mark-4" ⟨110, 182, 124, 196⟩ &&
+     rectIs 0 "safepdf-mark-1-popup-2" ⟨270, 82, 284, 96⟩))
+  f := f + (← check "moves: nothing to rewrite after the second reopen"
+    (match Shell.App.Save.edits d2.doc (Shell.App.Save.scan d2.doc lim) s2r date2 with
+     | .ok p => p.isEmpty && !s2r.dirty
+     | .error _ => false))
+  -- move both quad icons back to their default places
+  let s3 := (s2r.moveNote pb0 2 (-60) 40).moveNote pb1 4 20 (-30)
+  f := f + (← check "moves: moved back in the model" (!movedOf s3.marks.toList 2 &&
+    !movedOf s3.marks.toList 4 && s3.dirty))
+  match Shell.App.Save.build lim d2.doc s3 date2 ByteArray.empty with
+  | .error e => f := f + (← check "moves: third save" false e)
+  | .ok (out3, got3, _) =>
+    f := f + (← check "moves: moved back reads back unmoved"
+      (!movedOf got3 2 && !movedOf got3 4 &&
+        close (iconOf pb1 got3 4) (some ⟨130, 152, 144, 166⟩)))
+    match Api.openBytes out3 with
+    | .error e => f := f + (← check "moves: reopen 3" false e.message)
+    | .ok d3 =>
+      let hlRect := (rawByNm d3.doc lim 0 "safepdf-mark-1").bind (Dict.get? · kRect)
+      f := f + (← check "moves: the popup is at the highlight's rect again" (hlRect.isSome &&
+        ((rawByNm d3.doc lim 0 "safepdf-mark-1-popup-2").bind (Dict.get? · kRect)) == hlRect))
+  -- the form older builds wrote: a 20-unit icon on the default corner, the popup at the
+  -- highlight's rect
+  let old : List Mark :=
+    [ { page := 0, kind := .highlight, quads := [Quad.ofBox 38 114 210 136], rect := ⟨0, 0, 0, 0⟩,
+        color := (1, 1, 152 / 255), id := 1, date, contents := "old comment", commentId := some 2 },
+      { page := 1, kind := .note, quads := [Quad.ofBox 28 120 100 130],
+        rect := ⟨100, 110, 120, 130⟩, color := (1, 1, 152 / 255), id := 3, date,
+        contents := "old note" },
+      { page := 1, kind := .note, quads := [Quad.ofBox 200 180 290 196],
+        rect := ⟨280, 176, 300, 196⟩, color := (1, 1, 152 / 255), id := 4, date,
+        contents := "old note at the edge" } ]
+  match writeMarks lim d.doc old with
+  | .error e => f := f + (← check "moves: old form write" false (Api.Error.message (.pdf e)))
+  | .ok outO =>
+    match Api.openBytes outO with
+    | .error e => f := f + (← check "moves: old form reopen" false e.message)
+    | .ok dO =>
+      let gotO := Shell.App.Save.readMarks dO.doc lim
+      let sO := Shell.App.Marks.Store.load gotO
+      f := f + (← check "moves: an older file reads back unmoved"
+        (gotO.length == 4 && !movedOf gotO 2 && !movedOf gotO 3 &&
+          ((sO.find? 1).bind sO.commentOf).map (·.id) == some 2) (reprStr (gotO.map (·.kind))))
+      -- the icon clamped at the right edge (20 units then, 14 now) is an explicit corner 6
+      -- units left of the default, placed inside the page all the same
+      f := f + (← check "moves: an older edge icon reads back as an explicit corner"
+        (movedOf gotO 4 && close (iconOf pb1 gotO 4) (some ⟨280, 182, 294, 196⟩)))
+      f := f + (← check "moves: an older file is not rewritten"
+        (match Shell.App.Save.edits dO.doc (Shell.App.Save.scan dO.doc lim) sO date2 with
+         | .ok p => p.isEmpty
+         | .error _ => false))
+  return f
+
 /-- Encrypted variants of the fixture (task 9.5f; `Tests/fixtures-write/encrypted/`,
 `generate.py`): RC4-40, RC4-128, AES-128, AES-256, and AES-256 with an xref stream. -/
 def encFixtures : List String :=
@@ -803,6 +937,7 @@ def run : IO Nat := do
       f := f + (← external "annots-text.pdf" fixture out true)
       f := f + (← runEdits "plain" fixture out false)
       f := f + (← runEditors "plain" fixture false)
+      f := f + (← runMoves)
       -- a second update on top of the first
       match Api.openBytes out with
       | .ok d2 =>

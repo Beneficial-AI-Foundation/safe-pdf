@@ -218,7 +218,7 @@ def addNote (h : Handle) (page : USize) (color : UInt8) (text : String) (anchor 
       | some [pt] => pure (Anchor.point pt)
       | _ => throw "a point anchor needs exactly two coordinates"
     | 1 => match boxesOf nums with
-      | some (q :: qs) => pure (Anchor.quads (q :: qs))
+      | some (q :: qs) => pure (Anchor.quads (q :: qs) none)
       | _ => throw "a quad anchor needs at least one quad"
     | _ => throw "unknown anchor kind"
   let (s, id) := h.store.addNote p c text anc
@@ -234,7 +234,7 @@ def addComment (h : Handle) (id : USize) (text : String) : EditResult := do
   match h.store.noteOn m.page m.quads with
   | some nid => return (h, satU nid)
   | none =>
-    let (s, nid) := h.store.addNote m.page m.color text (.quads m.quads)
+    let (s, nid) := h.store.addNote m.page m.color text (.quads m.quads none)
     edit h s (id := nid)
 
 /-- Font size bounds of free text (task 9.9, PDF.js's 5–100). -/
@@ -420,7 +420,7 @@ def noteAnchor (sel : FloatArray) (click : UInt8) (x y : Float) : UInt8 :=
     | some pt =>
       match Marks.noteAnchor qs pt with
       | none => 0
-      | some (.quads _) => 1
+      | some (.quads _ _) => 1
       | some (.point _) => 2
 
 /-! ## Listing -/

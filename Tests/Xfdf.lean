@@ -1,7 +1,7 @@
 import SafePdf.Shell.App.Xfdf
 
 /-!
-# XFDF import/export (tasks 9.5d, 9.11)
+# XFDF import/export (tasks 9.5d, 9.11, 16.2)
 
 Plan.md §6 Phase 9 ("Persistence — annotations inside the PDF": XFDF stays as import/export).
 The pure module `SafePdf.Shell.App.Xfdf` carries most checks as `#guard`s; this suite covers
@@ -13,6 +13,9 @@ what needs files or large inputs:
   a `<popup name="safepdf-mark-H-popup-C">` inside the `<highlight>`, with no `<text>` of its
   own, and comes back with its id; 9.5d's form (a separate `<text>` with `coords`) is still
   imported, as is a foreign popup without our name (fresh id);
+* moved notes (task 16.2): a moved point note, a moved selection-note icon (its `rect`) and a
+  moved highlight comment (its `<popup rect>`) round-trip through a file on an A4 page box
+  given to the importer, the comment stays its highlight's, and re-import adds nothing;
 * free text and ink (task 9.9): `<freetext>` with `<contents>` and `<defaultappearance>`,
   `<ink>` with `<inklist><gesture>` — export → file → import is the identity (text with
   markup characters and a non-WinAnsi character, position, size, colour; strokes in order,
@@ -50,8 +53,8 @@ def sample : Store :=
   let (s, _) := (s.addHighlight 0 .yellow [⟨72.5, 700, 300.125, 712⟩, ⟨72.5, 688, 150, 700⟩]).getD (s, 0)
   let (s, _) := s.addNote 0 .pink "Grüße <&> \"q\" 'a' ]]> &amp;\n\ttab\r😀 𝔸 日本" (.point ⟨400, 500⟩)
   let (s, _) := (s.addHighlight 3 .green [⟨10, 10, 20, 20⟩]).getD (s, 0)
-  let (s, _) := s.addNote 3 .green "its comment" (.quads [⟨10, 10, 20, 20⟩])
-  let (s, _) := s.addNote 1 .red "on a selection" (.quads [⟨1, 2, 3, 4⟩, ⟨5, 6, 7, 8⟩])
+  let (s, _) := s.addNote 3 .green "its comment" (.quads [⟨10, 10, 20, 20⟩] none)
+  let (s, _) := s.addNote 1 .red "on a selection" (.quads [⟨1, 2, 3, 4⟩, ⟨5, 6, 7, 8⟩] none)
   let (s, _) := s.addNote 2 .blue "" (.point ⟨50, 60⟩)
   s
 
@@ -90,26 +93,26 @@ def samples : List Expect :=
   [ { file := "acrobat.xfdf",
       marks := [⟨0, 0, .yellow, .highlight [⟨72.024, 703.21, 301.66, 715.33⟩]⟩,
                 ⟨0, 0, .yellow, .note "Key result — see Table 2\ncheck eq. (3)"
-                  (.quads [⟨72.024, 703.21, 301.66, 715.33⟩])⟩,
+                  (.quads [⟨72.024, 703.21, 301.66, 715.33⟩] none)⟩,
                 ⟨0, 1, .yellow, .note "Typo here?" (.point ⟨400.5, 620.25⟩)⟩],
       skipped := ["text", "underline"], ignored := 0 },
     { file := "foxit.xfdf",
       marks := [⟨0, 0, .yellow, .highlight [⟨56.7, 513.2, 540.3, 524.9⟩, ⟨56.7, 500.1, 300, 511.8⟩]⟩,
                 ⟨0, 0, .yellow, .note "two lines, with a comment & an ampersand"
-                  (.quads [⟨56.7, 513.2, 540.3, 524.9⟩, ⟨56.7, 500.1, 300, 511.8⟩])⟩,
+                  (.quads [⟨56.7, 513.2, 540.3, 524.9⟩, ⟨56.7, 500.1, 300, 511.8⟩] none)⟩,
                 ⟨0, 2, .green, .highlight [⟨100, 100, 200, 112⟩]⟩,
                 ⟨0, 2, .pink, .note "Fußnote prüfen" (.point ⟨500, 720⟩)⟩],
       skipped := ["squiggly", "strikeout"], ignored := 0 },
     { file := "okular-style.xfdf",
       marks := [⟨0, 4, .blue, .highlight [⟨90, 400, 250, 412⟩]⟩,
-                ⟨0, 4, .blue, .note "a <CDATA> comment & more" (.quads [⟨90, 400, 250, 412⟩])⟩,
+                ⟨0, 4, .blue, .note "a <CDATA> comment & more" (.quads [⟨90, 400, 250, 412⟩] none)⟩,
                 ⟨0, 4, .yellow, .note "line one\nline two" (.point ⟨300, 324⟩)⟩,
                 ⟨0, 4, .yellow, .ink [[⟨1, 1⟩, ⟨2, 2⟩]] 1 100 (0, 0, 0)⟩],
       skipped := [], ignored := 1 },
     { file := "pdfjs-style.xfdf",
       marks := [⟨0, 0, .red, .highlight [⟨72, 616, 300, 628⟩, ⟨72, 600, 180, 612⟩]⟩,
                 ⟨0, 0, .red, .note "📌 pinned\ttab\rand CR — “quotes”"
-                  (.quads [⟨72, 616, 300, 628⟩, ⟨72, 600, 180, 612⟩])⟩,
+                  (.quads [⟨72, 616, 300, 628⟩, ⟨72, 600, 180, 612⟩] none)⟩,
                 ⟨0, 1, .pink, .highlight [⟨10, 10, 50, 20⟩]⟩,
                 ⟨0, 1, .blue, .note "日本語のメモ" (.point ⟨100, 220⟩)⟩,
                 ⟨0, 1, .yellow, .freeText "typed" ⟨0, 20⟩ 10 (0, 0, 0)⟩,
@@ -157,6 +160,31 @@ def run : IO Nat := do
     let (s2, ids2, dups2) := importItems s rep.items
     failures := failures + (← check "re-import idempotent"
       (ids2.isEmpty && dups2 == 6 && s2.marks.size == 6))
+  -- 1m. Moved notes (task 16.2): a point note, a selection note's icon and a highlight's
+  -- comment moved; through a file, with the page boxes given to the importer.
+  let box (_ : Nat) : Option Box := some ⟨0, 0, 595, 842⟩
+  let moved := ((sample.moveNote ⟨0, 0, 595, 842⟩ 2 15 (-7.5)).moveNote ⟨0, 0, 595, 842⟩ 4 100 200)
+    |>.moveNote ⟨0, 0, 595, 842⟩ 5 (1 / 7) 0
+  let xmlM := toXfdf moved box "D:20261120120000Z" none
+  let (h, pathM) ← IO.FS.createTempFile
+  h.putStr xmlM
+  h.flush
+  let rM ← readFile {} pathM.toString (pages := some 5) (boxes := box)
+  IO.FS.removeFile pathM
+  match rM with
+  | .error e => failures := failures + (← check "moved notes read back" false e)
+  | .ok rep =>
+    let (s, _, _) := importItems {} rep.items
+    let ib (st : Store) (id : Nat) := (st.find? id).bind (·.iconBox ⟨0, 0, 595, 842⟩)
+    failures := failures + (← check "moved notes round trip" (sameMarks s moved &&
+      ib s 2 == some ⟨415, 478.5, 429, 492.5⟩ && ib s 4 == some ⟨120, 206, 134, 220⟩ &&
+      ((s.find? 3).bind s.commentOf).map (·.id) == some 4 &&
+      ((s.find? 5).map (·.iconMoved)) == some true && ((s.find? 6).map (·.iconMoved)) == some false)
+      s!"{reprStr (rep.items.map (·.kind))}")
+    failures := failures + (← check "moved comment in its popup's rect"
+      ((xmlM.splitOn "<popup page=\"3\" rect=\"120,206,134,220\"").length == 2) xmlM)
+    let (_, ids2, _) := importItems s rep.items
+    failures := failures + (← check "moved notes re-import adds nothing" ids2.isEmpty)
   -- 1a. Free text and ink (task 9.9).
   let xmlEd := toXfdf sampleEd (fun _ => some ⟨0, 0, 612, 792⟩) "D:20261120120000Z" none
   let (h, pathEd) ← IO.FS.createTempFile

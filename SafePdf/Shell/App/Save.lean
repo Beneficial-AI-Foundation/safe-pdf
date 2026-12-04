@@ -7,7 +7,7 @@ import SafePdf.Shell.Read
 import Std.Time.DateTime.Timestamp
 
 /-!
-# Saving marks into the PDF (task 9.5c; Plan.md §4 S8/C7, §6 Phase 9 "Persistence — annotations inside the PDF", §10 `SafePdf/Shell/`)
+# Saving marks into the PDF (task 9.5c; Plan.md §4 S8/C7, §6 Phase 9 "Persistence — annotations inside the PDF", §6 Phase 16 "Notes UX", §10 `SafePdf/Shell/`)
 
 The Tk-free save flow of the viewer (unverified shell code; the pure parts are checked by
 `#guard`s). The viewer (`Viewer.save`) asks the questions; this module converts, writes,
@@ -24,6 +24,22 @@ checks and stores.
   notes are `/Text` annotations with `/QuadPoints` for their anchor (rule A2). Files saved by
   older builds (9.5c: the comment as a separate `/Text`) are still read; their comment note is
   moved into the highlight on the next save (its `/Text` reference removed).
+* **Moved notes** (task 16.2, Decisions 16.1(a)): a `/Text` note's `/Rect` is its icon box
+  wherever the reader dragged it (`Mark.iconBox`); a highlight's comment has no icon of its
+  own in the file, so a moved comment's icon box is written as its **popup's `/Rect`**
+  (`Core.Write.Annots.Mark.popupRect`; unmoved: the highlight's rect, as before), where
+  pdf.js and Acrobat open the popup. Read back (`iconFromRect`): a `/Text` note with quads
+  gets `icon := none` when its `/Rect`'s upper-left corner is within `tol` of the default
+  place on the page (`Marks.homeCorner` on `pageBox`), else that corner; a comment likewise
+  from its popup's `/Rect` (`Marks.iconFromPopup`), and `none` when the popup's `/Rect` is the
+  highlight's own or not an icon-sized box (another writer's popup window).
+  Files from before Phase 16 thus read back unmoved: their 20-unit icon has the same
+  upper-left corner as the default 14-unit one (only an icon clamped at the right or bottom
+  page edge reads back as an explicit corner 6 units off, which `iconBox` places inside the
+  page just the same), and their popups have the highlight's rect. `edits` supersedes a saved
+  note or highlight whose note or comment icon box differs from the file's by more than
+  `tol` (and leaves unmoved ones alone, whatever icon size the file has); `verify` compares
+  icon boxes (`sameMark`).
 * **Free text and ink** (task 9.9): free text becomes `/FreeText` (rules A12/A13: `/Contents`,
   `/DA` with the font size and colour, the box `Core.Write.Annots.freeTextBox` at its
   upper-left corner, a Helvetica appearance), ink becomes `/Ink` (rules A14/A15: `/InkList`
@@ -53,9 +69,9 @@ checks and stores.
   (S8; the writer guarantees it, C7, and it is checked again here), must reopen through the
   **strict** parser (`Api.openBytes` with `allowRepair := false`), and reading the marks back
   (`readMarks`) must give every mark of the store (`sameMark`: page, kind, colour, text, quads
-  and icon box within 1/500 of a unit — the writer rounds coordinates to 1/1000; a comment
-  note takes its highlight's colour), each written id exactly once, and no deleted id. Only
-  then is the file written.
+  and icon box, so a moved icon's place, within 1/500 of a unit — the writer rounds
+  coordinates to 1/1000; a comment note takes its highlight's colour), each written id
+  exactly once, and no deleted id. Only then is the file written.
 * **Fresh AES IVs** (task 12.4, `Core.Write.Encrypt` rule E3'): every save of an encrypted
   document takes fresh bytes from the operating system (`freshSeed`: 32 bytes of
   `/dev/urandom` followed by 32 bytes of Lean's `IO.getRandomBytes` — libuv's `uv_random`,
@@ -114,10 +130,11 @@ checks and stores.
   boxes of its `/QuadPoints`, and when it has a non-empty `/Contents` also its comment: a note
   with that text anchored to the same quads, in the highlight's colour, with the id `CID`
   from its popup's `/NM` (a popup without one — files written by Core directly — gets a
-  fresh id after every other id of the file, in scan order); `/Subtype /Text` → a note with
-  `/Contents`, anchored to its `/QuadPoints` when it has any (rule A2 of 9.5b), else to the
-  upper-left corner of its `/Rect`; the colour is the palette colour nearest to `/C`
-  (`nearestColor`).
+  fresh id after every other id of the file, in scan order) and its icon place from the
+  popup's `/Rect` (task 16.2); `/Subtype /Text` → a note with `/Contents`, anchored to its
+  `/QuadPoints` when it has any (rule A2 of 9.5b; the icon place from `/Rect`, task 16.2),
+  else to the upper-left corner of its `/Rect`; the colour is the palette colour nearest to
+  `/C` (`nearestColor`).
 -/
 
 namespace SafePdf.Shell.App.Save
@@ -168,6 +185,9 @@ def nowDate : IO String := do
 
 /-! ## Marks → Core mark records -/
 
+/-- A page-space box as a writer rectangle. -/
+def rectOfBox (b : Box) : Write.Annots.Rect := ⟨b.llx, b.lly, b.urx, b.ury⟩
+
 /-- A page-space box as a writer quad (upper-left, upper-right, lower-left, lower-right). -/
 def quadOf (b : Box) : Write.Annots.Quad := Write.Annots.Quad.ofBox b.llx b.lly b.urx b.ury
 
@@ -183,11 +203,13 @@ def toCore (pb : Box) (date : String) (m : Mark) (comment : Option Mark := none)
     else some { page := m.page, kind := .highlight, quads := qs.map quadOf,
                 rect := ⟨0, 0, 0, 0⟩, color := m.color.unit, id := m.id, date,
                 contents := (comment.map (·.text)).getD "",
-                commentId := comment.map (·.id) }
+                commentId := comment.map (·.id),
+                popupRect := comment.bind fun n =>
+                  if n.iconMoved then (n.iconBox pb).map rectOfBox else none }
   | .note t _ =>
     (m.iconBox pb).map fun ib =>
       { page := m.page, kind := .note, quads := m.quads.map quadOf,
-        rect := ⟨ib.llx, ib.lly, ib.urx, ib.ury⟩, color := m.color.unit, contents := t,
+        rect := rectOfBox ib, color := m.color.unit, contents := t,
         id := m.id, date }
   | .freeText t p sz c =>
     some { page := m.page, kind := .freeText, quads := [], rect := ⟨p.x, p.y, p.x, p.y⟩,
@@ -203,6 +225,9 @@ def pageBox (doc : Doc.Doc) (i : Nat) : Option Box :=
   doc.pages[i]?.map fun p => Box.ofRect p.cropBox
 
 /-! ## Reading marks back -/
+
+/-- US Letter, the page box when a page has none (it always has one in a document we read). -/
+def letterBox : Box := ⟨0, 0, 612, 792⟩
 
 /-- The palette colour nearest to `/C` components `cs` (yellow when `/C` is not three
 numbers). -/
@@ -247,6 +272,34 @@ def boxesOf : List Rat → List Box
 
 #guard boxesOf [100, 708, 166, 708, 100, 698, 166, 698, 1, 2] == [⟨100, 698, 166, 708⟩]
 
+/-- Tolerance of the read-back comparison (the writer rounds to 1/1000). -/
+def tol : Rat := 1 / 500
+
+/-- Two lists of numbers agree within `tol`. -/
+def close (a b : List Rat) : Bool :=
+  a.length == b.length && (a.zip b).all fun (x, y) => x - y ≤ tol && y - x ≤ tol
+
+/-- A box as four numbers. -/
+def boxNums (b : Box) : List Rat := [b.llx, b.lly, b.urx, b.ury]
+
+/-- The numbers of a note's icon box on page box `pb` (empty for other marks). -/
+def iconNums (pb : Box) (m : Mark) : List Rat := ((m.iconBox pb).map boxNums).getD []
+
+/-- **The icon place of a note on the quads `qs`** read back from the box `r` its icon was
+saved at (a `/Text` note's `/Rect`, a highlight comment's popup `/Rect`; task 16.2): see
+`Marks.iconFromBox` (the default place within `tol` gives `none`). -/
+def iconFromRect (pb : Box) (qs : List Box) (r : Box) : Option Pt := Marks.iconFromBox pb qs r
+
+#guard Marks.placeTol == tol
+
+#guard iconFromRect ⟨0, 0, 612, 792⟩ [⟨100, 686, 111, 696⟩] ⟨111, 682, 125, 696⟩ == none
+-- An older file's 20-unit icon on the same corner reads back unmoved.
+#guard iconFromRect ⟨0, 0, 612, 792⟩ [⟨100, 686, 111, 696⟩] ⟨111, 676, 131, 696⟩ == none
+#guard iconFromRect ⟨0, 0, 612, 792⟩ [⟨100, 686, 111, 696⟩] ⟨111.001, 681.999, 125, 696.001⟩ ==
+  none
+#guard iconFromRect ⟨0, 0, 612, 792⟩ [⟨100, 686, 111, 696⟩] ⟨200, 300, 214, 314⟩ ==
+  some ⟨200, 314⟩
+
 /-- The text of a text-string value (empty when it is not a string). -/
 def textOf (o : PdfObject) : String :=
   match o with
@@ -275,7 +328,10 @@ def markOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (ad : Dict) : Option M
         let r ← Doc.rectOf (get "Rect")
         let b := Box.ofRect r
         some ⟨id, page, color, .note text (.point ⟨b.llx, b.ury⟩)⟩
-      else some ⟨id, page, color, .note text (.quads quads)⟩
+      else
+        let icon := (Doc.rectOf (get "Rect")).bind fun r =>
+          iconFromRect ((pageBox doc page).getD letterBox) quads (Box.ofRect r)
+        some ⟨id, page, color, .note text (.quads quads icon)⟩
     else if n == Name.ofString "FreeText" then
       let r ← Doc.rectOf (get "Rect")
       let b := Box.ofRect r
@@ -313,9 +369,20 @@ structure Entry where
   comment : String := ""
   /-- The comment note's id from the popup's `/NM` (rule A11). -/
   commentId : Option Nat := none
+  /-- Where the reader moved the comment's icon (task 16.2): from the popup's `/Rect`
+  (`Marks.iconFromPopup`); `none` when the popup is at the highlight's own `/Rect` (unmoved,
+  and every file written before Phase 16), is not an icon-sized box, or is on the default
+  place. -/
+  commentIcon : Option Pt := none
   /-- `/CreationDate`, kept when the annotation is superseded. -/
   created : String := ""
   deriving Inhabited
+
+/-- The comment note of a highlight's entry `e`, with id `cid`: its text, anchored to the
+highlight's quads, its icon where the popup's `/Rect` puts it (`Entry.commentIcon`), in the
+highlight's colour. -/
+def Entry.commentMark (e : Entry) (cid : Nat) : Mark :=
+  ⟨cid, e.mark.page, e.mark.color, .note e.comment (.quads e.mark.quads e.commentIcon)⟩
 
 /-- The comment id in a popup `/NM` `safepdf-mark-ID-popup-CID` (rule A11). -/
 def commentIdOf (id : Nat) (popupNm : String) : Option Nat :=
@@ -339,13 +406,19 @@ def entryOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (a : PdfObject) : Opt
   let popup := match Doc.Nav.raw ad "Popup" with
     | some (.ref n g) => some (n, g)
     | _ => none
-  let popNm := match Doc.Nav.raw ad "Popup" with
+  let popDict : Option Dict := match Doc.Nav.raw ad "Popup" with
     | some o => match Doc.Nav.res doc limits o with
-      | .dict pd => textOf (Doc.Nav.getL doc limits pd "NM")
-      | _ => ""
+      | .dict pd => some pd
+      | _ => none
+    | none => none
+  let popNm := match popDict with
+    | some pd => textOf (Doc.Nav.getL doc limits pd "NM")
     | none => ""
+  let rectAt (d : Dict) : Option Box := (Doc.rectOf (Doc.Nav.getL doc limits d "Rect")).map Box.ofRect
+  let commentIcon := (popDict.bind rectAt).bind fun pr =>
+    Marks.iconFromPopup ((pageBox doc page).getD letterBox) m.quads pr (rectAt ad)
   return { mark := m, ref, popup, comment := textOf (Doc.Nav.getL doc limits ad "Contents"),
-           commentId := commentIdOf m.id popNm, created }
+           commentId := commentIdOf m.id popNm, commentIcon, created }
 
 /-- **Our annotations in `doc`**, page by page in `/Annots` order (see the module doc). -/
 def scan (doc : Doc.Doc) (limits : Limits) : List Entry :=
@@ -371,7 +444,7 @@ def marksOf (es : List Entry) : List Mark :=
       let (cid, next) := match e.commentId with
         | some c => (c, next)
         | none => (next, next + 1)
-      (ms ++ [e.mark, ⟨cid, e.mark.page, e.mark.color, .note e.comment (.quads e.mark.quads)⟩],
+      (ms ++ [e.mark, e.commentMark cid],
         next)
   (es.foldl step ([], top + 1)).1
 
@@ -379,16 +452,6 @@ def marksOf (es : List Entry) : List Mark :=
 def readMarks (doc : Doc.Doc) (limits : Limits) : List Mark := marksOf (scan doc limits)
 
 /-! ## Checks -/
-
-/-- Tolerance of the read-back comparison (the writer rounds to 1/1000). -/
-def tol : Rat := 1 / 500
-
-/-- Two lists of numbers agree within `tol`. -/
-def close (a b : List Rat) : Bool :=
-  a.length == b.length && (a.zip b).all fun (x, y) => x - y ≤ tol && y - x ≤ tol
-
-/-- A box as four numbers. -/
-def boxNums (b : Box) : List Rat := [b.llx, b.lly, b.urx, b.ury]
 
 /-- The numbers of free text or ink that the writer rounds (position; stroke points), and
 those it keeps exactly (size, thickness, opacity, colour bytes). -/
@@ -406,7 +469,7 @@ def sameMark (pb : Box) (m got : Mark) : Bool :=
   m.id == got.id && m.page == got.page && m.color == got.color && m.isNote == got.isNote &&
   m.isEditor == got.isEditor &&
   m.text == got.text && close m.quadPoints got.quadPoints &&
-  close ((m.iconBox pb).map boxNums |>.getD []) ((got.iconBox pb).map boxNums |>.getD []) &&
+  close (iconNums pb m) (iconNums pb got) &&
   close (editorNums m.kind).1 (editorNums got.kind).1 &&
   (editorNums m.kind).2 == (editorNums got.kind).2
 
@@ -789,9 +852,15 @@ def edits (doc : Doc.Doc) (file : List Entry) (store : Store) (date : String)
     | some e =>
       let fileComment := if e.comment.isEmpty then none else some (e.commentId, e.comment)
       let wantComment := comment.map fun n => (some n.id, n.text)
+      -- A moved note or comment icon (task 16.2) is a change; an unmoved one is not, even
+      -- when the file holds an older 20-unit icon (both sides are placed by `iconBox`).
+      let iconSame := if m.isNote then close (iconNums pb e.mark) (iconNums pb m)
+        else match comment with
+          | some n => close (iconNums pb (e.commentMark n.id)) (iconNums pb n)
+          | none => true
       let same := if m.isEditor then e.mark.kind.same m.kind
         else e.mark.color == m.color && e.mark.text == m.text &&
-          (m.isNote || fileComment == wantComment)
+          (m.isNote || fileComment == wantComment) && iconSame
       if !same then
         let some ref := e.ref
           | throw s!"mark {m.id} is stored directly in the page's /Annots and cannot be changed"
