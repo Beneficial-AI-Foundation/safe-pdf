@@ -286,7 +286,11 @@ def textP (name : String) (n0 maxN : Nat) (mk : Nat → ByteArray) (expect : Nat
 
 /-- Rendering at zoom 1. -/
 def renderP (name : String) (n0 maxN : Nat) (mk : Nat → ByteArray) (known : Option String := none)
-    (lim : Limits := {}) : Probe :=
+    -- Render probes measure the renderer's scaling, not the render work allowance (13.4b; that
+    -- has its own tests and adversarial files), so the allowance is raised by default: as the
+    -- renderer got faster (13.19) the calibration grew `rect-fills` past the default allowance
+    -- and `Api.renderPage` correctly answered `limitExceeded .renderWork`.
+    (lim : Limits := { renderStepFactor := 1000000 }) : Probe :=
   onDoc name "Api.renderPage" n0 maxN mk (known := known) (lim := lim) fun _ d =>
     match Api.renderPage d 0 1 with
     | .ok img => (img.data.size == 4 * img.w * img.h, img.data.size + 1)
