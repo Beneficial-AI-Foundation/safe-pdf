@@ -621,8 +621,76 @@ def newProbes : List Probe := [
   openP "repair-scan" 1000 1000000 repairDoc (repaired := true),
   workerP ] ++ shellProbes
 
+/-! ## Probes added by 13.33 -/
+
+/-- `n` link annotations (objects `7 …`) on one page, link `i` naming string destination
+`(N{i})` of a flat `/Names /Dests` tree (object 6) of `n` entries. -/
+def nameTreeLinksDoc (n : Nat) : ByteArray :=
+  page1 smallBox "" (pageExtra := s!"/Annots [{gen n fun i => s!"{i + 7} 0 R "}]")
+    (catalogExtra := "/Names << /Dests 6 0 R >>")
+    (extra := #[s!"<< /Names [{gen n fun i => s!"(N{i}) [3 0 R /Fit] "}] >>".toUTF8] ++
+      (Array.range n).map fun i =>
+        s!"<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest (N{i}) >>".toUTF8)
+
+/-- A flat outline of `n` items (objects `8 …`, outline root 7), item `i` naming string
+destination `(N{i})` of a flat `/Names /Dests` tree (object 6) of `n` entries. -/
+def nameTreeOutlineDoc (n : Nat) : ByteArray :=
+  page1 smallBox "" (catalogExtra := "/Names << /Dests 6 0 R >> /Outlines 7 0 R") (extra :=
+    #[s!"<< /Names [{gen n fun i => s!"(N{i}) [3 0 R /Fit] "}] >>".toUTF8,
+      s!"<< /Type /Outlines /First 8 0 R /Last {n + 7} 0 R /Count {n} >>".toUTF8] ++
+    (Array.range n).map fun i =>
+      s!"<< /Title (Item {i}) /Parent 7 0 R {if i + 1 < n then s!"/Next {i + 9} 0 R " else ""}/Dest (N{i}) >>".toUTF8)
+
+/-- `n` pages and `n` page-label ranges: range `i` starts at page `i` with prefix `p{i}-`, so
+page `i` is labelled `p{i}-1`. -/
+def labelsDoc (n : Nat) : ByteArray :=
+  mkPdf (#[
+    s!"<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [{gen n fun i => s!"{i} << /S /D /P (p{i}-) >> "}] >> >>".toUTF8,
+    s!"<< /Type /Pages /Kids [{gen n fun i => s!"{i + 3} 0 R "}] /Count {n} >>".toUTF8] ++
+    (Array.range n).map fun _ =>
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".toUTF8)
+
+/-- Whether every link of page 0 leads to a page. -/
+def allDests (ls : List Api.Link) : Bool :=
+  ls.all fun l => match l.target with
+    | .page _ _ => true
+    | _ => false
+
+/-- The probes of task 13.33: the remaining per-call lookups. -/
+def probes1333 : List Probe := [
+  -- (e) n links to string-named destinations of a flat name tree, through the public API
+  -- (`Api.pageAnnotations` shares one name-tree node cache between the page's annotations)
+  onDoc "api-links-name-tree" "Api.pageLinks" 256 2048 nameTreeLinksDoc fun n d =>
+    match Api.pageLinks d 0 with
+    | .ok ls => (ls.length == n && allDests ls, ls.length + 1)
+    | .error _ => (false, 0),
+  -- (e) a flat outline of n items naming string destinations of a flat name tree
+  onDoc "outline-name-tree" "Api.outline" 256 65536 nameTreeOutlineDoc fun n d =>
+    let o := Api.outline d
+    let found := o.filter fun it => match it.target with
+      | .page _ _ => true
+      | _ => false
+    (o.length == n && found.length == n, o.length + found.length + 1),
+  -- (f) the label of every page of n pages with n label ranges (`pageInfo` per page; the
+  -- document's label index walks the tree once and finds every range in one sweep)
+  onDoc "page-labels" "Api.pageInfo (every page)" 256 65536 labelsDoc fun n d =>
+    let ls := (List.range n).filterMap fun i => match Api.pageInfo d i with
+      | .ok inf => some inf.label
+      | .error _ => none
+    (ls.length == n && ls.getLast? == some s!"p{n - 1}-1",
+      ls.foldl (fun a l => a + l.length) 1),
+  -- (b) a category dictionary given by reference (`/Font 6 0 R`, `/ExtGState 6 0 R`): one
+  -- lookup per operator into a dictionary of n entries
+  textP "font-lookups-indirect" 200 100000 (fun n =>
+    textPage (gen n fun i => s!"/R{i} 10 Tf (a) Tj ") (resources := "/Font 6 0 R")
+      (extra := #[s!"<< {gen n fun i => s!"/R{i} 5 0 R "}>>".toUTF8]))
+    (expect := id),
+  renderP "extgstate-lookups-indirect" 200 100000 (fun n =>
+    paintPage (gen n fun i => s!"/R{i} gs 0 0 5 5 re f ") (resources := "/ExtGState 6 0 R")
+      (extra := #[s!"<< {gen n fun i => s!"/R{i} << /CA 0.5 >> "}>>".toUTF8])) ]
+
 /-- Every probe. -/
-def probes : List Probe := baseline ++ newProbes
+def probes : List Probe := baseline ++ newProbes ++ probes1333
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

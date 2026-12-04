@@ -1457,3 +1457,26 @@ import SafePdf.Shell.Worker.Protocol
 -- Task 13.29: content tokenizer resumes after the depth limit.
 #print axioms SafePdf.Core.Content.Ops.runK_ops_le
 #print axioms SafePdf.Core.Content.Ops.runK_ops_le_max
+-- Task 13.33: remaining per-call lookups (resource categories given by reference, name-tree
+-- caches in the API and the viewer, page-label index).
+#print axioms SafePdf.Core.Content.Run.resEntryF_eq
+#print axioms SafePdf.Core.Content.Run.dictOf_pure
+#print axioms SafePdf.Core.Content.CatCache.build_valid
+#print axioms SafePdf.Core.Content.CatCache.empty_valid
+#print axioms SafePdf.Core.Content.Frame.mkC_valid
+#print axioms SafePdf.Core.Content.Run.FormCache.source_pureFetch
+#print axioms SafePdf.Api.docSource_pureFetch
+#print axioms SafePdf.Core.Doc.Nav.outlineLoopC_eq
+#print axioms SafePdf.Core.Doc.Nav.outline_target
+#print axioms SafePdf.Core.Doc.Nav.filterMapSt_eq
+#print axioms SafePdf.Core.Doc.Nav.rangeFor_zero
+#print axioms SafePdf.Core.Doc.Nav.rangeFor_succ
+#print axioms SafePdf.Core.Doc.Nav.startsArr_get
+#print axioms SafePdf.Core.Doc.Nav.sweep_spec
+#print axioms SafePdf.Core.Doc.Nav.LabelIdx.label_eq
+#print axioms SafePdf.Core.Doc.Nav.pageLabels_eq
+#print axioms SafePdf.Api.Document.pageLabel_eq
+#print axioms SafePdf.Api.outline_eq
+#print axioms SafePdf.Api.annotOfC_eq
+#print axioms SafePdf.Api.pageAnnotations_eq
+#print axioms SafePdf.Shell.App.Links.linkOfC_eq

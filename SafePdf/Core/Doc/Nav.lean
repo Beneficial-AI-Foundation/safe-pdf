@@ -30,8 +30,8 @@ counted in a `warnings` field (where the result has one), never an `Error`.
 * N3. **Lookup** (`treeLookup`) uses the same walk with a wanted key: a node whose `/Limits`
   (two valid keys) exclude the key is skipped with its subtree, entries with other keys are
   dropped, and the walk stops at the first match. Name keys compare as raw bytes (§7.9.6);
-  name-tree keys may also be names (lenient). Several lookups in one call (`pageLinks`) share a
-  node cache (`treeLookupC`, `NameCache`, task 13.31): the same walk, but each node's `/Limits`,
+  name-tree keys may also be names (lenient). Several lookups in one call (`pageLinks`,
+  `outline`; task 13.33 also `Api.pageAnnotations` through `filterMapSt`) share a node cache (`treeLookupC`, `NameCache`, task 13.31): the same walk, but each node's `/Limits`,
   `/Kids` and an ordered index of its entries are read once per call, not once per lookup.
 * N4. **Destinations** (§12.3.2). An explicit destination `[page /Fit …]` keeps its page
   reference (or integer page index, which some producers write) as data and resolves it to a
@@ -63,7 +63,9 @@ counted in a `warnings` field (where the result has one), never an `Error`.
   1) in style `/S`: `D` decimal, `R`/`r` roman upper/lower, `A`/`a` letters (A..Z, then AA..ZZ,
   AAA..: 27 is AA, 28 is BB); no `/S` means no numeric part. Roman and letter forms are used
   for values `1..3999` (`labelCap`); larger values fall back to decimal digits so that label
-  length stays bounded (a `/St 1000000000` cannot produce a huge string).
+  length stays bounded (a `/St 1000000000` cannot produce a huge string). The labels of all
+  pages (`pageLabels`) come from `LabelIdx` (task 13.33): the range of every page in one sweep
+  over a bucket array of range starts, `O(n + r)` for `n` pages and `r` ranges.
 
 ## Work bounds
 
@@ -72,8 +74,8 @@ each, plus one-level resolutions of a bounded number of keys per node). Every ou
 link may look up one named destination (one tree walk, pruned by `/Limits`), so the outline
 costs at most `objectCount · (objectCount + c)` fetches in the worst case (an unpruned
 adversarial name tree); with valid `/Limits` a lookup fetches the kids of the nodes on one
-root-to-leaf path only (each kid is fetched to read its `/Limits`). Within one `pageLinks`
-call the node cache reads each node once, and a lookup costs `O(log n)` per node it walks
+root-to-leaf path only (each kid is fetched to read its `/Limits`). Within one `pageLinks` (or
+`outline`) call the node cache reads each node once, and a lookup costs `O(log n)` per node it walks
 (`n` links into a flat tree of `n` entries: `O(n log n)`, not `O(n²)`). The visited tests of
 both walks use a `VSet` (`O(log n)`). `pageIndex` is linear in the page count.
 
@@ -90,7 +92,12 @@ both walks use a `VSet` (`O(log n)`). `pageIndex` is linear in the page count.
   (**no node visited twice**); `treeLookup` and `treeEntries` are projections of `treeWalk`.
 * `treeLookupC_eq` (the cached lookup is `treeLookup`, for every cache; via `lookupLoop_eq`,
   `nodeStep_kids`, `nodeStep_first`, `entIdx_get`), `namedValueC_eq`, `resolveDestC_eq`,
-  `resolveActionC_eq`, `targetOfC_eq`, `linkOfC_eq`, `pageLinks_eq` (task 13.31).
+  `resolveActionC_eq`, `targetOfC_eq`, `linkOfC_eq`, `pageLinks_eq` (task 13.31);
+  `outlineLoopC_eq` (the outline walk with the cache is `outlineLoop`), `outline_target`
+  (every outline item carries `targetOf` of its dictionary), `filterMapSt_eq` (task 13.33).
+* `rangeFor_zero`, `rangeFor_succ` (the range of page `i + 1` is the last range starting at
+  `i + 1`, else that of page `i`), `startsArr_get`, `sweep_spec`, `LabelIdx.label_eq`,
+  `pageLabels_eq` (task 13.33).
 * `outlineLoop_inv`, `outline_ofState_inv`, `outline_inv`; `outline_visited_le`, `outline_nodup`, `outline_items_le` (**items ≤
   objectCount**), `outline_items_le_visited`.
 * `labelTable_visited_le`, `labelTable_nodup`, `destsTree_visited_le`.
@@ -1145,19 +1152,24 @@ def popOutline (l : List Nat) (seen : VSet l) :
     if seen.has n then popOutline l seen rest (w + 1) else (some (n, g, dp, rest), w)
   | _ :: rest, w => popOutline l seen rest (w + 1)
 
-/-- The item of a visited node. -/
-def outlineItem (doc : Doc) (limits : Limits) (n g dp : Nat) (nd : Dict) :
-    OutlineItem doc.pages.size where
+/-- The item of a visited node with target `t`. -/
+def outlineItemT (doc : Doc) (limits : Limits) (n g dp : Nat) (nd : Dict)
+    (t : Target doc.pages.size) : OutlineItem doc.pages.size where
   num := n
   gen := g
   title := match getL doc limits nd "Title" with
     | .string s => s
     | _ => []
-  target := targetOf doc limits nd
+  target := t
   depth := dp
   count := match getL doc limits nd "Count" with
     | .int c => some c
     | _ => none
+
+/-- The item of a visited node. -/
+def outlineItem (doc : Doc) (limits : Limits) (n g dp : Nat) (nd : Dict) :
+    OutlineItem doc.pages.size :=
+  outlineItemT doc limits n g dp nd (targetOf doc limits nd)
 
 /-- What a visited item pushes: its `/First` (one deeper), then its `/Next`. -/
 def outlineKids (nd : Dict) (dp : Nat) : List (PdfObject × Nat) :=
@@ -1181,6 +1193,51 @@ def outlineLoop (doc : Doc) (limits : Limits) (root : List Nat) :
         outlineLoop doc limits root f
           { stack := rest, visited := n :: st.visited, seen := st.seen.insert n,
             items := st.items, warnings := w + 1 }
+
+/-- `outlineLoop` with one name-tree node cache for the targets of all items (task 13.33:
+`n` items naming string destinations of a flat tree of `n` entries were quadratic);
+`outlineLoopC_eq`. -/
+def outlineLoopC (doc : Doc) (limits : Limits) (root : List Nat) :
+    Nat → OutlineState doc.pages.size root → DestsCache doc limits →
+      OutlineState doc.pages.size root
+  | 0, st, _ => if st.stack.isEmpty then st else { st with warnings := st.warnings + 1 }
+  | f + 1, st, c =>
+    match popOutline _ st.seen st.stack st.warnings with
+    | (none, w) => { st with stack := [], warnings := w }
+    | (some (n, g, dp, rest), w) =>
+      match fetchDict doc limits n g with
+      | some nd =>
+        match targetOfC doc limits c nd with
+        | (t, c) =>
+          outlineLoopC doc limits root f
+            { stack := outlineKids nd dp ++ rest, visited := n :: st.visited,
+              seen := st.seen.insert n,
+              items := outlineItemT doc limits n g dp nd t :: st.items, warnings := w } c
+      | none =>
+        outlineLoopC doc limits root f
+          { stack := rest, visited := n :: st.visited, seen := st.seen.insert n,
+            items := st.items, warnings := w + 1 } c
+
+/-- **`outlineLoopC` is `outlineLoop`**, for every cache. -/
+theorem outlineLoopC_eq (doc : Doc) (limits : Limits) (root : List Nat) :
+    ∀ (f : Nat) (st : OutlineState doc.pages.size root) (c : DestsCache doc limits),
+      outlineLoopC doc limits root f st c = outlineLoop doc limits root f st
+  | 0, st, c => by unfold outlineLoopC outlineLoop; rfl
+  | f + 1, st, c => by
+    unfold outlineLoopC outlineLoop
+    rcases popOutline _ st.seen st.stack st.warnings with ⟨_ | ⟨n, g, dp, rest⟩, w⟩
+    · rfl
+    · simp only []
+      cases fetchDict doc limits n g with
+      | none => exact outlineLoopC_eq doc limits root f _ c
+      | some nd =>
+        simp only []
+        have h := targetOfC_eq doc limits c nd
+        rcases hc : targetOfC doc limits c nd with ⟨t, c'⟩
+        rw [hc] at h
+        simp only [] at h
+        subst h
+        exact outlineLoopC_eq doc limits root f _ c'
 
 /-- The document outline. -/
 structure Outline (n : Nat) where
@@ -1227,7 +1284,8 @@ def rootSeen (root : List Nat) : VSet ([] ++ root) :=
     rw [foldl_insert_contains]
     simp⟩
 
-/-- **The document outline** (rule N6); empty if there is none. -/
+/-- **The document outline** (rule N6); empty if there is none. The items' targets share one
+name-tree node cache (`outlineLoopC`, equal to `outlineLoop` by `outlineLoopC_eq`). -/
 def outline (doc : Doc) (limits : Limits) : Outline doc.pages.size :=
   match raw doc.catalog "Outlines" with
   | none => ⟨[], 0, []⟩
@@ -1237,7 +1295,8 @@ def outline (doc : Doc) (limits : Limits) : Outline doc.pages.size :=
       match raw od "First" with
       | some f =>
         Outline.ofState
-          (outlineLoop doc limits (rootNums o) doc.file.objectCount ⟨[(f, 0)], [], rootSeen (rootNums o), [], 0⟩)
+          (outlineLoopC doc limits (rootNums o) doc.file.objectCount
+            ⟨[(f, 0)], [], rootSeen (rootNums o), [], 0⟩ NameCache.empty)
       | none => ⟨[], 0, []⟩
     | .null => ⟨[], 0, []⟩
     | _ => ⟨[], 1, []⟩
@@ -1362,6 +1421,37 @@ theorem pageLinks_eq (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
     cases getL doc limits pd "Annots" with
     | array xs => exact (linksAux_eq doc limits xs NameCache.empty []).trans (by simp)
     | _ => rfl
+
+/-- `filterMap` through a stateful step `f` (a name-tree cache threaded from element to
+element), for the callers outside this module that read more than `linkOf` per element
+(`Api.pageAnnotations`; task 13.33). Equal to `filterMap g` when every step's value is `g`'s
+(`filterMapSt_eq`). -/
+def filterMapSt {σ α β : Type} (f : σ → α → Option β × σ) : List α → σ → List β → List β
+  | [], _, acc => acc.reverse
+  | a :: rest, s, acc =>
+    match f s a with
+    | (some b, s) => filterMapSt f rest s (b :: acc)
+    | (none, s) => filterMapSt f rest s acc
+
+/-- **`filterMapSt f` is `filterMap g`** when `f` computes `g` in every state. -/
+theorem filterMapSt_eq {σ α β : Type} (f : σ → α → Option β × σ) (g : α → Option β)
+    (h : ∀ s a, (f s a).1 = g a) :
+    ∀ (xs : List α) (s : σ) (acc : List β), filterMapSt f xs s acc = acc.reverse ++ xs.filterMap g
+  | [], _, acc => by simp [filterMapSt]
+  | a :: rest, s, acc => by
+    unfold filterMapSt
+    have ha := h s a
+    rcases hc : f s a with ⟨b, s'⟩
+    rw [hc] at ha
+    simp only [] at ha
+    cases b with
+    | some b =>
+      simp only []
+      rw [filterMapSt_eq f g h rest s' (b :: acc), List.filterMap_cons, ← ha]
+      simp
+    | none =>
+      simp only []
+      rw [filterMapSt_eq f g h rest s' acc, List.filterMap_cons, ← ha]
 
 /-! ## Page labels (rule N8) -/
 
@@ -1489,14 +1579,18 @@ def labelTable (doc : Doc) (limits : Limits) : LabelTable :=
     let r := rangesOf doc limits st.out.reverse
     ⟨r.1, st.warnings + r.2, st.visited⟩
 
+/-- One step of `rangeFor`: keep the range with the greatest start `≤ i`, the later one on
+ties. -/
+def rangeStep (i : Nat) (best : Option LabelRange) (r : LabelRange) : Option LabelRange :=
+  if r.start ≤ i then
+    match best with
+    | some b => if b.start ≤ r.start then some r else best
+    | none => some r
+  else best
+
 /-- The range for page `i`: the greatest start `≤ i`, the later one on ties. -/
 def rangeFor (rs : List LabelRange) (i : Nat) : Option LabelRange :=
-  rs.foldl (fun best r =>
-    if r.start ≤ i then
-      match best with
-      | some b => if b.start ≤ r.start then some r else best
-      | none => some r
-    else best) none
+  rs.foldl (rangeStep i) none
 
 /-- The label of page `i` from a table (decimal `i + 1` if no range applies). -/
 def LabelTable.label (t : LabelTable) (i : Nat) : List UInt8 :=
@@ -1508,10 +1602,249 @@ def LabelTable.label (t : LabelTable) (i : Nat) : List UInt8 :=
 def pageLabel (doc : Doc) (limits : Limits) (i : Nat) : List UInt8 :=
   (labelTable doc limits).label i
 
-/-- The labels of all pages, with one tree enumeration. -/
+/-! ### The page-label index (task 13.33)
+
+`rangeFor` scans every range, so labelling all `n` pages of a document with `r` ranges cost
+`n · r`. `LabelIdx.of t n` computes the range of every page `< n` in `O(n + r)`: a bucket
+array holds the last range starting at each page (`startsArr`), and one sweep carries the
+range forward (`rangeFor_zero`, `rangeFor_succ`). `LabelIdx.label_eq`: its labels are
+`LabelTable.label`. -/
+
+/-- One step of `lastAt`. -/
+def lastStep (s : Nat) (acc : Option LabelRange) (r : LabelRange) : Option LabelRange :=
+  if r.start = s then some r else acc
+
+/-- The last range of `rs` that starts at page `s`. -/
+def lastAt (rs : List LabelRange) (s : Nat) : Option LabelRange :=
+  rs.foldl (lastStep s) none
+
+/-- At page 0 only the ranges starting at 0 apply. -/
+private theorem fold_rangeStep_zero :
+    ∀ (rs : List LabelRange) (b : Option LabelRange), (∀ x, b = some x → x.start = 0) →
+      rs.foldl (rangeStep 0) b = rs.foldl (lastStep 0) b
+  | [], _, _ => rfl
+  | r :: rest, b, hb => by
+    simp only [List.foldl_cons]
+    by_cases h0 : r.start = 0
+    · have h1 : rangeStep 0 b r = some r := by
+        unfold rangeStep
+        cases b with
+        | none => simp [h0]
+        | some x => simp [h0, hb x rfl]
+      have h2 : lastStep 0 b r = some r := by simp [lastStep, h0]
+      rw [h1, h2]
+      exact fold_rangeStep_zero rest _ (by intro x hx; cases hx; exact h0)
+    · have h1 : rangeStep 0 b r = b := by
+        unfold rangeStep
+        simp [show ¬ r.start ≤ 0 by omega]
+      have h2 : lastStep 0 b r = b := by simp [lastStep, h0]
+      rw [h1, h2]
+      exact fold_rangeStep_zero rest b hb
+
+/-- A step for page `i` keeps a best range starting at or before `i`. -/
+private theorem rangeStep_le (i : Nat) (b : Option LabelRange) (r : LabelRange)
+    (hb : ∀ x, b = some x → x.start ≤ i) : ∀ x, rangeStep i b r = some x → x.start ≤ i := by
+  intro x hx
+  unfold rangeStep at hx
+  by_cases h : r.start ≤ i
+  · simp only [h, ↓reduceIte] at hx
+    cases b with
+    | none => cases hx; exact h
+    | some y =>
+      simp only [] at hx
+      split at hx
+      · cases hx; exact h
+      · exact hb x hx
+  · simp only [h, ↓reduceIte] at hx
+    exact hb x hx
+
+/-- Page `i + 1` takes the last range starting at `i + 1`, else the range of page `i`
+(generalised over the folds' starting values). -/
+private theorem fold_rangeStep_succ (i : Nat) :
+    ∀ (rs : List LabelRange) (b t : Option LabelRange),
+      (∀ x, b = some x → x.start ≤ i) → (∀ x, t = some x → x.start = i + 1) →
+      rs.foldl (rangeStep (i + 1)) (t.or b) =
+        (rs.foldl (lastStep (i + 1)) t).or (rs.foldl (rangeStep i) b)
+  | [], _, _, _, _ => rfl
+  | r :: rest, b, t, hb, ht => by
+    simp only [List.foldl_cons]
+    by_cases h1 : r.start = i + 1
+    · have e1 : rangeStep (i + 1) (t.or b) r = (some r).or b := by
+        rw [Option.some_or]
+        unfold rangeStep
+        simp only [show r.start ≤ i + 1 by omega, ↓reduceIte]
+        cases t with
+        | some x => simp [ht x rfl, h1]
+        | none =>
+          rw [Option.none_or]
+          cases b with
+          | none => rfl
+          | some y =>
+            have := hb y rfl
+            simp only [show y.start ≤ r.start by omega, ↓reduceIte]
+      have e2 : lastStep (i + 1) t r = some r := by simp [lastStep, h1]
+      have e3 : rangeStep i b r = b := by
+        unfold rangeStep
+        simp [show ¬ r.start ≤ i by omega]
+      rw [e1, e2, e3]
+      exact fold_rangeStep_succ i rest b (some r) hb (by intro x hx; cases hx; exact h1)
+    · have e2 : lastStep (i + 1) t r = t := by simp [lastStep, h1]
+      have e1 : rangeStep (i + 1) (t.or b) r = t.or (rangeStep i b r) := by
+        by_cases h2 : r.start ≤ i
+        · cases t with
+          | some x =>
+            have := ht x rfl
+            rw [Option.some_or, Option.some_or]
+            unfold rangeStep
+            simp only [show r.start ≤ i + 1 by omega, ↓reduceIte,
+              show ¬ x.start ≤ r.start by omega]
+          | none =>
+            rw [Option.none_or, Option.none_or]
+            unfold rangeStep
+            simp only [show r.start ≤ i + 1 by omega, h2, ↓reduceIte]
+        · have e4 : rangeStep i b r = b := by
+            unfold rangeStep
+            simp [h2]
+          rw [e4]
+          unfold rangeStep
+          simp [show ¬ r.start ≤ i + 1 by omega]
+      rw [e1, e2]
+      exact fold_rangeStep_succ i rest (rangeStep i b r) t (rangeStep_le i b r hb) ht
+
+/-- **The range of page 0** is the last range starting at 0. -/
+theorem rangeFor_zero (rs : List LabelRange) : rangeFor rs 0 = lastAt rs 0 :=
+  fold_rangeStep_zero rs none (by simp)
+
+/-- **The range of page `i + 1`** is the last range starting at `i + 1`, else the range of
+page `i`. -/
+theorem rangeFor_succ (rs : List LabelRange) (i : Nat) :
+    rangeFor rs (i + 1) = (lastAt rs (i + 1)).or (rangeFor rs i) :=
+  fold_rangeStep_succ i rs none none (by simp) (by simp)
+
+/-- The bucket array of `n` pages: entry `s` is the last range starting at page `s`. -/
+def startsArr (rs : List LabelRange) (n : Nat) : Array (Option LabelRange) :=
+  rs.foldl (fun a r => a.setIfInBounds r.start (some r)) (Array.replicate n none)
+
+/-- Folding `setIfInBounds` over ranges stores the last range of each start. -/
+private theorem fold_set_get (s : Nat) :
+    ∀ (rs : List LabelRange) (a : Array (Option LabelRange)),
+      (rs.foldl (fun a r => a.setIfInBounds r.start (some r)) a)[s]? =
+        a[s]?.map (fun o => rs.foldl (lastStep s) o)
+  | [], a => by
+    simp only [List.foldl_nil]
+    cases a[s]? <;> rfl
+  | r :: rest, a => by
+    simp only [List.foldl_cons]
+    rw [fold_set_get s rest, Array.getElem?_setIfInBounds]
+    by_cases h : r.start = s
+    · subst h
+      by_cases hs : r.start < a.size
+      · simp only [↓reduceIte, hs, Option.map_some, lastStep]
+        rw [Array.getElem?_eq_getElem hs]
+        simp
+      · simp only [↓reduceIte, hs, Option.map_none]
+        rw [Array.getElem?_eq_none (by omega)]
+        rfl
+    · simp only [h, ↓reduceIte]
+      cases a[s]? with
+      | none => rfl
+      | some o => simp [lastStep, h]
+
+/-- **Entry `s < n` of the bucket array** is the last range starting at `s`. -/
+theorem startsArr_get (rs : List LabelRange) (n s : Nat) (hs : s < n) :
+    (startsArr rs n)[s]? = some (lastAt rs s) := by
+  unfold startsArr
+  rw [fold_set_get, Array.getElem?_replicate]
+  simp [hs, lastAt]
+
+/-- The sweep: entry `i` is the bucket entry of `i`, else the previous page's range. -/
+def sweep (bk : Array (Option LabelRange)) :
+    Nat → Option LabelRange → Array (Option LabelRange) → Array (Option LabelRange)
+  | 0, _, acc => acc
+  | k + 1, prev, acc =>
+    let cur := (bk[acc.size]?.join).or prev
+    sweep bk k cur (acc.push cur)
+
+/-- **The sweep computes `rangeFor`** for every page below `n`. -/
+theorem sweep_spec (rs : List LabelRange) (n : Nat) :
+    ∀ (k : Nat) (prev : Option LabelRange) (acc : Array (Option LabelRange)),
+      acc.size + k ≤ n → (∀ j (h : j < acc.size), acc[j] = rangeFor rs j) →
+      prev = (if acc.size = 0 then none else rangeFor rs (acc.size - 1)) →
+      (sweep (startsArr rs n) k prev acc).size = acc.size + k ∧
+      ∀ j (h : j < (sweep (startsArr rs n) k prev acc).size),
+        (sweep (startsArr rs n) k prev acc)[j] = rangeFor rs j
+  | 0, _, acc, _, hacc, _ => ⟨rfl, hacc⟩
+  | k + 1, prev, acc, hk, hacc, hprev => by
+    have hcur : (((startsArr rs n)[acc.size]?).join).or prev = rangeFor rs acc.size := by
+      rw [startsArr_get rs n acc.size (by omega), Option.join_some, hprev]
+      cases hsz : acc.size with
+      | zero => simp [rangeFor_zero]
+      | succ m => simp [rangeFor_succ]
+    have ih := sweep_spec rs n k (rangeFor rs acc.size) (acc.push (rangeFor rs acc.size))
+      (by rw [Array.size_push]; omega)
+      (by
+        intro j hj
+        rw [Array.getElem_push]
+        split
+        · exact hacc j (by assumption)
+        · rw [Array.size_push] at hj
+          have : j = acc.size := by omega
+          subst this
+          rfl)
+      (by simp)
+    have heq : sweep (startsArr rs n) (k + 1) prev acc =
+        sweep (startsArr rs n) k (rangeFor rs acc.size) (acc.push (rangeFor rs acc.size)) := by
+      rw [← hcur]
+      rfl
+    rw [heq]
+    rw [Array.size_push] at ih
+    exact ⟨by rw [ih.1]; omega, ih.2⟩
+
+/-- The page-label index of a document of `n` pages: the table and the range of every page
+below `n`. -/
+structure LabelIdx where
+  /-- The label table. -/
+  table : LabelTable
+  /-- The range of each page `i < n`: `rangeFor table.ranges i`. -/
+  cur : Array (Option LabelRange)
+  /-- The stored ranges are those of `rangeFor`. -/
+  hcur : ∀ j (h : j < cur.size), cur[j] = rangeFor table.ranges j
+
+/-- The index of table `t` for `n` pages (`O(n + r)` for `r` ranges). -/
+def LabelIdx.of (t : LabelTable) (n : Nat) : LabelIdx :=
+  ⟨t, sweep (startsArr t.ranges n) n none #[],
+    (sweep_spec t.ranges n n none #[] (by simp) (by simp) (by simp)).2⟩
+
+/-- The label of page `i` through the index (pages beyond the index: `rangeFor`). -/
+def LabelIdx.label (ix : LabelIdx) (i : Nat) : List UInt8 :=
+  match (if h : i < ix.cur.size then ix.cur[i] else rangeFor ix.table.ranges i) with
+  | some r => formatLabel r i
+  | none => digits (i + 1)
+
+/-- **The index gives the table's labels.** -/
+theorem LabelIdx.label_eq (ix : LabelIdx) (i : Nat) : ix.label i = ix.table.label i := by
+  unfold LabelIdx.label LabelTable.label
+  have : (if h : i < ix.cur.size then ix.cur[i] else rangeFor ix.table.ranges i) =
+      rangeFor ix.table.ranges i := by
+    split
+    · exact ix.hcur i (by assumption)
+    · rfl
+  rw [this]
+
+/-- The labels of all pages, with one tree enumeration and the label index (`O(n + r)` for
+`n` pages and `r` ranges; `pageLabels_eq`). -/
 def pageLabels (doc : Doc) (limits : Limits) : List (List UInt8) :=
-  let t := labelTable doc limits
-  (List.range doc.pages.size).map t.label
+  let ix := LabelIdx.of (labelTable doc limits) doc.pages.size
+  (List.range doc.pages.size).map ix.label
+
+/-- **`pageLabels` is the label of every page** (`LabelTable.label`). -/
+theorem pageLabels_eq (doc : Doc) (limits : Limits) :
+    pageLabels doc limits = (List.range doc.pages.size).map (labelTable doc limits).label := by
+  unfold pageLabels
+  simp only []
+  apply List.map_congr_left
+  intro i _
+  exact LabelIdx.label_eq _ i
 
 /-! ## Theorems -/
 
@@ -1683,7 +2016,58 @@ theorem outline_inv (doc : Doc) (limits : Limits) :
   · simp
   · split
     · split
-      · exact outline_ofState_inv doc limits _ _
+      · rw [outlineLoopC_eq]
+        exact outline_ofState_inv doc limits _ _
+      · simp
+    · simp
+    · simp
+
+/-- An outline item carries the target of its node (`targetOf` of the dictionary its
+reference fetches). -/
+def ItemOk (doc : Doc) (limits : Limits) (it : OutlineItem doc.pages.size) : Prop :=
+  ∀ nd, fetchDict doc limits it.num it.gen = some nd → it.target = targetOf doc limits nd
+
+/-- The outline loop only adds items that carry the target of their node. -/
+theorem outlineLoop_target (doc : Doc) (limits : Limits) (root : List Nat) :
+    ∀ (f : Nat) (st : OutlineState doc.pages.size root),
+      (∀ it ∈ st.items, ItemOk doc limits it) →
+      ∀ it ∈ (outlineLoop doc limits root f st).items, ItemOk doc limits it
+  | 0, st, h => by
+    unfold outlineLoop
+    split
+    · exact h
+    · exact h
+  | f + 1, st, h => by
+    unfold outlineLoop
+    split
+    · exact h
+    · next n g dp rest w hp =>
+      split
+      · next nd hnd =>
+        apply outlineLoop_target doc limits root f
+        intro it hit
+        rcases List.mem_cons.1 hit with he | hm
+        · subst he
+          intro nd' h'
+          have : fetchDict doc limits n g = some nd' := h'
+          rw [hnd] at this
+          cases this
+          rfl
+        · exact h it hm
+      · exact outlineLoop_target doc limits root f _ h
+
+/-- **Every outline item carries the target of its node** (what `Api.outline` reads). -/
+theorem outline_target (doc : Doc) (limits : Limits) :
+    ∀ it ∈ (outline doc limits).items, ItemOk doc limits it := by
+  unfold outline
+  split
+  · simp
+  · split
+    · split
+      · rw [outlineLoopC_eq]
+        intro it hit
+        simp only [Outline.ofState, List.mem_reverse] at hit
+        exact outlineLoop_target doc limits _ _ _ (by simp) it hit
       · simp
     · simp
     · simp
