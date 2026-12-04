@@ -507,6 +507,32 @@ signature-dictionary handling in the decrypt and save paths).
   suites; (4) both shells show the verdicts with the honest statuses, including
   "revocation not checked"; (5) the hygiene and environment scans stay clean.
 
+### Phase 16 — Notes UX (issue #32)
+
+(Added 2026-12-04 at the human's request, from issue #32; **scheduled before Phase 14** —
+the next waves take it first, once Phase 13's rows are done or blocked. Printing keeps the
+Phase 15 number under "Tier 2 / later". Nothing in this phase repeats what Phase 13's PR
+finishes: the stopped-page plumbing, the GUI open/save boundary work and the XFDF scaling
+fix land there, and this phase builds on them.)
+
+Notes — the `/Text` annotations a reader adds (Phase 9) — get the interactions readers
+expect:
+
+- **Move with the mouse**: dragging a note's icon moves the note; the move survives save
+  and reopen (the C7 read-back), undo/redo covers it, XFDF round-trips it. The model
+  decision — what a drag does to a quad-anchored note, and to a highlight's comment, whose
+  tie to its highlight is "anchored to exactly its quads" — is recorded in Decisions first.
+- **A lighter icon**: a smaller rounded design replacing the bulky speech bubble, drawn
+  from the same geometry by the Tk viewer and the macOS app; a file we saved still shows a
+  standard note icon in other readers.
+- **Read-only and edit modes**: a note opens read-only; double-click enters edit; Enter
+  saves and returns to read-only; Ctrl+Enter (⌘Enter on macOS) inserts a newline. The mode
+  machine is Tk-free Lean with `#guard`s, shared by both shells; the close semantics of
+  9.r12 keep holding.
+
+- **M16**: both shells show all three; the mode logic and the move have their guards and
+  theorems; the save/reopen, XFDF and external-viewer checks pass (ledger Phase 16).
+
 ### Tier 2 / later
 CCITT fax + JBIG2 (in Lean), JPEG 2000, Type 3 fonts, Separation/DeviceN, blend modes,
 optional content groups, tagged-PDF reading order, accessibility export; signatures:
@@ -654,8 +680,11 @@ safe-pdf/
 2. Phase 13, design before code: the render work allowance (13.4) and the inventory of
    document work still done in the GUI processes (13.12) are recorded in Decisions first.
 3. The external review (12.9) stays deferred by the human.
-4. Phase 14 (signature verification) queues behind Phase 13; its two early solo decisions
+4. Phase 16 (notes UX, issue #32) is the priority for the next waves: it queues directly
+   behind Phase 13 and its design decisions (16.1: moving a quad-anchored note, the icon,
+   the editor modes) go to Decisions first.
+5. Phase 14 (signature verification) queues behind Phase 16; its two early solo decisions
    (trust anchors, out-of-scope X.509 features) go to Decisions first.
-5. Printing (issue #21) is deferred to later work (§6, "Tier 2 / later"); issues #22
+6. Printing (issue #21) is deferred to later work (§6, "Tier 2 / later"); issues #22
    (signatures) and #23 (password-protected PDFs, unscheduled) track the rest of #19's
    feature list.
