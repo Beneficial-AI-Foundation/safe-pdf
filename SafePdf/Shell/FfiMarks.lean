@@ -4,6 +4,7 @@ import SafePdf.Shell.App.Save
 import SafePdf.Shell.App.Xfdf
 import SafePdf.Shell.App.Toolbar
 import SafePdf.Shell.App.Budget
+import SafePdf.Shell.App.Note
 
 /-!
 # C API v2: marks, save and XFDF (task 11.3a3; Plan.md §6 Phases 9–11, §4 C7, §8)
@@ -50,7 +51,15 @@ action, in the same order.
   read back from disk, the dialog texts and `Save.writeProblem` / `Save.targetProblem`.
 * **XFDF**: `Xfdf.toXfdf` (export; `Xfdf.exportEstimate` against the caller's ceiling) and
   `Xfdf.readXfdf` + `Xfdf.importItems` (import, pages checked against the document, under
-  `Xfdf.Limits` defaults — the same validation and limits as `Xfdf.readFile`).
+  `Xfdf.Limits` defaults — the same validation and limits as `Xfdf.readFile`; the document's
+  page boxes place note icons, `Save.pageBox`).
+* **Notes** (task 16.5; Plan.md §6 Phase 16 "Notes UX"): moving a note by dragging its icon
+  (`moveNote`, `Store.moveNote`; a press seals, the steps of one drag merge into one undo
+  step), the note editor's mode machine (`noteEvent`: the handle keeps the editor's
+  `Note.Mode`, an event in, `Note.step`'s effects out, in `Note.Event.ofCode` /
+  `Note.Effect.code`'s numbering), the one icon geometry (`noteGlyph`:
+  `Core.Write.Annots.noteGlyph` as path strings) and per listed note whether its icon was
+  moved and its leader line (`Mark.iconMoved`, `leaderOf`).
 
 Calling convention as in `Shell.Ffi`: every object argument is owned (Lean v4.36 rejects
 `@&` on exports), every result is owned by the caller. Coordinates cross as `Float`s
@@ -80,6 +89,9 @@ structure Handle where
   /-- The history as it was when an open group of edits began (`beginGroup`, task 11.6a);
   `none` when no group is open. -/
   groupBase : Option History := none
+  /-- The note editor's mode (`Note.Mode`, task 16.5): stepped by `noteEvent`, kept across
+  edits, undo and redo (the machine itself notices a note that is gone). -/
+  noteMode : Note.Mode := .closed
 
 /-! ## Numbers across the boundary -/
 
@@ -329,6 +341,18 @@ def translate (h : Handle) (id : USize) (dx dy : Float) (merge : UInt8) : EditRe
   let (some dx, some dy) := (ratOfFloat dx, ratOfFloat dy) | throw "bad offset"
   edit h (h.store.translate m.id dx dy) (merge != 0) (id := m.id)
 
+/-- **Move note `id`** by `(dx, dy)` page units (task 16.5, dragging its icon;
+`Store.moveNote` on the page's box, `boxOf`): a point note moves its point, a quad note only
+its icon (an icon dropped on its default place is unmoved again). `merge` ≠ 0 joins the
+current drag's undo step: the shell seals (`sealStep`) on the press, so one drag is one
+undo step, as a slider's. -/
+@[export safepdf_marks_lean_move_note]
+def moveNote (h : Handle) (id : USize) (dx dy : Float) (merge : UInt8) : EditResult := do
+  let m ← markOr h id
+  if !m.isNote then throw s!"mark {id.toNat} is not a note"
+  let (some dx, some dy) := (ratOfFloat dx, ratOfFloat dy) | throw "bad offset"
+  edit h (h.store.moveNote (boxOf h m.page) m.id dx dy) (merge != 0) (id := m.id)
+
 /-- **Close the open merge step** (a slider released, `History.seal`). -/
 @[export safepdf_marks_lean_seal]
 def sealStep (h : Handle) : Handle := { h with hist := h.hist.seal }
@@ -438,10 +462,36 @@ def displayRgb (m : Mark) : Marks.Rgb :=
   | .freeText _ _ _ c | .ink _ _ _ c => c
   | _ => m.color.rgb
 
+/-- **The leader line of a note on quads** (task 16.5; Decisions 16.1(a): a moved quad note's
+icon is joined to its first quad by a dashed line), page space: from the point of the first
+quad nearest the centre of the icon box (`Mark.iconBox` on page box `pb`) to the point of the
+icon box nearest the centre of that quad. `none` for anything but a note on quads. The shells
+draw it while `Mark.iconMoved` (and while the icon is dragged). -/
+def leaderOf (pb : Box) (m : Mark) : Option (Pt × Pt) :=
+  if !m.isNote then none
+  else match m.quads, m.iconBox pb with
+    | q :: _, some ib =>
+      let mid (b : Box) : Pt := ⟨(b.llx + b.urx) / 2, (b.lly + b.ury) / 2⟩
+      let near (b : Box) (p : Pt) : Pt := ⟨max b.llx (min p.x b.urx), max b.lly (min p.y b.ury)⟩
+      some (near q (mid ib), near ib (mid q))
+    | _, _ => none
+
+/-- A test note on one quad with its icon at `icon` (for the `#guard`s). -/
+def leaderNote (icon : Option Pt) (_ : Unit) : Mark :=
+  ⟨1, 0, .yellow, .note "n" (.quads [⟨100, 100, 200, 120⟩] icon)⟩
+
+#guard leaderOf ⟨0, 0, 612, 792⟩ (leaderNote (some ⟨300, 300⟩) ()) ==
+  some (⟨200, 120⟩, ⟨300, 286⟩)
+#guard leaderOf ⟨0, 0, 612, 792⟩ (leaderNote none ()) == some (⟨200, 113⟩, ⟨200, 110⟩)
+#guard (leaderNote (some ⟨300, 300⟩) ()).iconMoved && !(leaderNote none ()).iconMoved
+#guard leaderOf ⟨0, 0, 612, 792⟩ ⟨2, 0, .yellow, .note "p" (.point ⟨5, 5⟩)⟩ == none
+#guard leaderOf ⟨0, 0, 612, 792⟩ ⟨3, 0, .yellow, .highlight [⟨1, 1, 2, 2⟩]⟩ == none
+
 /-- **The numbers of one mark** (layout read by `macos/safepdf_marks.c`): kind, page, colour
 index, display R, G, B, state (0 new, 1 saved, 2 saved and changed), is a comment, size,
 opacity, has point, x, y, has rect, rect (4), quad count, quads (4 each), stroke count, stroke
-lengths, stroke points (2 each). -/
+lengths, stroke points (2 each); then (task 16.5) icon moved (`Mark.iconMoved`), has a leader
+line, its two ends x y x y (`leaderOf`, zeros when none). -/
 def markNums (h : Handle) (changed : List Nat) (m : Mark) : Array Float :=
   let s := h.store
   let b (x : Bool) : Float := if x then 1 else 0
@@ -460,13 +510,17 @@ def markNums (h : Handle) (changed : List Nat) (m : Mark) : Array Float :=
     | some r => [toF r.llx, toF r.lly, toF r.urx, toF r.ury]
     | none => [0, 0, 0, 0]
   let qs := m.quads
+  let leader := match leaderOf (boxOf h m.page) m with
+    | some (a, c) => [1, toF a.x, toF a.y, toF c.x, toF c.y]
+    | none => [0, 0, 0, 0, 0]
   (#[natF (kindCode m.kind), natF m.page, natF (colorIdx m.color), natF r, natF g, natF bl,
      natF st, b (s.isComment m), natF size, natF op, b pt.isSome,
      (pt.map (toF ·.x)).getD 0, (pt.map (toF ·.y)).getD 0, b rect.isSome] ++
    rectNums.toArray ++ #[natF qs.length] ++
    (qs.flatMap fun q => [toF q.llx, toF q.lly, toF q.urx, toF q.ury]).toArray ++
    #[natF strokes.length] ++ (strokes.map (natF ·.length)).toArray ++
-   (strokes.flatMap (·.flatMap fun p => [toF p.x, toF p.y])).toArray)
+   (strokes.flatMap (·.flatMap fun p => [toF p.x, toF p.y])).toArray ++
+   #[b m.iconMoved] ++ leader.toArray)
 
 /-- **The marks of page `page`** (every page when `all` ≠ 0), oldest first: their ids, their
 numbers (`markNums`, concatenated) and their texts. -/
@@ -611,14 +665,16 @@ def xfdfExport (h : Handle) (href date : String) (maxOut : USize) : IO (Except S
     (if href.isEmpty then none else some href)
   return .ok xml.toUTF8
 
-/-- **Import** XFDF `bytes` (`Xfdf.readXfdf` with the default limits and the document's page
-count, then `Xfdf.importItems`; one undo step): the new handle, the numbers `[added, already
+/-- **Import** XFDF `bytes` (`Xfdf.readXfdf` with the default limits, the document's page
+count and its page boxes, `Save.pageBox`, which place note icons as export does — task 16.5;
+then `Xfdf.importItems`; one undo step): the new handle, the numbers `[added, already
 present, skipped, ignored]`, and per skipped annotation (the first `Xfdf.maxReport`) its element
 and reason, alternating. A refused file is an error and changes nothing. -/
 @[export safepdf_marks_lean_xfdf_import]
 def xfdfImport (h : Handle) (bytes : ByteArray) :
     Except String (Handle × FloatArray × Array String) :=
-  match Xfdf.readXfdf {} bytes (pages := some h.doc.doc.pages.size) with
+  match Xfdf.readXfdf {} bytes (pages := some h.doc.doc.pages.size)
+      (boxes := Save.pageBox h.doc.doc) with
   | .error e => .error e.message
   | .ok rep =>
     let (store, ids, dups) := Xfdf.importItems h.store rep.items
@@ -904,5 +960,79 @@ def tmpName (base : String) (stamp : UInt64) : String := Save.tmpName base stamp
 /-- A message on one line (`Save.oneLine`). -/
 @[export safepdf_marks_lean_one_line]
 def oneLine (s : String) : String := Save.oneLine s
+
+/-! ## Notes: the editor's modes and the icon (task 16.5)
+
+The note editor of the native shell runs the Tk viewer's mode machine (`Shell.App.Note`,
+task 16.3): the handle keeps the `Note.Mode`; the shell sends every user action on the
+editor as an event code with a note id and the widget's text (`Note.Event.ofCode`) and
+carries out the effects returned (`Note.Effect.code`) in order — `save` through
+`setText`, `delete` through `delete`, the rest in its window. The note icon is drawn from the
+one geometry the saved appearance uses (`Core.Write.Annots.noteGlyph`), as path strings. -/
+
+/-- A mode as numbers (`Note.Mode.code`: 0 closed, 1 view, 2 edit; the note's id). -/
+def modeNums (m : Note.Mode) : Array USize := #[satU m.code.1, satU m.code.2]
+
+/-- **One step of the note editor** (`Note.step` on the store as it is, from the handle's
+mode): the event `code` (`Note.Event.ofCode`: 0 open, 1 double-click, 2 Edit, 3 Return,
+4 Save, 5 ⌘Return, 6 Escape, 7 Cancel, 8 click-away, 9 close button, 10 Delete, 11 the store
+changed elsewhere) with the note `id` (open only) and the widget's `text`. The new handle (its
+mode stepped; the store unchanged: the shell carries out the store effects through the edit
+calls), the numbers `[mode, mode's note id, then per effect its code and note id]` and the
+effects' texts (`Note.Effect.code`). An unknown event code is an error. -/
+@[export safepdf_marks_lean_note_event]
+def noteEvent (h : Handle) (code : UInt8) (id : USize) (text : String) :
+    Except String (Handle × Array USize × Array String) :=
+  match Note.Event.ofCode code.toNat id.toNat text with
+  | none => .error s!"unknown note event {code.toNat}"
+  | some e =>
+    let (mode, fx) := Note.step h.store h.noteMode e
+    let nums := fx.foldl (fun acc x => (acc.push (satU x.code.1)).push (satU x.code.2.1))
+      (modeNums mode)
+    .ok ({ h with noteMode := mode }, nums, (fx.map (·.code.2.2)).toArray)
+
+/-- **The note editor's mode** (`modeNums`). -/
+@[export safepdf_marks_lean_note_mode]
+def noteModeOf (h : Handle) : Array USize := modeNums h.noteMode
+
+/-- A number of the note glyph as a decimal (`Xfdf.fmtRat`: exact for the glyph's tenths). -/
+def glyphNum (q : Rat) : String := Xfdf.fmtRat q
+
+/-- One glyph segment as path text: `M x y`, `L x y`, `C x1 y1 x2 y2 x y`, `Z`. -/
+def glyphSegStr : Core.Write.Annots.GlyphSeg → String
+  | .move x y => s!"M {glyphNum x} {glyphNum y}"
+  | .line x y => s!"L {glyphNum x} {glyphNum y}"
+  | .curve x1 y1 x2 y2 x y => "C " ++ " ".intercalate ([x1, y1, x2, y2, x, y].map glyphNum)
+  | .close => "Z"
+
+/-- Glyph segments as one path text (segments separated by single spaces). -/
+def glyphPathStr (segs : List Core.Write.Annots.GlyphSeg) : String :=
+  " ".intercalate (segs.map glyphSegStr)
+
+/-- The glyph's text lines as a path text (`M x y L x y` per line). -/
+def glyphLinesStr (ls : List ((Rat × Rat) × (Rat × Rat))) : String :=
+  " ".intercalate (ls.map fun ((a, b), (c, d)) =>
+    s!"M {glyphNum a} {glyphNum b} L {glyphNum c} {glyphNum d}")
+
+/-- **The note icon's geometry** (`Core.Write.Annots.noteGlyph`, the one geometry of the saved
+appearance and both shells; task 16.1(b)): the numbers `[side (Marks.noteSize), outline
+width, text line width, ink R, G, B (0–1), fold shade]` and three path texts in the box
+`[0, side]²` with y up — the body (filled with the note's colour, outlined), the fold (filled
+with the colour times the fold shade, outlined) and the text lines (stroked). `_u` is
+ignored. -/
+@[export safepdf_marks_lean_note_glyph]
+def noteGlyph (_u : UInt8) : FloatArray × Array String :=
+  let g := Core.Write.Annots.noteGlyph
+  (⟨#[toF Marks.noteSize, toF g.outline, toF g.lineWidth, toF g.ink.1, toF g.ink.2.1,
+      toF g.ink.2.2, toF g.foldShade]⟩,
+   #[glyphPathStr g.body, glyphPathStr g.fold, glyphLinesStr g.lines])
+
+#guard (noteGlyph 0).2 == #[
+  "M 3 0.5 L 11 0.5 C 12.4 0.5 13.5 1.6 13.5 3 L 13.5 9.5 L 9.5 13.5 L 3 13.5 \
+   C 1.6 13.5 0.5 12.4 0.5 11 L 0.5 3 C 0.5 1.6 1.6 0.5 3 0.5 Z",
+  "M 9.5 13.5 L 9.5 9.5 L 13.5 9.5 Z",
+  "M 3 7.5 L 8.5 7.5 M 3 4.5 L 11 4.5"]
+#guard (noteGlyph 0).1.toList.take 3 == [14, 1, 1.2] && (noteGlyph 0).1.size == 7
+#guard modeNums (.edit 7) == #[2, 7] && modeNums .closed == #[0, 0]
 
 end SafePdf.Shell.FfiMarks
