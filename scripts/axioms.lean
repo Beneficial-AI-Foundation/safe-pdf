@@ -21,6 +21,8 @@ import SafePdf.Shell.App.Toolbar
 import SafePdf.Shell.App.Budget
 import SafePdf.Shell.Worker.Serve
 import SafePdf.Shell.Worker.Protocol
+-- Task 13.19 (until `SafePdf.lean` imports it; harmless afterwards)
+import SafePdf.Spec.FixedFast
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -1457,3 +1459,34 @@ import SafePdf.Shell.Worker.Protocol
 -- Task 13.29: content tokenizer resumes after the depth limit.
 #print axioms SafePdf.Core.Content.Ops.runK_ops_le
 #print axioms SafePdf.Core.Content.Ops.runK_ops_le_max
+-- Task 13.19: 64-bit fixed-point paths equal the exact definitions (`@[csimp]`).
+#print axioms SafePdf.Core.Content.fdivW_toInt
+#print axioms SafePdf.Core.Content.rd2W_toInt
+#print axioms SafePdf.Core.Content.rd2W_toInt0
+#print axioms SafePdf.Core.Content.Fixed.clamp_eq_clampW
+#print axioms SafePdf.Core.Content.Fixed.pow10I_eq
+#print axioms SafePdf.Core.Content.Fixed.ofDecimal_eq_ofDecimalW
+#print axioms SafePdf.Core.Content.Fixed.ofW_eq
+#print axioms SafePdf.Core.Content.Fixed.ofW_rd2W
+#print axioms SafePdf.Core.Content.Fixed.mul_eq_mulW
+#print axioms SafePdf.Core.Content.Fixed.rdivW_toInt
+#print axioms SafePdf.Core.Content.Fixed.div_eq_divW
+#print axioms SafePdf.Core.Content.Matrix.apply_eq_applyW
+#print axioms SafePdf.Core.Content.Matrix.mul_eq_mulW
+#print axioms SafePdf.Core.Raster.Fill.gcdW_eq
+#print axioms SafePdf.Core.Raster.Fill.lcmW_eq
+#print axioms SafePdf.Core.Raster.Fill.ofAff?_eq_ofAffW?
+#print axioms SafePdf.Core.Raster.Fill.roundDivW_toInt
+#print axioms SafePdf.Core.Raster.Fill.bezNumW_ofInt
+#print axioms SafePdf.Core.Raster.Fill.bezNum_bound
+#print axioms SafePdf.Core.Raster.Fill.toSub_eq_toSubW
+#print axioms SafePdf.Core.Raster.Fill.bezCoordW_eq
+#print axioms SafePdf.Core.Raster.Fill.bezAt_eq_bezAtW
+#print axioms SafePdf.Core.Raster.Fill.cubicLoopFDW_eq
+#print axioms SafePdf.Core.Raster.Fill.cubicFD_eq_cubicFDW
+#print axioms SafePdf.Spec.FixedFast.compiled_eq_exact
+#print axioms SafePdf.Spec.FixedFast.mul_fast
+#print axioms SafePdf.Spec.FixedFast.apply_fast
+#print axioms SafePdf.Spec.FixedFast.toSub_fast
+#print axioms SafePdf.Spec.FixedFast.bezAt_fast
+#print axioms SafePdf.Spec.FixedFast.apply_guard_of_small

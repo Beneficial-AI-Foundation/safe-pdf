@@ -70,6 +70,11 @@ curves).
   `fillRows_spec`), and its counted steps equal the reference's (tested).
 * **Forward differences** (`cubicFD_eq`, from `bezNum_d3`, `bezNum_fd0`): the flattener's
   vertices, computed by additions only, are exactly those of `cubicLoop` (`bezAt`).
+* **64-bit paths without big integers** (task 13.19): `@[csimp]` lemmas make the compiler run
+  `toSub`, `bezAt`, `cubicFD` and `IAff.ofAff?` as `toSubW`, `bezAtW`, `cubicFDW` (wrapping
+  `Int64` forward differences, exact by `bezNum_bound`) and `IAff.ofAffW?` (lcm through the
+  64-bit `gcdW`), each equal to the exact definition (`toSub_eq_toSubW`, `bezAt_eq_bezAtW`,
+  `cubicFD_eq_cubicFDW`, `ofAff?_eq_ofAffW?`; `Spec/FixedFast.lean`).
 * **Buffer shape**: `fillEdges_size` — the coverage buffer has exactly `w · h` bytes; every
   write is a `ByteArray.push` or a bounds-checked `Array.modify` (no `!` indexing).
 
@@ -261,6 +266,84 @@ theorem roundDivI_err (a d : Int) (hd : 0 < d) :
   have : 2 * d * q = 2 * (q * d) := by grind
   constructor <;> omega
 
+/-! ### 64-bit kernels (task 13.19)
+
+`roundDivW` is `roundDivI` in `Int64` (`roundDivW_toInt`, for `|a|, d ≤ 2⁶⁰`); `bezNumW` is
+`bezNum` with wrapping arithmetic, which is `Int64.ofInt` of the exact value (`bezNumW_ofInt`:
+`Int64.ofInt` is a ring homomorphism), hence exact whenever the exact value is in range:
+`bezNum_bound` bounds it by `n³ · M` for `k ≤ n` and control values within `±M`. The fast
+definitions `toSubW`, `bezAtW` and `cubicFDW` below use them under a range guard, with the
+exact definition as the fallback, and `@[csimp]` lemmas make the compiler use them. -/
+
+/-- `roundDivI a d` in 64 bits (`roundDivW_toInt`). -/
+@[inline] def roundDivW (a d : Int64) : Int64 := Content.fdivW (2 * a + d) (2 * d)
+
+/-- `roundDivW` is `roundDivI` for `|a| ≤ 2⁶⁰` and `0 < d ≤ 2⁶⁰`. -/
+theorem roundDivW_toInt (a d : Int64) (ha : a.toInt.natAbs ≤ 2 ^ 60) (hd : 0 < d.toInt)
+    (hd2 : d.toInt ≤ 2 ^ 60) : (roundDivW a d).toInt = roundDivI a.toInt d.toInt := by
+  have b1 : -2 ^ 63 ≤ 2 * a.toInt ∧ 2 * a.toInt < 2 ^ 63 := by omega
+  have b2 : -2 ^ 63 < 2 * a.toInt + d.toInt ∧ 2 * a.toInt + d.toInt < 2 ^ 63 := by omega
+  have b3 : -2 ^ 63 ≤ 2 * d.toInt ∧ 2 * d.toInt < 2 ^ 63 := by omega
+  have b4 : 0 < 2 * d.toInt := by omega
+  have t2 : (2 : Int64).toInt = 2 := by decide
+  have e1 : (2 * a).toInt = 2 * a.toInt := by
+    rw [Int64.toInt_mul, t2]; exact Content.bmod64 b1.1 b1.2
+  have e2 : (2 * a + d).toInt = 2 * a.toInt + d.toInt := by
+    rw [Int64.toInt_add, e1]; exact Content.bmod64 (Int.le_of_lt b2.1) b2.2
+  have e3 : (2 * d).toInt = 2 * d.toInt := by
+    rw [Int64.toInt_mul, t2]; exact Content.bmod64 b3.1 b3.2
+  unfold roundDivW roundDivI
+  rw [Content.fdivW_toInt _ _ (by rw [e3]; exact b4) (by rw [e2]; exact b2.1), e2, e3]
+
+/-- `bezNum` with wrapping 64-bit arithmetic. -/
+@[inline] def bezNumW (n k p0 p1 p2 p3 : Int64) : Int64 :=
+  let j := n - k
+  j * j * j * p0 + 3 * j * j * k * p1 + 3 * j * k * k * p2 + k * k * k * p3
+
+/-- `bezNumW` is `Int64.ofInt` of `bezNum` (both sides wrap modulo `2⁶⁴`). -/
+theorem bezNumW_ofInt (n k : Nat) (p0 p1 p2 p3 : Int) :
+    bezNumW (Int64.ofInt n) (Int64.ofInt k) (Int64.ofInt p0) (Int64.ofInt p1) (Int64.ofInt p2)
+      (Int64.ofInt p3) = Int64.ofInt (bezNum n k p0 p1 p2 p3) := by
+  simp only [bezNumW, bezNum, Int64.ofInt_add, Int64.ofInt_mul, Int64.ofInt_sub]
+  rfl
+
+/-- `c · p` lies within `±c · M` for `c ≥ 0` and `|p| ≤ M`. -/
+theorem mul_within {c p M : Int} (hc : 0 ≤ c) (h1 : -M ≤ p) (h2 : p ≤ M) :
+    -(c * M) ≤ c * p ∧ c * p ≤ c * M := by
+  refine ⟨?_, Int.mul_le_mul_of_nonneg_left h2 hc⟩
+  have := Int.mul_le_mul_of_nonneg_left h1 hc
+  rw [Int.mul_neg] at this; exact this
+
+/-- **Range of the subdivision numerators**: for `k ≤ n` and control values within `±M`,
+`|bezNum n k p₀ p₁ p₂ p₃| ≤ n³ · M` (the Bernstein weights are non-negative and sum to `n³`). -/
+theorem bezNum_bound (n k : Nat) (hk : k ≤ n) (M p0 p1 p2 p3 : Int)
+    (h0 : p0.natAbs ≤ M.toNat) (h1 : p1.natAbs ≤ M.toNat) (h2 : p2.natAbs ≤ M.toNat)
+    (h3 : p3.natAbs ≤ M.toNat) (hM : 0 ≤ M) :
+    -((n : Int) * n * n * M) ≤ bezNum n k p0 p1 p2 p3 ∧
+      bezNum n k p0 p1 p2 p3 ≤ (n : Int) * n * n * M := by
+  have hj : (0 : Int) ≤ (n : Int) - k := by omega
+  generalize hJ : (n : Int) - k = j at hj
+  have hK : (0 : Int) ≤ k := Int.natCast_nonneg k
+  have hn : (n : Int) = j + k := by omega
+  have c0 : 0 ≤ j * j * j := Int.mul_nonneg (Int.mul_nonneg hj hj) hj
+  have c1 : 0 ≤ 3 * j * j * (k : Int) :=
+    Int.mul_nonneg (Int.mul_nonneg (Int.mul_nonneg (by decide) hj) hj) hK
+  have c2 : 0 ≤ 3 * j * (k : Int) * k :=
+    Int.mul_nonneg (Int.mul_nonneg (Int.mul_nonneg (by decide) hj) hK) hK
+  have c3 : 0 ≤ (k : Int) * k * k := Int.mul_nonneg (Int.mul_nonneg hK hK) hK
+  have w0 := mul_within (p := p0) (M := M) c0 (by omega) (by omega)
+  have w1 := mul_within (p := p1) (M := M) c1 (by omega) (by omega)
+  have w2 := mul_within (p := p2) (M := M) c2 (by omega) (by omega)
+  have w3 := mul_within (p := p3) (M := M) c3 (by omega) (by omega)
+  have hsum : (n : Int) * n * n * M =
+      j * j * j * M + 3 * j * j * k * M + 3 * j * k * k * M + k * k * k * M := by
+    rw [hn]; grind
+  have hb : bezNum n k p0 p1 p2 p3 =
+      j * j * j * p0 + 3 * j * j * k * p1 + 3 * j * k * k * p2 + k * k * k * p3 := by
+    unfold bezNum; rw [hJ]
+  rw [hb, hsum]
+  omega
+
 /-! ## 3. Device paths in subpixel fixed point -/
 
 /-- Subpixel units per pixel (8 fractional bits). -/
@@ -295,6 +378,32 @@ def clampCoord (v : Int) (lim : Int := (Limits.default.coordLimit : Int)) : Int 
 
 /-- A rational pixel coordinate in subpixel units, rounded to nearest (halves up). -/
 def toSub (q : Rat) : Int := roundDivI (q.num * subUnit) (q.den : Int)
+
+/-- `toSub` in 64 bits when the numerator and the denominator are unboxed (`fits31`), else
+`toSub` (`toSub_eq_toSubW`, task 13.19). -/
+def toSubW (q : Rat) : Int :=
+  if Content.fits31 q.num && q.den ≤ 2147483647 then
+    (roundDivW (q.num.toInt64 * 256) (q.den : Int).toInt64).toInt
+  else toSub q
+
+/-- **The compiler runs `toSub` as `toSubW`**: they are equal. -/
+@[csimp] theorem toSub_eq_toSubW : @toSub = @toSubW := by
+  funext q
+  unfold toSubW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq, Content.fits31_iff] at h
+    have hp := q.den_pos
+    have hn := Content.toInt64_toInt (v := q.num) (by omega) (by omega)
+    have hd := Content.toInt64_toInt (v := (q.den : Int)) (by omega) (by omega)
+    have b1 : -2 ^ 63 ≤ q.num * 256 ∧ q.num * 256 < 2 ^ 63 := by omega
+    have hm : (q.num.toInt64 * 256).toInt = q.num * 256 := by
+      rw [Int64.toInt_mul, hn, show (256 : Int64).toInt = 256 by decide]
+      exact Content.bmod64 b1.1 b1.2
+    have r := roundDivW_toInt (q.num.toInt64 * 256) (q.den : Int).toInt64
+      (by rw [hm]; omega) (by rw [hd]; omega) (by rw [hd]; omega)
+    rw [r, hm, hd]; rfl
+  · rfl
 
 /-- A device point (pixels, exact) in subpixel units clamped to `±lim`. -/
 def FPt.ofPt (p : Pt) (lim : Int := (Limits.default.coordLimit : Int)) : FPt :=
@@ -462,6 +571,76 @@ def IAff.ofAff? (m : Aff) : Option IAff :=
       (f * 1000000).toInt64, ((dm : Int) * 1000000).toInt64⟩
   else none
 
+/-- `Nat.gcd` by Euclid's algorithm on `UInt64` with fuel; `0` when the fuel runs out
+(`gcdW_eq`; 96 steps suffice for 64-bit inputs). Task 13.19: `lean_nat_gcd` goes through GMP
+even for small arguments. -/
+def gcdW : Nat → UInt64 → UInt64 → UInt64
+  | 0, _, _ => 0
+  | f + 1, a, b => if b = 0 then a else gcdW f b (a % b)
+
+/-- `gcdW` computes `Nat.gcd` whenever it returns a non-zero value. -/
+theorem gcdW_eq : ∀ (f : Nat) (a b : UInt64), gcdW f a b ≠ 0 →
+    (gcdW f a b).toNat = Nat.gcd a.toNat b.toNat
+  | 0, _, _, h => absurd rfl h
+  | f + 1, a, b, h => by
+    simp only [gcdW] at h ⊢
+    split
+    · next hb => subst hb; simp
+    · next hb =>
+      simp only [hb, ↓reduceIte] at h
+      rw [gcdW_eq f b (a % b) h, UInt64.toNat_mod, Nat.gcd_comm a.toNat b.toNat,
+        Nat.gcd_rec b.toNat a.toNat, Nat.gcd_comm]
+
+/-- `Nat.lcm a b`, with the gcd in 64 bits when `a, b < 2³²` (`lcmW_eq`). -/
+def lcmW (a b : Nat) : Nat :=
+  if a ≤ 4294967295 && b ≤ 4294967295 then
+    let g := gcdW 96 a.toUInt64 b.toUInt64
+    if g = 0 then Nat.lcm a b else a * (b / g.toNat)
+  else Nat.lcm a b
+
+/-- `lcmW` is `Nat.lcm`. -/
+theorem lcmW_eq (a b : Nat) : lcmW a b = Nat.lcm a b := by
+  unfold lcmW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only
+    split
+    · rfl
+    · next hg =>
+      have ha : a.toUInt64.toNat = a := by simp; omega
+      have hb : b.toUInt64.toNat = b := by simp; omega
+      rw [gcdW_eq 96 _ _ hg, ha, hb, Nat.lcm, Nat.mul_div_assoc _ (Nat.gcd_dvd_right a b)]
+  · rfl
+
+/-- `(e · 10⁶).toInt64` is `e.toInt64 · 10⁶` (both wrap modulo `2⁶⁴`). -/
+theorem toInt64_mul_scale (e : Int) : (e * 1000000).toInt64 = e.toInt64 * 1000000 := by
+  show Int64.ofInt _ = Int64.ofInt _ * _
+  rw [Int64.ofInt_mul]; rfl
+
+/-- `IAff.ofAff?` without big-number work (task 13.19): the lcm through `lcmW`, the scaled
+translations and the denominator multiplied by `10⁶` in 64 bits (`ofAff?_eq_ofAffW?`). -/
+def IAff.ofAffW? (m : Aff) : Option IAff :=
+  let dm : Nat := lcmW m.a.den (lcmW m.b.den (lcmW m.c.den (lcmW m.d.den
+    (lcmW m.e.den m.f.den))))
+  let sc := fun (q : Rat) => q.num * ((dm / q.den : Nat) : Int)
+  let a := sc m.a
+  let b := sc m.b
+  let c := sc m.c
+  let d := sc m.d
+  let e := sc m.e
+  let f := sc m.f
+  if 0 < dm && dm ≤ 1048576 && absLe a 1048576 && absLe b 1048576 && absLe c 1048576 &&
+      absLe d 1048576 && absLe e 1073741824 && absLe f 1073741824 then
+    some ⟨a.toInt64, b.toInt64, c.toInt64, d.toInt64, e.toInt64 * 1000000,
+      f.toInt64 * 1000000, (dm : Int).toInt64 * 1000000⟩
+  else none
+
+/-- **The compiler runs `IAff.ofAff?` as `IAff.ofAffW?`**: they are equal. -/
+@[csimp] theorem ofAff?_eq_ofAffW? : @IAff.ofAff? = @IAff.ofAffW? := by
+  funext m
+  simp only [IAff.ofAff?, IAff.ofAffW?, lcmW_eq, toInt64_mul_scale]
+
 /-- `toSub (N / D)` for `D > 0`: `round(256·N / D)`, halves up, computed as
 `256·⌊N/D⌋ + ⌊(512·r + D) / (2·D)⌋` with `r = N mod D` (no overflow for `|N| < 2⁶²`,
 `D ≤ 2⁴⁰`). -/
@@ -570,6 +749,76 @@ def flatness (p0 p1 p2 p3 : FPt) : Nat :=
 def bezAt (n k : Nat) (p0 p1 p2 p3 : FPt) : FPt :=
   let d : Int := (n : Int) * n * n
   ⟨roundDivI (bezNum n k p0.x p1.x p2.x p3.x) d, roundDivI (bezNum n k p0.y p1.y p2.y p3.y) d⟩
+
+/-- `|v| ≤ 2³⁰`, the range of the 64-bit Bézier kernels (`coordLimit` by default). -/
+@[inline] def fits30 (v : Int) : Bool := absLe v 1073741824
+
+/-- The guard of the 64-bit Bézier kernels: `0 < n ≤ 512` (so `n³ ≤ 2²⁷`) and every control
+coordinate within `±2³⁰`; then every subdivision numerator `bezNum n k` with `k ≤ n` is within
+`±2⁵⁷` (`bezNum_bound`). -/
+@[inline] def bezOk (n : Nat) (p0 p1 p2 p3 : FPt) : Bool :=
+  0 < n && n ≤ 512 && fits30 p0.x && fits30 p1.x && fits30 p2.x && fits30 p3.x &&
+    fits30 p0.y && fits30 p1.y && fits30 p2.y && fits30 p3.y
+
+/-- One rounded subdivision coordinate in 64 bits: `roundDivI (bezNum n k …) n³`. -/
+@[inline] def bezCoordW (N K D : Int64) (a b c d : Int) : Int :=
+  (roundDivW (bezNumW N K a.toInt64 b.toInt64 c.toInt64 d.toInt64) D).toInt
+
+/-- Under `bezOk`, `n ≤ 512` and `k ≤ n`, the 64-bit coordinate is exact. -/
+theorem bezCoordW_eq (n k : Nat) (hn0 : 0 < n) (hn : n ≤ 512) (hk : k ≤ n) (a b c d : Int)
+    (ha : a.natAbs ≤ 1073741824) (hb : b.natAbs ≤ 1073741824) (hc : c.natAbs ≤ 1073741824)
+    (hd : d.natAbs ≤ 1073741824) :
+    bezCoordW (n : Int).toInt64 (k : Int).toInt64 ((n : Int) * n * n).toInt64 a b c d =
+      roundDivI (bezNum n k a b c d) ((n : Int) * n * n) := by
+  have hB := bezNum_bound n k hk 1073741824 a b c d ha hb hc hd (by decide)
+  have hn3 : (n : Int) * n * n ≤ 134217728 := by
+    have h1 : (n : Int) ≤ 512 := by omega
+    have h0 : (0 : Int) ≤ n := by omega
+    have := Int.mul_le_mul (Int.mul_le_mul h1 h1 h0 (by decide)) h1 h0 (by decide)
+    exact this
+  have hn3p : 0 < (n : Int) * n * n := by
+    have h0 : (0 : Int) < n := by omega
+    exact Int.mul_pos (Int.mul_pos h0 h0) h0
+  have hM : (n : Int) * n * n * 1073741824 ≤ 144115188075855872 := by omega
+  have hD : ((n : Int) * n * n).toInt64.toInt = (n : Int) * n * n :=
+    Content.toInt64_toInt (by omega) (by omega)
+  have hN : bezNumW (n : Int).toInt64 (k : Int).toInt64 a.toInt64 b.toInt64 c.toInt64 d.toInt64 =
+      Int64.ofInt (bezNum n k a b c d) := bezNumW_ofInt n k a b c d
+  have hV : (Int64.ofInt (bezNum n k a b c d)).toInt = bezNum n k a b c d := by
+    rw [Int64.toInt_ofInt]; exact Content.bmod64 (by omega) (by omega)
+  unfold bezCoordW
+  rw [hN, roundDivW_toInt _ _ (by rw [hV]; omega) (by rw [hD]; exact hn3p) (by rw [hD]; omega),
+    hV, hD]
+
+/-- `bezAt` in 64 bits under `bezOk` and `k ≤ n`, else `bezAt` (`bezAt_eq_bezAtW`). -/
+def bezAtW (n k : Nat) (p0 p1 p2 p3 : FPt) : FPt :=
+  if bezOk n p0 p1 p2 p3 && k ≤ n then
+    let N : Int64 := (n : Int).toInt64
+    let K : Int64 := (k : Int).toInt64
+    let D : Int64 := ((n : Int) * n * n).toInt64
+    ⟨bezCoordW N K D p0.x p1.x p2.x p3.x, bezCoordW N K D p0.y p1.y p2.y p3.y⟩
+  else bezAt n k p0 p1 p2 p3
+
+/-- `bezOk` unpacked. -/
+theorem bezOk_iff {n : Nat} {p0 p1 p2 p3 : FPt} : bezOk n p0 p1 p2 p3 = true ↔
+    0 < n ∧ n ≤ 512 ∧ p0.x.natAbs ≤ 1073741824 ∧ p1.x.natAbs ≤ 1073741824 ∧
+      p2.x.natAbs ≤ 1073741824 ∧ p3.x.natAbs ≤ 1073741824 ∧ p0.y.natAbs ≤ 1073741824 ∧
+      p1.y.natAbs ≤ 1073741824 ∧ p2.y.natAbs ≤ 1073741824 ∧ p3.y.natAbs ≤ 1073741824 := by
+  simp only [bezOk, fits30, absLe, Bool.and_eq_true, decide_eq_true_eq, and_assoc]
+
+/-- **The compiler runs `bezAt` as `bezAtW`** (also inside the stroker): they are equal. -/
+@[csimp] theorem bezAt_eq_bezAtW : @bezAt = @bezAtW := by
+  funext n k p0 p1 p2 p3
+  unfold bezAtW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨h, hk⟩ := h
+    obtain ⟨hn0, hn, a0, a1, a2, a3, b0, b1, b2, b3⟩ := bezOk_iff.mp h
+    simp only
+    rw [bezCoordW_eq n k hn0 hn hk _ _ _ _ a0 a1 a2 a3, bezCoordW_eq n k hn0 hn hk _ _ _ _ b0 b1 b2 b3]
+    rfl
+  · rfl
 
 /-- Emit the chords `B((k−1)/n) → B(k/n)` for the remaining `fuel` steps; the last point is
 `p3` exactly. -/
@@ -682,6 +931,134 @@ theorem cubicFD_eq (n : Nat) (p0 p1 p2 p3 : FPt) (es : Array Edge) :
   have hy := bezNum_fd0 n p0.y p1.y p2.y p3.y
   refine cubicLoopFD_eq n p0 p1 p2 p3 n 0 p0 es _ _ _ _ _ _ ?_ ?_ ?_ ?_ ?_ ?_ <;>
     (try simp only [Nat.zero_add]) <;> omega
+
+/-- `cubicLoopFD` with the forward differences in wrapping 64-bit arithmetic (task 13.19);
+exact under `bezOk` (`cubicLoopFDW_eq`): the differences are `Int64.ofInt` of the exact ones,
+and each rounded vertex numerator `bezNum n k` (`k ≤ n`) is in range. -/
+def cubicLoopFDW (n : Nat) (p3 : FPt) (d : Int64) :
+    (fuel k : Nat) → FPt → (fx d1x d2x d3x fy d1y d2y d3y : Int64) → Array Edge → Array Edge
+  | 0, _, _, _, _, _, _, _, _, _, _, es => es
+  | fuel + 1, k, prev, fx, d1x, d2x, d3x, fy, d1y, d2y, d3y, es =>
+    let fx := fx + d1x
+    let fy := fy + d1y
+    let q : FPt := if k = n then p3 else ⟨(roundDivW fx d).toInt, (roundDivW fy d).toInt⟩
+    cubicLoopFDW n p3 d fuel (k + 1) q fx (d1x + d2x) (d2x + d3x) d3x fy (d1y + d2y) (d2y + d3y)
+      d3y (pushLine es prev q)
+
+/-- `Int64.ofInt` turns an exact sum into the wrapping one. -/
+theorem ofInt_add_eq {X Y Z : Int} (h : X + Y = Z) :
+    Int64.ofInt X + Int64.ofInt Y = Int64.ofInt Z := by
+  rw [← Int64.ofInt_add, h]
+
+/-- The rounded vertex in 64 bits from the wrapped numerator and `n³` (`bezCoordW_eq`). -/
+theorem roundDivW_bez (n k : Nat) (hn0 : 0 < n) (hn : n ≤ 512) (hk : k ≤ n) (a b c d : Int)
+    (ha : a.natAbs ≤ 1073741824) (hb : b.natAbs ≤ 1073741824) (hc : c.natAbs ≤ 1073741824)
+    (hd : d.natAbs ≤ 1073741824) :
+    (roundDivW (Int64.ofInt (bezNum n k a b c d)) (Int64.ofInt ((n : Int) * n * n))).toInt =
+      roundDivI (bezNum n k a b c d) ((n : Int) * n * n) := by
+  have h := bezCoordW_eq n k hn0 hn hk a b c d ha hb hc hd
+  unfold bezCoordW at h
+  rw [show bezNumW (n : Int).toInt64 (k : Int).toInt64 a.toInt64 b.toInt64 c.toInt64 d.toInt64 =
+      Int64.ofInt (bezNum n k a b c d) from bezNumW_ofInt n k a b c d] at h
+  exact h
+
+/-- **The 64-bit forward differences are exact**: started with `Int64.ofInt` of the differences
+of `bezNum` at `m` (with `m + fuel ≤ n` and `bezOk`), `cubicLoopFDW` emits exactly the edges of
+`cubicLoop` from vertex `m + 1` on. -/
+theorem cubicLoopFDW_eq (n : Nat) (p0 p1 p2 p3 : FPt) (hok : bezOk n p0 p1 p2 p3 = true) :
+    ∀ fuel m prev es (fx d1x d2x fy d1y d2y : Int), m + fuel ≤ n →
+    fx = bezNum n m p0.x p1.x p2.x p3.x →
+    d1x = bezNum n (m + 1) p0.x p1.x p2.x p3.x - bezNum n m p0.x p1.x p2.x p3.x →
+    d2x = bezNum n (m + 2) p0.x p1.x p2.x p3.x - 2 * bezNum n (m + 1) p0.x p1.x p2.x p3.x +
+      bezNum n m p0.x p1.x p2.x p3.x →
+    fy = bezNum n m p0.y p1.y p2.y p3.y →
+    d1y = bezNum n (m + 1) p0.y p1.y p2.y p3.y - bezNum n m p0.y p1.y p2.y p3.y →
+    d2y = bezNum n (m + 2) p0.y p1.y p2.y p3.y - 2 * bezNum n (m + 1) p0.y p1.y p2.y p3.y +
+      bezNum n m p0.y p1.y p2.y p3.y →
+    cubicLoopFDW n p3 (Int64.ofInt ((n : Int) * n * n)) fuel (m + 1) prev (Int64.ofInt fx)
+        (Int64.ofInt d1x) (Int64.ofInt d2x) (Int64.ofInt (6 * (p3.x - p0.x + 3 * (p1.x - p2.x))))
+        (Int64.ofInt fy) (Int64.ofInt d1y) (Int64.ofInt d2y)
+        (Int64.ofInt (6 * (p3.y - p0.y + 3 * (p1.y - p2.y)))) es =
+      cubicLoop n p0 p1 p2 p3 fuel (m + 1) prev es
+  | 0, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ => rfl
+  | fuel + 1, m, prev, es, fx, d1x, d2x, fy, d1y, d2y, hm, hf, h1, h2, hfy, h1y, h2y => by
+    obtain ⟨hn0, hn, a0, a1, a2, a3, b0, b1, b2, b3⟩ := bezOk_iff.mp hok
+    simp only [cubicLoopFDW, cubicLoop]
+    have t3x := bezNum_d3 n m p0.x p1.x p2.x p3.x
+    have t3y := bezNum_d3 n m p0.y p1.y p2.y p3.y
+    have ex : Int64.ofInt fx + Int64.ofInt d1x =
+        Int64.ofInt (bezNum n (m + 1) p0.x p1.x p2.x p3.x) := ofInt_add_eq (by omega)
+    have ey : Int64.ofInt fy + Int64.ofInt d1y =
+        Int64.ofInt (bezNum n (m + 1) p0.y p1.y p2.y p3.y) := ofInt_add_eq (by omega)
+    have hq : (if m + 1 = n then p3 else
+        (⟨(roundDivW (Int64.ofInt fx + Int64.ofInt d1x) (Int64.ofInt ((n : Int) * n * n))).toInt,
+          (roundDivW (Int64.ofInt fy + Int64.ofInt d1y) (Int64.ofInt ((n : Int) * n * n))).toInt⟩ :
+          FPt)) = (if m + 1 = n then p3 else bezAt n (m + 1) p0 p1 p2 p3) := by
+      rw [ex, ey, roundDivW_bez n (m + 1) hn0 hn (by omega) _ _ _ _ a0 a1 a2 a3,
+        roundDivW_bez n (m + 1) hn0 hn (by omega) _ _ _ _ b0 b1 b2 b3]
+      rfl
+    rw [hq, ex, ey,
+      ofInt_add_eq (Z := bezNum n (m + 1 + 1) p0.x p1.x p2.x p3.x -
+        bezNum n (m + 1) p0.x p1.x p2.x p3.x) (by simp only [Nat.add_assoc, Nat.reduceAdd]; omega),
+      ofInt_add_eq (Z := bezNum n (m + 1 + 2) p0.x p1.x p2.x p3.x -
+        2 * bezNum n (m + 1 + 1) p0.x p1.x p2.x p3.x + bezNum n (m + 1) p0.x p1.x p2.x p3.x)
+        (by simp only [Nat.add_assoc, Nat.reduceAdd]; omega),
+      ofInt_add_eq (Z := bezNum n (m + 1 + 1) p0.y p1.y p2.y p3.y -
+        bezNum n (m + 1) p0.y p1.y p2.y p3.y) (by simp only [Nat.add_assoc, Nat.reduceAdd]; omega),
+      ofInt_add_eq (Z := bezNum n (m + 1 + 2) p0.y p1.y p2.y p3.y -
+        2 * bezNum n (m + 1 + 1) p0.y p1.y p2.y p3.y + bezNum n (m + 1) p0.y p1.y p2.y p3.y)
+        (by simp only [Nat.add_assoc, Nat.reduceAdd]; omega)]
+    exact cubicLoopFDW_eq n p0 p1 p2 p3 hok fuel (m + 1) _ _ _ _ _ _ _ _ (by omega) rfl rfl rfl
+      rfl rfl rfl
+
+/-- `cubicFD` in 64-bit arithmetic under `bezOk`, else `cubicFD` (`cubicFD_eq_cubicFDW`). -/
+def cubicFDW (n : Nat) (p0 p1 p2 p3 : FPt) (es : Array Edge) : Array Edge :=
+  if bezOk n p0 p1 p2 p3 then
+    let N : Int64 := (n : Int).toInt64
+    let x0 := p0.x.toInt64
+    let x1 := p1.x.toInt64
+    let x2 := p2.x.toInt64
+    let x3 := p3.x.toInt64
+    let y0 := p0.y.toInt64
+    let y1 := p1.y.toInt64
+    let y2 := p2.y.toInt64
+    let y3 := p3.y.toInt64
+    let ax := x0 - 2 * x1 + x2
+    let cx := x3 - x0 + 3 * (x1 - x2)
+    let ay := y0 - 2 * y1 + y2
+    let cy := y3 - y0 + 3 * (y1 - y2)
+    cubicLoopFDW n p3 (N * N * N) n 1 p0
+      (N * N * N * x0) (3 * (N * N) * (x1 - x0) + 3 * N * ax + cx) (6 * N * ax + 6 * cx) (6 * cx)
+      (N * N * N * y0) (3 * (N * N) * (y1 - y0) + 3 * N * ay + cy) (6 * N * ay + 6 * cy) (6 * cy)
+      es
+  else cubicFD n p0 p1 p2 p3 es
+
+/-- **The compiler runs `cubicFD` as `cubicFDW`**: they are equal. -/
+@[csimp] theorem cubicFD_eq_cubicFDW : @cubicFD = @cubicFDW := by
+  funext n p0 p1 p2 p3 es
+  unfold cubicFDW
+  split
+  · next hok =>
+    rw [cubicFD_eq]
+    have hx := bezNum_fd0 n p0.x p1.x p2.x p3.x
+    have hy := bezNum_fd0 n p0.y p1.y p2.y p3.y
+    have h := cubicLoopFDW_eq n p0 p1 p2 p3 hok n 0 p0 es
+      ((n : Int) * n * n * p0.x)
+      (3 * ((n : Int) * n) * (p1.x - p0.x) + 3 * (n : Int) * (p0.x - 2 * p1.x + p2.x) +
+        (p3.x - p0.x + 3 * (p1.x - p2.x)))
+      (6 * (n : Int) * (p0.x - 2 * p1.x + p2.x) + 6 * (p3.x - p0.x + 3 * (p1.x - p2.x)))
+      ((n : Int) * n * n * p0.y)
+      (3 * ((n : Int) * n) * (p1.y - p0.y) + 3 * (n : Int) * (p0.y - 2 * p1.y + p2.y) +
+        (p3.y - p0.y + 3 * (p1.y - p2.y)))
+      (6 * (n : Int) * (p0.y - 2 * p1.y + p2.y) + 6 * (p3.y - p0.y + 3 * (p1.y - p2.y)))
+      (by omega) (by omega) (by simp only [Nat.zero_add]; omega)
+      (by simp only [Nat.zero_add]; omega) (by omega) (by simp only [Nat.zero_add]; omega)
+      (by simp only [Nat.zero_add]; omega)
+    rw [Nat.zero_add] at h
+    rw [← h]
+    simp only [Int64.ofInt_add, Int64.ofInt_mul, Int64.ofInt_sub]
+    rfl
+  · rfl
 
 /-- Flatten one cubic into at most `cfg.segCap` edges. -/
 def flattenCubic (cfg : Config) (clip : IRect) (es : Array Edge) (p0 p1 p2 p3 : FPt) :

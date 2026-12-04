@@ -626,3 +626,87 @@ Compared with the row's earlier few-sample figures the bignum share is similar (
 `sampleAt`, `Aff.mul`). The allocator share on the stack is 25%, leaf share 17-19% (the
 row had 37% of leaf samples for page 25, with 109 samples). The raw sample files were not
 kept in the repository.
+
+## Fixed-point products without bignums (task 13.19)
+
+A compiled `Int` is unboxed only while `|v| ≤ 2³¹ − 1`, and `Fixed.raw` is the value × 10⁶,
+so every product of two coordinates was a GMP number (allocate, multiply, divide, free). The
+exact definitions stay the specification; `@[csimp]` lemmas next to them (they only act on
+code compiled after them, so they cannot live in `Spec/`) make the compiler call a 64-bit
+version that takes the fast branch under a range guard and is the exact definition otherwise:
+
+| exact | compiled as | equality | 64-bit branch when |
+|---|---|---|---|
+| `Content.Fixed.clamp` | `clampW` | `clamp_eq_clampW` | raw `fits31` (then in range) |
+| `Content.Fixed.ofDecimal` | `ofDecimalW` | `ofDecimal_eq_ofDecimalW` | scale ≤ 6 (`pow10I` table) |
+| `Content.Fixed.mul`, `div` | `mulW`, `divW` | `mul_eq_mulW`, `div_eq_divW` | both raws `fits31` |
+| `Content.Matrix.apply` | `applyW` | `apply_eq_applyW` | all 8 raws `fits31` |
+| `Content.Matrix.mul` | `mulW` | `mul_eq_mulW` | all 12 raws `fits31` |
+| `Fill.IAff.ofAff?` | `ofAffW?` | `ofAff?_eq_ofAffW?` | always (lcm via 64-bit `gcdW`) |
+| `Fill.toSub` | `toSubW` | `toSub_eq_toSubW` | numerator and denominator `fits31` |
+| `Fill.bezAt` | `bezAtW` | `bezAt_eq_bezAtW` | `bezOk`: `0 < n ≤ 512`, controls `±2³⁰`, `k ≤ n` |
+| `Fill.cubicFD` | `cubicFDW` | `cubicFD_eq_cubicFDW` | `bezOk` |
+
+`fits31 v` is `|v| ≤ 2³¹ − 1`: such a value is already unboxed, and a raw outside it is a heap
+number whose conversion to `Int64` costs GMP calls of its own (`lean_int64_of_big_int` builds
+three `mpz` temporaries), so the guard covers exactly the operands that can gain. Kernels:
+`rd2W x₁ y₁ x₂ y₂ e = ⌊(x₁y₁ + x₂y₂ + 500000) / 10⁶⌋ + e` (`rd2W_toInt`: equals
+`roundDiv (x₁y₁ + x₂y₂ + e·10⁶) 10⁶`; `e` is added after the division, so the sum stays below
+2⁶³), `fdivW` (floor division from `Int64`'s truncating `/`, `fdivW_toInt`), `Fixed.ofW`
+(saturation with 64-bit compares, `ofW_eq`; `clamp` compares against the heap number 10¹⁸).
+The Bézier kernels use wrapping arithmetic: `Int64.ofInt` is a ring homomorphism, so the
+wrapped forward differences are `ofInt` of the exact ones (`bezNumW_ofInt`,
+`cubicLoopFDW_eq`), and every rounded numerator `bezNum n k` with `k ≤ n` is within
+`n³ · 2³⁰ ≤ 2⁵⁷` (`bezNum_bound`), so reading it back is exact. `Spec/FixedFast.lean`
+collects the equalities (`compiled_eq_exact`) and states the values computed inside the
+guards (`mul_fast`, `apply_fast`, `toSub_fast`, `bezAt_fast`, `apply_guard_of_small`).
+The 128-bit helpers of `Stroke` were not needed (and `Stroke` imports `Fill`, so `Fill` could
+not use them).
+
+**Evidence.** Suite `raster-tx-fast` (`Tests/RasterTxFast.lean`, section 13.19), compiled
+code against references spelled out with the exact operations: 100,000 random
+`Fixed.mul`/`div`/`Matrix.apply`/`Matrix.mul` cases with raws concentrated at the guard edges
+(`±(2³¹ − 1)`, just outside, `±10¹⁸`, zero; 39% take the 64-bit branch of `Fixed.mul`), 20,000
+matrices with every entry inside the guard (two thirds at the edge), 100,000
+`clamp`/`ofDecimal`, 20,000 `ofAff?` (42% `some`, denominators up to and beyond 2³²),
+100,000 `toSub`, 100,000 `bezAt` (`n` up to 513, controls at `±2³⁰` and just outside), 5,000
+whole cubics: 0 mismatches. Pixel identity: the 261 pages of arxiv-2307.09288,
+arxiv-1706.03762, arxiv-0812.0001, arxiv-1807.06209, arxiv-2210.00002 (the five heaviest
+pages of `docs/render-work-calibration.md` among them) and arxiv-0704.0001, rendered one page
+per process at 72 and 144 dpi before (74ec96f) and after: all 522 PPM SHA-256 identical.
+
+**Profiles** (`scripts/profile.sh -r -n 600`, same session, load 4-7):
+
+| page | bignum frame before → after | allocator frame | top bignum callers after |
+|---|---|---|---|
+| arxiv-2307.09288 p25, 125 dpi | **41.9% → 33.7%** | 26.3% → 25.1% | `Stroke.sqrtQ` 10.8%, `Fill.roundDivI` 10.1% (66 of 67 samples called from `Stroke.mkSegExact`), `Stroke.mkSegExact` 9.1%, `Stroke.ratW` 1.0% |
+| arxiv-0704.0001, 37 pages, 72 dpi | **45.2% → 38.8%** | 27.0% → 23.2% | `Geom.Aff.mul` 16.9%, `CCITT.peek` 4.7%, `Geom.Aff.ofMatrix` 3.2%, `Matrix.apply` fallback 1.7% |
+
+On the vector page every bignum caller in `Content` and `Fill` is gone (`Matrix.apply` 4.4%,
+`IAff.ofAff?` 4.2% — `lean_nat_gcd` goes through GMP even for small arguments —,
+`Content.roundDiv` 2.5%, `Fixed.ofDecimal` 2.0%, `Matrix.mul` 1.0% before); what remains
+(≈ 31% of samples) is the exact stroke geometry `Stroke.mkSegExact` (its `gridND` divisions
+reach `Fill.roundDivI` with operands beyond 64 bits) and `Stroke.sqrtQ`. **The row's target of
+at most 15% is therefore not met by this task alone**: it needs the stroker's chord
+geometry without big integers (task 13.20 owns `Stroke.lean`/`Geom.lean`). On
+arxiv-0704.0001 the remainder is `Geom.Aff.mul` (exact `Rat` glyph matrices, also 13.20's
+`Geom.lean`), the CCITT decoder, and `Matrix.apply` with user-space coordinates beyond 2147
+(raw above 2³¹: already heap numbers; a wider guard would need a cheaper big-to-`Int64`
+conversion). Reference page wall time (125 dpi, 3 runs each, alternating, load ≈ 6):
+2.77-2.90 s → 2.31-2.37 s.
+
+**Corpus timing** (`taskset -c 6 nice -n 10 python3 -I scripts/corpus/timing.py --corpus
+<corpus/files> --json OUT`, 72 dpi, `--jobs 1`, the 13.17 flags; before = 74ec96f, runs
+alternated before/after/before/after; load average 2.9-11.2 from other agents' builds,
+logged around each run):
+
+| run | median | p95 | p99 | max | pages > 500 ms | total |
+|---|---|---|---|---|---|---|
+| before, run 1 | 67.2 ms | 234.6 ms | 488.2 ms | 2,675 ms | 22 | 227.0 s |
+| before, run 2 | 66.3 ms | 261.5 ms | 444.6 ms | 2,431 ms | 17 | 229.3 s |
+| after, run 1 | **39.1 ms** | **202.6 ms** | 429.6 ms | 2,109 ms | 17 | 161.4 s |
+| after, run 2 | **39.2 ms** | **202.4 ms** | 433.2 ms | 2,010 ms | 17 | 163.5 s |
+
+All 2,450 pages ok, 0 errors, 0 timeouts in every run. The median falls by 41% (the content
+interpreter and text layout call `Fixed.mul`/`div`/`ofDecimal`/`Matrix.apply` on every operand), the total by
+29%; the heaviest pages are stroke-bound (see the profile above) and gain least.

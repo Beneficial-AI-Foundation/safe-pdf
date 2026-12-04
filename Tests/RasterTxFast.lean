@@ -376,6 +376,298 @@ def geoTableCase (s : UInt64) : Option String × UInt64 :=
   let b := Raster.Stroke.strokePath Aff.id p st (pageRect 120 100) {}
   if sameMask a b then (none, s) else (some s!"geometry table: {repr st.line}", s)
 
+/-! ## Task 13.19: 64-bit fixed-point paths vs the exact definitions
+
+The `@[csimp]` lemmas of task 13.19 make compiled code call `Fixed.mulW`, `Fixed.divW`, `Matrix.applyW`,
+`Matrix.mulW`, `Fixed.clampW`, `Fixed.ofDecimalW`, `IAff.ofAffW?`, `toSubW`, `bezAtW` and
+`cubicFDW`. Their equalities are proved
+(`SafePdf.Spec.FixedFast.compiled_eq_exact`); this section checks the compiled code against
+references spelled out with the exact operations (`roundDiv`, `roundDivI`, `bezNum`, `Nat ^`,
+`Nat.lcm`, `Int` products, which no `csimp` lemma touches; the saturation in `ofScaled2` runs
+as `clampW`, itself checked against `max`/`min`) on random operands concentrated at the guard
+edges (`|raw| = 2³¹ − 1`, just outside, the `Fixed` bound `10¹⁸`, zero). -/
+
+/-- A random raw `Fixed` value, concentrated at the edges of the 64-bit guards. -/
+def randRaw (s : UInt64) : Int × UInt64 :=
+  let (k, s) := rand s 8
+  let (sg, s) := rand s 2
+  let neg := fun (v : Int) => if sg = 0 then v else -v
+  match k with
+  | 0 => randI s (-2147483647) 2147483647
+  | 1 => let (d, s) := rand s 1000; (neg (2147483647 - d), s)
+  | 2 => let (d, s) := rand s 1000; (neg (2147483648 + d), s)
+  | 3 => randI s (-10000000) 10000000
+  | 4 =>
+    let (hi, s) := rand s 1000000000
+    let (lo, s) := rand s 1000000000
+    (neg (Int.ofNat (hi * 1000000000 + lo)), s)
+  | 5 => let (d, s) := rand s 1000; (neg (1000000000000000000 - d), s)
+  | 6 => let (d, s) := rand s 5; (neg d, s)
+  | _ => randI s (-800000000) 800000000
+
+/-- A random `Fixed` (`randRaw`, saturated). -/
+def randFixed (s : UInt64) : Content.Fixed × UInt64 :=
+  let (r, s) := randRaw s
+  (Content.Fixed.clamp r, s)
+
+/-- A random `Content.Matrix`. -/
+def randMatrix (s : UInt64) : Content.Matrix × UInt64 :=
+  let (a, s) := randFixed s
+  let (b, s) := randFixed s
+  let (c, s) := randFixed s
+  let (d, s) := randFixed s
+  let (e, s) := randFixed s
+  let (f, s) := randFixed s
+  (⟨a, b, c, d, e, f⟩, s)
+
+/-- Reference for `Matrix.apply`: the exact formula. -/
+def applyRef (m : Content.Matrix) (p : Content.Point) : Content.Point :=
+  ⟨Content.Fixed.ofScaled2 (p.x.raw * m.a.raw + p.y.raw * m.c.raw + m.e.raw * Content.fixedScale),
+    Content.Fixed.ofScaled2 (p.x.raw * m.b.raw + p.y.raw * m.d.raw + m.f.raw * Content.fixedScale)⟩
+
+/-- Reference for `Matrix.mul`: the exact formula. -/
+def mulRef (m n : Content.Matrix) : Content.Matrix :=
+  ⟨Content.Fixed.ofScaled2 (m.a.raw * n.a.raw + m.b.raw * n.c.raw),
+    Content.Fixed.ofScaled2 (m.a.raw * n.b.raw + m.b.raw * n.d.raw),
+    Content.Fixed.ofScaled2 (m.c.raw * n.a.raw + m.d.raw * n.c.raw),
+    Content.Fixed.ofScaled2 (m.c.raw * n.b.raw + m.d.raw * n.d.raw),
+    Content.Fixed.ofScaled2 (m.e.raw * n.a.raw + m.f.raw * n.c.raw + n.e.raw * Content.fixedScale),
+    Content.Fixed.ofScaled2 (m.e.raw * n.b.raw + m.f.raw * n.d.raw + n.f.raw * Content.fixedScale)⟩
+
+/-- Reference for `Fixed.div`: the exact formula. -/
+def divRef (x y : Content.Fixed) : Content.Fixed :=
+  if y.raw = 0 then Content.Fixed.zero
+  else if 0 < y.raw then Content.Fixed.clamp (Content.roundDiv (x.raw * Content.fixedScale) y.raw)
+  else Content.Fixed.clamp (Content.roundDiv (-(x.raw * Content.fixedScale)) (-y.raw))
+
+/-- One `Fixed.mul` / `Fixed.div` / `Matrix.apply` / `Matrix.mul` comparison; also reports whether
+`Fixed.mul` took the 64-bit branch. -/
+def fixedCase (s : UInt64) : Option String × Bool × UInt64 :=
+  let (x, s) := randFixed s
+  let (y, s) := randFixed s
+  let (m, s) := randMatrix s
+  let (n, s) := randMatrix s
+  let p : Content.Point := ⟨x, y⟩
+  let fast := Content.fits31 x.raw && Content.fits31 y.raw
+  if Content.Fixed.mul x y != Content.Fixed.ofScaled2 (x.raw * y.raw) then
+    (some s!"Fixed.mul {x.raw} {y.raw}", fast, s)
+  else if Content.Fixed.mulW x y != Content.Fixed.ofScaled2 (x.raw * y.raw) then
+    (some s!"Fixed.mulW {x.raw} {y.raw}", fast, s)
+  else if Content.Fixed.div x y != divRef x y then
+    (some s!"Fixed.div {x.raw} {y.raw}", fast, s)
+  else if Content.Fixed.div x n.a != divRef x n.a then
+    (some s!"Fixed.div {x.raw} {n.a.raw}", fast, s)
+  else if Content.Matrix.apply m p != applyRef m p then
+    (some s!"Matrix.apply {repr m} {repr p}", fast, s)
+  else if Content.Matrix.mul m n != mulRef m n then
+    (some s!"Matrix.mul {repr m} {repr n}", fast, s)
+  else (none, fast, s)
+
+/-- Reference for `Fixed.clamp` (raw value): saturation to `±10¹⁸`. -/
+def clampRef (r : Int) : Int := max (-Content.fixedMaxRaw) (min Content.fixedMaxRaw r)
+
+/-- One `Fixed.clamp` / `Fixed.ofDecimal` comparison (references with `Nat ^` and `max`/`min`). -/
+def decCase (s : UInt64) : Option String × UInt64 :=
+  let (r, s) := randRaw s
+  let (big, s) := rand s 4
+  let r := if big = 0 then r * 1000003 else r
+  let (scale, s) := rand s 10
+  let d : Decimal := ⟨r, scale⟩
+  let v : Int := if scale ≤ 6 then r * ((10 ^ (6 - scale) : Nat) : Int)
+    else Content.roundDiv r ((10 ^ (scale - 6) : Nat) : Int)
+  if (Content.Fixed.clamp r).raw != clampRef r then (some s!"clamp {r}", s)
+  else if (Content.Fixed.ofDecimal d).raw != clampRef v then (some s!"ofDecimal {repr d}", s)
+  else (none, s)
+
+/-- A random matrix whose raws all pass `fits31` (so `applyW`/`mulW` take the 64-bit branch),
+two thirds of them at the edge `±(2³¹ − 1)`. -/
+def randSmallMatrix (s : UInt64) : Content.Matrix × UInt64 :=
+  let g := fun (s : UInt64) =>
+    let (k, s) := rand s 3
+    let (v, s) := if k = 0 then (let (d, s) := rand s 1000; (2147483647 - (d : Int), s))
+      else if k = 1 then (let (d, s) := rand s 1000; (-2147483647 + (d : Int), s))
+      else randI s (-2147483647) 2147483647
+    (Content.Fixed.clamp v, s)
+  let (a, s) := g s
+  let (b, s) := g s
+  let (c, s) := g s
+  let (d, s) := g s
+  let (e, s) := g s
+  let (f, s) := g s
+  (⟨a, b, c, d, e, f⟩, s)
+
+/-- `Matrix.apply`/`Matrix.mul` with every operand inside the guard, mostly at its edge. -/
+def fixedEdgeCase (s : UInt64) : Option String × UInt64 :=
+  let (m, s) := randSmallMatrix s
+  let (n, s) := randSmallMatrix s
+  let p : Content.Point := ⟨n.a, n.b⟩
+  if Content.Matrix.apply m p != applyRef m p then (some s!"edge apply {repr m} {repr p}", s)
+  else if Content.Matrix.mul m n != mulRef m n then (some s!"edge mul {repr m} {repr n}", s)
+  else (none, s)
+
+/-- Reference for `IAff.ofAff?`: the exact definition, spelled out (`Nat.lcm`, `Int` products),
+as the list of fields. -/
+def ofAffRef (m : Aff) : Option (List Int64) :=
+  let dm : Nat := Nat.lcm m.a.den (Nat.lcm m.b.den (Nat.lcm m.c.den (Nat.lcm m.d.den
+    (Nat.lcm m.e.den m.f.den))))
+  let sc := fun (q : Rat) => q.num * ((dm / q.den : Nat) : Int)
+  let a := sc m.a
+  let b := sc m.b
+  let c := sc m.c
+  let d := sc m.d
+  let e := sc m.e
+  let f := sc m.f
+  if 0 < dm && dm ≤ 1048576 && absLe a 1048576 && absLe b 1048576 && absLe c 1048576 &&
+      absLe d 1048576 && absLe e 1073741824 && absLe f 1073741824 then
+    some [a.toInt64, b.toInt64, c.toInt64, d.toInt64, (e * 1000000).toInt64,
+      (f * 1000000).toInt64, ((dm : Int) * 1000000).toInt64]
+  else none
+
+/-- `IAff` as the list of its fields. -/
+def iaffList (i : IAff) : List Int64 := [i.a, i.b, i.c, i.d, i.e, i.f, i.den]
+
+/-- A random rational with a denominator near the `ofAff?` / `lcmW` limits. -/
+def randRat (s : UInt64) : Rat × UInt64 :=
+  let (k, s) := rand s 7
+  let (den, s) : Nat × UInt64 := match k with
+    | 0 => (1, s)
+    | 1 => let (d, s) := rand s 64; (d + 1, s)
+    | 2 => let (d, s) := rand s 4; ([1000, 1024, 72, 1048576][d]?.getD 1, s)
+    | 3 => let (d, s) := rand s 1048576; (d + 1, s)
+    | 4 => let (d, s) := rand s 100; (4294967295 - d, s)
+    | 5 => let (d, s) := rand s 1000; (4294967296 + d, s)
+    | _ => (1, s)
+  let (num, s) := if k = 6 then randI s (-1073741824) 1073741824 else
+    (let (v, s) := randI s (-1100) 1100; (v, s))
+  (mkRat num den, s)
+
+/-- One `IAff.ofAff?` comparison; also reports whether the reference is `some`. -/
+def ofAffCase (s : UInt64) : Option String × Bool × UInt64 :=
+  let (a, s) := randRat s
+  let (b, s) := randRat s
+  let (c, s) := randRat s
+  let (d, s) := randRat s
+  let (e, s) := randRat s
+  let (f, s) := randRat s
+  let (simple, s) := rand s 2
+  -- half of the cases: denominators dividing 2²⁰ or 1000·2⁶ and numerators near the
+  -- `absLe` limits, so that both `some` and the limit checks occur
+  let (kd, s) := rand s 6
+  let D : Nat := [1, 2, 8, 72, 1000, 1048576][kd]?.getD 1
+  let small := fun (s : UInt64) (lim : Int) =>
+    let (k, s) := rand s 2
+    let den : Nat := if k = 0 then D else 1
+    let (num, s) := randI s (-(lim * den / D)) (lim * den / D)
+    (mkRat num den, s)
+  let (a', s) := small s 1100000
+  let (b', s) := small s 1100000
+  let (c', s) := small s 1100000
+  let (d', s) := small s 1100000
+  let (e', s) := small s 1080000000
+  let (f', s) := small s 1080000000
+  let m : Aff := if simple = 0 then ⟨a', b', c', d', e', f'⟩ else ⟨a, b, c, d, e, f⟩
+  let got := (IAff.ofAff? m).map iaffList
+  let ref := ofAffRef m
+  (if got == ref then none else some s!"ofAff? {repr m}", ref.isSome, s)
+
+/-- One `toSub` comparison (reference: `roundDivI` of the exact numerator). -/
+def toSubCase (s : UInt64) : Option String × UInt64 :=
+  let (k, s) := rand s 3
+  let (num, s) := randRaw s
+  let (den, s) : Nat × UInt64 := if k = 0 then (let (d, s) := rand s 1000; (2147483647 - d, s))
+    else if k = 1 then (let (d, s) := rand s 1000; (2147483648 + d, s))
+    else (let (d, s) := rand s 100000; (d + 1, s))
+  let q := mkRat num den
+  if toSub q != roundDivI (q.num * subUnit) (q.den : Int) then (some s!"toSub {q}", s)
+  else (none, s)
+
+/-- A random device point, often near the `bezOk` edges (`±2³⁰`, just inside and outside). -/
+def randFPt (s : UInt64) : FPt × UInt64 :=
+  let g := fun (s : UInt64) =>
+    let (k, s) := rand s 4
+    if k = 0 then (let (d, s) := rand s 100; let (sg, s) := rand s 2
+      ((if sg = 0 then 1 else -1) * (1073741824 - (d : Int) + 50), s))
+    else if k = 1 then randI s (-1073741824) 1073741824
+    else randI s (-300000) 300000
+  let (x, s) := g s
+  let (y, s) := g s
+  (⟨x, y⟩, s)
+
+/-- Reference for `bezAt`: the exact formula. -/
+def bezAtRef (n k : Nat) (p0 p1 p2 p3 : FPt) : FPt :=
+  let d : Int := (n : Int) * n * n
+  ⟨roundDivI (bezNum n k p0.x p1.x p2.x p3.x) d, roundDivI (bezNum n k p0.y p1.y p2.y p3.y) d⟩
+
+/-- Reference for `cubicFD`: `cubicLoop` spelled out with `bezAtRef` vertices. -/
+def cubicRef (n : Nat) (p0 p1 p2 p3 : FPt) (es : Array Edge) : Array Edge := Id.run do
+  let mut es := es
+  let mut prev := p0
+  for k in [1:n + 1] do
+    let q := if k = n then p3 else bezAtRef n k p0 p1 p2 p3
+    es := pushLine es prev q
+    prev := q
+  return es
+
+/-- One `bezAt` comparison (`cubic`: also the whole forward-difference flattener). -/
+def bezCase (cubic : Bool) (s : UInt64) : Option String × UInt64 :=
+  let (p0, s) := randFPt s
+  let (p1, s) := randFPt s
+  let (p2, s) := randFPt s
+  let (p3, s) := randFPt s
+  let (kn, s) := rand s 4
+  let (n, s) := if kn = 0 then (let (d, s) := rand s 4; (510 + d, s)) else rand s 64
+  let (k, s) := rand s (n + 3)
+  if bezAt n k p0 p1 p2 p3 != bezAtRef n k p0 p1 p2 p3 then
+    (some s!"bezAt {n} {k} {repr p0} {repr p1} {repr p2} {repr p3}", s)
+  else if cubic && cubicFD n p0 p1 p2 p3 #[] != cubicRef n p0 p1 p2 p3 #[] then
+    (some s!"cubicFD {n} {repr p0} {repr p1} {repr p2} {repr p3}", s)
+  else (none, s)
+
+/-- The task 13.19 cases; returns the number of failures. -/
+def fastFixedRun (s0 : UInt64) : IO Nat := do
+  let mut failures := 0
+  let mut s := s0
+  let mut fast := 0
+  let mut msgs : Array String := #[]
+  for _ in [0:100000] do
+    let (res, f, s') := fixedCase s
+    s := s'
+    if f then fast := fast + 1
+    if let some msg := res then failures := failures + 1; msgs := msgs.push msg
+  for _ in [0:20000] do
+    let (res, s') := fixedEdgeCase s
+    s := s'
+    if let some msg := res then failures := failures + 1; msgs := msgs.push msg
+  for _ in [0:100000] do
+    let (res, s') := decCase s
+    s := s'
+    if let some msg := res then failures := failures + 1; msgs := msgs.push msg
+  let mut affSome := 0
+  for _ in [0:20000] do
+    let (res, some?, s') := ofAffCase s
+    s := s'
+    if some? then affSome := affSome + 1
+    if let some msg := res then failures := failures + 1; msgs := msgs.push msg
+  for _ in [0:100000] do
+    let (res, s') := toSubCase s
+    s := s'
+    if let some msg := res then failures := failures + 1; msgs := msgs.push msg
+  for i in [0:100000] do
+    let (res, s') := bezCase (i % 20 == 0) s
+    s := s'
+    if let some msg := res then failures := failures + 1; msgs := msgs.push msg
+  for msg in msgs.extract 0 10 do
+    IO.println s!"  FAIL raster-tx-fast (13.19): {msg}"
+  -- the samples must exercise both branches
+  if 4 * fast < 100000 || 4 * fast > 300000 then
+    failures := failures + 1
+    IO.println s!"  FAIL raster-tx-fast (13.19): {fast} of 100000 Fixed.mul cases took the 64-bit branch"
+  if 10 * affSome < 20000 then
+    failures := failures + 1
+    IO.println s!"  FAIL raster-tx-fast (13.19): only {affSome} of 20000 ofAff? cases give some"
+  IO.println s!"  raster-tx-fast (13.19): 100000 Fixed.mul/div/Matrix.apply/Matrix.mul cases ({fast} with Fixed.mul in the 64-bit branch), 20000 guard-edge matrices, 100000 clamp/ofDecimal, 20000 ofAff? ({affSome} some), 100000 toSub, 100000 bezAt (5000 whole cubics), {failures} mismatches"
+  return failures
+
 /-- Run the suite; returns the number of failures. -/
 def run : IO Nat := do
   let mut failures := 0
@@ -419,6 +711,7 @@ def run : IO Nat := do
     if let some msg := res then
       failures := failures + 1
       if failures ≤ 10 then IO.println s!"  FAIL raster-tx-fast: {msg} seed={s0}"
+  failures := failures + (← fastFixedRun 0x1319)
   IO.println s!"  raster-tx-fast: 3000 combine cases, {n} scenes ({layered} with layers), 1500 stroke bounds, 1000 geometry-table strokes, 300 knockout scenes, {failures} mismatches"
   return failures
 
