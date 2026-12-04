@@ -137,11 +137,13 @@ def budgetBaseDefault : Nat := 1000
 /-- Default linear part of the per-call budget, per entry point in the order of `entryNames`
 (microseconds per KiB of input). Worst rates measured on the fixed tree (4 MiB repetition
 inputs, 275 to 333 iterations, loaded 8-core machine): `parse` 233, `parseObjectAt` 87,
-`parseIndirectAt` 56, `lexAll` 32, `runBytes` 7191 (unclosed `[` / `<<` runs: linear but 7 to
-12 microseconds per bracket; valid operator streams cost about 120; mutated 200 KB seed
-files in the smoke profile 7299). The defaults are 3.5 times (`runBytes`) to 30 times (`lexAll`) those
-figures. The rate stays below what the quadratic of 13.1 and 13.2 reaches at 4 MiB. -/
-def budgetUsDefault : Array Nat := #[1500, 1000, 1000, 1000, 1000, 1000, 25000]
+`parseIndirectAt` 56, `lexAll` 32. `runBytes` (task 13.29, after unclosed `[` / `<<` runs
+became linear at well under 1 microsecond per bracket): 251 and 214 in two 240 s runs (1847 and
+1821 iterations, seeds 20260128 and 7; worst input `q ` repeated, 4 MiB), 79 in the smoke
+profile. The defaults are 6 times (`runBytes`, `parse`) to 30 times (`lexAll`) those
+figures. The rate stays below what the quadratic of 13.1 and 13.2
+reaches at 4 MiB. -/
+def budgetUsDefault : Array Nat := #[1500, 1000, 1000, 1000, 1000, 1000, 1500]
 
 /-- Campaign configuration. -/
 structure Config where
