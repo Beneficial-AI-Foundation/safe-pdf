@@ -45,6 +45,8 @@ import Tests.WriteConfidentiality
 import Tests.CappedRead
 import Tests.DictKeys
 import Tests.Worker
+import Tests.Rsa
+import Tests.SigCoverage
 import Tests.WorkerConfinement
 import Tests.Scaling
 
@@ -113,6 +115,8 @@ def suites : List Suite :=
     { name := "dict-keys", run := SafePdf.Tests.DictKeys.run },
     { name := "worker", run := SafePdf.Tests.Worker.run },
     { name := "worker-confinement", run := SafePdf.Tests.WorkerConfinement.run },
+    { name := "rsa", run := SafePdf.Tests.Rsa.run },
+    { name := "sig-coverage", run := SafePdf.Tests.SigCoverage.run },
     { name := "scaling", run := SafePdf.Tests.Scaling.run } ]
 
 end SafePdf.Tests

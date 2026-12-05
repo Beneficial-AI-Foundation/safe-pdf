@@ -34,6 +34,7 @@ import SafePdf.Core.Crypt.Md5
 import SafePdf.Core.Crypt.Sha2
 import SafePdf.Core.Crypt.Rc4
 import SafePdf.Core.Crypt.Aes
+import SafePdf.Core.Crypt.Rsa
 import SafePdf.Core.Crypt
 import SafePdf.Core.Xref.Stream
 import SafePdf.Core.Xref.ObjStmDecode
@@ -93,6 +94,8 @@ import SafePdf.Spec.RepairAgreeEncComp
 import SafePdf.Spec.FixedFast
 import SafePdf.Spec.ContentTokenize
 import SafePdf.Spec.WriteCap
+import SafePdf.Core.Sig.Coverage
+import SafePdf.Spec.SigCoverage
 import SafePdf.Core.Annot
 import SafePdf.Core.Raster.Glyph
 import SafePdf.Core.Text
