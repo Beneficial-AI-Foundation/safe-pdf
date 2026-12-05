@@ -5,6 +5,7 @@ import SafePdf.Core.Annot
 import SafePdf.Shell.App.Select
 import SafePdf.Shell.App.Links
 import SafePdf.Shell.Views.Common
+import SafePdf.Shell.App.Save
 
 /-!
 # The document worker: request handling and loop (task 12.2a)
@@ -43,6 +44,16 @@ so that the GUI can stop it (kill) at any time and, in task 12.2b, run it in a s
   `Core.Annot.extractDocPageAnnots`: page and annotation text, glyphs outside the CropBox and
   clipped glyphs left out) holds, computed here with the same calls under the requested layers
   state; `viewLinks` answers with `App.Links.pageLinks`. Renders take a layers state too.
+* **Document facts and attachments** (task 13.13a). `docFacts` answers with `factsOf`: the
+  facts the shells read from their own parse at open today, computed here with the same calls
+  (`Box.ofRect page.cropBox`, `/Rotate`, `App.Links.labels`, `Core.Doc.OpenSettings.read`, the
+  layers read of `Viewer.loadLayers`, `Core.Doc.Attachments.list`, `App.Save.protection`,
+  `App.Save.scan` and its marks), in one answer; it cannot fail, and an answer above
+  `responseCap` is sent as a `responseTooLarge` error. `attachment i` answers with the decoded
+  bytes of entry `i` (`attachmentOf`; at most `maxDecodedStreamBytes`, `attachmentOf_size`) or
+  a `pageFailed` error with the shells' text. The wire forms convert back
+  (`entryOfSaved_savedOf`, `toProtection_protectionOf`, and the protocol's
+  `OpenFacts.toSettings_ofSettings`, `LayersFacts.toConfig_ofConfig`).
 * **One decode budget per request** (task 12.3b). `answer` makes the request's
   `Filter.Budget` once (`requestBudget`, the full `Limits.maxDecodedTotalBytes`) and threads it
   through everything the request decodes (`answerDocB`: the render, the text, the selection
@@ -142,6 +153,103 @@ theorem pageIndexB_init (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
     (oc : Option Doc.OptionalContent.State) :
     pageIndexB limits doc page oc (requestBudget limits) = pageIndexOf limits doc page oc := rfl
 
+/-! ## Task 13.13a: document facts and attachments -/
+
+/-- The wire form of one scanned annotation of ours (`App.Save.Entry`). -/
+def savedOf (e : App.Save.Entry) : Protocol.SavedMark :=
+  ⟨e.mark, e.ref, e.popup, e.comment, e.commentId, e.created⟩
+
+/-- The scan entry of its wire form. -/
+def entryOfSaved (s : Protocol.SavedMark) : App.Save.Entry :=
+  { mark := s.mark, ref := s.ref, popup := s.popup, comment := s.comment,
+    commentId := s.commentId, created := s.created }
+
+/-- A scan entry comes back from its wire form. -/
+theorem entryOfSaved_savedOf (e : App.Save.Entry) : entryOfSaved (savedOf e) = e := by
+  cases e; rfl
+
+/-- The wire form of a signature state. -/
+def sigOf : App.Save.SigState → Protocol.SigFacts
+  | .unsigned => .unsigned
+  | .signed => .signed
+  | .certified p => .certified p
+
+/-- The wire form of the protection state Save checks (`App.Save.Protection`). -/
+def protectionOf (p : App.Save.Protection) : Protocol.ProtectionFacts := ⟨p.methods, sigOf p.sig⟩
+
+/-- The protection state of its wire form. -/
+def toProtection (p : Protocol.ProtectionFacts) : App.Save.Protection :=
+  { methods := p.methods
+    sig := match p.sig with
+      | .unsigned => .unsigned
+      | .signed => .signed
+      | .certified n => .certified n }
+
+/-- The protection state comes back from its wire form. -/
+theorem toProtection_protectionOf (p : App.Save.Protection) : toProtection (protectionOf p) = p := by
+  obtain ⟨m, s⟩ := p
+  cases s <;> rfl
+
+/-- **The layers configuration as the shells read it** (`Viewer.loadLayers`, `Ffi.V2`): the
+optional content of the catalog through the document's object source, with a fresh budget. -/
+def layersOf (limits : Limits) (doc : Doc.Doc) : Option Doc.OptionalContent.Config :=
+  (Doc.OptionalContent.read (Content.Run.resolve (Text.docSource limits doc)) limits
+    (Filter.Budget.init limits) doc.catalog).1
+
+/-- **The document facts** (task 13.13a) of `doc` under `limits`, with exactly the calls the
+shells make in process today: per page `Box.ofRect page.cropBox`, `/Rotate` and
+`App.Links.labels`; `Core.Doc.OpenSettings.read`; `layersOf`; `Core.Doc.Attachments.list`;
+`App.Save.protection`; `App.Save.scan` and its marks (`App.Save.marksOf`, i.e.
+`Save.readMarks`). Each call makes its own budget, as in the shells; the request budget of
+`answerDocB` is not used (no page is decoded). Total: there is no failing case; an answer above
+`responseCap` becomes a `responseTooLarge` error in `frameResponse`. -/
+def factsOf (limits : Limits) (doc : Doc.Doc) : Protocol.DocFacts :=
+  let labels := App.Links.labels doc limits
+  let es := App.Save.scan doc limits
+  { pages := doc.pages.toList.zipIdx.map fun (p, i) =>
+      ⟨Raster.Geom.Box.ofRect p.cropBox, rotationToNat p.rotate, labels[i]?.getD ""⟩
+    openSettings := .ofSettings (Doc.OpenSettings.read doc limits)
+    layers := (layersOf limits doc).map .ofConfig
+    attachments := Doc.Attachments.list doc limits
+    protection := protectionOf (App.Save.protection doc limits)
+    saved := es.map savedOf
+    marks := App.Save.marksOf es }
+
+/-- The facts' marks are `Save.readMarks`. -/
+theorem factsOf_marks (limits : Limits) (doc : Doc.Doc) :
+    (factsOf limits doc).marks = App.Save.readMarks doc limits := rfl
+
+/-- The facts list one page per page of the document. -/
+theorem factsOf_pages_length (limits : Limits) (doc : Doc.Doc) :
+    (factsOf limits doc).pages.length = doc.pages.size := by
+  simp [factsOf]
+
+/-- **The answer to `attachment i`** (task 13.13a): the decoded bytes of entry `i` of the
+attachments list (`Core.Doc.Attachments.decode`, as the shells' save and probe do), or a
+`pageFailed` error with the shells' text. -/
+def attachmentOf (limits : Limits) (doc : Doc.Doc) (i : Nat) : Response :=
+  let l := Doc.Attachments.list doc limits
+  match l.entries[i]? with
+  | none => .error .pageFailed s!"no attachment {i} (the document lists {l.entries.length})"
+  | some a =>
+    match Doc.Attachments.decode doc limits a with
+    | .ok b => .attachment b
+    | .error e => .error .pageFailed (Shell.renderError e)
+
+/-- **An attachment answer is within the attachments cap** (`Attachments.decode_size_le`), so it
+fits the response cap (`Protocol.attachment_fits`). -/
+theorem attachmentOf_size (limits : Limits) (doc : Doc.Doc) (i : Nat) (b : ByteArray)
+    (h : attachmentOf limits doc i = .attachment b) : b.size ≤ limits.maxDecodedStreamBytes := by
+  unfold attachmentOf at h
+  simp only at h
+  split at h
+  · cases h
+  · split at h
+    · rename_i b' hd
+      cases h
+      exact Doc.Attachments.decode_size_le doc limits _ _ hd
+    · cases h
+
 /-- **Answer one request on the open document `d`** with the request's decode budget `b`
 (pure; `subst` are the fonts): every decode of the request draws on `b`. -/
 def answerDocB (d : Api.Document) (subst : Raster.Subst.SubstFonts) (b : Filter.Budget) :
@@ -186,6 +294,8 @@ def answerDocB (d : Api.Document) (subst : Raster.Subst.SubstFonts) (b : Filter.
     | .error e => pageError e
     | .ok _ => .viewLinks ((App.Links.pageLinks d.doc d.limits i).toList.map fun l =>
         { box := l.box, action := action l.action })
+  | .docFacts => .docFacts (factsOf d.limits d.doc)
+  | .attachment i => attachmentOf d.limits d.doc i
   | .openDoc .. | .quit => .error .malformed "unreachable"
 
 /-- Answer one request on the open document `d` (pure; `subst` are the fonts). Before task
@@ -231,6 +341,8 @@ def answerDoc (d : Api.Document) (subst : Raster.Subst.SubstFonts) : Request →
     | .error e => pageError e
     | .ok _ => .viewLinks ((App.Links.pageLinks d.doc d.limits i).toList.map fun l =>
         { box := l.box, action := action l.action })
+  | .docFacts => .docFacts (factsOf d.limits d.doc)
+  | .attachment i => attachmentOf d.limits d.doc i
   | .openDoc .. | .quit => .error .malformed "unreachable"
 
 /-- **Threading the request's budget changes no answer**: from `requestBudget` the worker
