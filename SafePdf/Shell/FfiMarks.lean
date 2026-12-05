@@ -30,6 +30,9 @@ action, in the same order.
   `Viewer.marksChanged`. Adding: `Store.addHighlight`, `addNote` (anchor from
   `Marks.noteAnchor`), the comment of a highlight (`Store.noteOn`, else a note on its exact
   quads in its colour — `Viewer.addNote`), free text and ink (`Store.add`, `addStroke`).
+  Every add (`added`, task 13.42) is refused, with the text of `Marks.capRefusal`, when it
+  would leave its page above the readers' annotation cap `Annot.maxAnnots`
+  (`Marks.Store.overCap`; Save would refuse it, fuzz finding F5).
   Changing: `setText`, `recolor`, `setRgb`, `setSize`, `setOpacity`, `translate`. Deleting:
   `removeWithComment` (a highlight's comment goes with it). Undo/redo: `History.undo`/`redo`.
   Groups (`beginGroup` / `endGroup`, task 11.6a): the edits between them are one undo step
@@ -192,6 +195,17 @@ abbrev EditResult := Except String (Handle × USize)
 def edit (h : Handle) (s : Store) (merge : Bool := false) (id : Nat := 0) : EditResult :=
   .ok ({ h with store := s, hist := h.hist.record s.marks merge }, satU id)
 
+/-- **An add** (task 13.42): the store `s` after adding `what` on page `p` (the new mark's id
+`id`) becomes the edit only when page `p` stays within the readers' cap `Annot.maxAnnots`
+(`Marks.Store.overCap`, as the Tk viewer's `Viewer.capCheck`); else the refusal
+(`Marks.capRefusal`), which the C side returns as the error text and the app shows in its status
+line. The facts carry no count of a page's other annotations (as in the Tk viewer: 0);
+`Save.build` in the worker refuses a save past the cap on a page with others. -/
+def added (h : Handle) (s : Store) (what : String) (p id : Nat) : EditResult :=
+  match s.overCap (Xfdf.CommentIndex.ofStore s).commentOf (fun _ => 0) [p] with
+  | some (q, n) => .error (Marks.capRefusal what q n)
+  | none => edit h s (id := id)
+
 /-- The mark `id`, or an error. -/
 def markOr (h : Handle) (id : USize) : Except String Mark :=
   match h.store.find? id.toNat with
@@ -217,7 +231,7 @@ def addHighlight (h : Handle) (page : USize) (color : UInt8) (quads : FloatArray
   let c ← colorOr color
   let some qs := boxesOf quads | throw "bad quad coordinates"
   match h.store.addHighlight p c qs with
-  | some (s, id) => edit h s (id := id)
+  | some (s, id) => added h s "highlight" p id
   | none => throw "nothing to highlight (no quads)"
 
 /-- **Add a note** with `text` in palette colour `color`: `anchor` 0 at the point `nums = x y`,
@@ -237,7 +251,7 @@ def addNote (h : Handle) (page : USize) (color : UInt8) (text : String) (anchor 
       | _ => throw "a quad anchor needs at least one quad"
     | _ => throw "unknown anchor kind"
   let (s, id) := h.store.addNote p c text anc
-  edit h s (id := id)
+  added h s "note" p id
 
 /-- **The comment of highlight `id`** (`Viewer.addNote` with a highlight selected, task 9.8):
 its existing comment note (`Store.noteOn`, returned unchanged, the store as it is), else a new
@@ -250,7 +264,7 @@ def addComment (h : Handle) (id : USize) (text : String) : EditResult := do
   | some nid => return (h, satU nid)
   | none =>
     let (s, nid) := h.store.addNote m.page m.color text (.quads m.quads)
-    edit h s (id := nid)
+    added h s "comment" m.page nid
 
 /-- Font size bounds of free text (task 9.9, PDF.js's 5–100). -/
 def sizeOk (n : Nat) : Bool := 5 ≤ n && n ≤ 100
@@ -267,7 +281,7 @@ def addFreeText (h : Handle) (page : USize) (text : String) (x y : Float) (size 
   let (some x, some y) := (ratOfFloat x, ratOfFloat y) | throw "bad coordinates"
   if !sizeOk size.toNat then throw "font size must be 5 to 100"
   let (s, id) := h.store.add p .yellow (.freeText text ⟨x, y⟩ size.toNat (rgbOf rgb))
-  edit h s (id := id)
+  added h s "text box" p id
 
 /-- **Add ink**: one stroke `pts` (`x y` pairs, at least one point), thickness `width` (1–20),
 `opacity` percent (0–100), colour `rgb`. Further strokes of the same drawing session:
@@ -281,7 +295,7 @@ def addInk (h : Handle) (page : USize) (pts : FloatArray) (width opacity rgb : U
   if !widthOk width.toNat then throw "thickness must be 1 to 20"
   if opacity.toNat > 100 then throw "opacity must be 0 to 100"
   let (s, id) := h.store.add p .yellow (.ink [st] width.toNat opacity.toNat (rgbOf rgb))
-  edit h s (id := id)
+  added h s "drawing" p id
 
 /-- **Append a stroke** to ink `id` (`Store.addStroke`). -/
 @[export safepdf_marks_lean_add_stroke]
@@ -648,7 +662,8 @@ def xfdfExport (h : Handle) (href date : String) (maxOut : USize) : IO (Except S
   return .ok xml.toUTF8
 
 /-- **Import** XFDF `bytes` (`Xfdf.readXfdf` with the default limits and the document's page
-count, then `Xfdf.importItems`; one undo step): the new handle, the numbers `[added, already
+count, then `Xfdf.importItems`; one undo step; refused when a page it adds to would pass the
+readers' annotation cap, task 13.42, `Marks.Store.overCap`): the new handle, the numbers `[added, already
 present, skipped, ignored]`, and per skipped annotation (the first `Xfdf.maxReport`) its element
 and reason, alternating. A refused file is an error and changes nothing. -/
 @[export safepdf_marks_lean_xfdf_import]
@@ -658,6 +673,11 @@ def xfdfImport (h : Handle) (bytes : ByteArray) :
   | .error e => .error e.message
   | .ok rep =>
     let (store, ids, dups) := Xfdf.importItems h.store rep.items
+    -- task 13.42: refused as a whole when a page it adds to would pass the readers' cap
+    match store.overCap (Xfdf.CommentIndex.ofStore store).commentOf (fun _ => 0)
+        (store.pagesOf ids) with
+    | some (q, n) => .error s!"nothing imported: {Marks.capReason q n}"
+    | none =>
     let h' := if ids.isEmpty then h
       else { h with store, hist := h.hist.record store.marks }
     .ok (h', ⟨#[natF ids.length, natF dups, natF rep.skippedCount, natF rep.ignored]⟩,

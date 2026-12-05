@@ -26,6 +26,8 @@ import SafePdf.Shell.Worker.Protocol
 import SafePdf.Spec.FixedFast
 -- Task 13.34 (until `SafePdf.lean` imports it; harmless afterwards)
 import SafePdf.Spec.ContentTokenize
+-- Task 13.42 (until `SafePdf.lean` imports it; harmless afterwards)
+import SafePdf.Spec.WriteCap
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -1811,3 +1813,13 @@ import SafePdf.Spec.ContentTokenize
 #print axioms SafePdf.Core.Annot.pageFrame_valid
 #print axioms SafePdf.Core.Raster.Tiling.cellFrame_valid
 #print axioms SafePdf.Core.Raster.Type3.glyphFrame_valid
+-- Task 13.42: writer and readers share one annotation cap (rule A16, fuzz finding F5)
+#print axioms SafePdf.Core.Write.Annots.fitsCap_iff
+#print axioms SafePdf.Core.Write.Annots.capProblem_eq
+#print axioms SafePdf.Spec.WriteCap.take_cap
+#print axioms SafePdf.Spec.WriteCap.planned_page_cap
+#print axioms SafePdf.Spec.WriteCap.writeUpdate_capped
+#print axioms SafePdf.Spec.WriteCap.writeMarks_cap
+#print axioms SafePdf.Spec.WriteCap.writeMarks_refused
+#print axioms SafePdf.Spec.WriteCap.writeEdits_cap
+#print axioms SafePdf.Spec.WriteCap.writeEdits_refused

@@ -112,6 +112,17 @@ fallback), an RGB colour in `[0, 1]`, an opacity, the comment text, the stable i
 * A15. **Ink appearance** (as pdf.js `InkAnnotation.createNewAppearanceStream`): `w w 1 J 1 j`
   (round caps and joins), `r g b RG`, `/R0 gs` with `/CA`/`/ca` below opacity 1, each stroke
   `m` then `l` per further point (a one-point stroke repeats its point: a round dot), `S`.
+* A16. **The readers' cap** (task 13.42, fuzz finding F5): every reader of this code base
+  (`Api.pageAnnotations`, the renderer's annotation pass, `Shell.App.Save.readMarks`) looks at
+  the first `Annot.maxAnnots` (4,096) elements of a page's `/Annots` only. `writeMarks` and
+  `writeEdits` refuse (`Error.limitExceeded .objects`) an update that would leave a page that
+  gains annotations with more elements than that (`capProblem`: the page's original list
+  without the removed references, plus the added dictionaries — popups included); a page that
+  only loses annotations is never refused. So writer and readers share one cap:
+  `Spec.WriteCap.writeMarks_cap` / `writeEdits_cap` prove that after a successful write every
+  new annotation reference lies within the first `Annot.maxAnnots` elements of its page's
+  list as the strict parser reads it back. The shells check the same arithmetic (`fitsCap`) at
+  add time, so the user learns it when adding a mark, not at Save.
 -/
 
 namespace SafePdf.Core.Write.Annots
@@ -767,13 +778,84 @@ def build (doc : Doc.Doc) (marks : List Mark) : Except Error (Marks × List AuxS
     | .error e => .error e
     | .ok pages => .ok (pages, flat.map apOf)
 
+/-! ## The readers' annotation cap (rule A16; task 13.42, fuzz finding F5) -/
+
+/-- **Whether a page holding `existing` annotation-list elements has room for `added` more**
+under the readers' cap `Annot.maxAnnots` (rule A16). Pure arithmetic: the shells' add-time
+check (`Shell.App.Marks.Store.overCap`, the Tk viewer, the macOS C API) and the writer's
+(`capProblem`) both use it. -/
+def fitsCap (existing added : Nat) : Bool := decide (existing + added ≤ Annot.maxAnnots)
+
+/-- `fitsCap` as a proposition. -/
+theorem fitsCap_iff (existing added : Nat) :
+    fitsCap existing added = true ↔ existing + added ≤ Annot.maxAnnots := by
+  simp [fitsCap]
+
+/-- How many annotation-list elements page edit `pe`'s page holds after the update (rule
+A16): its original list (`Incremental.annotItems` of the page dictionary, the list the writer
+extends, rule W4) without the removed references, plus the added dictionaries; `none` when the
+page or its list cannot be read (the writer then refuses on its own). The page dictionary is
+fetched through the document's cached fetch (`Doc.getObjectC`, equal to the file's,
+`Doc.getObjectC_eq`). -/
+def editCount (limits : Limits) (doc : Doc.Doc) (pe : Incremental.PageEdit) : Option Nat :=
+  match doc.pages[pe.index]? with
+  | none => none
+  | some p =>
+    match doc.getObjectC limits p.num p.gen with
+    | .ok (.obj (.dict pd)) =>
+      match Incremental.annotItems doc.file limits pd with
+      | .ok old =>
+        some ((old.filter fun o => decide (o ∉ Incremental.refObjs pe.remove)).length +
+          pe.add.length)
+      | .error _ => none
+    | _ => none
+
+/-- The cap check of one page edit (rule A16): `(page index, count)` when `pe` adds
+annotations and would leave its page above `Annot.maxAnnots`, else `none`. -/
+def capStep (limits : Limits) (doc : Doc.Doc) (pe : Incremental.PageEdit) : Option (Nat × Nat) :=
+  if pe.add.isEmpty then none
+  else match editCount limits doc pe with
+    | some n => if n ≤ Annot.maxAnnots then none else some (pe.index, n)
+    | none => none
+
+/-- **The cap check of an update** (rule A16): the first page edit that adds annotations and
+would leave its page with more than `Annot.maxAnnots` annotation-list elements, as `(page
+index, count)`; `none` when every page that gains annotations stays within the cap. Pages that
+only lose annotations are never refused (a page already above the cap may be thinned out).
+The page fetches run on the document with a fresh object-stream call window
+(`Doc.Doc.withWindow`, task 13.53) and the cached fetch (`editCount`): with the file's plain
+fetch, pages in an object stream decoded the container once per page, which doubled
+`writeMarks` on `Tests/adversarial/objstm-pages.pdf` (7,500 pages in one object stream) with
+16,000 marks; `capProblem_eq`. -/
+def capProblem (limits : Limits) (doc : Doc.Doc) (edits : Incremental.Edits) :
+    Option (Nat × Nat) :=
+  let doc := doc.withWindow
+  edits.findSome? (capStep limits doc)
+
+/-- `capProblem` is the check on the document itself (the call window changes nothing,
+`Doc.Doc.withWindow_eq`). -/
+theorem capProblem_eq (limits : Limits) (doc : Doc.Doc) (edits : Incremental.Edits) :
+    capProblem limits doc edits = edits.findSome? (capStep limits doc) := by
+  unfold capProblem
+  rw [Doc.Doc.withWindow_eq]
+
+/-- The refusal text of the cap check (rule A16) for page index `p` with `n` annotations. -/
+def capText (p n : Nat) : String :=
+  s!"page {p + 1} would hold {n} annotations, more than the {Annot.maxAnnots} that PDF readers \
+    here look at, so the last ones would not read back"
+
 /-- **Write `marks` into `doc`** as an incremental update (tasks 9.5a + 9.5b); `ivSeed` as
-for `writeEdits`. -/
+for `writeEdits`. A page that would end with more than `Annot.maxAnnots` annotations is
+refused (`Error.limitExceeded .objects`, rule A16, `capProblem`; theorem
+`Spec.WriteCap.writeMarks_cap`). -/
 def writeMarks (limits : Limits) (doc : Doc.Doc) (marks : List Mark)
     (ivSeed : ByteArray := ByteArray.empty) : Except Error ByteArray :=
   match build doc marks with
   | .error e => .error e
-  | .ok (ms, aux) => Incremental.writeAnnots limits doc ms aux ivSeed
+  | .ok (ms, aux) =>
+    match capProblem limits doc (ms.map Incremental.PageEdit.ofMarks) with
+    | some _ => .error (.limitExceeded .objects)
+    | none => Incremental.writeAnnots limits doc ms aux ivSeed
 
 /-! ## Edits of saved marks (rules A10, A11; task 9.5g) -/
 
@@ -904,13 +986,26 @@ def buildEdits (doc : Doc.Doc) (e : EditSet) :
       | .error err => .error err
       | .ok sups => .ok (pes, sups, addAps ++ e.sups.map (apOf ·.mark))
 
+/-- The cap check (rule A16, `capProblem`) of an edit set: the first page that gains
+annotations and would end above `Annot.maxAnnots`, with its count; `none` also when the edit
+set cannot be built (`buildEdits` then refuses it). -/
+def editCapProblem (limits : Limits) (doc : Doc.Doc) (e : EditSet) : Option (Nat × Nat) :=
+  match buildEdits doc e with
+  | .error _ => none
+  | .ok (pes, _, _) => capProblem limits doc pes
+
 /-- **Write an edit set into `doc`** as one incremental update (tasks 9.5a, 9.5b, 9.5g);
-`ivSeed` feeds the AES IVs of an encrypted document (task 12.4). -/
+`ivSeed` feeds the AES IVs of an encrypted document (task 12.4). A page that gains annotations
+and would end with more than `Annot.maxAnnots` is refused (`Error.limitExceeded .objects`,
+rule A16; theorem `Spec.WriteCap.writeEdits_cap`). -/
 def writeEdits (limits : Limits) (doc : Doc.Doc) (e : EditSet)
     (ivSeed : ByteArray := ByteArray.empty) : Except Error ByteArray :=
   match buildEdits doc e with
   | .error err => .error err
-  | .ok (pes, sups, aux) => Incremental.writeUpdate limits doc pes sups aux ivSeed
+  | .ok (pes, sups, aux) =>
+    match capProblem limits doc pes with
+    | some _ => .error (.limitExceeded .objects)
+    | none => Incremental.writeUpdate limits doc pes sups aux ivSeed
 
 /-! ## Properties -/
 

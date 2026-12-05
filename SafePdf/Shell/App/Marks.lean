@@ -697,6 +697,83 @@ def Store.hitAt (s : Store) (pb : Box) (page : Nat) (pt : Pt) : Option Nat :=
     if m.isNote then (ms.find? fun h => !h.isNote && h.quads == m.quads).getD m else m
   (icon <|> quad).map (·.id)
 
+/-! ## The readers' annotation cap at add time (task 13.42, fuzz finding F5) -/
+
+/-- **The annotation dictionaries Save writes per page** for the store's marks (task 13.42),
+as `Save.edits` → `Core.Write.Annots.writeEdits` writes them: a highlight with a comment 2
+(`/Highlight` and its `/Popup`, rule A3), a comment note 0 (it is written into its highlight),
+every other mark 1. `cm` is the store's `commentOf` lookup (`Store.commentOf`, or the one-pass
+`Xfdf.CommentIndex.ofStore s |>.commentOf` that agrees with it). One pass, `O(n log n)` plus
+`cm`. -/
+def Store.slotsByPage (s : Store) (cm : Mark → Option Mark) : Std.TreeMap Nat Nat compare :=
+  let pairs := s.commentPairs cm
+  s.marks.foldl (fun t m =>
+    let k := if m.isNote then (if pairs.contains (m.page, m.id) then 0 else 1)
+      else if (cm m).isSome then 2 else 1
+    t.insert m.page (t.getD m.page 0 + k)) ∅
+
+/-- `slotsByPage` of one page. -/
+def Store.pageSlots (s : Store) (cm : Mark → Option Mark) (p : Nat) : Nat :=
+  (s.slotsByPage cm).getD p 0
+
+/-- **The add-time cap check** (task 13.42): the first page of `pages` on which the store's
+marks (`slotsByPage`) plus the page's `others` (annotations of the file on that page that the
+store does not write: other programs' annotations) exceed the readers' cap `Annot.maxAnnots`
+(`Core.Write.Annots.fitsCap`, the writer's own arithmetic, rule A16), with that total; `none`
+when they all fit. The viewers call it on the store *after* an add, with the added mark's page,
+and refuse the add when it answers. -/
+def Store.overCap (s : Store) (cm : Mark → Option Mark) (others : Nat → Nat)
+    (pages : List Nat) : Option (Nat × Nat) :=
+  let t := s.slotsByPage cm
+  pages.findSome? fun p =>
+    let n := t.getD p 0
+    if Write.Annots.fitsCap (others p) n then none else some (p, others p + n)
+
+/-- The pages of the marks with ids `ids`, each once, ascending (the pages an import adds to,
+for `overCap`). `O(n log n)`. -/
+def Store.pagesOf (s : Store) (ids : List Nat) : List Nat :=
+  let idT : Std.TreeSet Nat compare := ids.foldl (fun t i => t.insert i) ∅
+  (s.marks.foldl (fun (t : Std.TreeSet Nat compare) m =>
+    if idT.contains m.id then t.insert m.page else t) ∅).toList
+
+/-- Why an add past the cap (`overCap`) is refused: page index `p` would hold `n`
+annotations. -/
+def capReason (p n : Nat) : String :=
+  s!"page {p + 1} would hold {n} annotations, more than the {Annot.maxAnnots} a PDF reader \
+    here reads back (Save would refuse it)"
+
+/-- The status-line refusal of an add past the cap (`overCap`): `what` was not added
+(`capReason`). -/
+def capRefusal (what : String) (p n : Nat) : String := s!"{what} not added: {capReason p n}"
+
+#guard capRefusal "note" 0 4097 == "note not added: page 1 would hold 4097 annotations, more \
+  than the 4096 a PDF reader here reads back (Save would refuse it)"
+
+/-- A store of `n` highlights on page 0 (for the guards below). -/
+private def capStore (n : Nat) : Store :=
+  (List.range n).foldl (fun s (i : Nat) =>
+    (s.add 0 .yellow (.highlight [⟨(i : Rat), 0, (i : Rat) + 1, 1⟩])).1) {}
+
+-- A highlight with its comment takes two slots, the comment note none; a free note one.
+#guard
+  let s := (capStore 1).addNote 0 .green "hi" (.quads [⟨0, 0, 1, 1⟩]) |>.1
+  let s := s.addNote 0 .green "free" (.point ⟨5, 5⟩) |>.1
+  s.pageSlots s.commentOf 0 == 3 && s.pageSlots s.commentOf 1 == 0
+-- An empty comment note is no comment: written on its own (the highlight has no popup).
+#guard
+  let s := (capStore 1).addNote 0 .green "" (.quads [⟨0, 0, 1, 1⟩]) |>.1
+  s.pageSlots s.commentOf 0 == 2
+-- At cap − 1 one more mark fits, the next does not (others on the page count too).
+#guard (capStore (Annot.maxAnnots - 1)).overCap (fun _ => none) (fun _ => 0) [0] == none
+#guard (capStore Annot.maxAnnots).overCap (fun _ => none) (fun _ => 0) [0] == none
+#guard (capStore (Annot.maxAnnots + 1)).overCap (fun _ => none) (fun _ => 0) [0] ==
+  some (0, Annot.maxAnnots + 1)
+#guard (capStore 2).overCap (fun _ => none) (fun _ => Annot.maxAnnots - 1) [0] ==
+  some (0, Annot.maxAnnots + 1)
+#guard (capStore 2).overCap (fun _ => none) (fun _ => Annot.maxAnnots - 1) [1] == none
+-- The pages an import adds to: each once, ascending.
+#guard ((capStore 3).add 2 .yellow (.highlight [⟨0, 0, 1, 1⟩])).1.pagesOf [4, 1, 9] == [0, 2]
+
 /-! ## Undo and redo (task 10.7) -/
 
 /-- Depth of the undo history: at most this many edits can be undone (older ones are

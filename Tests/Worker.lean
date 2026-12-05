@@ -73,7 +73,7 @@ executable (`.lake/build/bin/worker`, a default build target) through
 * **Task 13.13b, save, strict check and preview** (`saveCheckPreview`): on golden files, write
   fixtures, the encrypted fixtures and the signed one (fixed 64-byte IV seed), a file with saved
   marks (recoloured, deleted, unchanged) and `objstm-annots.pdf` (a page over the 4,096-annotation
-  cap: refused with `Save.build`'s message), `saveBuild`'s update equals `Save.build`'s output
+  cap: refused with `Save.build`'s message, since task 13.42 its cap check's `capText`), `saveBuild`'s update equals `Save.build`'s output
   minus the original bytes, `bytes ++ update` equals that output, the ids are the plan's, a
   refusal is `Save.build`'s message, and the answer equals `Serve.answer`'s; a fresh worker with
   no document (`strictCheck`) checks `bytes ++ update` and gives `Save.build`'s marks read back;
@@ -1024,13 +1024,15 @@ def editedSaved (limits : Limits) (d : Api.Document) : Shell.App.Marks.Store :=
   | some m => s.remove m.id
   | none => s
 
-/-- `Save.build`'s output and plan for `store` on `d` computed in process **without** its check
-(`edits` and `writeEdits` as `Save.buildPlan` calls them): bytes `Save.build` refuses after the
-write, for `strictCheck`'s refusal cases. -/
+/-- `Save.build`'s output and plan for `store` on `d` computed in process **without** its checks
+(`edits`, then `Write.Annots.buildEdits` and `Write.Incremental.writeUpdate` — `writeEdits`
+without its cap check, task 13.42): bytes `Save.build` refuses, for `strictCheck`'s refusal
+cases. -/
 def unchecked (limits : Limits) (d : Api.Document) (store : Shell.App.Marks.Store) :
     Option (ByteArray × Shell.App.Save.Plan) := do
   let plan ← (Shell.App.Save.edits d.doc (Shell.App.Save.scan d.doc limits) store saveDate).toOption
-  let out ← (Write.Annots.writeEdits limits d.doc plan.edits fixedSeed).toOption
+  let (pes, sups, aux) ← (Write.Annots.buildEdits d.doc plan.edits).toOption
+  let out ← (Write.Incremental.writeUpdate limits d.doc pes sups aux fixedSeed).toOption
   return (out, plan)
 
 /-- One save case: the worker `c` (document `bytes` open) builds the save of `store`; compared
@@ -1187,9 +1189,15 @@ def saveCheckPreview (exe : System.FilePath) : IO Nat := do
     match Shell.App.Save.build limits od.doc newMarks saveDate fixedSeed,
         unchecked limits od newMarks with
     | .error e, some (out, plan) =>
-      f := f + (← check s!"objstm-annots.pdf: strictCheck's refusal is Save.build's ({e})"
+      -- task 13.42: `Save.build` refuses before the write (the readers' cap, `capText`); the
+      -- unchecked output fails `Save.checkOutput`'s read-back, which `strictCheck` repeats
+      let capped := match Write.Annots.editCapProblem limits od.doc plan.edits with
+        | some (p, n) => e == Write.Annots.capText p n
+        | none => false
+      f := f + (← check s!"objstm-annots.pdf: Save.build refuses with the cap check ({e})" capped)
+      f := f + (← check "objstm-annots.pdf: its unchecked output fails Save.checkOutput"
         (match Shell.App.Save.checkOutput limits out newMarks plan.written plan.gone with
-         | .error e' => e' == e
+         | .error _ => true
          | .ok _ => false))
     | _, _ => f := f + (← check "objstm-annots.pdf: Save.build refuses" false)
   f := f + (← check "the checker opened no document and still has none"

@@ -2,6 +2,8 @@ import SafePdf
 import SafePdf.Core.Write.Annots
 import Tests.RasterSubst
 import SafePdf.Shell.App.Save
+-- task 13.42: the cap theorems (built here until `SafePdf.lean` imports the module)
+import SafePdf.Spec.WriteCap
 
 /-!
 # Annotation dictionaries for user marks (task 9.5b)
@@ -72,6 +74,18 @@ highlights (`writeMarks`; 45 was the first count whose new objects reached 99) a
 (page tree) and 700 (catalog), with 250 highlights, and 900 (a content stream's dictionary).
 Checked: `firstNew`, the prefix, strict reopen not repaired, the dangling numbers still
 `null`, the page count, the marks read back (`Api.pageAnnotations`, `Save.readMarks`).
+
+The readers' cap (task 13.42, rule A16, fuzz finding F5, `runCap`): a synthetic host whose
+page holds `Annot.maxAnnots - 1` annotations (references to one `/Square`) accepts one
+highlight (`writeMarks`: the result reopens strictly, `Api.pageAnnotations` lists 4,096
+annotations, the mark among them, `Save.readMarks` reads it) and refuses the next on the
+written file (`Error.limitExceeded .objects`), as it refuses two highlights, or one highlight
+with a comment (two dictionaries), on the host; `capProblem` names the page and the count;
+an edit set that removes the mark and adds another stays at the cap and is written
+(`writeEdits`), one that adds two is refused. `Shell.App.Save.build` accepts a store of one
+highlight on the host and refuses two with `capText`; the viewers' check
+(`Marks.Store.overCap` with 4,095 other annotations) accepts the first mark and refuses the
+second.
 
 Environment: `SAFEPDF_WRITEANNOTS_CORPUS=FILE` also writes a highlight over the first text
 line of page 1 of `FILE` plus a note, and checks reopen, read-back and our render (and prints
@@ -894,6 +908,107 @@ def runFresh : IO Nat := do
   f := f + (← freshHost "dangling 900 in a stream dictionary" inStream 901 3 [900])
   return f
 
+/-! ## The readers' annotation cap (task 13.42) -/
+
+/-- A one-page host whose page holds `n` annotations: `n` references to one `/Square`. -/
+def capHost (n : Nat) : ByteArray :=
+  let refs := " ".intercalate (List.replicate n "4 0 R")
+  mkPdf ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    s!"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [{refs}] >>",
+    "<< /Type /Annot /Subtype /Square /Rect [10 10 20 20] >>"]
+
+/-- Whether a write was refused by the cap (`Error.limitExceeded .objects`, rule A16). -/
+def capRefused (r : Except Error ByteArray) : Bool :=
+  match r with
+  | .error (.limitExceeded .objects) => true
+  | _ => false
+
+/-- **Task 13.42**: a page at `Annot.maxAnnots - 1` accepts one mark and refuses the next —
+the writer (`writeMarks`, `writeEdits`, `capProblem`), the viewer's save (`Save.build`) and
+the viewers' add-time check (`Marks.Store.overCap`). -/
+def runCap : IO Nat := do
+  let lim := Limits.default
+  let cap := Annot.maxAnnots
+  let bytes := capHost (cap - 1)
+  let mut f := 0
+  match Api.openBytes bytes { limits := lim, allowRepair := false } with
+  | .error e => return (← check "cap host: strict open" false e.message)
+  | .ok d =>
+    let hs := manyHighlights 0 2
+    let (h1, h2) := (hs.headD default, hs.getLastD default)
+    let withComment := { h1 with contents := "a comment" }
+    f := f + (← check "cap: the host page holds cap - 1 annotations"
+      (match Api.pageAnnotations d 0 with
+       | .ok as => as.length == cap - 1
+       | .error _ => false))
+    f := f + (← check "cap: two highlights on the host are refused"
+      (capRefused (writeMarks lim d.doc [h1, h2])))
+    f := f + (← check "cap: a highlight with a comment (two dictionaries) is refused"
+      (capRefused (writeMarks lim d.doc [withComment])))
+    f := f + (← check "cap: capProblem names page index 0 and the count cap + 1"
+      (match build d.doc [h1, h2] with
+       | .ok (ms, _) =>
+         capProblem lim d.doc (ms.map Write.Incremental.PageEdit.ofMarks) == some (0, cap + 1)
+       | .error _ => false))
+    match writeMarks lim d.doc [h1] with
+    | .error e =>
+      f := f + (← check "cap: one highlight at cap - 1 is written" false
+        (Api.Error.message (.pdf e)))
+    | .ok out =>
+      f := f + (← check "cap: one highlight at cap - 1: original is a prefix"
+        (out.extract 0 bytes.size == bytes))
+      match Api.openBytes out { limits := lim, allowRepair := false } with
+      | .error e => f := f + (← check "cap: strict reopen" false e.message)
+      | .ok d2 =>
+        f := f + (← check "cap: the mark reads back among cap annotations"
+          (match Api.pageAnnotations d2 0 with
+           | .ok as => as.length == cap && (as.filterMap (·.name)).contains (nmOf h1.id)
+           | .error _ => false))
+        f := f + (← check "cap: Save.readMarks reads the mark"
+          ((Shell.App.Save.readMarks d2.doc lim).length == 1))
+        f := f + (← check "cap: the next highlight on the written file is refused"
+          (capRefused (writeMarks lim d2.doc [{ h2 with id := 3 }])))
+        match refByNm d2.doc lim 0 (nmOf h1.id) with
+        | none => f := f + (← check "cap: the mark's reference" false)
+        | some (ref, _) =>
+          let swap : EditSet := { adds := [{ h2 with id := 3 }], removes := removeMark 0 ref none }
+          let more : EditSet := { swap with adds := [{ h2 with id := 3 }, { h2 with id := 4 }] }
+          f := f + (← check "cap: remove one, add one at the cap is written (writeEdits)"
+            (match writeEdits lim d2.doc swap with
+             | .ok out2 => match Api.openBytes out2 { limits := lim, allowRepair := false } with
+               | .ok d3 => match Api.pageAnnotations d3 0 with
+                 | .ok as => as.length == cap && (as.filterMap (·.name)).contains (nmOf 3) &&
+                     !(as.filterMap (·.name)).contains (nmOf h1.id)
+                 | .error _ => false
+               | .error _ => false
+             | .error _ => false))
+          f := f + (← check "cap: remove one, add two is refused (writeEdits)"
+            (capRefused (writeEdits lim d2.doc more)))
+          f := f + (← check "cap: editCapProblem of the refused edit set"
+            (editCapProblem lim d2.doc more == some (0, cap + 1)))
+    -- the viewer's save flow
+    let store (n : Nat) : Shell.App.Marks.Store :=
+      (List.range n).foldl (init := {}) fun s (i : Nat) =>
+        match s.addHighlight 0 .yellow [⟨20 + 45 * (i : Rat), 20, 60 + 45 * (i : Rat), 30⟩] with
+        | some (s', _) => s'
+        | none => s
+    f := f + (← check "cap: Save.build of one highlight at cap - 1"
+      (match Shell.App.Save.build lim d.doc (store 1) date .empty with
+       | .ok (_, got, k) => got.length == 1 && k == 1
+       | .error _ => false))
+    match Shell.App.Save.build lim d.doc (store 2) date .empty with
+    | .ok _ => f := f + (← check "cap: Save.build of two highlights is refused" false)
+    | .error e =>
+      f := f + (← check "cap: Save.build of two highlights is refused with capText"
+        (e == capText 0 (cap + 1)) e)
+    -- the viewers' add-time check: 4,095 other annotations on the page
+    let others : Nat → Nat := fun p => if p == 0 then cap - 1 else 0
+    let over (s : Shell.App.Marks.Store) := s.overCap s.commentOf others [0]
+    f := f + (← check "cap: overCap accepts the first mark at cap - 1" ((over (store 1)).isNone))
+    f := f + (← check "cap: overCap refuses the second mark"
+      (over (store 2) == some (0, cap + 1)))
+    return f
+
 /-- **Suite entry point.** -/
 def run : IO Nat := do
   let lim := Limits.default
@@ -963,6 +1078,7 @@ def run : IO Nat := do
   for name in encFixtures do
     f := f + (← runEncrypted name)
   f := f + (← runFresh)
+  f := f + (← runCap)
   match ← IO.getEnv "SAFEPDF_WRITEANNOTS_CORPUS" with
   | some file => f := f + (← corpus file)
   | none => pure ()
