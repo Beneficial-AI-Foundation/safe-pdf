@@ -119,6 +119,11 @@ that are handed, all together, to 7.2a's scanline filler with the **nonzero** ru
   `strokeDPathC_eq` (not stopped: exactly `strokeDPath`'s edges), `strokeDPathC_held_le` /
   `strokeDPathC_held_le'` (the edges held are at most `room / S + 3·polyCap`), with
   `strokeDPathR`/`strokeEdgesR` (`none` when stopped; `strokeDPathR_some`, `strokeEdgesR_some`).
+* **Streamed point by point** (task 13.56, section 9b): a solid path is stroked chord by chord
+  as it is walked, holding only the first and last chord and point of the current subpath
+  (`streamS`, `SolidS`); `streamS_eq` and `strokeDPathS_eq` (the same checked outline as
+  `strokeDPathC`), and the `@[csimp]` lemma `strokeDPathC_eq_strokeDPathS` makes the compiler run
+  it, so a single subpath of a million segments no longer holds its points and chords.
 
 ## Tested (`#guard`s below, suites `Tests/RasterStroke.lean`, `Tests/RasterStrokeSpec.lean`)
 
@@ -2570,7 +2575,8 @@ So:
 A solid path is flattened and its chords made one subpath at a time, as the path is walked
 (`streamC`, `streamC_subpaths`). Before, every subpath was flattened (`subpaths`) and given its
 chords (`mkSegs`) first. A dashed path still does both first, because it needs every subpath's
-dash estimate.
+dash estimate. Since task 13.56 a solid subpath is not collected either: `streamS` (below) makes
+and strokes each chord as its point arrives.
 
 **Sharing.** The loops carry the edge count `n` next to the edges and never read the size of an
 array after handing it to the next step: the compiler moves such a read to its use, after the
@@ -3170,6 +3176,404 @@ theorem strokeDPathC_held_le' (cfg : Config) (room : Nat) (win : IRect) (geo : G
     rw [Nat.mul_sub]; omega
   have h3 := (Nat.le_div_iff_mul_le hS).2 (by rw [Nat.mul_comm]; exact h2)
   omega
+
+/-! ### Solid strokes streamed point by point (task 13.56)
+
+`streamC` strokes each subpath as soon as it is finished, but a subpath itself is still collected
+whole first: its flattened points (`pSeg`), then all its chords (`mkSegs`), then the checked fold
+over them. One subpath of a million segments (`long-stroke.pdf`) held both, about 260 MB more
+than the fill of the same path, before its first edge was charged. `streamS` fuses the three: each
+point is turned into its chord and that chord stroked and charged (`SolidS.push`) as the path is
+walked, keeping only the first and last chord and the first and last point of the subpath
+(`SolidS`), and the subpath's end (caps, closing join, or the dot of a subpath without chords)
+comes from those (`SolidS.finish`). It builds the same checked outline: `streamS_eq` (against
+`streamC`, from `SolidS.push_ofPts`, `SolidS.cubicS_ofPts`, `SolidS.finish_ofPts`), so
+`strokeDPathS_eq` (`strokeDPathS` is `strokeDPathC`) and the `@[csimp]` lemma
+`strokeDPathC_eq_strokeDPathS` make the compiler run it wherever `strokeDPathC` runs; every
+theorem about `strokeDPathC` holds of it unchanged. Once stopped, a subpath's later points are
+only compared with the last one (no chord is made) until the subpath ends. -/
+
+/-- The step of `mkSegs`'s fold: the chord from the last point to `q`, unless `q` repeats it. -/
+def segStep (pen : Pen) (metric : Metric) (acc : Array SegG × FPt × Bool) (q : FPt × Bool) :
+    Array SegG × FPt × Bool :=
+  if q.1 = acc.2.1 then acc else (acc.1.push (mkSeg pen metric acc.2.1 q.1 acc.2.2), q)
+
+/-- `mkSegs`'s fold with its last point (`(#[], 0, false)` without points). -/
+def segAcc (pen : Pen) (metric : Metric) (pts : Array (FPt × Bool)) : Array SegG × FPt × Bool :=
+  match pts[0]? with
+  | none => (#[], ⟨0, 0⟩, false)
+  | some (p0, s0) => pts.foldl (segStep pen metric) (#[], p0, s0)
+
+/-- `mkSegs` is the first component of `segAcc`. -/
+theorem mkSegs_eq_segAcc (pen : Pen) (metric : Metric) (pts : Array (FPt × Bool)) :
+    mkSegs pen metric pts = (segAcc pen metric pts).1 := by
+  unfold mkSegs segAcc
+  split <;> rfl
+
+/-- One more point: the first point starts the fold, any later one is a fold step. -/
+theorem segAcc_push (pen : Pen) (metric : Metric) (pts : Array (FPt × Bool)) (q : FPt × Bool) :
+    segAcc pen metric (pts.push q) =
+      if pts.size = 0 then (#[], q.1, q.2) else segStep pen metric (segAcc pen metric pts) q := by
+  by_cases h : pts.size = 0
+  · have he : pts = #[] := Array.eq_empty_of_size_eq_zero h
+    subst he
+    simp [segAcc, segStep]
+  · simp only [h, ↓reduceIte]
+    have h0 : 0 < pts.size := by omega
+    obtain ⟨⟨p0, s0⟩, hp⟩ : ∃ p, pts[0]? = some p := ⟨pts[0], Array.getElem?_eq_getElem h0⟩
+    have hp' : (pts.push q)[0]? = some (p0, s0) := by rw [Array.getElem?_push_lt h0, ← Array.getElem?_eq_getElem h0]; exact hp
+    simp only [segAcc, hp, hp']
+    exact Array.foldl_push
+
+/-- The checked fold over appended chords: the first part, then (unless stopped) the second. -/
+theorem solidFoldC_append (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) (l2 : List SegG) :
+    ∀ (l1 : List SegG) (acc : Array Edge × Option SegG) (n est : Nat),
+    solidFoldC b jn dm pen (l1 ++ l2) acc n est =
+      (let r := solidFoldC b jn dm pen l1 acc n est
+       if r.1.stop then r else solidFoldC b jn dm pen l2 (r.1.es, r.2) r.1.n r.1.est)
+  | [], acc, n, est => by simp [solidFoldC]
+  | g :: rest, acc, n, est => by
+    simp only [List.cons_append, solidFoldC]
+    split
+    · simp_all
+    · exact solidFoldC_append b jn dm pen l2 rest _ _ _
+
+/-- The checked fold over one chord is one checked step. -/
+theorem solidFoldC_single (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) (g : SegG)
+    (acc : Array Edge × Option SegG) (n est : Nat) :
+    solidFoldC b jn dm pen [g] acc n est =
+      (b.step est n (solidStep jn dm pen acc g).1, (solidStep jn dm pen acc g).2) := by
+  simp only [solidFoldC]
+  split
+  · rfl
+  · rename_i hs
+    simp only [Bool.not_eq_true] at hs
+    simp only [Budget.step] at hs ⊢
+    rw [hs]
+
+/-- Not stopped, the checked fold ends on the last chord (or the one it started with). -/
+theorem solidFoldC_snd (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) :
+    ∀ (l : List SegG) (acc : Array Edge × Option SegG) (n est : Nat),
+    (solidFoldC b jn dm pen l acc n est).1.stop = false →
+      (solidFoldC b jn dm pen l acc n est).2 = (l.getLast?).or acc.2
+  | [], acc, n, est, _ => by simp [solidFoldC]
+  | g :: rest, acc, n, est, h => by
+    simp only [solidFoldC] at h ⊢
+    split
+    · rename_i hs
+      simp only [hs, ↓reduceIte, Bool.true_eq_false] at h
+    · rename_i hs
+      simp only [hs, Bool.false_eq_true, ↓reduceIte] at h
+      rw [solidFoldC_snd b jn dm pen rest _ _ _ h]
+      cases rest with
+      | nil => simp [solidStep]
+      | cons x xs =>
+        rw [List.getLast?_cons_cons]
+        cases hl : (x :: xs).getLast? with
+        | none => simp at hl
+        | some v => rfl
+
+/-- A solid subpath stroked as its points arrive: `solidFoldC`'s state (the checked edges and the
+last chord), the first chord, the first point and the last point. -/
+structure SolidS where
+  /-- The checked edges so far. -/
+  c : Chk
+  /-- The last chord. -/
+  gl : Option SegG
+  /-- The first chord. -/
+  g0 : Option SegG
+  /-- The first point. -/
+  p0 : Option (FPt × Bool)
+  /-- The last point (`(0, false)` without points). -/
+  lp : FPt × Bool
+
+/-- What a streamed subpath of the points `pts` holds, started from the checked edges `es`
+(`n` of them, charged `est`): the checked fold over its chords, its first chord, first point and
+last point. -/
+def SolidS.ofPts (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) (metric : Metric)
+    (pts : Array (FPt × Bool)) (es : Array Edge) (n est : Nat) : SolidS :=
+  let A := segAcc pen metric pts
+  let F := solidFoldC b jn dm pen A.1.toList (es, none) n est
+  ⟨F.1, F.2, A.1[0]?, pts[0]?, A.2⟩
+
+/-- One more point of the subpath: its chord stroked (`solidStep`) and charged (`Budget.step`),
+unless it repeats the last point or the subpath stopped. -/
+def SolidS.push (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) (metric : Metric)
+    (s : SolidS) (q : FPt × Bool) : SolidS :=
+  match s with
+  | ⟨c, gl, g0, p0, lp⟩ =>
+    match p0 with
+    | none => ⟨c, gl, g0, some q, q⟩
+    | some p =>
+      if q.1 = lp.1 then ⟨c, gl, g0, some p, lp⟩
+      else if c.stop then ⟨c, gl, g0, some p, q⟩
+      else
+        let g := mkSeg pen metric lp.1 q.1 lp.2
+        let g0' := match g0 with
+          | none => some g
+          | some x => some x
+        match c with
+        | ⟨es, n, est, _⟩ =>
+          let acc' := solidStep jn dm pen (es, gl) g
+          ⟨b.step est n acc'.1, acc'.2, g0', some p, q⟩
+
+/-- The first point of an array with a first point is still first after a push. -/
+private theorem getElem?_zero_push {α : Type} (a : Array α) (x : α) :
+    (a.push x)[0]? = if a.size = 0 then some x else a[0]? := by
+  by_cases h : a.size = 0
+  · have he : a = #[] := Array.eq_empty_of_size_eq_zero h
+    subst he; simp
+  · simp only [h, ↓reduceIte]
+    rw [Array.getElem?_push_lt (by omega), Array.getElem?_eq_getElem (by omega)]
+
+/-- **Pushing a point to the streamed state is streaming the pushed points.** -/
+theorem SolidS.push_ofPts (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) (metric : Metric)
+    (pts : Array (FPt × Bool)) (es : Array Edge) (n est : Nat) (q : FPt × Bool) :
+    (SolidS.ofPts b jn dm pen metric pts es n est).push b jn dm pen metric q =
+      SolidS.ofPts b jn dm pen metric (pts.push q) es n est := by
+  unfold SolidS.ofPts SolidS.push
+  rw [segAcc_push, getElem?_zero_push]
+  by_cases h : pts.size = 0
+  · have he : pts = #[] := Array.eq_empty_of_size_eq_zero h
+    subst he
+    simp [segAcc]
+  · simp only [h, ↓reduceIte]
+    have h0 : 0 < pts.size := by omega
+    obtain ⟨p, hp⟩ : ∃ p, pts[0]? = some p := ⟨pts[0], Array.getElem?_eq_getElem h0⟩
+    rw [hp]
+    dsimp only
+    generalize segAcc pen metric pts = A
+    obtain ⟨segs, lq, ls⟩ := A
+    unfold segStep
+    dsimp only
+    by_cases hq : q.1 = lq
+    · simp [hq]
+    · simp only [hq, ↓reduceIte]
+      rw [Array.toList_push, solidFoldC_append]
+      dsimp only
+      generalize hF : solidFoldC b jn dm pen segs.toList (es, none) n est = F
+      obtain ⟨⟨fes, fn, fest, fstop⟩, fgl⟩ := F
+      have hne : fstop = true → segs.size ≠ 0 := by
+        intro hst hs
+        have he : segs = #[] := Array.eq_empty_of_size_eq_zero hs
+        subst he
+        simp [solidFoldC] at hF
+        rw [hF.1.2.2.2] at hst
+        exact Bool.false_ne_true hst
+      cases fstop
+      · simp only [Bool.false_eq_true, ↓reduceIte, solidFoldC_single]
+        rw [getElem?_zero_push]
+        congr 1
+        by_cases hs : segs.size = 0
+        · have he : segs = #[] := Array.eq_empty_of_size_eq_zero hs
+          subst he
+          rfl
+        · simp only [hs, ↓reduceIte]
+          rw [Array.getElem?_eq_getElem (by omega)]
+      · have hs := hne rfl
+        simp only [↓reduceIte, getElem?_zero_push, hs]
+
+/-- `cubicPts`, streamed: the same points pushed one by one (`SolidS.push`). -/
+def SolidS.cubic (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) (metric : Metric) (n : Nat)
+    (p0 p1 p2 p3 : FPt) : (fuel k : Nat) → SolidS → SolidS
+  | 0, _, s => s
+  | fuel + 1, k, s =>
+    let q := if k = n then (p3, false) else (bezAt n k p0 p1 p2 p3, true)
+    SolidS.cubic b jn dm pen metric n p0 p1 p2 p3 fuel (k + 1) (s.push b jn dm pen metric q)
+
+/-- Streaming a curve's points is streaming the points `cubicPts` appends. -/
+theorem SolidS.cubic_ofPts (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) (metric : Metric)
+    (n : Nat) (p0 p1 p2 p3 : FPt) (es : Array Edge) (m est : Nat) :
+    ∀ (fuel k : Nat) (pts : Array (FPt × Bool)),
+    SolidS.cubic b jn dm pen metric n p0 p1 p2 p3 fuel k (SolidS.ofPts b jn dm pen metric pts es m est) =
+      SolidS.ofPts b jn dm pen metric (cubicPts n p0 p1 p2 p3 fuel k pts) es m est
+  | 0, _, _ => rfl
+  | fuel + 1, k, pts => by
+    simp only [SolidS.cubic, cubicPts]
+    rw [SolidS.push_ofPts]
+    exact SolidS.cubic_ofPts b jn dm pen metric n p0 p1 p2 p3 es m est fuel (k + 1) _
+
+/-- The edges of a subpath without chords from its first point (`degenSub`). -/
+def degenAt (line : LineStyle) (pen : Pen) (p0 : Option (FPt × Bool)) (drawn : Bool)
+    (es : Array Edge) : Array Edge :=
+  match p0, line.cap with
+  | some (p, _), .round =>
+    if drawn then dot .round pen es (mkSeg pen .pen p ⟨p.x + 1, p.y⟩ false) (.ofFPt p)
+    else es
+  | _, _ => es
+
+/-- `degenSub` reads only the first point and `drawn`. -/
+theorem degenSub_eq_degenAt (line : LineStyle) (pen : Pen) (sub : Sub) (es : Array Edge) :
+    degenSub line pen sub es = degenAt line pen sub.pts[0]? sub.drawn es := rfl
+
+/-- The end of a streamed subpath (`strokeSubC` without dashes): the dot of a subpath without
+chords, else (unless stopped) the closing join or the caps, from the first and last chord. -/
+def SolidS.finish (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (s : SolidS)
+    (closed drawn : Bool) : Chk :=
+  match s with
+  | ⟨c, gl, g0, p0, _⟩ =>
+    match g0 with
+    | none => b.step c.est c.n (degenAt line pen p0 drawn c.es)
+    | some g0 =>
+      if c.stop then c
+      else
+        match c, gl with
+        | ⟨es, n, est, _⟩, some gl =>
+          b.step est n (if closed then join line.join dm pen es gl g0
+            else capEnd line.cap pen (capStart line.cap pen es g0 (.ofFPt g0.p)) gl (.ofFPt gl.q))
+        | ⟨es, n, est, _⟩, none => b.step est n es
+
+/-- **Ending the streamed state is stroking the collected subpath** (`strokeSubC`, solid). -/
+theorem SolidS.finish_ofPts (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (metric : Metric) (pts : Array (FPt × Bool)) (closed drawn : Bool) (es : Array Edge)
+    (n est : Nat) :
+    (SolidS.ofPts b line.join dm pen metric pts es n est).finish b line dm pen closed drawn =
+      strokeSubC b line dm pen none (mkSegs pen metric pts) ⟨pts, closed, drawn⟩ 0 es n est := by
+  unfold SolidS.ofPts SolidS.finish strokeSubC
+  rw [mkSegs_eq_segAcc]
+  generalize segAcc pen metric pts = A
+  obtain ⟨segs, _, _⟩ := A
+  dsimp only
+  by_cases hs : segs.size = 0
+  · have he : segs = #[] := Array.eq_empty_of_size_eq_zero hs
+    subst he
+    simp [solidFoldC, degenSub_eq_degenAt]
+  · simp only [hs, ↓reduceIte]
+    have h0 : 0 < segs.size := by omega
+    obtain ⟨g0, hg0⟩ : ∃ g, segs[0]? = some g := ⟨segs[0], by simp [h0]⟩
+    rw [hg0]
+    dsimp only
+    unfold solidSubC
+    dsimp only
+    generalize hF : solidFoldC b line.join dm pen segs.toList (es, none) n est = F
+    obtain ⟨⟨fes, fn, fest, fstop⟩, fgl⟩ := F
+    cases fstop
+    · have hsnd := solidFoldC_snd b line.join dm pen segs.toList (es, none) n est
+        (by rw [hF])
+      rw [hF] at hsnd
+      simp only at hsnd
+      have hback : segs.back? = fgl := by
+        rw [hsnd, Option.or_none]
+        cases segs
+        simp
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      unfold solidEnd
+      rw [hg0, hback]
+      cases fgl <;> rfl
+    · rfl
+
+/-- A one-subpath plan is the stroke of that subpath. -/
+theorem strokeSubsC_single {α : Type} (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (f : α → Array SegG × Sub × Nat) (x : α)
+    (es : Array Edge) (n est : Nat) :
+    strokeSubsC b line dm pen dash f [x] es n est =
+      strokeSubC b line dm pen dash (f x).1 (f x).2.1 (f x).2.2 es n est := by
+  simp only [strokeSubsC]
+  split
+  · rfl
+  · rename_i hs
+    generalize strokeSubC b line dm pen dash (f x).1 (f x).2.1 (f x).2.2 es n est = c at hs ⊢
+    obtain ⟨_, _, _, stop⟩ := c
+    simp only [Bool.not_eq_true] at hs
+    rw [hs]
+
+/-- **Solid strokes, streamed point by point**: `streamC` with the current subpath held as its
+streamed state (`SolidS`) instead of its points; `start`, `last`, `closed`, `drawn` are the rest
+of `PState`. Same result (`streamS_eq`). -/
+def streamS (cfg : Config) (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (metric : Metric) : List DSeg → SolidS → (start last : FPt) → (closed drawn : Bool) → Chk
+  | [], s, _, _, closed, drawn => s.finish b line dm pen closed drawn
+  | .moveTo p :: rest, s, _, _, closed, drawn =>
+    let c := s.finish b line dm pen closed drawn
+    if c.stop then c
+    else streamS cfg b line dm pen metric rest
+      (SolidS.ofPts b line.join dm pen metric #[(p, false)] c.es c.n c.est) p p false false
+  | .lineTo p :: rest, s, start, _, closed, _ =>
+    streamS cfg b line dm pen metric rest (s.push b line.join dm pen metric (p, false)) start p
+      closed true
+  | .curveTo c1 c2 p :: rest, s, start, last, closed, _ =>
+    let k := segCount cfg.segCap (flatness last c1 c2 p) cfg.tol
+    streamS cfg b line dm pen metric rest
+      (SolidS.cubic b line.join dm pen metric k last c1 c2 p k 1 s) start p closed true
+  | .closePath :: rest, s, start, _, _, _ =>
+    let c := (s.push b line.join dm pen metric (start, false)).finish b line dm pen true true
+    if c.stop then c
+    else streamS cfg b line dm pen metric rest
+      (SolidS.ofPts b line.join dm pen metric #[(start, false)] c.es c.n c.est) start start
+      false false
+
+/-- **`streamS` is `streamC`** (without dashes, chords by `mkSegs`), from a state without
+finished subpaths. -/
+theorem streamS_eq (cfg : Config) (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (metric : Metric) :
+    ∀ (l : List DSeg) (st : PState) (es : Array Edge) (n est : Nat), st.done = #[] →
+    streamS cfg b line dm pen metric l (SolidS.ofPts b line.join dm pen metric st.cur.pts es n est)
+        st.start st.last st.cur.closed st.cur.drawn =
+      streamC cfg b line dm pen none (fun s => (mkSegs pen metric s.pts, s, 0)) l st es n est
+  | [], st, es, n, est, hd => by
+    simp only [streamS, streamC, hd, List.nil_append, Array.toList_empty, strokeSubsC_single]
+    rw [SolidS.finish_ofPts]
+  | .moveTo p :: rest, st, es, n, est, hd => by
+    simp only [streamS, streamC, pSeg, hd, List.push_toArray, List.nil_append,
+      strokeSubsC_single]
+    rw [SolidS.finish_ofPts]
+    split
+    · rfl
+    · exact streamS_eq cfg b line dm pen metric rest ⟨#[], ⟨#[(p, false)], false, false⟩, p, p⟩
+        _ _ _ rfl
+  | .lineTo p :: rest, st, es, n, est, hd => by
+    simp only [streamS, streamC, pSeg, hd, Array.toList_empty, strokeSubsC]
+    rw [SolidS.push_ofPts]
+    exact streamS_eq cfg b line dm pen metric rest
+      ⟨#[], ⟨st.cur.pts.push (p, false), st.cur.closed, true⟩, st.start, p⟩ _ _ _ rfl
+  | .curveTo c1 c2 p :: rest, st, es, n, est, hd => by
+    simp only [streamS, streamC, pSeg, hd, Array.toList_empty, strokeSubsC]
+    rw [SolidS.cubic_ofPts]
+    exact streamS_eq cfg b line dm pen metric rest
+      ⟨#[], ⟨cubicPts (segCount cfg.segCap (flatness st.last c1 c2 p) cfg.tol) st.last c1 c2 p
+        (segCount cfg.segCap (flatness st.last c1 c2 p) cfg.tol) 1 st.cur.pts, st.cur.closed,
+        true⟩, st.start, p⟩ _ _ _ rfl
+  | .closePath :: rest, st, es, n, est, hd => by
+    simp only [streamS, streamC, pSeg, hd, List.push_toArray, List.nil_append,
+      strokeSubsC_single]
+    rw [SolidS.push_ofPts, SolidS.finish_ofPts]
+    split
+    · rfl
+    · exact streamS_eq cfg b line dm pen metric rest
+        ⟨#[], ⟨#[(st.start, false)], false, false⟩, st.start, st.start⟩ _ _ _ rfl
+
+/-- `strokeDPathC` with solid paths streamed point by point (`streamS`; dashed paths as in
+`strokeDPathC`). The compiler runs it for `strokeDPathC` (`strokeDPathC_eq_strokeDPathS`). -/
+def strokeDPathS (cfg : Config) (b : Budget) (geo : Geo) (line : LineStyle) (p : DPath) : Chk :=
+  let dm := dminOf (miterOf line)
+  let dash := match geo.metric with
+    | .none => none
+    | _ => dashSetup line.dash
+  match dash with
+  | none =>
+    streamS cfg b line dm geo.pen geo.metric p.toList
+      (SolidS.ofPts b line.join dm geo.pen geo.metric #[] #[] 0 0) ⟨0, 0⟩ ⟨0, 0⟩ false false
+  | some dp =>
+    let subs := (subpaths cfg p).toList
+    let sg := subs.map fun s => (mkSegs geo.pen geo.metric s.pts, s)
+    let ests := sg.map fun x => (x.1, x.2, dashEstimate dp.1 dp.2.1 x.1)
+    if (ests.map (·.2.2)).sum ≤ cfg.maxDashSteps then
+      strokeSubsC b line dm geo.pen (some dp) id ests #[] 0 0
+    else strokeSubsC b line dm geo.pen none id (sg.map fun x => (x.1, x.2, 0)) #[] 0 0
+
+/-- **`strokeDPathS` is `strokeDPathC`.** -/
+theorem strokeDPathS_eq (cfg : Config) (b : Budget) (geo : Geo) (line : LineStyle) (p : DPath) :
+    strokeDPathS cfg b geo line p = strokeDPathC cfg b geo line p := by
+  unfold strokeDPathS strokeDPathC
+  dsimp only
+  split
+  · exact streamS_eq cfg b line _ geo.pen geo.metric p.toList {} #[] 0 0 rfl
+  · rfl
+
+/-- The compiler runs `strokeDPathS` for `strokeDPathC` (`strokeDPathS_eq`). -/
+@[csimp] theorem strokeDPathC_eq_strokeDPathS : @strokeDPathC = @strokeDPathS := by
+  funext cfg b geo line p
+  exact (strokeDPathS_eq cfg b geo line p).symm
 
 /-- **Stroke a device path within the room** `room` of a fill over `win` (task 13.54): the
 outline of `strokeDPath`, or `none` when its construction stopped (its charge exceeded the

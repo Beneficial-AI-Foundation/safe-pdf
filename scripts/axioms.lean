@@ -1762,3 +1762,22 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Font.CMap.CMap.lookupList_eq_spec
 #print axioms SafePdf.Core.Font.CMap.CMap.lookup_eq_spec
 #print axioms SafePdf.Core.Font.CMap.parse_lookup_spec
+
+-- Task 13.56: every compiled caller of `next`/`tokenAt` runs the allocation-free `nextU`/`tokenAtU` (`@[csimp]`)
+#print axioms SafePdf.Core.Lex.tokenAtU_eq
+#print axioms SafePdf.Core.Lex.tokenAt_eq_tokenAtU
+#print axioms SafePdf.Core.Lex.next_eq_nextU
+-- Task 13.56: solid strokes streamed chord by chord (`@[csimp]` strokeDPathC = strokeDPathS)
+#print axioms SafePdf.Core.Raster.Stroke.mkSegs_eq_segAcc
+#print axioms SafePdf.Core.Raster.Stroke.segAcc_push
+#print axioms SafePdf.Core.Raster.Stroke.solidFoldC_append
+#print axioms SafePdf.Core.Raster.Stroke.solidFoldC_single
+#print axioms SafePdf.Core.Raster.Stroke.solidFoldC_snd
+#print axioms SafePdf.Core.Raster.Stroke.SolidS.push_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.SolidS.cubic_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.degenSub_eq_degenAt
+#print axioms SafePdf.Core.Raster.Stroke.SolidS.finish_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_single
+#print axioms SafePdf.Core.Raster.Stroke.streamS_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathS_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathC_eq_strokeDPathS

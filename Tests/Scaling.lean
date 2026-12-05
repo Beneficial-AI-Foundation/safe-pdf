@@ -912,10 +912,48 @@ def failedHeadersP : Probe where
       let errs := d.foldl (fun k f => match f.outcome with | .err _ => k + 1 | .ok _ => k) 0
       (d.size == n && errs == n, d.size + errs)
 
+/-! ## Notes and probes added by 13.56
+
+Memory (not timed here; peak resident set from `/usr/bin/time -v` on compiled binaries, never
+through `lake env`, which reports Lake's own memory):
+
+* **Unterminated literal string on the ordinary parser path.** `ObjParse.parseObject` and
+  `Content.Ops.tokenize` on `(` followed by 256 MiB without `)`: 6.58 GB before (the lexer's
+  `next` built the decoded list of every byte to the end of the input, about 25 bytes of heap per
+  input byte), 277 MB after (the input itself plus the runtime): the `@[csimp]` lemmas
+  `Lex.next_eq_nextU` / `Lex.tokenAt_eq_tokenAtU` make every compiled caller run the
+  allocation-free scan of 13.52. `Api.openBytes` on a file whose only object is such a string,
+  64 MiB: 1.67 GB before, 80 MB after.
+* **One huge subpath stroked** (`Tests/adversarial/long-stroke.pdf`, 1,000,000 `l` segments, one
+  `S`; `inspect raster`): 478 MB / 0.71 s before (the subpath was flattened and given all its
+  chords before its first edge was charged), 218 MB / 0.52 s after, the same as the fill of that
+  path (`long-path.pdf`, 218 MB): `Stroke.streamS` strokes each chord as the path is walked
+  (`Stroke.strokeDPathC_eq_strokeDPathS`). Dashed paths still collect their chords first (they
+  need the dash estimate of every subpath).
+* **The same path stroked with a shading or a tiling pattern**: 750 MB / 1.0 s before (the whole
+  outline was built before its fill was measured), 219 MB / 0.52 s after: `Shading.renderPatternStroke`
+  and `Tiling.renderTilingStroke` build the outline against the room (`Clip.strokeFillR`).
+
+The probes below check that both strokes stay linear in time. -/
+
+/-- An axial shading pattern (object 6 of `page1`). -/
+def axialPattern : ByteArray :=
+  ("<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 200 0] " ++
+    "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>").toUTF8
+
+/-- The probes of task 13.56: one subpath of `n` segments stroked once, with a colour and with a
+shading pattern (streamed chord by chord, the outline built against the room). -/
+def probes1356 : List Probe := [
+  renderP "long-subpath-stroke" 500 1000000 (fun n =>
+    paintPage ("0 0 1 RG 5 5 m " ++ gen n (fun i => s!"{gx i} {gy i} l ") ++ "S")),
+  renderP "pattern-stroke" 500 1000000 (fun n =>
+    paintPage ("/Pattern CS /P0 SCN 5 5 m " ++ gen n (fun i => s!"{gx i} {gy i} l ") ++ "S")
+      "/Pattern << /P0 6 0 R >>" (extra := #[axialPattern]))]
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
-    cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP]
+    cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP] ++ probes1356
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

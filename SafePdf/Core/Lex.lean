@@ -52,7 +52,9 @@ position and at most the input size) and their helper bounds; `nextT_eq` (`nextT
 from `litStr_map_snd`, `litEnd_add` and `LitTable.look_eq`, and `nextA_eq`. Task 13.52:
 `rd32_wr32_eq`, `rd32_wr32_lt`, `litBuild_inv`, `LitTable.look_eq` (packed table), `nextU_eq`,
 `tokenAtT_eq`, `classifyRun_of_headOk`, `parseNumber_none`, `readRun_eq`, `next_of_regular`,
-`badLoop_bad`, `badEnd_bad`, `next_ge`.
+`badLoop_bad`, `badEnd_bad`, `next_ge`. Task 13.56: `tokenAtU_eq`, and the `@[csimp]` lemmas
+`next_eq_nextU`, `tokenAt_eq_tokenAtU`: every compiled caller of `next` and `tokenAt` runs the
+allocation-free `nextU`/`tokenAtU`, so an unterminated string never builds a decoded copy.
 -/
 
 namespace SafePdf.Core.Lex
@@ -442,21 +444,6 @@ theorem next_pos (bytes : ByteArray) (pos : Nat) (t : Token) (pos' : Nat)
   have hp := le_skipWs bytes pos false
   have := tokenAt_pos bytes _ t pos' h
   omega
-
-/-! ## Whole-input lexing -/
-
-/-- Lex the whole input with `next` from position `0` to the end (no stream data handling:
-for content streams without inline images, and for tests). -/
-def lexAll (bytes : ByteArray) : Except LexError (List Token) := go 0 []
-where
-  /-- Lex from `pos` onto the reversed accumulator `acc`. -/
-  go (pos : Nat) (acc : List Token) : Except LexError (List Token) :=
-    match _hn : next bytes pos with
-    | .error e => .error e
-    | .ok none => .ok acc.reverse
-    | .ok (some (t, pos')) => go pos' (t :: acc)
-  termination_by bytes.size - pos
-  decreasing_by have := next_pos bytes pos t pos' _hn; omega
 
 /-! ## Unterminated literal strings (task 13.47, fuzz finding F6)
 
@@ -924,6 +911,69 @@ theorem nextA_eq (bytes : ByteArray) (tb : Thunk (LitTable bytes)) (armed : Bool
   unfold nextA; split
   · exact nextT_eq bytes tb pos
   · exact nextU_eq bytes pos
+
+/-- **`tokenAt` without the decoded copy of an unterminated string** (task 13.56; `nextU`
+without the whitespace skip). Equal to `tokenAt` (`tokenAtU_eq`). -/
+def tokenAtU (bytes : ByteArray) (p : Nat) : Except LexError (Option (Token × Nat)) :=
+  if h : p < bytes.size then
+    if bytes[p] == 40 && (litEndF litProbe bytes (p + 1) 1).isNone &&
+        (litEnd bytes (p + 1) 1).isNone then
+      .error { offset := p, kind := .unterminatedString }
+    else tokenOf bytes p bytes[p]
+  else .ok none
+
+/-- **`tokenAtU` is `tokenAt`.** -/
+theorem tokenAtU_eq (bytes : ByteArray) (p : Nat) : tokenAtU bytes p = tokenAt bytes p := by
+  unfold tokenAtU tokenAt
+  split
+  · split
+    · rename_i hc
+      simp only [Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none] at hc
+      obtain ⟨⟨h40, -⟩, h0⟩ := hc
+      have hl : litStr bytes (p + 1) 1 [] = none := by
+        have := litStr_map_snd bytes (p + 1) 1 []
+        rw [h0] at this
+        simpa using this
+      rw [h40]
+      simp [tokenOf, hl]
+    · rfl
+  · rfl
+
+/-! ## Every caller of `next` runs `nextU` (task 13.56)
+
+Task 13.52 used `nextU` only where a caller resumes after a lexer error (`nextA` before arming).
+Every other caller (the object parser, the content tokenizer, the object-stream header, the
+`objects` view, `lexAll`) still ran `next`, which builds the decoded list of an unterminated
+string's bytes, to the end of the input, before reporting it: about 25 bytes of heap per input
+byte (a `List UInt8` cell each), 6.6 GB for one `(` followed by 256 MiB. The `@[csimp]` lemmas
+below make the compiler run `nextU` for `next` and `tokenAtU` for `tokenAt` everywhere they are
+compiled after this point (the definitions and every theorem about `next` and `tokenAt` are
+unchanged; `csimp` acts on code only). `lexAll` is defined below them for that reason. -/
+
+/-- The compiler runs `tokenAtU` for `tokenAt` (`tokenAtU_eq`). -/
+@[csimp] theorem tokenAt_eq_tokenAtU : @tokenAt = @tokenAtU := by
+  funext bytes p
+  exact (tokenAtU_eq bytes p).symm
+
+/-- The compiler runs `nextU` for `next` (`nextU_eq`). -/
+@[csimp] theorem next_eq_nextU : @next = @nextU := by
+  funext bytes pos
+  exact (nextU_eq bytes pos).symm
+
+/-! ## Whole-input lexing -/
+
+/-- Lex the whole input with `next` from position `0` to the end (no stream data handling:
+for content streams without inline images, and for tests). -/
+def lexAll (bytes : ByteArray) : Except LexError (List Token) := go 0 []
+where
+  /-- Lex from `pos` onto the reversed accumulator `acc`. -/
+  go (pos : Nat) (acc : List Token) : Except LexError (List Token) :=
+    match _hn : next bytes pos with
+    | .error e => .error e
+    | .ok none => .ok acc.reverse
+    | .ok (some (t, pos')) => go pos' (t :: acc)
+  termination_by bytes.size - pos
+  decreasing_by have := next_pos bytes pos t pos' _hn; omega
 
 /-! ## Runs of malformed numbers (task 13.52)
 
