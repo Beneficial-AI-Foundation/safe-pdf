@@ -15,8 +15,11 @@ legacy) and the SHA-2 functions of `Core.Crypt.Sha2`.
   `powMod_eq : powMod b e m = b ^ e % m`.
 * **Key bound**: every verification first checks the public key (`checkKey`): the modulus has
   at most `maxModulusBits` = 16384 bits, it is odd, and the exponent is odd with
-  `3 ≤ e < n` (RFC 8017 §3.1). So `powMod` runs at most 16384 squarings of numbers below
-  `n²`; a larger key is `Failure.keyTooLarge`, never a slow computation.
+  `3 ≤ e < n` (RFC 8017 §3.1) and has at most `maxExponentBits` = 64 bits (task 14.17, a
+  deliberate restriction: RFC 8017 allows any `e < n`). So `powMod` runs at most 64
+  squarings of numbers below `n²` (a few milliseconds at 16384 bits, against 0.74 s for a
+  full-size exponent); a larger key is `Failure.keyTooLarge` or `exponentTooLarge`, never a
+  slow computation.
 * **PKCS#1 v1.5 by re-encoding**: the verifier recomputes the expected encoded message
   `EM' = 0x00 ‖ 0x01 ‖ 0xFF… ‖ 0x00 ‖ DigestInfo` from the expected digest (the DigestInfo
   prefixes of RFC 8017 §9.2 Note 1 are constants, `HashAlg.digestInfoPrefix`) and compares
@@ -134,6 +137,14 @@ A module constant rather than a `Limits` field: all inputs of a verification are
 the bound only caps the work of one `powMod`. -/
 def maxModulusBits : Nat := 16384
 
+/-- The largest public exponent accepted, in bits: `e < 2 ^ 64` (task 14.17). **A deliberate
+restriction**: RFC 8017 §3.1 allows any odd `3 ≤ e < n`, but real keys use 3, 17 or 65537
+(Windows CryptoAPI stores `e` in 32 bits; the CA/Browser Forum's Baseline Requirements ask
+for `2¹⁶ < e < 2²⁵⁶`), and a full-size exponent makes one verification cost 16384 modular
+squarings — a hostile certificate bag could chain hundreds of them. A larger exponent is
+`Failure.exponentTooLarge`, which callers report as unsupported, never as invalid or valid. -/
+def maxExponentBits : Nat := 64
+
 /-- An RSA public key `(n, e)` (RFC 8017 §3.1). -/
 structure PublicKey where
   /-- The modulus. -/
@@ -149,6 +160,9 @@ inductive Failure where
   | keyTooLarge
   /-- Not an RSA public key: even modulus, or exponent outside `3 ≤ e < n` or even. -/
   | badKey
+  /-- The public exponent has more than `maxExponentBits` bits (a limit of this
+  implementation, task 14.17; RFC 8017 allows it). -/
+  | exponentTooLarge
   /-- The signature is not exactly `k` bytes long, `k` the modulus length (§8.1.2, §8.2.2
   step 1). -/
   | badSignatureLength
@@ -213,12 +227,28 @@ def HashAlg.fn? : HashAlg → Option HashFn
   | .sha1 => some ⟨Sha1.sha1, 20⟩
   | .sha224 => none
 
-/-- Checks a public key (RFC 8017 §3.1, plus the size bound): at most `maxModulusBits` bits,
-an odd modulus, an odd exponent with `3 ≤ e < n`. -/
+/-- Checks a public key (RFC 8017 §3.1, plus the size bounds): at most `maxModulusBits` bits,
+an odd modulus, an odd exponent with `3 ≤ e < n` and at most `maxExponentBits` bits. -/
 def checkKey (key : PublicKey) : Except Failure Unit :=
   if maxModulusBits < key.n.log2 + 1 then .error .keyTooLarge
   else if key.n % 2 = 0 ∨ key.e % 2 = 0 ∨ key.e < 3 ∨ key.n ≤ key.e then .error .badKey
+  else if maxExponentBits < key.e.log2 + 1 then .error .exponentTooLarge
   else .ok ()
+
+/-- A key that passes `checkKey` has an exponent below `2 ^ maxExponentBits`, so `powMod`
+runs at most `maxExponentBits` steps. -/
+theorem checkKey_exponent {key : PublicKey} (h : checkKey key = .ok ()) :
+    key.e < 2 ^ maxExponentBits := by
+  unfold checkKey at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · split at h
+      · cases h
+      · next hb =>
+        have hl : key.e.log2 + 1 ≤ maxExponentBits := by omega
+        exact Nat.lt_of_lt_of_le Nat.lt_log2_self (Nat.pow_le_pow_right (by decide) hl)
 
 /-- RSAVP1 (§5.2.2) behind the shared checks of §8.1.2 / §8.2.2 step 1–2: the key is valid,
 the signature is exactly `k` bytes, its representative `s` is below `n`; returns
@@ -441,5 +471,11 @@ private def outcome : Except Failure Unit → Option Failure
 #guard [(⟨key512.n, 1⟩ : PublicKey), ⟨key512.n, 4⟩, ⟨key512.n + 1, 3⟩,
     ⟨key512.n, key512.n⟩].all
   fun k => outcome (checkKey k) == some .badKey
+-- The exponent bound (task 14.17): `2 ^ 64 - 1` is the largest exponent accepted.
+#guard outcome (checkKey ⟨key512.n, 2 ^ maxExponentBits - 1⟩) == none
+#guard outcome (checkKey ⟨key512.n, 2 ^ maxExponentBits + 1⟩) == some .exponentTooLarge
+#guard outcome (checkKey ⟨key512.n, key512.n - 2⟩) == some .exponentTooLarge
+#guard outcome (verifyPkcs1v15 ⟨key512.n, key512.n - 2⟩ .sha256 abc sig15) ==
+  some .exponentTooLarge
 
 end SafePdf.Core.Crypt.Rsa

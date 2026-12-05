@@ -80,8 +80,13 @@ timestamp tokens in unsigned attributes are ignored. The certificate is not vali
 
 Bounds: the `/Contents` value is at most `Limits.maxDerBytes` with depth `maxDerDepth` (the
 DER layer); INTEGERs read as numbers are bounded in length first (`maxIntBytes`, the RSA
-modulus bound; salt length two bytes), so no huge number is ever built; every list walked is
-part of the bounded DER tree; the hashes are linear in the ByteRange size.
+modulus bound; salt length two bytes), so no huge number is ever built (`Der.Node.natVal`
+is quadratic in the length); OIDs are compared in place and rendered only up to
+`maxOidTextBytes`; every list walked is part of the bounded DER tree; the hashes are linear
+in the ByteRange size. One signature is checked, and `Rsa.checkKey` caps the public exponent
+at 64 bits (task 14.17), so a hostile key costs milliseconds. The bag is located but no
+signature in it is checked here, so its size costs only its (bounded) bytes; chain building
+over it is capped by `Limits.maxCertBag` (`X509.buildChain`, task 14.17).
 -/
 
 namespace SafePdf.Core.Sig.Cms
@@ -297,9 +302,16 @@ def parseContents (lim : Limits) (b : ByteArray) : Except CmsError Node :=
 
 /-! ## Structure helpers -/
 
-/-- The characters of an OID's arcs, dotted (diagnostics). -/
+/-- The longest OID whose arcs are rendered in a diagnostic, in content bytes (task 14.17;
+as `X509.maxOidBytes`, the bound OpenSSL applies when translating OIDs since its fix for
+CVE-2023-2650): building the arcs costs time quadratic in the length of an arc. -/
+def maxOidTextBytes : Nat := 586
+
+/-- The characters of an OID's arcs, dotted (diagnostics); an OID longer than
+`maxOidTextBytes` is described by its length only. -/
 def arcsText (b : ByteArray) (n : Node) : String :=
-  ".".intercalate ((n.oidArcs b).map toString)
+  if n.len ≤ maxOidTextBytes then ".".intercalate ((n.oidArcs b).map toString)
+  else s!"(an OID of {n.len} bytes)"
 
 /-- Whether a node is an OBJECT IDENTIFIER with the given content. -/
 def oidIs (b : ByteArray) (n : Node) (oid : ByteArray) : Bool := n.id == 0x06 && n.contentEq b oid
@@ -455,6 +467,7 @@ def ofRsa : Except Crypt.Rsa.Failure Unit → SigCheck
   | .ok () => .ok
   | .error .invalid => .invalid "RSA signature does not match"
   | .error .keyTooLarge => .unsupported "RSA key larger than 16384 bits"
+  | .error .exponentTooLarge => .unsupported "RSA public exponent longer than 64 bits"
   | .error .unsupportedHash => .unsupported "hash function not implemented"
   | .error .badKey => .invalid "not a valid RSA public key"
   | .error .badSignatureLength => .invalid "RSA signature length differs from the modulus length"

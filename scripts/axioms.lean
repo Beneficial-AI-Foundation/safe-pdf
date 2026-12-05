@@ -2189,3 +2189,6 @@ import SafePdf.Core.Sig.Cms
 #print axioms SafePdf.Core.Sig.Cms.ofEcdsa_ok
 #print axioms SafePdf.Core.Sig.Cms.verifyWith_ok
 #print axioms SafePdf.Core.Sig.Cms.valid_signature
+#print axioms SafePdf.Core.Crypt.Rsa.checkKey_exponent
+#print axioms SafePdf.Core.Sig.X509.verifyLinkDigest_eq
+#print axioms SafePdf.Core.Sig.X509.firstVerifyingD_some

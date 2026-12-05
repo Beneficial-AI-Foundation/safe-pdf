@@ -206,6 +206,13 @@ structure Limits where
   not visited; never an error, no `LimitKind`. (The annotation layer's `/Parent` bound is the
   separate constant `Core.Annot.maxFieldDepth`.) -/
   maxSigFieldDepth : Nat := 32
+  /-- **Maximum certificates in a signature's certificate bag** (task 14.17,
+  `Core.Sig.X509.buildChain`/`verifyChainDer`). Real CMS bags hold the signer and its chain,
+  2–10 certificates. Chain building tries every same-name bag certificate at each of up to
+  `maxCertChain` steps, so the bound caps it at `maxCertChain · (anchors + maxCertBag)`
+  signature checks. A larger bag is not searched: the chain is reported `unsupported`
+  (`Reason.tooManyCertificates`), not an `Error`. -/
+  maxCertBag : Nat := 32
   deriving Repr, Inhabited
 
 namespace Limits

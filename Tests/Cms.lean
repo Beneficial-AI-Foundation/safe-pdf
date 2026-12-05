@@ -304,6 +304,20 @@ def run : IO Nat := do
   f := f + (← check "timing runs verify" (okRsa && okEc))
   IO.println s!"  cms: {nPos} positive cases (+ padded, + changed bytes), 2 x509.rsa_sha1, \
     {swept} SignerInfo bit flips; CAdES RSA-2048 {tRsa} ms, ECDSA P-256 {tEc} ms (median)"
+  -- Task 14.17: a hostile signer key (16384-bit modulus, full-size exponent; 0.74 s per check
+  -- before) is refused before any exponentiation, and a huge unknown OID is not rendered.
+  let nH := 2 ^ 16384 - 1
+  let (tH, okH) ← timeMs 5 fun _ =>
+    return verifyWith (.rsa ⟨nH, nH - 2⟩ false) (.rsaPkcs1 .sha256) ⟨Array.replicate 32 7⟩
+      ⟨Array.replicate 2048 1⟩ == .unsupported "RSA public exponent longer than 64 bits"
+  f := f + (← check s!"full-size RSA exponent: unsupported ({tH} ms)" (okH && tH < 50.0))
+  let mib := 1 <<< 20
+  let oidBytes : ByteArray := ⟨#[0x2a] ++ Array.replicate (mib - 2) 0x81 ++ #[0x01]⟩
+  let (tO, okO) ← timeMs 3 fun _ =>
+    return arcsText oidBytes (.prim 0x06 0 0 mib) == s!"(an OID of {mib} bytes)"
+  f := f + (← check s!"1 MiB OID described by its length ({tO} ms)" (okO && tO < 50.0))
+  f := f + (← check "short OID rendered"
+    (arcsText ⟨#[0x2a, 0x86, 0x48]⟩ (.prim 0x06 0 0 3) == "1.2.840"))
   return f
 
 end SafePdf.Tests.Cms
