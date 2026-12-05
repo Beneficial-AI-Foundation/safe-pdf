@@ -2,7 +2,7 @@
 
 Usage: python3 -I filter.py SRC DST (pkcs1|pss) SHA256-OF-SRC
 
-Drops the SHA-1 entries (SHA-1 is task 14.2) and, for PSS, the SHA-224 entries (no SHA-224 in
+Keeps the SHA-1 entries (task 14.2; SHA-1 is legacy-only) and, for PSS, drops the SHA-224 entries (no SHA-224 in
 `Core.Crypt.Sha2`); drops the private fields p, q, d; strips the leading zeros of e. For
 SHA-224 PKCS#1 v1.5 entries it adds `Digest = SHA-224(Msg)` (Python `hashlib`) before the
 `Result` line, so the DigestInfo prefix for SHA-224 is exercised through the digest-level API.
@@ -15,17 +15,17 @@ import sys
 def main() -> None:
     src, dst, scheme, sha = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
     if scheme == "pkcs1":
-        keep = {"SHA224", "SHA256", "SHA384", "SHA512"}
+        keep = {"SHA1", "SHA224", "SHA256", "SHA384", "SHA512"}
     else:
-        keep = {"SHA256", "SHA384", "SHA512"}
+        keep = {"SHA1", "SHA256", "SHA384", "SHA512"}
     name = src.replace("\\", "/").split("/")[-1]
     out = [
         "# NIST CAVP FIPS 186-3 RSA SigVer vectors (%s), CAVS 11.0, generated 2011-03-02." % scheme,
         "# Source: the pyca/cryptography mirror of NIST's 186-3rsatestvectors.zip,",
         "#   vectors/cryptography_vectors/asymmetric/RSA/FIPS_186-2/%s" % name,
         "#   SHA-256 of the downloaded file: %s" % sha,
-        "# Filtered by Tests/fixtures-rsa/filter.py: SHA-1%s entries dropped, p/q/d dropped,"
-        % ("" if scheme == "pkcs1" else " and SHA-224"),
+        "# Filtered by Tests/fixtures-rsa/filter.py: %sp/q/d dropped,"
+        % ("SHA-224 entries dropped, " if scheme == "pss" else ""),
         "#   leading zeros of e stripped%s."
         % ("; SHA-224 entries carry Digest = SHA-224(Msg)" if scheme == "pkcs1" else ""),
     ]
