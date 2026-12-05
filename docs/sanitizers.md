@@ -169,6 +169,45 @@ macOS: not run here (no macOS machine); the `macos` CI job runs
 warnings against a libdispatch stub, with the hardening flags and with the sanitizers, and
 three of the four tests run (above); `select_test` needs blocks and runs only on macOS.
 
+**macOS: `use_sigaltstack=0` and common symbols (task 13.c1).** The first CI run of the step
+(macOS 26 runner, Xcode 26.6, Apple clang with the clang 21 ASan runtime) failed twice over:
+
+1. `core_test`, `marks_test` and `select_test` died with `AddressSanitizer failed to
+   deallocate 0x20000 (131072) bytes at address 0x…800 (error code: 22)`, `Failed to munmap`,
+   `CHECK failed: sanitizer_common.cpp:81 "unable to unmmap"` (no stack); `view_test`, the one
+   test that starts no Lean thread, passed (314 checks). Cause: every Lean runtime thread
+   (`lean::lthread::imp::_main`, e.g. the task manager's workers) installs an alternate signal
+   stack of `malloc(SIGSTKSZ)` bytes (`lean::stack_guard`; `SIGSTKSZ` is 128 KiB = `0x20000`
+   on macOS, 16 KiB on Linux aarch64) and at the end disables it (`SS_DISABLE`) and frees it.
+   With `use_sigaltstack=1` (the default) ASan's thread teardown (`AsanThread::Destroy` →
+   `UnsetAlternateSignalStack`) calls `sigaltstack` and `munmap`s whatever stack it reports,
+   assuming it is its own `mmap`. XNU keeps `ss_sp`/`ss_size` of a disabled stack, so ASan
+   unmaps the runtime's block — `malloc`'d by ASan's allocator, not page-aligned (`…800`):
+   `EINVAL` (22), and the failed unmap is fatal. Linux zeroes both fields on `SS_DISABLE`
+   (ASan then unmaps nothing), which is why the Linux glue runs pass. Reproduced on Linux with
+   a thread that leaves a `malloc`'d alternate stack installed (clang 19: the same message,
+   `0x4000` bytes, error code 22; with `ASAN_OPTIONS=use_sigaltstack=0`: clean exit).
+   **Fix:** `macos/tests/cflags.sh` appends `use_sigaltstack=0` to `ASAN_OPTIONS` (unless the
+   caller sets `use_sigaltstack` explicitly). ASan then neither installs nor removes alternate
+   stacks; the cost is that a stack overflow in our C is reported as a plain crash rather than
+   by ASan (the Lean threads keep the runtime's own stack-overflow handler). Nothing else is
+   given up.
+2. `run_all.sh`'s duplicate-symbol check listed `____asan_globals_registered`: ASan's Mach-O
+   instrumentation gives every object a hidden **common** symbol of that name (`nm` type `C`;
+   the flag that makes the global registration run once per image), which the linker merges.
+   The check now leaves common symbols out (and prints them); the normal build has none
+   (`-fno-common` is clang's default). Checked on Linux with Mach-O objects from
+   `clang -target arm64-apple-macos15 -fsanitize=address,undefined` and `llvm-nm`: the old
+   filter reports exactly that symbol, the new one nothing, and a real duplicate function is
+   still reported.
+
+The sanitizer run of `run_all.sh` now starts by printing the macOS and SDK versions, the
+compiler, the ASan runtime's path, the flags, `ASAN_OPTIONS`, `UBSAN_OPTIONS` and the Lean
+version. Expected CI output: `run_all.sh: ASAN_OPTIONS=…:use_sigaltstack=0`, the four
+`run*.sh … passed` lines, `common symbols not counted (merged by the linker):
+____asan_globals_registered`, and `run_all.sh: ok (…) [sanitizers]`. Any report then is a real
+ASan/UBSan finding in the glue or the tests (or the next platform quirk), not this one.
+
 ## 6. A failed assertion never reads stdin (task 13.62)
 
 **Where the prompt comes from.** Not glibc: its `assert` prints and aborts. `lean.h` defines

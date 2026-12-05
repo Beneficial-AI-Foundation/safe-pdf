@@ -24,5 +24,16 @@ if [ "${SAFEPDF_SANITIZE:-0}" = 1 ]; then
   # LeakSanitizer stays off: it is not supported by Apple's toolchain on arm64, and the Lean
   # heap is invisible to it anyway (docs/sanitizers.md).
   export ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=0:strict_string_checks=1:check_initialization_order=1}"
+  # use_sigaltstack=0 is required, so it is appended to any ASAN_OPTIONS given (task 13.c1;
+  # docs/sanitizers.md §5): every Lean runtime thread installs its own alternate signal stack
+  # from malloc (lean::stack_guard, SIGSTKSZ = 128 KiB on macOS) and disables it before
+  # freeing it, but XNU keeps ss_sp/ss_size of a disabled stack, and ASan's thread teardown
+  # munmaps whatever sigaltstack reports — a malloc'd, not page-aligned block: munmap fails
+  # with EINVAL and ASan dies ("failed to deallocate 0x20000 ... (error code: 22)", CHECK
+  # failed: sanitizer_common.cpp:81). Linux zeroes them, so the Linux runs do not need it.
+  case ":$ASAN_OPTIONS:" in
+    *:use_sigaltstack=*) ;;
+    *) ASAN_OPTIONS="$ASAN_OPTIONS:use_sigaltstack=0" ;;
+  esac
   export UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}"
 fi
