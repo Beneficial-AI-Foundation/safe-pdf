@@ -2106,13 +2106,15 @@ theorem renderPatternFill_size (cfg : Config) (m : Aff) (W H : Nat) (st : Clip.R
 
 /-- **Paint a path stroked with a shading pattern** (task 7.3f): stroke mask (the outline of
 `stroke` filled by `Clip.strokeFill` within what is left of the render work allowance, its fill
-steps charged, as `Clip.renderItem` since task 13.46) ∩ clip, then `paintPattern`. -/
+steps charged, as `Clip.renderItem` since task 13.46) ∩ clip, then `paintPattern`. Since task
+13.56 the outline is built against that room too (`Clip.strokeFillR`, `StrokeFn.edgesR`): a
+stroke whose construction stops paints nothing and counts `room + 1`, as in `Clip.renderItem`. -/
 def renderPatternStroke (cfg : Config) (m : Aff) (W H : Nat) (stroke : Clip.StrokeFn)
     (st : Clip.RState) (pat : Pattern) (base : Matrix) (p : Path) (style : Content.StrokeStyle)
     (clip : Clip) : Clip.RState :=
   let c := Clip.clipMaskC cfg m W H st.room st.cache clip
   let win := Clip.itemWindow W H c.1
-  let f := Clip.strokeFill cfg (st.room - c.2.2) p (stroke cfg m win p style) win
+  let f := Clip.strokeFillR cfg stroke (st.room - c.2.2) m win p style
   paintPattern cfg m W H st pat base (Clip.combine f.1 c.1) style.alpha c.2.1 (c.2.2 + f.2)
 
 /-- **Paint a `fillPath` item**: a fill with a shading pattern colour through
