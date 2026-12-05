@@ -190,6 +190,16 @@ structure Limits where
   at about 150 MB. Signature `/Contents` are typically 8–64 KiB (a few hundred KiB with embedded
   revocation data). Excess is the decoder's `DerError.tooLarge`, not an `Error`. -/
   maxDerBytes : Nat := 4 <<< 20
+  /-- **Maximum number of field nodes visited** when harvesting signature fields from
+  `/AcroForm /Fields` (task 14.7, `Core.Sig.Coverage.harvest`; moved here by task 14.15), and the
+  most `/Kids` entries (and top-level `/Fields` entries) taken from one array. Further nodes are
+  not visited (their signatures are not reported), so no `LimitKind` corresponds to it. -/
+  maxSigNodes : Nat := 1000
+  /-- **Maximum `/Kids` depth** below `/AcroForm /Fields` followed when harvesting signature
+  fields (task 14.7, `Core.Sig.Coverage.harvestGo`; moved here by task 14.15). Deeper kids are
+  not visited; never an error, no `LimitKind`. (The annotation layer's `/Parent` bound is the
+  separate constant `Core.Annot.maxFieldDepth`.) -/
+  maxSigFieldDepth : Nat := 32
   deriving Repr, Inhabited
 
 namespace Limits

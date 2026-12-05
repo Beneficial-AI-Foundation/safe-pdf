@@ -2126,3 +2126,20 @@ import SafePdf.Spec.SigCoverage
 #print axioms SafePdf.Core.Der.parseNode_span
 #print axioms SafePdf.Core.Der.parseNode_spanned
 #print axioms SafePdf.Core.Der.parsePrefixIn_spanned
+-- Phase 14, task 14.15: read windows of the parsers (SafePdf/Spec/PrefixStableRev.lean), the
+-- converse of prefix stability for chains, theorem (1) derived from the whole file
+#print axioms SafePdf.Spec.PrefixStableRev.next_agree
+#print axioms SafePdf.Spec.PrefixStableRev.parseObjTok_agree
+#print axioms SafePdf.Spec.PrefixStableRev.parseIndirect_agree
+#print axioms SafePdf.Spec.PrefixStableRev.parseXrefTable_agree
+#print axioms SafePdf.Spec.PrefixStableRev.parseXrefStream_agree
+#print axioms SafePdf.Spec.PrefixStableRev.sameAt_of_within
+#print axioms SafePdf.Spec.PrefixStableRev.walk_frame_lt
+#print axioms SafePdf.Spec.PrefixStableRev.loadChain_prefix
+#print axioms SafePdf.Spec.PrefixStableRev.parseXrefTable_below
+#print axioms SafePdf.Spec.PrefixStableRev.parseXrefStream_below
+#print axioms SafePdf.Spec.PrefixStableRev.within_of_parses
+#print axioms SafePdf.Spec.PrefixStableRev.loadChain_prefix_iff
+#print axioms SafePdf.Spec.SigCoverage.strictOpen_of_loadChain
+#print axioms SafePdf.Spec.SigCoverage.coverageOf_ok_iff
+#print axioms SafePdf.Spec.SigCoverage.coverageOf_derived

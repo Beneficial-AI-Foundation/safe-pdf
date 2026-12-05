@@ -1,8 +1,9 @@
 import SafePdf.Core.Sig.Coverage
 import SafePdf.Spec.WritePrefix
+import SafePdf.Spec.PrefixStableRev
 
 /-!
-# The signature coverage theorem (task 14.7)
+# The signature coverage theorem (tasks 14.7, 14.15)
 
 Plan.md §6 Phase 14 ("ByteRange + the coverage theorem (the payoff)": the signature covers
 revisions 0..i, and the object-level differences between revision i and the displayed
@@ -35,16 +36,30 @@ interpretation across incremental updates); ISO 32000-2 §12.8.1, §7.5.6. The c
   unless it is listed. **Newest wins** (`lookup_eq_of_unlisted`): an object that no revision
   after the signed ones lists keeps the signed revision's cross-reference entry.
 
-**Premise beyond the row, recorded.** The row asks that the covered prefix parse strictly
-as revisions 0..i *whenever* the whole file parses strictly and the ByteRange ends at a
-revision boundary. A "revision boundary" is here the decidable rule of `coverageOf` (ends with
-`%%EOF` and at most one end-of-line, the prefix's own strict parse succeeds, and its chain is
-the tail of the file's chain), so theorem (1) is a soundness statement about that rule, with
-completeness proved for prefixes that open strictly. Deriving the prefix's strict parse *from*
-the whole file's (a section that parses in the longer file parses identically in a prefix
-ending after it at `%%EOF`) is the converse of `Spec.PrefixStable` — every lexer/parser
-`*_ext` lemma in the other direction — and is not available; the check runs the strict parse
-of the prefix instead of deriving it.
+* **Theorem (1), derived from the whole file** (task 14.15; `coverageOf_ok_iff`,
+  `coverageOf_derived`): the prefix's chain is not an extra premise. The check passes iff the
+  prefix ends at `%%EOF` (at most one end-of-line), its `startxref` line gives an offset `s`,
+  the chain of the **whole file** read from `s` (`PrefixStableRev.chainFrom`) is the oldest
+  part `revsP` of the file's chain, each section of `revsP` lies within the prefix
+  (`PrefixStableRev.SectionWithin`: it parses in the file, ends before the prefix ends, and
+  lists in-use offsets inside the prefix only), and the document `revsP` describes passes the
+  strict open's document checks (`openOfChain`). The prefix's own cross-reference parse is then
+  the whole file's restricted to the prefix (`PrefixStableRev.loadChain_prefix_iff`, from the
+  read-window lemmas: every lexer, object, table and xref-stream parse depends only on the
+  bytes below its frontier).
+
+**What is not derived, recorded.** The row asks that the covered prefix parse strictly as
+revisions 0..i *whenever* the whole file parses strictly and the ByteRange ends at a revision
+boundary. The cross-reference part of that is now proved (above). The rest of the strict open
+of the prefix, `openOfChain` (the `/Size` check against the prefix's newest trailer, the
+decryption setup from it, the root validation of revision i), is a property of the older
+document, not of the bytes: the whole file's strict open checks the newest revision only, so
+an older revision may fail it (a `/Size` too small for its own entries, a `/Root` a later
+revision replaces) while the whole file opens. Two side conditions of `SectionWithin` are
+likewise real: a section may start inside the prefix and end after it (its trailer dictionary
+continued past a `%%EOF` inside a comment or string), and an old entry may point past the
+prefix's end (the shorter input rejects it). So the check keeps running the prefix's strict
+open (cheap), and `coverageOf_ok_iff` states exactly what it decides.
 -/
 
 namespace SafePdf.Spec.SigCoverage
@@ -383,6 +398,93 @@ theorem coverageOf_append {limits : Limits} {P bytes : ByteArray} {start off' : 
         .ok (revsP.length, sigCoverage limits d dP) :=
   ⟨Unambiguous.loadChain_append hl hstart hext hnew hoff hsec hnohyb hprev hbud,
     coverageOf_complete [(sec', tr', off')] hext hend hl hd⟩
+
+/-! ## Theorem (1), derived from the whole file (task 14.15) -/
+
+/-- The strict open after its chain is loaded (`Open.strictOpen` minus `loadChain`): the `/Size`
+check of the newest trailer (`Open.checkSize`), the merge with the decryption setup
+(`Open.ofChain`) and the root validation (`Open.validate`). These are checks of the document
+the chain describes, not of the bytes it was parsed from. -/
+def openOfChain (limits : Limits) (bytes : ByteArray) (revs : List Revision) :
+    Except Error OpenDoc :=
+  match Open.checkSize revs with
+  | .error e => .error e
+  | .ok () =>
+    match Open.ofChain limits bytes revs with
+    | .error e => .error e
+    | .ok d => Open.validate limits d
+
+/-- The strict open of an input whose chain loads is `openOfChain` of that chain. -/
+theorem strictOpen_of_loadChain {limits : Limits} {bytes : ByteArray} {revs : List Revision}
+    (h : loadChain limits bytes = .ok revs) :
+    Open.strictOpen limits bytes = openOfChain limits bytes revs := by
+  unfold Open.strictOpen openOfChain
+  rw [h]; rfl
+
+/-- **Theorem (1), with the prefix's parse derived from the whole file** (task 14.15). The
+coverage of the prefix `P = bytes[0, e)` against the file's chain `revs` is established iff
+
+* `P` lies inside the file and ends at a revision end (`endsAtEof`), and its `startxref`
+  line gives the offset `s`;
+* the chain of the **whole file** read from `s` (`PrefixStableRev.chainFrom`, the walk
+  `loadChain` runs from the `startxref` offset) is `revsP`, every section of `revsP` lies
+  within `P` (`PrefixStableRev.SectionWithin`: it parses in the file, ends before `e`, lists
+  in-use offsets below `e` only), and `revsP` is the oldest part of `revs`;
+* the document `revsP` describes over `P` passes the strict open's document checks
+  (`openOfChain`: `/Size`, decryption setup, root) as `dP`;
+
+and then the coverage is `revsP.length` sections with the changes `sigCoverage limits d dP`.
+So the strict parse of `P`'s cross-reference sections is not an extra premise: it is the
+whole file's parse restricted to `P` (`PrefixStableRev.loadChain_prefix_iff`). What remains
+checked on `P` beyond its `startxref` line is `openOfChain`, which is not determined by the
+whole file's strict open (an older revision may carry a `/Size` too small for its own
+entries, an `/Encrypt` setup or a `/Root` that the newer revisions replace). -/
+theorem coverageOf_ok_iff {limits : Limits} {bytes : ByteArray} {revs : List Revision}
+    {d : OpenDoc} {e k : Nat} {ch : List (Nat × ChangeKind)} :
+    coverageOf limits bytes revs d e = .ok (k, ch) ↔
+      e ≤ bytes.size ∧ endsAtEof (bytes.extract 0 e) = true ∧
+      ∃ s revsP newer dP, Xref.findStartxref (bytes.extract 0 e) = .ok s ∧
+        PrefixStableRev.chainFrom limits bytes s = .ok revsP ∧
+        (∀ o ∈ revsP.map Revision.offset, PrefixStableRev.SectionWithin limits bytes e o) ∧
+        revs = newer ++ revsP ∧ openOfChain limits (bytes.extract 0 e) revsP = .ok dP ∧
+        k = revsP.length ∧ ch = sigCoverage limits d dP := by
+  constructor
+  · intro h
+    obtain ⟨hle, hext, hsz, hend, revsP, dP, newer, hl, hd, -, -, hrevs, hk, hch⟩ :=
+      coverageOf_sound h
+    obtain ⟨s, hs, hc, hw⟩ := (PrefixStableRev.loadChain_prefix_iff hext).mp hl
+    rw [hsz] at hw
+    refine ⟨hle, hend, s, revsP, newer, dP, hs, hc, hw, hrevs, ?_, hk, hch⟩
+    rw [← strictOpen_of_loadChain hl]
+    exact hd
+  · rintro ⟨hle, hend, s, revsP, newer, dP, hs, hc, hw, rfl, hd, rfl, rfl⟩
+    have hext := extends_extract hle
+    have hsz : (bytes.extract 0 e).size = e := by simp; omega
+    have hl := PrefixStableRev.loadChain_prefix hext hs hc (by rw [hsz]; exact hw)
+    have hd' : Open.strictOpen limits (bytes.extract 0 e) = .ok dP := by
+      rw [strictOpen_of_loadChain hl]
+      exact hd
+    have := coverageOf_complete (d := d) newer hext hend hl hd'
+    rwa [hsz] at this
+
+/-- **The prefix's chain is the whole file's** (task 14.15): when a signature's coverage of
+`bytes[0, e)` is established, the prefix's chain `revsP` is the chain of the whole file read
+from the prefix's `startxref` offset, each of its sections lies within the prefix, and the
+prefix's strict open is `openOfChain` of that chain. -/
+theorem coverageOf_derived {limits : Limits} {bytes : ByteArray} {revs : List Revision}
+    {d : OpenDoc} {e k : Nat} {ch : List (Nat × ChangeKind)}
+    (h : coverageOf limits bytes revs d e = .ok (k, ch)) :
+    ∃ s revsP newer dP, Xref.findStartxref (bytes.extract 0 e) = .ok s ∧
+      loadChain limits (bytes.extract 0 e) = .ok revsP ∧
+      PrefixStableRev.chainFrom limits bytes s = .ok revsP ∧
+      (∀ o ∈ revsP.map Revision.offset, PrefixStableRev.SectionWithin limits bytes e o) ∧
+      revs = newer ++ revsP ∧ Open.strictOpen limits (bytes.extract 0 e) = .ok dP ∧
+      dP.xref = mergeChain revsP ∧ k = revsP.length ∧ ch = sigCoverage limits d dP := by
+  obtain ⟨hle, hext, hsz, -, revsP, dP, newer, hl, hd, hx, -, hrevs, hk, hch⟩ :=
+    coverageOf_sound h
+  obtain ⟨s, hs, hc, hw⟩ := (PrefixStableRev.loadChain_prefix_iff hext).mp hl
+  rw [hsz] at hw
+  exact ⟨s, revsP, newer, dP, hs, hl, hc, hw, hrevs, hd, hx, hk, hch⟩
 
 /-! ## Theorem (2): `sigCoverage` enumerates exactly the changed objects -/
 
