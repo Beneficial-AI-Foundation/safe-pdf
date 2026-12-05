@@ -10,7 +10,9 @@ once with `lake exe fuzz --target fonts|xfdf [--findings] --replay FILE` (time, 
 per entry point). The CMap files are small demonstrators of a super-linear shape: the
 over-budget sizes are the same recipe with more entries (tables below).
 
-## F1 — XFDF: export moves an off-page note, so re-importing the export duplicates it
+## F1 — XFDF: export moved an off-page note, so re-importing the export duplicated it (fixed, task 13.41)
+
+**Status: fixed** by task 13.41 (below, after the original report); the filter is gone.
 
 * Target and entry point: `xfdf` / `import-export` (`Tests/Fuzz/Xfdf.lean`, `cycle`).
 * Input: [`xfdf-offpage-note.xfdf`](xfdf-offpage-note.xfdf) — one `<text>` note on page 0 whose
@@ -30,11 +32,35 @@ over-budget sizes are the same recipe with more entries (tables below).
   document; no crash and no data loss.
   The save into the PDF (`Save.build`) is not affected: its read-back compares icon boxes, which
   are clamped on both sides.
-* Filter (lifted by `--findings`): `Xfdf.isF1` — a cycle whose only additions are point-anchored notes, in a store that
-  holds a note with its icon box outside the page box (`offPageNote`), is counted as known.
+* Filter (until task 13.41; lifted by `--findings`): `Xfdf.isF1` — a cycle whose only
+  additions are point-anchored notes, in a store that holds a note with its icon box outside
+  the page box (`offPageNote`), was counted as known.
 * Possible fixes (for the owner of `SafePdf/Shell/App/Xfdf.lean`): clamp the anchor point on
   import as the export does, or export the unclamped point (a note's own position), or compare
   notes by clamped icon box in `importItems`' duplicate test.
+* **Fix (task 13.41): export the stored box unchanged.** `Xfdf.exportRect` writes a
+  point-anchored note's `rect` as the `Marks.noteSize` square whose upper-left corner is the
+  note's own point, not moved into the page box; `readXfdf` reads that corner back, so the note
+  returns at the same point and `importItems` finds it. Only the display is clamped
+  (`Marks.Mark.iconBox`: the viewer's icon and the `/Rect` Save writes into the PDF). A note
+  anchored to a selection keeps its clamped icon box as `rect` (its anchor travels in `coords`).
+  The import is unchanged, so XFDF that other tools write imports exactly as before (the other
+  fix, comparing clamped icon boxes in the duplicate test, would have needed page boxes at
+  import and would have merged two distinct notes of a foreign file that clamp to the same box),
+  and the exported `rect` is still a 20 × 20 icon box whose upper-left corner (the corner a
+  `/Text` icon is drawn from) is the note's point; for a note the viewer creates by a click on
+  the page that corner is on the page, only part of the icon may extend past the edge.
+  `toXfdf` and `toXfdfSpec` share `markXml`, so they stay equal (the 13.28 `#guard`s now include a store of such notes,
+  `edgeNotes`). Checks: `#guard`s in `Xfdf.lean` (right edge, bottom edge, corner and off-page
+  notes round-trip, re-import adds nothing, `rect="600,380,620,400"` for a note at `(600, 400)`);
+  `Tests/Xfdf.lean` section 1c (notes within 20 pt of the right and bottom edges through a
+  file, and this finding's input: export → import into the same store adds nothing). The
+  `xfdf` fuzz target counts any addition on re-import as a violation again (`isF1` and
+  `offPageNote` removed): `scripts/fuzz.sh --target xfdf --iters 20000` (seed 20260101,
+  which includes the iteration that first found F1): `import-export` ok=4676, violations=0,
+  known=0, `failures=0`; `lake exe fuzz --target xfdf --replay
+  Tests/Fuzz/findings/xfdf-offpage-note.xfdf`: no
+  violation.
 
 ## F2 — `CMap.parse` was quadratic in the number of entries (fixed, task 13.39)
 
