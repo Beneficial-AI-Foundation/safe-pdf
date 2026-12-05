@@ -824,10 +824,55 @@ def cmapSectionsP : Probe where
       (m.lookup [1] == some "A" && m.table.size == 1 && m.chars.length == n && !m.truncated &&
         d.length * 2 ≥ bytes.size, d.length + m.chars.length)
 
+/-! ## Probe added by 13.45 -/
+
+open SafePdf.Shell.App in
+/-- `n` marks as a file gives them back (ids `3i + 7`, 64 to a page): in groups of four a
+highlight, its comment (a note on the same quads), a note at a point and free text, none of them
+red. -/
+def loadMarksOf (n : Nat) : List Marks.Mark := (List.range n).map fun i =>
+  let x : Rat := ((i / 4 % 50 * 12 : Nat) : Rat)
+  let y : Rat := ((i / 200 * 12 % 780 : Nat) : Rat)
+  let b : Raster.Geom.Box := ⟨x, y, x + 10, y + 10⟩
+  let id := 3 * i + 7
+  let page := i / 64
+  match i % 4 with
+  | 0 => ⟨id, page, .yellow, .highlight [b]⟩
+  | 1 => ⟨id, page, .green, .note s!"comment {i}" (.quads [b])⟩
+  | 2 => ⟨id, page, .blue, .note s!"note {i}" (.point ⟨x, y⟩)⟩
+  | _ => ⟨id, page, .yellow, .freeText s!"text {i}" ⟨x, y⟩ 10 (0, 0, 255)⟩
+
+open SafePdf.Shell.App in
+/-- The probe of task 13.45: `n` saved marks loaded (`Store.load`, which restored them one by
+one, each filtering the store), then all of them restored again recoloured (`Store.restoreAll`)
+as one undoable edit, the bookkeeping the viewer reads after it (`pending`, `dirty`), whether
+the first page's notes are comments (`isComment`, asked per drawn note), and the undo back to
+the file's state. Every mark must be changed after the restore, and clean again after the
+undo. -/
+def storeLoadP : Probe where
+  name := "store-load"
+  entry := "Store.load + restoreAll + pending + isComment + undo"
+  n0 := 1000
+  maxN := 1048576
+  setup n :=
+    let ms := loadMarksOf n
+    let red := ms.map fun m => { m with color := .red }
+    prep (ms, red) fun (ms, red) =>
+      let s0 := Marks.Store.load ms
+      let s1 := s0.restoreAll red
+      let h := (Marks.History.start s0.marks).record s1.marks
+      let comments := (s1.marks.toList.take 64).filter s1.isComment |>.length
+      match h.undo s1 with
+      | some (_, s2) =>
+        (s0.marks.size == n && s1.marks.size == n && s1.pending == n && s1.dirty &&
+          comments == 16 && !s2.dirty && s2.pending == 0,
+          s1.pending + comments + s1.nextId)
+      | none => (false, 0)
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
-    cmapDuplicatesP, cmapSectionsP]
+    cmapDuplicatesP, cmapSectionsP, storeLoadP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do
