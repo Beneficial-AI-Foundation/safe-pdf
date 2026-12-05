@@ -20,9 +20,10 @@ plus variants. `now` is chosen against those periods.
   leaf not in the anchors (and in them), chain longer than the limit (and exactly at it),
   signer EKU and keyUsage refused, a chain ending at a root that is not an anchor, the issuer
   priority (a non-CA twin of the intermediate in the bag is passed over), ECDSA links
-  (`unsupported` with the default verifiers; through a stand-in verifier plugged into
-  `Verifiers.ecdsa`, trusted or bad signature), a signer that does not parse;
-* **mutations**: no single-bit flip anywhere in the leaf yields a trusted chain.
+  through `Core.Crypt.Ecdsa` (a P-256 leaf under a P-384 root: trusted, bad signature, wrong
+  anchor; the self-signed P-384 root), a signer that does not parse;
+* **mutations**: no single-bit flip anywhere in the RSA leaf or the ECDSA leaf yields a
+  trusted chain.
 -/
 
 namespace SafePdf.Tests.X509
@@ -64,7 +65,8 @@ def onCurve (p b x y : Nat) : Bool := x < p && y < p && (y * y) % p == (x ^ 3 + 
 /-- Whether a key is an EC key on the given curve whose point is on it. -/
 def ecOk (k : PublicKey) (c : Curve) : Bool :=
   match k with
-  | .ec c' x y => c' == c && (match c with | .p256 => onCurve p256 b256 x y | .p384 => onCurve p384 b384 x y)
+  | .ec c' q => c' == c &&
+    (match c with | .p256 => onCurve p256 b256 q.x q.y | .p384 => onCurve p384 b384 q.x q.y)
   | _ => false
 
 /-- The suite. -/
@@ -130,15 +132,14 @@ def run : IO Nat := do
     ((parseCert lim (leafDer.extract 0 (leafDer.size - 1))).toOption.isNone))
   f := f + (← check "trailing byte rejected" ((parseCert lim (leafDer.push 0)).toOption.isNone))
   -- chains
-  let v := Verifiers.default
   let now := jan1 2028
   let anchors := [root]
   let chain (s : Cert) (bag : List Cert) (now : Time := now) (anchors := anchors)
-      (lim := lim) (v := v) := summary (buildChain lim v anchors bag now s)
+      (lim := lim) := summary (buildChain lim anchors bag now s)
   f := f + (← check "good chain" (chain leaf [leaf, inter, root] == (.trusted, .ok, 3)))
   f := f + (← check "good chain, bag reordered" (chain leaf [root, inter] == (.trusted, .ok, 3)))
   f := f + (← check "good chain path order"
-    ((buildChain lim v anchors [inter] now leaf).path.map (·.subject.commonName?) ==
+    ((buildChain lim anchors [inter] now leaf).path.map (·.subject.commonName?) ==
       [some "Jane Doe\\, Signer", some "Test Intermediate CA", some "Test Root CA"]))
   f := f + (← check "PSS leaf" (chain (get "leaf-pss") [inter] == (.trusted, .ok, 3)))
   f := f + (← check "EC leaf under RSA CA" (chain (get "ec-leaf") [inter] == (.trusted, .ok, 3)))
@@ -182,32 +183,37 @@ def run : IO Nat := do
     (.untrusted, .selfSignedNotAnchor 2, 3)))
   f := f + (← check "no anchors" (chain leaf [inter] (anchors := []) ==
     (.incomplete, .issuerNotFound 1, 2)))
-  -- ECDSA through the verifier interface
+  -- ECDSA links (task 14.4's verifier): P-256 leaf under a P-384 root, SHA-256 and SHA-384
   let ecLeaf := get "ec-leaf2"
   let ecRoot := get "ec-root"
-  f := f + (← check "ECDSA unsupported without a verifier"
-    (chain ecLeaf [] (anchors := [ecRoot]) == (.unsupported, .unsupportedAlgorithm 0, 1)))
-  let seen : EcdsaVerify := fun c x y d r s =>
-    c == .p384 && ecOk (.ec c x y) .p384 && d.size == 32 && 0 < r && 0 < s
-  f := f + (← check "ECDSA through a plugged verifier"
-    (chain ecLeaf [] (anchors := [ecRoot]) (v := { ecdsa := some seen }) == (.trusted, .ok, 2)))
-  f := f + (← check "ECDSA rejected by the verifier"
-    (chain ecLeaf [] (anchors := [ecRoot]) (v := { ecdsa := some fun _ _ _ _ _ _ => false }) ==
-      (.untrusted, .badSignature 0, 1)))
+  f := f + (← check "ECDSA chain (P-384 issuer, SHA-256)"
+    (chain ecLeaf [] (anchors := [ecRoot]) == (.trusted, .ok, 2)))
+  f := f + (← check "ECDSA P-384 self-signature (SHA-384)" (verifiedBy ecRoot ecRoot == .ok))
+  -- as a signer the root fails the signer keyUsage check first (it has only keyCertSign)
+  f := f + (← check "EC root as signer" (chain ecRoot [] == (.untrusted, .signerKeyUsage, 1)))
+  f := f + (← check "ECDSA chain to the wrong anchor"
+    (chain ecLeaf [ecRoot] == (.untrusted, .selfSignedNotAnchor 1, 2)))
+  let ecDer := ecLeaf.der
+  -- the last byte of the DER is the last byte of `s` inside the ECDSA-Sig-Value
+  match parseCert lim (ecDer.set! (ecDer.size - 1) (ecDer.get! (ecDer.size - 1) ^^^ 1)) with
+  | .ok c => f := f + (← check "ECDSA bad signature"
+      (chain c [] (anchors := [ecRoot]) == (.untrusted, .badSignature 0, 1)))
+  | .error _ => f := f + (← check "ECDSA bad signature parses" false)
   -- DER entry point
   f := f + (← check "verifyChainDer good"
-    (summary (verifyChainDer lim v [root.der] [inter.der, ByteArray.mk #[1, 2, 3]] now leafDer) ==
+    (summary (verifyChainDer lim [root.der] [inter.der, ByteArray.mk #[1, 2, 3]] now leafDer) ==
       (.trusted, .ok, 3)))
   f := f + (← check "verifyChainDer bad signer"
-    (match (verifyChainDer lim v [root.der] [] now (ByteArray.mk #[0x30, 0])).reason with
+    (match (verifyChainDer lim [root.der] [] now (ByteArray.mk #[0x30, 0])).reason with
       | .badCertificate _ => true | _ => false))
-  -- mutations: no single-bit flip of the leaf is trusted
+  -- mutations: no single-bit flip of the RSA or the ECDSA leaf is trusted
   let mut trustedMutants := 0
-  for i in [0:leafDer.size] do
-    for bit in [0, 7] do
-      let m := leafDer.set! i (leafDer.get! i ^^^ (1 <<< bit.toUInt8))
-      let r := verifyChainDer lim v [root.der] [inter.der] now m
-      if r.status == .trusted then trustedMutants := trustedMutants + 1
+  for (der, anchors, bag) in [(leafDer, [root.der], [inter.der]), (ecDer, [ecRoot.der], [])] do
+    for i in [0:der.size] do
+      for bit in [0, 7] do
+        let m := der.set! i (der.get! i ^^^ (1 <<< bit.toUInt8))
+        if (verifyChainDer lim anchors bag now m).status == .trusted then
+          trustedMutants := trustedMutants + 1
   f := f + (← check s!"mutants never trusted ({trustedMutants})" (trustedMutants == 0))
   return f
 

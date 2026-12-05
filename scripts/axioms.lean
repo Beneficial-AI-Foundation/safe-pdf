@@ -32,6 +32,8 @@ import SafePdf.Spec.WriteCap
 import SafePdf.Spec.SigCoverage
 -- Task 14.4 (until `SafePdf.lean` imports it; harmless afterwards; brings in 14.3's Rsa too)
 import SafePdf.Core.Crypt.Ecdsa
+-- Task 14.5 (until `SafePdf.lean` imports it; harmless afterwards)
+import SafePdf.Core.Sig.X509
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -2139,3 +2141,13 @@ import SafePdf.Core.Crypt.Ecdsa
 #print axioms SafePdf.Core.Crypt.Ecdsa.add_infinity_right
 #print axioms SafePdf.Core.Crypt.Ecdsa.double_infinity
 #print axioms SafePdf.Core.Crypt.Ecdsa.verifyDigestOn_ok
+
+-- Task 14.5: X.509 chain building (SafePdf/Core/Sig/X509.lean)
+#print axioms SafePdf.Core.Sig.X509.firstVerifying_some
+#print axioms SafePdf.Core.Sig.X509.findIssuer_anchor
+#print axioms SafePdf.Core.Sig.X509.findIssuer_bag
+#print axioms SafePdf.Core.Sig.X509.memCert_of_mem
+#print axioms SafePdf.Core.Sig.X509.walk_spec
+#print axioms SafePdf.Core.Sig.X509.judge_trusted
+#print axioms SafePdf.Core.Sig.X509.buildChain_length
+#print axioms SafePdf.Core.Sig.X509.buildChain_trusted

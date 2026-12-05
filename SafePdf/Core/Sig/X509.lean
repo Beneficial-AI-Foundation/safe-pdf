@@ -1,5 +1,5 @@
 import SafePdf.Core.Der
-import SafePdf.Core.Crypt.Rsa
+import SafePdf.Core.Crypt.Ecdsa
 
 /-!
 # X.509 certificates and chain building (task 14.5)
@@ -51,8 +51,9 @@ from them):
   `maxCertChain · (|anchors| + |bag|)` signature checks.
 * **Each link's signature** is verified with the issuer's key (`verifyLink`): RSA PKCS#1 v1.5
   and RSASSA-PSS through `Core.Crypt.Rsa` (task 14.3), hashes through `Rsa.HashAlg.fn?`
-  (SHA-1 arrives with task 14.2), ECDSA through the `Verifiers.ecdsa` argument (task 14.4
-  plugs in there; until then ECDSA links are `unsupported`, never a pass).
+  (SHA-1 from task 14.2 included), ECDSA over P-256/P-384 through `Core.Crypt.Ecdsa`
+  (task 14.4: strict DER `ECDSA-Sig-Value`, digest-level verification). An algorithm, hash
+  or key this module cannot check makes the link `unsupported`, never a pass.
 * **Checks on the path** (signer first, index 0): every certificate (anchor included) valid at
   `now` (`notBefore ≤ now ≤ notAfter`); every issuer a CA — basicConstraints `cA` TRUE (an
   anchor without basicConstraints is accepted only as a v1/v2 certificate, the old roots) —
@@ -76,6 +77,17 @@ unknown critical extension (`unsupported`); bad link signature (`untrusted`), un
 algorithm or key and chain too long (`unsupported`); a CA/pathLen/keyUsage/EKU violation
 (`untrusted`); no issuer found (`incomplete`) or a self-signed certificate that is not an
 anchor (`untrusted`); outside the validity period, before `notBefore` included (`expired`).
+
+## Theorems
+
+* `buildChain_trusted` — **soundness of `trusted`**: the path starts at the signer, every
+  link's signature is verified by the issuer's key (`Linked`), the last certificate is an
+  anchor, every certificate is valid at `now` with no unknown critical extension, and the
+  issuer and signer checks found nothing (`issuersProblem`, `signerProblem`).
+* `buildChain_length` — a path holds at most `max 1 Limits.maxCertChain` certificates.
+
+Parsing is tested (`Tests/X509.lean`), not proven against a typed X.509 spec; the
+signature primitives are those of tasks 14.3/14.4.
 
 ## Out of scope (stated in every result through `uncheckedAspects`)
 
@@ -178,26 +190,16 @@ inductive CertError where
 /-- Hash functions (shared with RSA). -/
 abbrev HashAlg := Rsa.HashAlg
 
-/-- The curves of EC keys this module recognises. -/
-inductive Curve where
-  /-- NIST P-256 (secp256r1, 1.2.840.10045.3.1.7). -/
-  | p256
-  /-- NIST P-384 (secp384r1, 1.3.132.0.34). -/
-  | p384
-  deriving Repr, DecidableEq, Inhabited
-
-/-- The coordinate length in bytes of a curve. -/
-def Curve.byteLen : Curve → Nat
-  | .p256 => 32
-  | .p384 => 48
+/-- The curves of EC keys (P-256, P-384; task 14.4's `Ecdsa.CurveId`). -/
+abbrev Curve := Ecdsa.CurveId
 
 /-- A subject public key. -/
 inductive PublicKey where
   /-- RSA (rsaEncryption): modulus and public exponent. -/
   | rsa (n e : Nat)
-  /-- EC (id-ecPublicKey) on a named curve: the affine point of an uncompressed SEC 1
-  encoding. -/
-  | ec (curve : Curve) (x y : Nat)
+  /-- EC (id-ecPublicKey) on a named curve: the affine point, decoded from its SEC 1
+  encoding (uncompressed or compressed) and checked to be on the curve. -/
+  | ec (curve : Curve) (q : Ecdsa.Point)
   /-- Any other algorithm, curve or point encoding (its algorithm OID); cannot verify. -/
   | other (oid : List Nat)
   deriving Repr, DecidableEq, Inhabited
@@ -443,11 +445,9 @@ def parseSpki (lim : Limits) (bytes : ByteArray) (n : Node) : Except CertError P
     match curve? with
     | none => return .other curveOid
     | some c =>
-      let p := bits.cstart + 1
-      let l := c.byteLen
-      if bits.len == 2 * l + 2 && getB bytes p == 0x04 then
-        return .ec c (beAt bytes (p + 1) l) (beAt bytes (p + 1 + l) l)
-      else return .other oid
+      match Ecdsa.decodePoint c.curve (bits.bitBytes bytes) with
+      | .ok q => return .ec c q
+      | .error _ => throw (.malformed "EC public key point")
   else return .other oid
 
 /-- Two decimal digits at `i`. -/
@@ -718,24 +718,6 @@ def parseCertNode (lim : Limits) (bytes : ByteArray) (n : Node) : Except CertErr
 
 /-! ## Signature verification of a link -/
 
-/-- An ECDSA verifier: curve, public point `(x, y)`, the message digest (the verifier
-truncates it to the group order's length, FIPS 186-5), and the signature `(r, s)`; `true`
-when the signature is valid. -/
-abbrev EcdsaVerify := Curve → Nat → Nat → ByteArray → Nat → Nat → Bool
-
-/-- **The verification functions** chain building uses, so algorithms plug in without
-touching this module: the hash functions (default `Rsa.HashAlg.fn?`, which gains SHA-1 with
-task 14.2) and ECDSA (task 14.4; `none` until then, which makes ECDSA links
-`unsupported`). -/
-structure Verifiers where
-  /-- The hash functions. -/
-  hash : HashAlg → Option Rsa.HashFn := Rsa.HashAlg.fn?
-  /-- The ECDSA verifier, if available. -/
-  ecdsa : Option EcdsaVerify := none
-
-/-- The verifiers available in the core today. -/
-def Verifiers.default : Verifiers := {}
-
 /-- The outcome of checking one signature. -/
 inductive LinkResult where
   /-- The signature is valid. -/
@@ -746,18 +728,6 @@ inductive LinkResult where
   | unsupported
   deriving Repr, DecidableEq, Inhabited
 
-/-- An ECDSA signature value: `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`. -/
-def parseEcdsaSig (lim : Limits) (sig : ByteArray) : Option (Nat × Nat) :=
-  match parse lim sig with
-  | .ok n =>
-    match n.id == 0x30, n.kids with
-    | true, [r, s] =>
-      if r.id == 0x02 && s.id == 0x02 && 0 < r.intVal sig && 0 < s.intVal sig then
-        some ((r.intVal sig).toNat, (s.intVal sig).toNat)
-      else none
-    | _, _ => none
-  | .error _ => none
-
 /-- Maps an RSA failure: limits of this implementation are `unsupported`, the rest
 `invalid`. -/
 def ofRsa : Except Rsa.Failure Unit → LinkResult
@@ -767,31 +737,30 @@ def ofRsa : Except Rsa.Failure Unit → LinkResult
 
 /-- **Verifies a signature** over `msg` (a TBSCertificate) made with algorithm `alg` by the
 holder of `key`. -/
-def verifyLink (lim : Limits) (v : Verifiers) (key : PublicKey) (alg : SigAlg)
-    (msg sig : ByteArray) : LinkResult :=
+def verifyLink (key : PublicKey) (alg : SigAlg) (msg sig : ByteArray) : LinkResult :=
   match alg, key with
   | .rsaPkcs1 h, .rsa n e =>
-    match v.hash h with
+    match h.fn? with
     | none => .unsupported
     | some f => ofRsa (Rsa.verifyPkcs1v15Digest ⟨n, e⟩ h (f.hash msg) sig)
   | .rsaPss h m salt, .rsa n e =>
-    match v.hash h, v.hash m with
+    match h.fn?, m.fn? with
     | some f, some g => ofRsa (Rsa.verifyPssWith ⟨n, e⟩ f g salt (f.hash msg) sig)
     | _, _ => .unsupported
-  | .ecdsa h, .ec c x y =>
-    match v.ecdsa, v.hash h with
-    | some ver, some f =>
-      match parseEcdsaSig lim sig with
-      | some (r, s) => if ver c x y (f.hash msg) r s then .ok else .invalid
+  | .ecdsa h, .ec c q =>
+    match h.fn? with
+    | some f =>
+      match Ecdsa.decodeDer sig with
+      | some (r, s) => if (Ecdsa.verifyDigest c q (f.hash msg) r s).isOk then .ok else .invalid
       | none => .invalid
-    | _, _ => .unsupported
+    | none => .unsupported
   | .other _, _ => .unsupported
   | _, .other _ => .unsupported
   | _, _ => .invalid
 
 /-- Verifies `c`'s signature with the key of `issuer`. -/
-def verifiedBy (lim : Limits) (v : Verifiers) (c issuer : Cert) : LinkResult :=
-  verifyLink lim v issuer.key c.sigAlg c.tbs c.sigValue
+def verifiedBy (c issuer : Cert) : LinkResult :=
+  verifyLink issuer.key c.sigAlg c.tbs c.sigValue
 
 /-! ## Chain building -/
 
@@ -911,27 +880,27 @@ inductive Search where
   | none (matched unsup : Bool)
 
 /-- Tries candidates in order; the first that verifies `c` wins. -/
-def firstVerifying (lim : Limits) (v : Verifiers) (c : Cert) :
+def firstVerifying (c : Cert) :
     List Cert → Bool → Option Cert × Bool
   | [], unsup => (none, unsup)
   | k :: ks, unsup =>
-    match verifiedBy lim v c k with
+    match verifiedBy c k with
     | .ok => (some k, unsup)
-    | .unsupported => firstVerifying lim v c ks true
-    | .invalid => firstVerifying lim v c ks unsup
+    | .unsupported => firstVerifying c ks true
+    | .invalid => firstVerifying c ks unsup
 
 /-- **Finds the issuer** of `c`: anchors first, then good bag certificates, then the other bag
 certificates; candidates have a subject byte-equal to `c`'s issuer and are not on `path`. -/
-def findIssuer (lim : Limits) (v : Verifiers) (anchors bag path : List Cert) (now : Time)
+def findIssuer (anchors bag path : List Cert) (now : Time)
     (c : Cert) : Search :=
   let named (cs : List Cert) := cs.filter fun k =>
     bytesEq k.subject.raw c.issuer.raw && !memCert path k
   let as := named anchors
   let bs := named bag
-  match firstVerifying lim v c as false with
+  match firstVerifying c as false with
   | (some a, _) => .anchor a
   | (none, u1) =>
-    match firstVerifying lim v c (bs.filter (goodIssuer now) ++ bs.filter (!goodIssuer now ·))
+    match firstVerifying c (bs.filter (goodIssuer now) ++ bs.filter (!goodIssuer now ·))
         u1 with
     | (some b, _) => .bag b
     | (none, u2) => .none (!(as.isEmpty && bs.isEmpty)) u2
@@ -953,20 +922,20 @@ inductive End where
 
 /-- **The walk**: `path` is the reversed path (current certificate first); one issuer per
 fuel unit. -/
-def walk (lim : Limits) (v : Verifiers) (anchors bag : List Cert) (now : Time) :
+def walk (anchors bag : List Cert) (now : Time) :
     Nat → List Cert → List Cert × End
   | _, [] => ([], .noIssuer)
   | fuel, c :: rest =>
     let path := c :: rest
     if memCert anchors c then (path, .anchored)
     else
-      match findIssuer lim v anchors bag path now c, fuel with
+      match findIssuer anchors bag path now c, fuel with
       | .anchor _, 0 | .bag _, 0 => (path, .tooLong)
       | .anchor a, _ + 1 => (a :: path, .anchored)
-      | .bag b, f + 1 => walk lim v anchors bag now f (b :: path)
+      | .bag b, f + 1 => walk anchors bag now f (b :: path)
       | .none matched unsup, _ =>
         if c.selfIssued then
-          match verifiedBy lim v c c with
+          match verifiedBy c c with
           | .ok => (path, .selfSigned)
           | .unsupported => (path, .badSig true)
           | .invalid => (path, .badSig false)
@@ -990,47 +959,59 @@ def issuerProblem (p : List Cert) (j : Nat) (c : Cert) (anchor : Bool) : Option 
       if m < nonSelfIssued ((p.take j).drop 1) then some (.pathLenExceeded j m) else none
     | none => none
 
+/-- The first CA/pathLen/keyUsage violation among the issuers (positions `≥ 1`) of a path
+(signer first); `anchored` when the last certificate is the anchor. -/
+def issuersProblem (p : List Cert) (anchored : Bool) : Option Reason :=
+  ((List.range p.length).zip p).findSome? fun (j, c) =>
+    if j = 0 then none else issuerProblem p j c (anchored && j + 1 = p.length)
+
+/-- The signer's keyUsage/EKU violation, if any (the signer is the head of the path). -/
+def signerProblem (p : List Cert) : Option Reason :=
+  match p.head? with
+  | some s =>
+    if !(s.kuAllows 0 || s.kuAllows 1) then some .signerKeyUsage
+    else if !ekuAccepted s then some .signerEku else none
+  | none => none
+
+/-- The first certificate outside its validity period at `now`, as a reason. -/
+def validityProblem (now : Time) (p : List Cert) : Option Reason :=
+  ((List.range p.length).zip p).findSome? fun (i, c) =>
+    if now < c.notBefore then some (Reason.notYetValid i)
+    else if c.notAfter < now then some (.expiredAt i) else none
+
+/-- The first unknown critical extension on a path, with its position. -/
+def criticalProblem (p : List Cert) : Nat × List Nat :=
+  (((List.range p.length).zip p).findSome? fun (i, c) =>
+    c.exts.unknownCritical.head?.map (i, ·)).getD (0, [])
+
 /-- **Judges a path** (signer first) and how the walk ended, in the priority order of the
 module doc. -/
 def judge (lim : Limits) (now : Time) (p : List Cert) (e : End) : ChainStatus × Reason :=
   let n := p.length
-  let idx := (List.range n).zip p
-  match idx.findSome? fun (i, c) => c.exts.unknownCritical.head?.map (i, ·) with
-  | some (i, oid) => (.unsupported, .unknownCriticalExtension i oid)
-  | none =>
+  if !p.all (·.exts.unknownCritical.isEmpty) then
+    (.unsupported, .unknownCriticalExtension (criticalProblem p).1 (criticalProblem p).2)
+  else
   match e with
   | .badSig false => (.untrusted, .badSignature (n - 1))
   | .badSig true => (.unsupported, .unsupportedAlgorithm (n - 1))
   | .tooLong => (.unsupported, .chainTooLong lim.maxCertChain)
-  | _ =>
-  let issuerIssue := idx.findSome? fun (j, c) =>
-    if j = 0 then none else issuerProblem p j c (e == .anchored && j + 1 = n)
-  match issuerIssue with
-  | some r => (.untrusted, r)
-  | none =>
-  let signerIssue : Option Reason := match p.head? with
-    | some s =>
-      if !(s.kuAllows 0 || s.kuAllows 1) then some .signerKeyUsage
-      else if !ekuAccepted s then some .signerEku else none
-    | none => none
-  match signerIssue with
-  | some r => (.untrusted, r)
-  | none =>
+  | .noIssuer | .selfSigned | .anchored =>
+  match issuersProblem p (e == .anchored), signerProblem p with
+  | some r, _ => (.untrusted, r)
+  | none, some r => (.untrusted, r)
+  | none, none =>
   match e with
   | .noIssuer => (.incomplete, .issuerNotFound (n - 1))
   | .selfSigned => (.untrusted, .selfSignedNotAnchor (n - 1))
   | _ =>
-  match idx.findSome? fun (i, c) =>
-      if now < c.notBefore then some (Reason.notYetValid i)
-      else if c.notAfter < now then some (.expiredAt i) else none with
-  | some r => (.expired, r)
-  | none => (.trusted, .ok)
+    if p.all (·.validAt now) then (.trusted, .ok)
+    else (.expired, (validityProblem now p).getD .ok)
 
 /-- **Builds and judges the chain** of `signer` through `bag` to `anchors` at time `now`. The
 path holds at most `max 1 lim.maxCertChain` certificates. -/
-def buildChain (lim : Limits) (v : Verifiers) (anchors bag : List Cert) (now : Time)
+def buildChain (lim : Limits) (anchors bag : List Cert) (now : Time)
     (signer : Cert) : ChainResult :=
-  let (rev, e) := walk lim v anchors bag now (lim.maxCertChain - 1) [signer]
+  let (rev, e) := walk anchors bag now (lim.maxCertChain - 1) [signer]
   let p := rev.reverse
   let (st, r) := judge lim now p e
   ⟨st, r, p⟩
@@ -1042,11 +1023,173 @@ def parseAll (lim : Limits) (ders : List ByteArray) : List Cert :=
 
 /-- **Chain building from encodings**: the signer certificate, the bag and the anchors as
 DER; a signer that does not parse is `unsupported` with `badCertificate`. -/
-def verifyChainDer (lim : Limits) (v : Verifiers) (anchors bag : List ByteArray) (now : Time)
+def verifyChainDer (lim : Limits) (anchors bag : List ByteArray) (now : Time)
     (signer : ByteArray) : ChainResult :=
   match parseCert lim signer with
   | .error e => ⟨.unsupported, .badCertificate e, []⟩
-  | .ok s => buildChain lim v (parseAll lim anchors) (parseAll lim bag) now s
+  | .ok s => buildChain lim (parseAll lim anchors) (parseAll lim bag) now s
+
+/-! ## Theorems -/
+
+/-- The candidate `firstVerifying` returns is one of the candidates and verifies `c`. -/
+theorem firstVerifying_some {c k : Cert} : ∀ {ks : List Cert} {u u' : Bool},
+    firstVerifying c ks u = (some k, u') → k ∈ ks ∧ verifiedBy c k = .ok
+  | [], _, _, h => by simp [firstVerifying] at h
+  | k' :: ks, u, u', h => by
+    unfold firstVerifying at h
+    split at h
+    · next heq =>
+      simp only [Prod.mk.injEq, Option.some.injEq] at h
+      obtain ⟨rfl, -⟩ := h
+      exact ⟨List.mem_cons_self .., heq⟩
+    · have := firstVerifying_some h
+      exact ⟨List.mem_cons_of_mem _ this.1, this.2⟩
+    · have := firstVerifying_some h
+      exact ⟨List.mem_cons_of_mem _ this.1, this.2⟩
+
+/-- An issuer found among the anchors is an anchor whose key verifies `c`. -/
+theorem findIssuer_anchor {anchors bag path : List Cert} {now : Time} {c a : Cert}
+    (h : findIssuer anchors bag path now c = .anchor a) :
+    a ∈ anchors ∧ verifiedBy c a = .ok := by
+  unfold findIssuer at h
+  simp only at h
+  split at h
+  · next a' u heq =>
+    cases h
+    have := firstVerifying_some heq
+    exact ⟨(List.mem_filter.mp this.1).1, this.2⟩
+  · split at h <;> cases h
+
+/-- An issuer found in the bag is a bag certificate whose key verifies `c`. -/
+theorem findIssuer_bag {anchors bag path : List Cert} {now : Time} {c b : Cert}
+    (h : findIssuer anchors bag path now c = .bag b) :
+    b ∈ bag ∧ verifiedBy c b = .ok := by
+  unfold findIssuer at h
+  simp only at h
+  split at h
+  · cases h
+  · split at h
+    · next b' u heq =>
+      cases h
+      have := firstVerifying_some heq
+      refine ⟨?_, this.2⟩
+      rcases List.mem_append.mp this.1 with h1 | h1 <;>
+        exact (List.mem_filter.mp (List.mem_filter.mp h1).1).1
+    · cases h
+
+/-- A reversed path (issuer first) in which every certificate's signature is verified by the
+key of the certificate before it. -/
+def Linked : List Cert → Prop
+  | x :: y :: r => verifiedBy y x = .ok ∧ Linked (y :: r)
+  | _ => True
+
+/-- A member of a list of certificates is found by `memCert`. -/
+theorem memCert_of_mem {cs : List Cert} {c : Cert} (h : c ∈ cs) : memCert cs c = true := by
+  unfold memCert
+  exact List.any_eq_true.mpr ⟨c, h, by simp [bytesEq]⟩
+
+/-- **The walk invariant**: the walk only prepends issuers to the path (the signer stays
+last), adds at most one per fuel unit, keeps every link verified, and ends `anchored` only
+with an anchor in front. -/
+theorem walk_spec (anchors bag : List Cert) (now : Time) :
+    ∀ (fuel : Nat) (path : List Cert), path ≠ [] → Linked path →
+      let r := walk anchors bag now fuel path
+      (∃ ext, r.1 = ext ++ path) ∧ r.1.length ≤ path.length + fuel ∧ Linked r.1 ∧
+      (r.2 = .anchored → ∃ a rest, r.1 = a :: rest ∧ memCert anchors a = true)
+  | _, [], hne, _ => absurd rfl hne
+  | fuel, c :: rest, _, hl => by
+    have base : ∀ e : End, e ≠ .anchored →
+        ((∃ ext, c :: rest = ext ++ c :: rest) ∧ (c :: rest).length ≤ (c :: rest).length + fuel ∧
+          Linked (c :: rest) ∧
+          (e = .anchored → ∃ a rest', c :: rest = a :: rest' ∧ memCert anchors a = true)) :=
+      fun e he => ⟨⟨[], rfl⟩, by omega, hl, fun h => absurd h he⟩
+    unfold walk
+    dsimp only
+    split
+    · next hm => exact ⟨⟨[], rfl⟩, by simp, hl, fun _ => ⟨c, rest, rfl, hm⟩⟩
+    · split
+      · exact base .tooLong (by decide)
+      · exact base .tooLong (by decide)
+      · next a f hf =>
+        have := findIssuer_anchor hf
+        exact ⟨⟨[a], rfl⟩, by simp, ⟨this.2, hl⟩, fun _ => ⟨a, _, rfl, memCert_of_mem this.1⟩⟩
+      · next b f hf =>
+        have hb := findIssuer_bag hf
+        have ih := walk_spec anchors bag now f (b :: c :: rest) (by simp) ⟨hb.2, hl⟩
+        dsimp only at ih
+        obtain ⟨⟨ext, he⟩, hlen, hl', ha⟩ := ih
+        refine ⟨⟨ext ++ [b], by simp [he]⟩, by simp at hlen ⊢; omega, hl', ha⟩
+      · repeat' split
+        all_goals exact base _ (by simp)
+
+/-- `judge` says `trusted` only for an anchored path whose certificates are all valid at
+`now`, carry no unknown critical extension, and pass the issuer and signer checks. -/
+theorem judge_trusted {lim : Limits} {now : Time} {p : List Cert} {e : End} {r : Reason}
+    (h : judge lim now p e = (.trusted, r)) :
+    e = .anchored ∧ (∀ c ∈ p, c.validAt now = true) ∧
+      (∀ c ∈ p, c.exts.unknownCritical = []) ∧ issuersProblem p true = none ∧
+      signerProblem p = none := by
+  unfold judge at h
+  split at h
+  · cases h
+  · next hc =>
+    simp only [Bool.not_eq_true', Bool.not_eq_false, List.all_eq_true, List.isEmpty_iff] at hc
+    cases e with
+    | badSig u => cases u <;> simp at h
+    | tooLong => simp at h
+    | noIssuer => simp at h; split at h <;> simp_all
+    | selfSigned => simp at h; split at h <;> simp_all
+    | anchored =>
+      simp only at h
+      split at h
+      · cases h
+      · cases h
+      · next hi hs =>
+        simp only [beq_self_eq_true] at hi
+        split at h
+        · next hv =>
+          exact ⟨rfl, List.all_eq_true.mp hv, hc, hi, hs⟩
+        · cases h
+
+/-- **Bounded chains**: a path holds at most `max 1 lim.maxCertChain` certificates. -/
+theorem buildChain_length (lim : Limits) (anchors bag : List Cert) (now : Time)
+    (signer : Cert) :
+    (buildChain lim anchors bag now signer).path.length ≤ max 1 lim.maxCertChain := by
+  unfold buildChain
+  obtain ⟨-, hlen, -, -⟩ :=
+    walk_spec anchors bag now (lim.maxCertChain - 1) [signer] (by simp) trivial
+  generalize walk anchors bag now (lim.maxCertChain - 1) [signer] = w at *
+  obtain ⟨rev, e⟩ := w
+  dsimp only at hlen ⊢
+  simp only [List.length_reverse, List.length_singleton] at hlen ⊢
+  omega
+
+/-- **Soundness of `trusted`**: the path starts at the signer, each certificate's signature
+is verified by the next one's key (`Linked` on the reversed path), the last certificate is
+one of the anchors (byte for byte), every certificate is valid at `now` and has no unknown
+critical extension, and the issuer (CA, pathLen, keyCertSign) and signer (keyUsage, EKU)
+checks found nothing. -/
+theorem buildChain_trusted {lim : Limits} {anchors bag : List Cert} {now : Time}
+    {signer : Cert} (h : (buildChain lim anchors bag now signer).status = .trusted) :
+    let p := (buildChain lim anchors bag now signer).path
+    p.head? = some signer ∧ Linked p.reverse ∧
+      (∃ a, p.getLast? = some a ∧ memCert anchors a = true) ∧
+      (∀ c ∈ p, c.validAt now = true ∧ c.exts.unknownCritical = []) ∧
+      issuersProblem p true = none ∧ signerProblem p = none := by
+  unfold buildChain at h ⊢
+  obtain ⟨⟨ext, he⟩, -, hl, ha⟩ :=
+    walk_spec anchors bag now (lim.maxCertChain - 1) [signer] (by simp) trivial
+  generalize walk anchors bag now (lim.maxCertChain - 1) [signer] = w at *
+  obtain ⟨rev, e⟩ := w
+  dsimp only at h he hl ha ⊢
+  generalize hj : judge lim now rev.reverse e = j at *
+  obtain ⟨st, r⟩ := j
+  dsimp only at h ⊢
+  subst h
+  obtain ⟨rfl, hv, hc, hi, hs⟩ := judge_trusted hj
+  obtain ⟨a, rest, rfl, hm⟩ := ha rfl
+  refine ⟨?_, by simpa using hl, ⟨a, by simp, hm⟩, fun c hc' => ⟨hv c hc', hc c hc'⟩, hi, hs⟩
+  rw [he]; simp
 
 /-! ## Checks -/
 
