@@ -177,6 +177,19 @@ structure Limits where
   corpus file needs under the equal share is 1,827,600 bytes (48 containers, the largest charged
   38,075 bytes; 280,198 decoded bytes, 837,766 charged, in all), a 36-fold margin. -/
   maxCachedObjStmBytes : Nat := 64 <<< 20
+  /-- **Maximum DER nesting depth** (task 14.1, `Core.Der.parsePrefixIn`): constructed values
+  (SEQUENCE, SET, constructed context tags) may nest at most this deep; a primitive has depth 0
+  (`Spec.Der.depth`). The deepest structure the signature path reads, a certificate extension
+  inside a timestamp token inside an unsigned attribute of a CMS `SignedData`, nests about 17
+  deep; the default leaves a wide margin and bounds the decoder's recursion. Excess is the
+  decoder's `DerError.depth` (the signature verdict reports it), not an `Error`. -/
+  maxDerDepth : Nat := 64
+  /-- **Maximum size in bytes of one decoded DER value** (task 14.1, `Core.Der.parsePrefixIn`),
+  checked from its header before anything inside it is decoded. The decoded tree holds at most
+  one node per two bytes, about 72 bytes of heap per node, so the default 4 MiB bounds one tree
+  at about 150 MB. Signature `/Contents` are typically 8–64 KiB (a few hundred KiB with embedded
+  revocation data). Excess is the decoder's `DerError.tooLarge`, not an `Error`. -/
+  maxDerBytes : Nat := 4 <<< 20
   deriving Repr, Inhabited
 
 namespace Limits

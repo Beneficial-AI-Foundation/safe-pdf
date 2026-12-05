@@ -94,6 +94,8 @@ import SafePdf.Spec.RepairAgreeEncComp
 import SafePdf.Spec.FixedFast
 import SafePdf.Spec.ContentTokenize
 import SafePdf.Spec.WriteCap
+import SafePdf.Spec.Der
+import SafePdf.Core.Der
 import SafePdf.Core.Sig.Coverage
 import SafePdf.Spec.SigCoverage
 import SafePdf.Core.Annot
