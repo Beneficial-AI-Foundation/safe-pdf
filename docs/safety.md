@@ -204,8 +204,11 @@ byte-equal to in-process rendering through the confined worker.
     has no fallback — a missing worker refuses the open, `SAFEPDF_VIEWER_WORKER=0` is ignored
     (said on the status line); only the development build `viewer-dev` keeps it, always said on
     the status line; no build reads the outline in-process after a worker failure ("outline
-    unavailable: …"). The policy is one switch, `Fallback.inReleaseBuilds` in
-    `SafePdf/Shell/App/Fallback.lean` (`false`).
+    unavailable: …"). **Since 13.16 the switch is at compile time:** the in-process operations
+    are one record, `Fallback.InProcess.ops` (`SafePdf/Shell/App/Fallback.lean`), installed only
+    by the root of `viewer-dev` (`Fallback.install`); the viewer calls them through that record,
+    never by name, so the release program contains no reference to them (the reach guard
+    checks it).
 
   **Decided (13.12, Decisions 2026-12-04):** the worker serves all of it — document facts at
   open (page boxes, rotation, labels, open settings, layers, attachments, protection, the
@@ -222,7 +225,40 @@ byte-equal to in-process rendering through the confined worker.
   Implemented by tasks 13.13–13.16: 13.13a/b (the requests) and 13.14a (the Tk open, outline,
   hover, bib-lean and the fallback switch) and 13.14b (the Tk Save and preview) are done, as
   marked in the bullets above, and so is the macOS shell's Lean side (13.15; moving its Swift
-  open and Save off the main thread is task 13.49); the reach guard (13.16) is not yet.
+  open and Save off the main thread is task 13.49).
+
+  **The reach guard is done (task 13.16)**: `scripts/envscan.lean --reach`, run by
+  `scripts/check-hygiene.sh` (about 0.6 s of its run; the whole guard about 5.5 s). It walks the
+  call graph of the compiled definitions (the constants in definition values, plus
+  `@[implemented_by]` targets, `_unsafe_rec` twins and `@[csimp]` replacements; not theorems or
+  types) from the release Tk viewer's `main` (`apps/SafePdfViewer.lean`, with `viewer
+  --biblean`) and from every `@[export]` of the macOS C API's modules and their imports (plus
+  every `initialize` of the `SafePdf*` modules each imports), and fails on any path to
+  `Core.Open.*`, `ObjParse.parseObject`/`parseIndirect`, `Parse.parseObjectAt`,
+  `Content.runBytes`, text extraction (`Text.extractDocPage`, `Annot.extractDocPageAnnots`), the
+  page renderers (`Raster.Glyph.renderDocPage*`, `renderPage*`), the writer (`writeAnnots` and
+  every `Core.Write` function on a parsed document), `Api.openBytes`, or the Tk in-process
+  fallback (`Fallback.InProcess.*`). It prints a shortest path for each. Its exceptions, each
+  listed in the scan with its reason and with the number of targets behind it:
+  * `Shell/App/Xfdf.lean` (13.12): parses XFDF bytes, not the PDF, under `Xfdf.Limits` — reached
+    by both shells, no target behind it;
+  * `ByteArray.append`, the `bytes ++ update` assembly of a save (13.12): not an entry point,
+    listed for completeness — no target behind it;
+  * `Viewer.SmokeLocal.*`, the smoke test's comparisons (`SAFEPDF_VIEWER_SMOKE` only: the
+    worker's page text, links and render time against this process's, and reading a saved file
+    back): **listed**, since `scripts/viewer-smoke.sh` drives the release binary; the scan also
+    checks that they are reachable only through the smoke dispatcher `Viewer.smoke`;
+  * the macOS test-only export `safepdf_test_render_sync` (`Ffi.V2.testRender`, for
+    `macos/tests/core_test.c`'s pixel comparison): **left out of the roots** (it cannot leave the
+    archive without a new `lakefile.lean` target), and the scan checks that `macos/App` never
+    names it;
+  * the Tk in-process fallback (the former `Fallback.openLocal`, `Save.preview`, `Save.buildNow` and the
+    in-process render, text, links, outline and attachment calls): **moved out** — one record
+    installed only by `viewer-dev`, which is not a root (run on it, the scan reports
+    `Fallback.InProcess.ops`).
+  The self-test (`scripts/test-hygiene.sh`) plants a GUI module calling `Api.openBytes`
+  (fixture `reach-openbytes`, which fails the guard with its path) and a clean one with the
+  append, XFDF parsing and the worker's facts (`reach-clean`, which passes).
 * Running the worker inside an already sandboxed app (e.g. a future App-Sandboxed macOS
   shell) may make `sandbox_init` fail; the worker then refuses to serve (task 11.x decides).
 
