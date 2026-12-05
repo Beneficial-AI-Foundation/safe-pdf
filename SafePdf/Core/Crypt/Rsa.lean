@@ -1,11 +1,12 @@
+import SafePdf.Core.Crypt.Sha1
 import SafePdf.Core.Crypt.Sha2
 
 /-!
 # RSA signature verification (Plan.md §6 Phase 14, task 14.3; RFC 8017)
 
 The RSA verification primitives that CMS signatures in PDF need (14.6): RSASSA-PKCS1-v1_5
-(RFC 8017 §8.2.2) and RSASSA-PSS (§8.1.2) with MGF1 (§B.2.1), over the SHA-2 functions of
-`Core.Crypt.Sha2`.
+(RFC 8017 §8.2.2) and RSASSA-PSS (§8.1.2) with MGF1 (§B.2.1), over SHA-1 (`Core.Crypt.Sha1`,
+legacy) and the SHA-2 functions of `Core.Crypt.Sha2`.
 
 * **Modular exponentiation** `powMod`: right-to-left binary exponentiation over `Nat`, by
   recursion on a fuel argument equal to the number of bits of the exponent (`Nat.log2 e + 1`),
@@ -28,11 +29,11 @@ The RSA verification primitives that CMS signatures in PDF need (14.6): RSASSA-P
   (from the RSASSA-PSS-params of the signature algorithm) and the trailer byte fixed to
   `0xbc` (trailerField 1; any other trailerField is the caller's to refuse). The message hash
   and the MGF1 hash are separate `HashFn` arguments.
-* **SHA-1 hook**: `HashAlg.sha1` exists (its DigestInfo prefix is a constant here), but no
-  SHA-1 code: `HashAlg.fn? .sha1 = none`, and the digest-level entry points
-  (`verifyPkcs1v15Digest`, `verifyPssWith`) take a digest or a `HashFn`, so task 14.2's
-  `Sha1.sha1` plugs in without touching this file. SHA-224 likewise has its v1.5 prefix but
-  no hash function.
+* **SHA-1** (legacy signatures only, task 14.2): `HashAlg.fn? .sha1` is `Sha1.sha1`, so
+  SHA-1 PKCS#1 v1.5 and PSS verify like the SHA-2 cases. That the signature verifies says
+  nothing about SHA-1's strength: the verdict layer reports it as weak (`Crypt.DigestAlg`).
+  The digest-level entry points (`verifyPkcs1v15Digest`, `verifyPssWith`) still take a digest
+  or a `HashFn`. SHA-224 has its v1.5 prefix but no hash function.
 
 All inputs of a verification (key, message, signature) are public: there is **no
 constant-time requirement**, and the code makes no attempt at one. The verifier does not
@@ -155,8 +156,7 @@ inductive Failure where
   | signatureOutOfRange
   /-- The supplied digest does not have the hash function's length. -/
   | badDigestLength
-  /-- No implementation of the requested hash function (SHA-1 and SHA-224 here; see the
-  module doc). -/
+  /-- No implementation of the requested hash function (SHA-224 here; see the module doc). -/
   | unsupportedHash
   /-- The modulus is too short for the encoding ("intended encoded message length too
   short", §9.2 step 3; PSS: `emLen < hLen + sLen + 2`, §9.1.2 step 3). -/
@@ -205,12 +205,13 @@ def HashAlg.digestInfoPrefix : HashAlg → ByteArray
       0x02, 0x03, 0x05, 0x00, 0x04, 0x40]⟩
 
 /-- The implementation of each hash function, where this module has one: SHA-256/384/512
-from `Core.Crypt.Sha2`; `none` for SHA-1 (task 14.2 supplies it as a `HashFn`) and SHA-224. -/
+from `Core.Crypt.Sha2`, SHA-1 (legacy) from `Core.Crypt.Sha1`; `none` for SHA-224. -/
 def HashAlg.fn? : HashAlg → Option HashFn
   | .sha256 => some ⟨Sha2.sha256, 32⟩
   | .sha384 => some ⟨Sha2.sha384, 48⟩
   | .sha512 => some ⟨Sha2.sha512, 64⟩
-  | .sha1 | .sha224 => none
+  | .sha1 => some ⟨Sha1.sha1, 20⟩
+  | .sha224 => none
 
 /-- Checks a public key (RFC 8017 §3.1, plus the size bound): at most `maxModulusBits` bits,
 an odd modulus, an odd exponent with `3 ≤ e < n`. -/
@@ -257,8 +258,8 @@ def verifyPkcs1v15Digest (key : PublicKey) (alg : HashAlg) (digest sig : ByteArr
   let some em := i2osp m k | throw .invalid
   if bytesEq em em' then return () else throw .invalid
 
-/-- RSASSA-PKCS1-v1_5-VERIFY (§8.2.2) of message `msg`; `unsupportedHash` for SHA-1 and
-SHA-224 (use `verifyPkcs1v15Digest` with a digest computed elsewhere). -/
+/-- RSASSA-PKCS1-v1_5-VERIFY (§8.2.2) of message `msg`; `unsupportedHash` for SHA-224
+(use `verifyPkcs1v15Digest` with a digest computed elsewhere). -/
 def verifyPkcs1v15 (key : PublicKey) (alg : HashAlg) (msg sig : ByteArray) :
     Except Failure Unit :=
   match alg.fn? with
@@ -415,7 +416,9 @@ private def outcome : Except Failure Unit → Option Failure
 -- SHA-384's and SHA-512's DigestInfo (67, 83 bytes) do not fit a 64-byte modulus.
 #guard outcome (verifyPkcs1v15 key512 .sha384 abc sig15) == some .modulusTooShort
 #guard outcome (verifyPkcs1v15 key512 .sha512 abc sig15) == some .modulusTooShort
-#guard outcome (verifyPkcs1v15 key512 .sha1 abc sig15) == some .unsupportedHash
+-- SHA-1 fits the modulus; this is a SHA-256 signature, so it does not match.
+#guard outcome (verifyPkcs1v15 key512 .sha1 abc sig15) == some .invalid
+#guard outcome (verifyPkcs1v15 key512 .sha224 abc sig15) == some .unsupportedHash
 #guard outcome (verifyPkcs1v15 key512 .sha256 abc (sig15.extract 1 64)) ==
   some .badSignatureLength
 #guard outcome (verifyPkcs1v15 key512 .sha256 abc ⟨Array.replicate 64 0xff⟩) ==
