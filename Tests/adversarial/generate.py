@@ -635,6 +635,20 @@ def long_path():
     return page_doc(content, resources="<< >>", hints=(len(period),))
 
 
+LONG_STROKE_SEGMENTS = 1_000_000
+
+
+def long_stroke(n=LONG_STROKE_SEGMENTS):
+    # The zig-zag of `long_path` (n `l` segments, a whole number of 1,000-point periods)
+    # stroked once with the default 1-unit line (13.46): the fill of the stroke outline is
+    # charged to the render work allowance, so the render ends in `limitExceeded .renderWork`
+    # without rasterizing the outline.
+    period = b"".join(b"%d %d l\n" % (6 + (j * 37) % 600, 6 + (j * 53) % 780)
+                      for j in range(LONG_PATH_PERIOD))
+    content = (b"0 0 1 RG\n6 6 m\n" + period * (n // LONG_PATH_PERIOD) + b"S\n")
+    return page_doc(content, resources="<< >>", hints=(len(period),))
+
+
 WIDE_KEYS = 100_000
 
 
@@ -904,6 +918,7 @@ FILES = {
 # MANIFEST.
 LONG_FILES = {
     "long-path.pdf": long_path,
+    "long-stroke.pdf": long_stroke,
     "wide-dict.pdf": wide_dict,
     "wide-inline-dict.pdf": wide_inline_dict,
     "clip-stack.pdf": clip_stack,
@@ -939,6 +954,7 @@ e7c184941a0dd9325b50c3a7a6c306ed75ad916ce73df6ed28855dcbf68d08ec  1614  full-fil
 7afdbcaaa51d3a803ef7cb7b6e1ed64bd67a2da001b7fc14cca2b1b191589320  550  length-mutual.pdf
 842b85a6b99e09eb976766fb1858841e1eb4eb2d89d1dc7488d00e09029a9465  590  length-self-ref.pdf
 68cf4debd248b76b3123a9b1a24615b540764aed779c7b390833332c1a077a6d  71284  long-path.pdf
+8a1830b0c01a285c9def4c1a458ee1925ee813b218c1ee70eac82667a70e225c  71284  long-stroke.pdf
 46012538664dbe371e0e2cd637a5f4374361b8634c8832741230854d57a691cf  155221  lookups-colorspace.pdf
 6c459ce94ae7997f7a512b889dea8119789b00f2548c56714b2f617b692b659b  160130  lookups-extgstate.pdf
 f71d9a0a8c4f924fd16c31a8378ac80e2bbb60ce7af33a42a6000a726a7e8294  4830  lookups-font-indirect.pdf

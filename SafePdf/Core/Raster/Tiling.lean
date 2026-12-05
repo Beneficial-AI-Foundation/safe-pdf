@@ -691,15 +691,18 @@ theorem renderTilingFill_size (cfg : Config) (paint : CellPainter) (m : Aff) (W 
 
 /-- **Paint a path stroked with a tiling pattern** (task 7.3h2; `DisplayItem.strokePath p style
 clip` with `style.color = .pattern _`): stroke mask (by `stroke`, as `Clip.renderItem`) ∩
-clip, then `renderTiling` with the stroke alpha. -/
+clip, then `renderTiling` with the stroke alpha. The outline of `stroke` is filled by
+`Clip.strokeFill` within what is left of the render work allowance and its fill steps are
+charged (task 13.46). -/
 def renderTilingStroke (cfg : Config) (paint : CellPainter) (stroke : Clip.StrokeFn) (m : Aff)
     (W H : Nat) (st : Clip.RState) (pat : Tiling) (pm : Aff) (color : Color) (p : Path)
     (style : Content.StrokeStyle) (clip : Clip) : Clip.RState :=
   let c := Clip.clipMaskC cfg m W H st.room st.cache clip
-  let fm := stroke cfg m (Clip.itemWindow W H c.1) p style
-  let mk := Clip.combine fm c.1
-  renderTiling paint m W H { st with cache := c.2.1, steps := st.steps + c.2.2 + mk.area } pat pm
-    color mk (Clip.compByte style.alpha)
+  let win := Clip.itemWindow W H c.1
+  let f := Clip.strokeFill cfg (st.room - c.2.2) p (stroke cfg m win p style) win
+  let mk := Clip.combine f.1 c.1
+  renderTiling paint m W H { st with cache := c.2.1, steps := st.steps + c.2.2 + f.2 + mk.area }
+    pat pm color mk (Clip.compByte style.alpha)
 
 /-- Painting a tiling-pattern stroke preserves the buffer size. -/
 theorem renderTilingStroke_size (cfg : Config) (paint : CellPainter) (stroke : Clip.StrokeFn)

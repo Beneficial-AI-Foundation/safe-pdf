@@ -54,7 +54,7 @@ A deterministic set derived from the cyclic files, all length-preserving unless 
 ## Long-structure files (task 13.5; Plan.md §6 Phase 13, M13 part 1)
 
 The files of `longFiles` (written by `generate.py`, see `Tests/adversarial/README.md`) are long
-but well-formed structures: a 1,000,000-segment path, 100,000-key dictionaries (catalog and
+but well-formed structures: a 1,000,000-segment path (filled, and stroked: 13.46), 100,000-key dictionaries (catalog and
 inline image), 2,000 stacked clips, 10,000 full-page fills, and one file per super-linear probe
 of the scaling suite (`Tests/Scaling.lean`): page-tree kids, revisions (each adding an object),
 `/Font`, `/XObject`, `/ExtGState` and `/ColorSpace` lookups, catalog `/Dests` and `/Names /Dests`
@@ -67,9 +67,9 @@ API, the stages
 * where the file is about them: `partial` (`Api.renderPagePartial`), `links` (`Api.pageLinks`),
   `outline` (`Api.outline`).
 Each stage has an expected outcome and a **time budget** (one call, all pages), multiplied by
-`SAFEPDF_TIME_SCALE`. `clip-stack.pdf`, `full-fills.pdf` and `long-path.pdf` end their render
-in `limitExceeded .renderWork` (13.4b), the first two also with the partial page; everything
-else finishes. `SAFEPDF_ADV_LONG_REPEAT=k` times each stage `k` times and checks the minimum.
+`SAFEPDF_TIME_SCALE`. `clip-stack.pdf`, `full-fills.pdf`, `long-path.pdf` and `long-stroke.pdf`
+end their render in `limitExceeded .renderWork` (13.4b, 13.46), the first two also with the
+partial page; everything else finishes. `SAFEPDF_ADV_LONG_REPEAT=k` times each stage `k` times and checks the minimum.
 
 **Budgets** = max(2 s, 4 × the local minimum of three runs, rounded up to a second). Measured
 2026-12-04 (`SAFEPDF_ADV_LONG_REPEAT=3`, release build, 8-core arm64 sandbox with other builds
@@ -78,6 +78,7 @@ running, load 5–8), as `stage min-ms/budget-ms`:
 | File | Stages |
 |---|---|
 | `long-path.pdf` | open 0.12/2000 · interpret 813.4/4000 · text 783.6/4000 · render 466.1/2000 (13.36, 2026-12-05) |
+| `long-stroke.pdf` | open 0.13/2000 · interpret 428.7/4000 · text 430.3/4000 · render 931.0/4000 (13.46, 2026-12-05) |
 | `wide-dict.pdf` | open 88.2/2000 · interpret 0.05/2000 · text 17.7/2000 · render 24.6/2000 |
 | `wide-inline-dict.pdf` | open 0.13/2000 · interpret 113.4/2000 · text 112.4/2000 · render 124.7/2000 |
 | `clip-stack.pdf` | open 0.12/2000 · interpret 8.2/2000 · text 8.5/2000 · render 695.4/3000 · partial 695.5/3000 |
@@ -115,6 +116,13 @@ stays within the same budgets for every file and view (`summary`, `objects`, `pa
   (`Fill.fillEdgesCountedR`). Inspector, 72 dpi, min of 3, before → after: 62,000 segments
   0.99 → 0.50 s, 125,000 2.36 → 1.34 s (both complete), 250,000 9.07 → 0.12 s, 500,000
   25.2 → 0.24 s, 1,000,000 59.9 → 0.50 s (all three `renderWork`).
+* `long-stroke.pdf` (render), **fixed by 13.46**: the same zig-zag stroked; the fill of the
+  stroke outline was not charged to the allowance, so every size rendered in full and reported
+  success. Now the outline's fill is charged and skipped when it alone exceeds what is left
+  (`Clip.strokeFill`). Inspector, 72 dpi, before → after: 31,000 segments 0.64 → 0.59 s,
+  62,000 1.52 → 1.47 s (both complete: 26.3M and 51.7M counted steps, within the 62.0M
+  allowance), 125,000 3.11 → 0.12 s, 250,000 6.21 → 0.23 s, 500,000 14.0 → 0.46 s, 1,000,000
+  35.6 → 0.92 s (all four now `renderWork`).
 * Indirect `/Font` category dictionary (`/Resources << /Font 6 0 R >>`, `lookups-font-indirect.pdf`):
   n `Tf` lookups are quadratic in `interpret`, `text` and `render` (0.50 / 2.06 / 7.7 s at
   n = 1,000 / 2,000 / 4,000; 30,000 did not finish in 6 minutes). The direct dictionary
@@ -601,6 +609,11 @@ def longFiles : List (String × List StageRow) := [
        ⟨"interpret", .okEq "pages=1 forms=0 ops=1000003 items=1 warnings=0 truncated=false", 4000⟩,
        ⟨"text", .okEq "pages=1 glyphs=0", 4000⟩,
        ⟨"render", .errLimit .renderWork, 2000⟩]),
+    ("long-stroke.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=1000003 items=1 warnings=0 truncated=false", 4000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 4000⟩,
+       ⟨"render", .errLimit .renderWork, 4000⟩]),
     ("wide-dict.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,

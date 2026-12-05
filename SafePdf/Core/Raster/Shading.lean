@@ -2104,14 +2104,16 @@ theorem renderPatternFill_size (cfg : Config) (m : Aff) (W H : Nat) (st : Clip.R
     (renderPatternFill cfg m W H st pat base p rule alpha clip).buf.size = st.buf.size :=
   paintPattern_size _ _ _ _ _ _ _ _ _ _ _
 
-/-- **Paint a path stroked with a shading pattern** (task 7.3f): stroke mask (by `stroke`, as
-`Clip.renderItem`) ∩ clip, then `paintPattern`. -/
+/-- **Paint a path stroked with a shading pattern** (task 7.3f): stroke mask (the outline of
+`stroke` filled by `Clip.strokeFill` within what is left of the render work allowance, its fill
+steps charged, as `Clip.renderItem` since task 13.46) ∩ clip, then `paintPattern`. -/
 def renderPatternStroke (cfg : Config) (m : Aff) (W H : Nat) (stroke : Clip.StrokeFn)
     (st : Clip.RState) (pat : Pattern) (base : Matrix) (p : Path) (style : Content.StrokeStyle)
     (clip : Clip) : Clip.RState :=
   let c := Clip.clipMaskC cfg m W H st.room st.cache clip
-  let fm := stroke cfg m (Clip.itemWindow W H c.1) p style
-  paintPattern cfg m W H st pat base (Clip.combine fm c.1) style.alpha c.2.1 c.2.2
+  let win := Clip.itemWindow W H c.1
+  let f := Clip.strokeFill cfg (st.room - c.2.2) p (stroke cfg m win p style) win
+  paintPattern cfg m W H st pat base (Clip.combine f.1 c.1) style.alpha c.2.1 (c.2.2 + f.2)
 
 /-- **Paint a `fillPath` item**: a fill with a shading pattern colour through
 `renderPatternFill`, everything else (device colours, tiling patterns, unknown patterns) by
