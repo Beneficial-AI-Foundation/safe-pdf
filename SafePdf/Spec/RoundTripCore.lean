@@ -16,9 +16,9 @@ The M1 headline `parse (print o) = o`, stated for the efficient `ByteArray` pars
 Hypotheses: the object is canonical (`PdfObject.Canonical`: canonical reals, NUL-free names,
 distinct dictionary keys), its references are in range (`RefsInRange`: object number ≥ 1,
 generation ≤ 65535), its nesting depth is within `limits.maxObjectDepth`, and (task 13.61)
-every number it prints is spelled in at most `maxNumberLen` bytes
-(`Spec.RoundTrip.NumbersFit`, decidable; the lexer refuses longer number tokens, so this is the
-weakest hypothesis on the numbers). Objects outside these hypotheses are not produced by the
+every number it prints is spelled in at most `maxNumberLen` bytes and (task 13.64) every name in
+at most `maxNameLen` bytes after its `/` (`Spec.RoundTrip.NumbersFit`, decidable; the lexer
+refuses longer number and name tokens, so this is the weakest hypothesis on them). Objects outside these hypotheses are not produced by the
 parser in the first place (`Spec.Object.Parses.canonical`, `Core.ObjParse.parseObject_depth`,
 `Core.Lex.next_bounds`).
 -/
@@ -33,7 +33,8 @@ theorem print_data_toList (o : PdfObject) : (print o).data.toList = printObj o :
   simp [print]
 
 /-- **Round trip (M1).** The efficient parser reads the printed bytes of a canonical object
-whose numbers fit the lexer (`NumbersFit`, task 13.61) back to the same object:
+whose numbers and names fit the lexer (`NumbersFit`, tasks 13.61 and 13.64) back to the same
+object:
 `parseObject (print o) = o`. The returned position is followed only by whitespace and comments
 (in fact the printer emits none, so it is the end of input). -/
 theorem parseObject_print (limits : Limits) (o : PdfObject) (hc : o.Canonical)
