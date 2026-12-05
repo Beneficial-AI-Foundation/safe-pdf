@@ -122,11 +122,12 @@ highlighting.
 ## Guarantees
 
 Each is a theorem checked by Lean (axioms: `propext`, `Classical.choice`, `Quot.sound` only),
-stated over the API's own types or re-exported from the core:
+stated over the API's own types or re-exported from the core, except the first row, which
+is enforced by CI rather than stated as one theorem ([safety.md](safety.md) §2.2):
 
 | Property (Plan.md §4) | Theorem |
 |---|---|
-| S1/S3: every function is total and bounded by `Limits` | by construction: no `partial`, no `IO` but `openFile`; the core's work bounds (`Limits`, fuel proofs) |
+| S1/S3: every function is memory-safe, total, and bounded by `Limits` | S1: Lean's safe fragment with proof-carrying indexing, premises enforced by CI on the built environment (no `unsafe`, `partial`, `@[extern]`, `@[implemented_by]` or extra axiom; no `IO` but `openFile`); S3: proven on modelled steps and bytes (`Limits`: decode budget per call, ops per page, render work allowance; `limitExceeded` past a limit); wall-clock time measured (scaling suite, adversarial time budgets, long-input fuzzing), not proven — a library caller has no deadline |
 | S7: strict mode never yields a repaired document | `SafePdf.Api.openBytes_strict` |
 | C2: `toPage ∘ toScreen = id`, `toScreen ∘ toPage = id` (zoom > 0, every rotation) | `SafePdf.Api.toPage_toScreen`, `SafePdf.Api.toScreen_toPage` |
 | C2: `toScreen` is the renderer's view matrix | `SafePdf.Api.toScreen_eq` |
