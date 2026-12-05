@@ -41,15 +41,22 @@ import SafePdfC
     /// Opens `url` through `safepdf_doc_open_file` (the capped read; worker path set earlier by
     /// `Core.configureWorker`). Task 13.15: nothing is parsed in this process; the call blocks
     /// until the worker has opened the file and answered its open-time facts (at most the
-    /// deadline per request; a stalled worker fails the open). Still on the main thread: see
-    /// docs/macos-design.md, "Opening and saving through the worker", for the move to
-    /// safepdf_doc_open_file_async.
-    init(url: URL) throws(OpenError) {
+    /// deadline per request; a stalled worker fails the open). It blocks the calling thread:
+    /// only the self-tests and the smoke session's `open-error` use it; the window opens through
+    /// `Document.open` (safepdf_doc_open_file_async, task 13.49).
+    convenience init(url: URL) throws(OpenError) {
         var err: UnsafeMutablePointer<CChar>? = nil
         guard let h = safepdf_doc_open_file(url.path, nil, &err) else {
             throw OpenError(message: Core.take(err) ?? "the file could not be opened")
         }
         if let err { free(err) }
+        self.init(handle: h, url: url)
+    }
+
+    /// The document of an opened handle (one reference, taken over by this object). Every value
+    /// is read from the synchronous accessors, which answer from the worker's open-time facts
+    /// (task 13.15), so this never waits for the worker (task 13.49).
+    init(handle h: OpaquePointer, url: URL) {
         handle = h
         self.url = url
         let n = safepdf_doc_page_count(h)
@@ -82,6 +89,43 @@ import SafePdfC
         repaired = safepdf_doc_is_repaired(h) != 0
         encrypted = safepdf_doc_is_encrypted(h) != 0
         settings = OpenSettings.read(self) ?? .none
+    }
+
+    /// Opens `url` off the main thread (task 13.49; docs/macos-design.md, "Opening and saving
+    /// through the worker"): `safepdf_doc_open_file_async` runs the blocking open on a global
+    /// queue and calls back on the main queue, where `done` gets the document or the error,
+    /// exactly once. The main thread keeps handling events while a stalled worker runs into the
+    /// deadline. When the open cannot even be submitted, `done` runs before this returns.
+    static func open(_ url: URL, done: @escaping @MainActor (Result<Document, OpenError>) -> Void) {
+        let ticket = OpenTicket(url: url, deliver: done)
+        let ctx = Unmanaged.passRetained(ticket).toOpaque()
+        if safepdf_doc_open_file_async(url.path, nil, DispatchQueue.main, Document.openCallback, ctx) != 0 {
+            Unmanaged<OpenTicket>.fromOpaque(ctx).release()
+            done(.failure(OpenError(message: "the file could not be opened (the open was not started)")))
+        }
+    }
+
+    /// The C callback of `open`: runs on the main queue (the queue passed above). The document's
+    /// reference passes to the `Document` made here; the error text is borrowed (copied first).
+    private static let openCallback: safepdf_open_fn = { context, doc, error in
+        let errorText = error.map { String(cString: $0) }
+        guard let context else {
+            safepdf_doc_release(doc)
+            return
+        }
+        // The pointers cross into the main-actor closure as integers: this callback already
+        // runs on the main queue, and the ticket and the document are owned by this call alone.
+        let contextBits = UInt(bitPattern: context)
+        let docBits = UInt(bitPattern: doc)
+        MainActor.assumeIsolated {
+            guard let ctx = UnsafeMutableRawPointer(bitPattern: contextBits) else { return }
+            let ticket = Unmanaged<OpenTicket>.fromOpaque(ctx).takeRetainedValue()
+            if let h = OpaquePointer(bitPattern: docBits) {
+                ticket.deliver(.success(Document(handle: h, url: ticket.url)))
+            } else {
+                ticket.deliver(.failure(OpenError(message: errorText ?? "the file could not be opened")))
+            }
+        }
     }
 
     /// Requests the page labels; `done` runs on the main queue once they are stored (not when
@@ -118,6 +162,18 @@ import SafePdfC
 
     deinit {
         safepdf_doc_release(handle)
+    }
+}
+
+/// Who gets an asynchronous open's outcome (task 13.49; retained across the C call, released
+/// once by the callback).
+@MainActor final class OpenTicket {
+    let url: URL
+    let deliver: @MainActor (Result<Document, Document.OpenError>) -> Void
+
+    init(url: URL, deliver: @escaping @MainActor (Result<Document, Document.OpenError>) -> Void) {
+        self.url = url
+        self.deliver = deliver
     }
 }
 
