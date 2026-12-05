@@ -1,5 +1,5 @@
 // SidebarLayers.swift — the layers panel (task 11.3d2; the Tk viewer's 9.r11b panel). Plan.md §6
-// Phase 11; docs/viewer.md "Layers panel". The rows come from the in-process parse
+// Phase 11; docs/viewer.md "Layers panel". The rows come from the worker's open-time facts
 // (safepdf_doc_layers: Sidebar.layerRows — /Order as a tree, headings, "Additional Layers" in
 // italics and collapsed, locked groups with a disabled checkbox) with the document's default
 // state; a checkbox click is Sidebar.layerToggle through safepdf_layers_toggle (radio-button

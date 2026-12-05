@@ -39,7 +39,11 @@ import SafePdfC
     }
 
     /// Opens `url` through `safepdf_doc_open_file` (the capped read; worker path set earlier by
-    /// `Core.configureWorker`).
+    /// `Core.configureWorker`). Task 13.15: nothing is parsed in this process; the call blocks
+    /// until the worker has opened the file and answered its open-time facts (at most the
+    /// deadline per request; a stalled worker fails the open). Still on the main thread: see
+    /// docs/macos-design.md, "Opening and saving through the worker", for the move to
+    /// safepdf_doc_open_file_async.
     init(url: URL) throws(OpenError) {
         var err: UnsafeMutablePointer<CChar>? = nil
         guard let h = safepdf_doc_open_file(url.path, nil, &err) else {

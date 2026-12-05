@@ -163,9 +163,22 @@ byte-equal to in-process rendering through the confined worker.
     without the worker — page text and links on pointer motion (3–3.8 s on hover on two
     adversarial files). At open it also waits on the worker's outline for up to the 20 s
     deadline on the UI thread.
-  * **macOS app**: `Api.openBytes` three times per open on the main thread (the document, the
-    marks model, and the worker), a fourth time per saved-mark preview; Save, XFDF import and
-    export on the main thread.
+  * **macOS app** (until task 13.15): `Api.openBytes` three times per open on the main thread
+    (the document, the marks model, and the worker), a fourth time per saved-mark preview; Save,
+    XFDF import and export on the main thread. **Since 13.15** the app process parses nothing
+    (`docs/macos-design.md` §3, "Opening and saving through the worker"): the open waits for the
+    worker's `info` and `docFacts` (one parse per open, in the worker; every synchronous C
+    accessor answers from those facts), the marks store is built from the facts' saved marks,
+    attachment bytes come from `attachment`, Save is `saveBuild` in the document's worker +
+    `bytes ++ update` in the app + `strictCheck` in a fresh worker, previews are `preview` in the
+    document's worker opened in a second session, XFDF takes page boxes from the facts. Each wait
+    is bounded by the deadline (a stalled worker fails the open or the save with "the document
+    took too long"). Left in the app process: the test-only `safepdf_test_render_sync` (parses
+    and renders in process for `macos/tests/core_test.c`'s pixel comparison; the app never calls
+    it). Still on the main thread: the Swift app calls the (now bounded) blocking open and Save
+    from `@MainActor` code, so a stalled worker freezes the window up to the deadline; the C API
+    has `safepdf_doc_open_file_async` and a lock-free save for the Swift change that moves them
+    off it (listed in `docs/macos-design.md`).
   * **In-process fallback** (Tk only): with `SAFEPDF_VIEWER_WORKER=0` or a missing worker
     executable, renders run on a GUI-process thread (the 1M-segment adversarial page: 59 s
     before the render work allowance stops it) and text, links and outline on the UI thread;
