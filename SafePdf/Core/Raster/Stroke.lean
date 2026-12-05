@@ -108,7 +108,9 @@ that are handed, all together, to 7.2a's scanline filler with the **nonzero** ru
   with `Fill.fillEdgesCounted_steps_le` this bounds the whole stroke rasterization.
 * **64-bit chord kernels** (task 7.9c): `isqrtW_eq` (`⌊√(Y·2⁴⁰)⌋` for `Y < 2⁸²`),
   `mul128_eq`, `gcd64_eq`, `rdiv36_eq` (`roundDivI (±A·2³⁶) B` under `rfit`),
-  `mulW_toNat`, `lin64_toInt`, `abs64_toNat`, `IMatW.of_ok`, `ratW_eq`. The composition in
+  `mulW_toNat`, `lin64_toInt`, `abs64_toNat`, `IMatW.of_ok`, `ratW_eq`; task 13.20:
+  `rdiv36f_eq` (`roundDivI (±A·2³⁶) (S·f)` under `rfitf`, without forming `S·f`; with
+  `rdivFin2_eq`, `shLoop2_eq`). The composition in
   `mkSegW` (that its formulas are `mkSegExact`'s) is tested, not proven: `raster-stroke-spec`
   compares `mkSeg`, `mkSegExact` and `mkSegSpec` on 16000 chords.
 * **Totality** by construction (folds, structural recursion, fuel with proven bounds).
@@ -889,6 +891,276 @@ theorem rdiv36_eq (neg : Bool) (A B : UInt64) (h : rfit A B = true) :
   · exact key 3 12 rfl (by decide) (by simp only [UInt64.reduceToNat]; omega)
   · exact key 2 18 rfl (by decide) (by simp only [UInt64.reduceToNat]; omega)
 
+/-! #### Rounded division by a product (task 13.20)
+
+`mkSegW`'s divisors are `S · f` with `S < 2⁶¹` (the square root) and a small factor `f` (the
+pen radius denominator, times the normal map's denominator; or the inverse map's
+denominator). Their product often exceeds `2⁶⁴` while the quotient is small, so `rdiv36f`
+divides by `S` first (`⌊A·2³⁶ / S⌋ = q₁`, remainder `r₁`, by `rdiv36`'s chunked long
+division) and then `q₁` by `f` (`q₁ = Q·f + r₂`): `Q = ⌊A·2³⁶ / (S·f)⌋` and the remainder is
+`r₂·S + r₁ < S·f`, compared with half of `S·f` without forming `S·f` (`rdivFin2`). -/
+
+/-- The rounding step of `rdiv36f`: `±(q·B + r) / (B·f)` rounded as `roundDivI`, for `r < B`
+(`rdivFin2_eq`). With `q = Q·f + r₂` the remainder is `R = r₂·B + r`; `B·f ≤ 2R` holds iff
+`f < 2r₂`, or `f = 2r₂`, or `f = 2r₂ + 1` and `B ≤ 2r` (for the negative value `B·f < 2R`:
+`f < 2r₂`, or `f = 2r₂` and `r ≠ 0`, or `f = 2r₂ + 1` and `B < 2r`). -/
+@[inline] def rdivFin2 (B f : UInt64) (neg : Bool) (q r : UInt64) : Int64 :=
+  let Q := q / f
+  let t := 2 * (q % f)
+  let up : Bool :=
+    if f < t then true
+    else if f = t then (if neg then decide (0 < r) else true)
+    else if f = t + 1 then (if neg then decide (B < 2 * r) else decide (B ≤ 2 * r))
+    else false
+  if neg then -((Q + (if up then 1 else 0)).toInt64) else (Q + (if up then 1 else 0)).toInt64
+
+/-- `rdivFin2` is `roundDivI (±(q·B + r)) (B·f)`. -/
+theorem rdivFin2_eq (B f : UInt64) (neg : Bool) (q r : UInt64) (hB0 : 0 < B.toNat)
+    (hB : B.toNat ≤ 2 ^ 62) (hf0 : 0 < f.toNat) (hf : f.toNat ≤ 2 ^ 62) (hr : r.toNat < B.toNat)
+    (hq : q.toNat + 1 ≤ 2 ^ 62) :
+    (rdivFin2 B f neg q r).toInt =
+      roundDivI (sgnI neg (q.toNat * B.toNat + r.toNat)) ((B.toNat * f.toNat : Nat) : Int) := by
+  have hQ : (q / f).toNat = q.toNat / f.toNat := UInt64.toNat_div q f
+  have hR2 : (q % f).toNat = q.toNat % f.toNat := UInt64.toNat_mod q f
+  have hr2 : q.toNat % f.toNat < f.toNat := Nat.mod_lt _ hf0
+  have hdm := Nat.div_add_mod q.toNat f.toNat
+  have hQle : q.toNat / f.toNat ≤ q.toNat := Nat.div_le_self _ _
+  generalize q.toNat / f.toNat = Q at *
+  generalize q.toNat % f.toNat = R2 at *
+  have ht : (2 * (q % f)).toNat = 2 * R2 := by
+    rw [UInt64.toNat_mul, hR2]; simp only [UInt64.reduceToNat]; rw [Nat.mod_eq_of_lt (by omega)]
+  have ht1 : (2 * (q % f) + 1).toNat = 2 * R2 + 1 := by
+    rw [UInt64.toNat_add, ht]; simp only [UInt64.reduceToNat]; rw [Nat.mod_eq_of_lt (by omega)]
+  have h2r : (2 * r).toNat = 2 * r.toNat := by
+    rw [UInt64.toNat_mul]; simp only [UInt64.reduceToNat]; rw [Nat.mod_eq_of_lt (by omega)]
+  -- the value as quotient and remainder modulo `B·f`
+  have hval : q.toNat * B.toNat + r.toNat = Q * (B.toNat * f.toNat) + (R2 * B.toNat + r.toNat) := by
+    rw [← hdm]; grind
+  have hRlt : R2 * B.toNat + r.toNat < B.toNat * f.toNat := by
+    have := Nat.mul_le_mul_right B.toNat (show R2 + 1 ≤ f.toNat by omega)
+    rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm f.toNat] at this
+    omega
+  have hrd := roundDivI_qr Q (R2 * B.toNat + r.toNat) (B.toNat * f.toNat)
+    (Nat.mul_pos hB0 hf0) hRlt
+  -- the rounding conditions in terms of `f` and `2·r₂`
+  have cpos : (B.toNat * f.toNat ≤ 2 * (R2 * B.toNat + r.toNat)) ↔
+      (f.toNat < 2 * R2 ∨ f.toNat = 2 * R2 ∨ (f.toNat = 2 * R2 + 1 ∧ B.toNat ≤ 2 * r.toNat)) := by
+    have e : 2 * (R2 * B.toNat + r.toNat) = B.toNat * (2 * R2) + 2 * r.toNat := by grind
+    rw [e]
+    constructor
+    · intro h
+      rcases Nat.lt_or_ge f.toNat (2 * R2) with h1 | h1
+      · exact .inl h1
+      rcases Nat.eq_or_lt_of_le h1 with h2 | h2
+      · exact .inr (.inl h2.symm)
+      rcases Nat.eq_or_lt_of_le (show 2 * R2 + 1 ≤ f.toNat by omega) with h3 | h3
+      · refine .inr (.inr ⟨h3.symm, ?_⟩)
+        rw [← h3, Nat.mul_add, Nat.mul_one] at h; omega
+      · have := Nat.mul_le_mul_left B.toNat (show 2 * R2 + 2 ≤ f.toNat by omega)
+        rw [Nat.mul_add] at this; omega
+    · intro h
+      rcases h with h | h | ⟨h, hb⟩
+      · have := Nat.mul_le_mul_left B.toNat (show f.toNat ≤ 2 * R2 by omega); omega
+      · rw [h]; omega
+      · rw [h, Nat.mul_add, Nat.mul_one]; omega
+  have cneg : (B.toNat * f.toNat < 2 * (R2 * B.toNat + r.toNat)) ↔
+      (f.toNat < 2 * R2 ∨ (f.toNat = 2 * R2 ∧ r.toNat ≠ 0) ∨
+        (f.toNat = 2 * R2 + 1 ∧ B.toNat < 2 * r.toNat)) := by
+    have e : 2 * (R2 * B.toNat + r.toNat) = B.toNat * (2 * R2) + 2 * r.toNat := by grind
+    rw [e]
+    constructor
+    · intro h
+      rcases Nat.lt_or_ge f.toNat (2 * R2) with h1 | h1
+      · exact .inl h1
+      rcases Nat.eq_or_lt_of_le h1 with h2 | h2
+      · refine .inr (.inl ⟨h2.symm, ?_⟩)
+        rw [← h2] at h; omega
+      rcases Nat.eq_or_lt_of_le (show 2 * R2 + 1 ≤ f.toNat by omega) with h3 | h3
+      · refine .inr (.inr ⟨h3.symm, ?_⟩)
+        rw [← h3, Nat.mul_add, Nat.mul_one] at h; omega
+      · have := Nat.mul_le_mul_left B.toNat (show 2 * R2 + 2 ≤ f.toNat by omega)
+        rw [Nat.mul_add] at this; omega
+    · intro h
+      rcases h with h | ⟨h, h0⟩ | ⟨h, hb⟩
+      · have := Nat.mul_le_mul_left B.toNat (show f.toNat + 1 ≤ 2 * R2 by omega)
+        rw [Nat.mul_add, Nat.mul_one] at this; omega
+      · rw [h]; omega
+      · rw [h, Nat.mul_add, Nat.mul_one]; omega
+  have hadd : ∀ (b : Bool), (q / f + (if b then 1 else 0)).toNat = Q + (if b then 1 else 0) := by
+    intro b; rw [UInt64.toNat_add, hQ]; split <;> simp only [UInt64.reduceToNat] <;> omega
+  have hb : ∀ (b : Bool), (Q + (if b then 1 else 0)) < 2 ^ 63 := by
+    intro b; cases b <;> simp <;> omega
+  unfold rdivFin2 sgnI
+  rw [hval]
+  cases neg
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hrd.1]
+    have hc : ((if f < 2 * (q % f) then true else if f = 2 * (q % f) then true
+        else if f = 2 * (q % f) + 1 then decide (B ≤ 2 * r) else false) = true) ↔
+        B.toNat * f.toNat ≤ 2 * (R2 * B.toNat + r.toNat) := by
+      rw [cpos]
+      simp only [UInt64.lt_iff_toNat_lt, ← UInt64.toNat_inj, UInt64.le_iff_toNat_le, ht, ht1, h2r]
+      by_cases a1 : f.toNat < 2 * R2 <;> by_cases a2 : f.toNat = 2 * R2 <;>
+        by_cases a3 : f.toNat = 2 * R2 + 1 <;> by_cases a4 : B.toNat ≤ 2 * r.toNat <;>
+        simp [a1, a2, a3, a4] <;> omega
+    generalize (if f < 2 * (q % f) then true else if f = 2 * (q % f) then true
+      else if f = 2 * (q % f) + 1 then decide (B ≤ 2 * r) else false) = u at hc ⊢
+    rw [toInt64_toInt _ (by rw [hadd u]; exact hb u), hadd u]
+    by_cases hP : B.toNat * f.toNat ≤ 2 * (R2 * B.toNat + r.toNat)
+    · simp only [hc.mpr hP, hP, ↓reduceIte]
+    · have hu : u = false := by
+        cases u
+        · rfl
+        · exact absurd (hc.mp rfl) hP
+      simp only [hu, hP, Bool.false_eq_true, ↓reduceIte]
+  · simp only [↓reduceIte]
+    rw [hrd.2]
+    have hc : ((if f < 2 * (q % f) then true else if f = 2 * (q % f) then decide (0 < r)
+        else if f = 2 * (q % f) + 1 then decide (B < 2 * r) else false) = true) ↔
+        B.toNat * f.toNat < 2 * (R2 * B.toNat + r.toNat) := by
+      rw [cneg]
+      simp only [UInt64.lt_iff_toNat_lt, ← UInt64.toNat_inj, ht, ht1, h2r, UInt64.reduceToNat]
+      by_cases a1 : f.toNat < 2 * R2 <;> by_cases a2 : f.toNat = 2 * R2 <;>
+        by_cases a3 : f.toNat = 2 * R2 + 1 <;> by_cases a4 : B.toNat < 2 * r.toNat <;>
+        by_cases a5 : r.toNat = 0 <;> simp [a1, a2, a3, a4, a5] <;> omega
+    generalize (if f < 2 * (q % f) then true else if f = 2 * (q % f) then decide (0 < r)
+      else if f = 2 * (q % f) + 1 then decide (B < 2 * r) else false) = u at hc ⊢
+    rw [neg_toInt64_toInt _ (by rw [hadd u]; exact hb u), hadd u]
+    by_cases hP : B.toNat * f.toNat < 2 * (R2 * B.toNat + r.toNat)
+    · simp only [hc.mpr hP, hP, ↓reduceIte]
+    · have hu : u = false := by
+        cases u
+        · rfl
+        · exact absurd (hc.mp rfl) hP
+      simp only [hu, hP, Bool.false_eq_true, ↓reduceIte]
+
+/-- `shLoop` with `rdivFin2` as its last step: long division by `B` in chunks of `c` bits,
+then the rounded division of the result by `f` (`shLoop2_eq`). -/
+def shLoop2 (B c f : UInt64) (neg : Bool) : Nat → UInt64 → UInt64 → Int64
+  | 0, q, r => rdivFin2 B f neg q r
+  | n + 1, q, r =>
+    let t := r <<< c
+    shLoop2 B c f neg n ((q <<< c) + t / B) (t % B)
+
+/-- As `shLoop_eq`, with divisor `B·f` (`0 < f ≤ 2⁶²`). -/
+theorem shLoop2_eq (B c f : UInt64) (neg : Bool) (hB0 : 0 < B.toNat) (hB : B.toNat ≤ 2 ^ 62)
+    (hf0 : 0 < f.toNat) (hf : f.toNat ≤ 2 ^ 62)
+    (hc : c.toNat < 64) (hBc : B.toNat * 2 ^ c.toNat ≤ 2 ^ 64) :
+    ∀ (n : Nat) (q r : UInt64), r.toNat < B.toNat → (q.toNat + 1) * 2 ^ (c.toNat * n) ≤ 2 ^ 62 →
+    (shLoop2 B c f neg n q r).toInt = roundDivI (sgnI neg
+      (q.toNat * 2 ^ (c.toNat * n) * B.toNat + r.toNat * 2 ^ (c.toNat * n)))
+      ((B.toNat * f.toNat : Nat) : Int)
+  | 0, q, r, hr, hq => by
+    simp only [shLoop2, Nat.mul_zero, Nat.pow_zero, Nat.mul_one] at hq ⊢
+    exact rdivFin2_eq B f neg q r hB0 hB hf0 hf hr hq
+  | n + 1, q, r, hr, hq => by
+    have hP : 0 < 2 ^ c.toNat := Nat.two_pow_pos _
+    have hPn : 1 ≤ 2 ^ (c.toNat * n) := Nat.two_pow_pos _
+    have hpow : 2 ^ (c.toNat * (n + 1)) = 2 ^ c.toNat * 2 ^ (c.toNat * n) := by
+      rw [← Nat.pow_add]; congr 1; rw [Nat.mul_succ]; omega
+    rw [hpow] at hq
+    have hqP : (q.toNat + 1) * 2 ^ c.toNat ≤ 2 ^ 62 := by
+      have := Nat.mul_le_mul_left ((q.toNat + 1) * 2 ^ c.toNat) hPn
+      rw [Nat.mul_one] at this
+      have e : (q.toNat + 1) * (2 ^ c.toNat * 2 ^ (c.toNat * n)) =
+          (q.toNat + 1) * 2 ^ c.toNat * 2 ^ (c.toNat * n) := by rw [Nat.mul_assoc]
+      omega
+    have hrP : r.toNat * 2 ^ c.toNat < B.toNat * 2 ^ c.toNat := Nat.mul_lt_mul_of_pos_right hr hP
+    have ht : (r <<< c).toNat = r.toNat * 2 ^ c.toNat := by
+      rw [UInt64.toNat_shiftLeft, Nat.mod_eq_of_lt hc, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega)]
+    have hqs : (q <<< c).toNat = q.toNat * 2 ^ c.toNat := by
+      rw [UInt64.toNat_shiftLeft, Nat.mod_eq_of_lt hc, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by
+        rw [Nat.add_mul] at hqP; omega)]
+    have hdiv : r.toNat * 2 ^ c.toNat / B.toNat < 2 ^ c.toNat :=
+      Nat.div_lt_of_lt_mul hrP
+    have hq' : ((q <<< c) + (r <<< c) / B).toNat =
+        q.toNat * 2 ^ c.toNat + r.toNat * 2 ^ c.toNat / B.toNat := by
+      rw [UInt64.toNat_add, hqs, UInt64.toNat_div, ht, Nat.mod_eq_of_lt (by
+        rw [Nat.add_mul] at hqP; omega)]
+    have hr' : ((r <<< c) % B).toNat = r.toNat * 2 ^ c.toNat % B.toNat := by
+      rw [UInt64.toNat_mod, ht]
+    simp only [shLoop2]
+    rw [shLoop2_eq B c f neg hB0 hB hf0 hf hc hBc n _ _ (by rw [hr']; exact Nat.mod_lt _ hB0) (by
+      rw [hq']
+      have : q.toNat * 2 ^ c.toNat + r.toNat * 2 ^ c.toNat / B.toNat + 1 ≤
+          (q.toNat + 1) * 2 ^ c.toNat := by rw [Nat.add_mul]; omega
+      have := Nat.mul_le_mul_right (2 ^ (c.toNat * n)) this
+      rw [Nat.mul_assoc] at this; omega)]
+    rw [hq', hr', hpow]
+    congr 2
+    have e := Nat.div_add_mod (r.toNat * 2 ^ c.toNat) B.toNat
+    generalize r.toNat * 2 ^ c.toNat / B.toNat = a at e
+    generalize r.toNat * 2 ^ c.toNat % B.toNat = b at e
+    grind
+
+/-- The range of `rdiv36f`: `rfit A S` and `0 < f ≤ 2⁶²`. -/
+@[inline] def rfitf (A S f : UInt64) : Bool := rfit A S && f != 0 && f ≤ 4611686018427387904
+
+/-- `roundDivI (±A · 2³⁶) (S · f)` in 64-bit arithmetic (`rdiv36f_eq`, under `rfitf A S f`),
+without forming `S · f`. -/
+def rdiv36f (neg : Bool) (A S f : UInt64) : Int64 :=
+  let q := A / S
+  let r := A % S
+  if S ≤ 268435456 then shLoop2 S 36 f neg 1 q r
+  else if S ≤ 70368744177664 then shLoop2 S 18 f neg 2 q r
+  else if S ≤ 4503599627370496 then shLoop2 S 12 f neg 3 q r
+  else if S ≤ 36028797018963968 then shLoop2 S 9 f neg 4 q r
+  else if S ≤ 288230376151711744 then shLoop2 S 6 f neg 6 q r
+  else if S ≤ 1152921504606846976 then shLoop2 S 4 f neg 9 q r
+  else if S ≤ 2305843009213693952 then shLoop2 S 3 f neg 12 q r
+  else shLoop2 S 2 f neg 18 q r
+
+/-- **64-bit rounded division by a product.** Under `rfitf A S f`,
+`rdiv36f neg A S f = roundDivI (±(A · 2³⁶)) (S · f)`. -/
+theorem rdiv36f_eq (neg : Bool) (A S f : UInt64) (h : rfitf A S f = true) :
+    (rdiv36f neg A S f).toInt = roundDivI (sgnI neg (A.toNat * 2 ^ 36)) ((S.toNat * f.toNat : Nat) : Int) := by
+  simp only [rfitf, rfit, Bool.and_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨hB0, hB⟩, hq⟩, hf0⟩, hf⟩ := h
+  have hB0' : 0 < S.toNat := by
+    have : S.toNat ≠ 0 := fun e => hB0 (UInt64.toNat_inj.mp (by simpa using e))
+    omega
+  have hf0' : 0 < f.toNat := by
+    have : f.toNat ≠ 0 := fun e => hf0 (UInt64.toNat_inj.mp (by simpa using e))
+    omega
+  have hf' : f.toNat ≤ 2 ^ 62 := UInt64.le_iff_toNat_le.mp hf
+  have hB' : S.toNat ≤ 2 ^ 62 := UInt64.le_iff_toNat_le.mp hB
+  have hq' : A.toNat / S.toNat < 2 ^ 26 := by
+    have := UInt64.lt_iff_toNat_lt.mp hq; rwa [UInt64.toNat_div] at this
+  have key : ∀ (c : UInt64) (n : Nat), c.toNat * n = 36 → c.toNat < 64 →
+      S.toNat * 2 ^ c.toNat ≤ 2 ^ 64 →
+      (shLoop2 S c f neg n (A / S) (A % S)).toInt =
+        roundDivI (sgnI neg (A.toNat * 2 ^ 36)) ((S.toNat * f.toNat : Nat) : Int) := by
+    intro c n hcn hc hBc
+    rw [shLoop2_eq S c f neg hB0' hB' hf0' hf' hc hBc n _ _
+      (by rw [UInt64.toNat_mod]; exact Nat.mod_lt _ hB0')
+      (by rw [hcn, UInt64.toNat_div]
+          have := Nat.mul_le_mul_right (2 ^ 36) (show A.toNat / S.toNat + 1 ≤ 2 ^ 26 by omega)
+          omega)]
+    rw [hcn, UInt64.toNat_div, UInt64.toNat_mod]
+    congr 2
+    have e := Nat.div_add_mod A.toNat S.toNat
+    generalize A.toNat / S.toNat = a at e
+    generalize A.toNat % S.toNat = b at e
+    rw [← e]
+    grind
+  unfold rdiv36f
+  simp only [UInt64.le_iff_toNat_le, UInt64.reduceToNat]
+  split
+  · exact key 36 1 rfl (by decide) (by simp only [UInt64.reduceToNat]; omega)
+  split
+  · exact key 18 2 rfl (by decide) (by simp only [UInt64.reduceToNat]; omega)
+  split
+  · exact key 12 3 rfl (by decide) (by simp only [UInt64.reduceToNat]; omega)
+  split
+  · exact key 9 4 rfl (by decide) (by simp only [UInt64.reduceToNat]; omega)
+  split
+  · exact key 6 6 rfl (by decide) (by simp only [UInt64.reduceToNat]; omega)
+  split
+  · exact key 4 9 rfl (by decide) (by simp only [UInt64.reduceToNat]; omega)
+  split
+  · exact key 3 12 rfl (by decide) (by simp only [UInt64.reduceToNat]; omega)
+  · exact key 2 18 rfl (by decide) (by simp only [UInt64.reduceToNat]; omega)
+
 /-- A 64-bit product of a factor below `2³¹` and one at most `2³⁰` does not wrap. -/
 theorem mul64_toInt (a x : Int64) (ha : a.toInt.natAbs < 2 ^ 31) (hx : x.toInt.natAbs ≤ 2 ^ 30) :
     (a * x).toInt = a.toInt * x.toInt ∧ (a.toInt * x.toInt).natAbs < 2 ^ 61 := by
@@ -1289,15 +1561,17 @@ theorem ratW_eq (S P : UInt64) : ratW S P = mkRat (S.toNat : Int) P.toNat := by
   if ux < 2147483648 && uy < 2147483648 then ux * ux + uy * uy else 0
 
 /-- The 64-bit fast path of `mkSeg` (task 7.9c), `none` when a range guard fails. Every
-product is guarded by `mulOk`, every rounded division by `rfit`, the square root by
+product is guarded by `mulOk`, every rounded division by `rfitf`, the square root by
 `sqrtW`'s `Y < 2⁸²`, the linear maps by `IMatW.ok` and `|dx|, |dy| ≤ 2³⁰`; within those
 ranges no `UInt64`/`Int64` operation wraps (theorems `mulW_toNat`, `mul128_eq`,
-`isqrtW_eq`, `gcd64_eq`, `rdiv36_eq`, `lin64_toInt`, `abs64_toNat`, `IMatW.of_ok`,
+`isqrtW_eq`, `gcd64_eq`, `rdiv36f_eq`, `lin64_toInt`, `abs64_toNat`, `IMatW.of_ok`,
 `ratW_eq`), so the values are those of `mkSegExact`: with `pl = S / P` (`P = qd·2²⁰`),
-`ax = roundDivI(2¹⁶·r·P·dx, r.den·S) = roundDivI(±(r.num·qd·|dx|)·2³⁶, r.den·S)` (`roundDivI`
+`ax = roundDivI(2¹⁶·r·P·dx, r.den·S) = roundDivI(±(r.num·qd·|dx|)·2³⁶, S·r.den)` (`roundDivI`
 depends only on the value of the fraction), likewise `nx` (divisor `·k.den`) and
-`tx = roundDivI(±(|ux|·qd/g')·2³⁶, (m.den/g')·S)` with `g' = gcd(qd, m.den)`. Tested against
-`mkSegExact` and `mkSegSpec` in `raster-stroke-spec`. -/
+`tx = roundDivI(±(|ux|·qd/g')·2³⁶, S·(m.den/g'))` with `g' = gcd(qd, m.den)`. The divisors
+are not formed (task 13.20: `S ≈ |u|·qd·2²⁰` and `r.den` up to `2·10⁶` for a `Fixed` line
+width, so `S·r.den` exceeded `2⁶⁴` on most chords of plots); `rdiv36f` divides by `S`, then by
+the factor. Tested against `mkSegExact` and `mkSegSpec` in `raster-stroke-spec`. -/
 def mkSegW (pen : Pen) (metric : Metric) (p q : FPt) (smooth : Bool) : Option SegG :=
   let dx := q.x - p.x
   let dy := q.y - p.y
@@ -1331,16 +1605,16 @@ def mkSegW (pen : Pen) (metric : Metric) (p q : FPt) (smooth : Bool) : Option Se
   let aux := abs64 ux
   let auy := abs64 uy
   let rq := pen.rN * qd
-  let hd := pen.rD * S
-  let hk := hd * k.den
+  -- The divisors are `S·r.den`, `S·r.den·k.den` and `S·(den/g')`: `rdiv36f` divides by `S`
+  -- and by the small factor in turn (task 13.20; their products often exceed `2⁶⁴`).
+  let fk := pen.rD * k.den
   -- `tx = roundDivI(2³⁶·ux·qd, den·S)`; `qd ≈ den²` (the gcd `g` is small), so cancel
-  -- `gcd(qd, den)` first to keep the divisor within 64 bits.
+  -- `gcd(qd, den)` first to keep the numerator small.
   let g' := gcd64 96 qd m.den
   let qd' := qd / g'
-  let td := (m.den / g') * S
+  let fm := m.den / g'
   if !(g' != 0 && mulOk pen.rN qd && mulOk rq adx && mulOk rq ady && mulOk rq abx &&
-      mulOk rq aby && mulOk aux qd' && mulOk auy qd' && mulOk pen.rD S && mulOk hd k.den &&
-      mulOk (m.den / g') S) then
+      mulOk rq aby && mulOk aux qd' && mulOk auy qd' && mulOk pen.rD k.den) then
     none else
   let Ax := rq * adx
   let Ay := rq * ady
@@ -1348,12 +1622,13 @@ def mkSegW (pen : Pen) (metric : Metric) (p q : FPt) (smooth : Bool) : Option Se
   let By := rq * aby
   let Tx := aux * qd'
   let Ty := auy * qd'
-  if !(rfit Ax hd && rfit Ay hd && rfit Bx hk && rfit By hk && rfit Tx td && rfit Ty td) then
+  if !(rfitf Ax S pen.rD && rfitf Ay S pen.rD && rfitf Bx S fk && rfitf By S fk &&
+      rfitf Tx S fm && rfitf Ty S fm) then
     none else
-  some (mkFrame p q len smooth pen.lim (rdiv36 (dx6 < 0) Ax hd).toInt
-    (rdiv36 (dy6 < 0) Ay hd).toInt (rdiv36 (bx < 0) Bx hk).toInt
-    (rdiv36 (by' < 0) By hk).toInt (rdiv36 (ux < 0) Tx td).toInt
-    (rdiv36 (uy < 0) Ty td).toInt)
+  some (mkFrame p q len smooth pen.lim (rdiv36f (dx6 < 0) Ax S pen.rD).toInt
+    (rdiv36f (dy6 < 0) Ay S pen.rD).toInt (rdiv36f (bx < 0) Bx S fk).toInt
+    (rdiv36f (by' < 0) By S fk).toInt (rdiv36f (ux < 0) Tx S fm).toInt
+    (rdiv36f (uy < 0) Ty S fm).toInt)
 
 /-- The geometry of the chord `p → q`: the 64-bit path `mkSegW` when its range guards hold,
 else the exact `mkSegExact` (task 7.9c; the two agree — see `mkSegW`). -/
