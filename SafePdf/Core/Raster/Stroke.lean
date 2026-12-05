@@ -124,6 +124,12 @@ that are handed, all together, to 7.2a's scanline filler with the **nonzero** ru
   (`streamS`, `SolidS`); `streamS_eq` and `strokeDPathS_eq` (the same checked outline as
   `strokeDPathC`), and the `@[csimp]` lemma `strokeDPathC_eq_strokeDPathS` makes the compiler run
   it, so a single subpath of a million segments no longer holds its points and chords.
+* **Dashed paths streamed too** (task 13.58, section 9b): a first pass sums the subpaths' dash
+  estimates without storing chords (`lenScan`, `lenScan_eq`), each subpath's walk gets its fuel
+  from a scan of its own points (`look`, `LenS`), and the dash walk runs chord by chord as the
+  path is walked (`streamD`, `DashS`, `dashOne`); `streamD_eq` and `strokeDPathS_eq` (the same
+  checked outline as `strokeDPathC`, through `dashLoopC_some`, `dashLoopC_walk`, `walkL_chords`,
+  `DashS.finish_ofPts`).
 
 ## Tested (`#guard`s below, suites `Tests/RasterStroke.lean`, `Tests/RasterStrokeSpec.lean`)
 
@@ -2574,9 +2580,10 @@ So:
 
 A solid path is flattened and its chords made one subpath at a time, as the path is walked
 (`streamC`, `streamC_subpaths`). Before, every subpath was flattened (`subpaths`) and given its
-chords (`mkSegs`) first. A dashed path still does both first, because it needs every subpath's
-dash estimate. Since task 13.56 a solid subpath is not collected either: `streamS` (below) makes
-and strokes each chord as its point arrives.
+chords (`mkSegs`) first. `strokeDPathC` itself still does both first for a dashed path, because it
+needs every subpath's dash estimate. Since task 13.56 a solid subpath is not collected either:
+`streamS` (below) makes and strokes each chord as its point arrives; since task 13.58 the compiled
+code streams dashed paths as well (`streamD`, after a first pass for the estimates).
 
 **Sharing.** The loops carry the edge count `n` next to the edges and never read the size of an
 array after handing it to the next step: the compiler moves such a read to its use, after the
@@ -3542,8 +3549,645 @@ theorem streamS_eq (cfg : Config) (b : Budget) (line : LineStyle) (dm : Int) (pe
     · exact streamS_eq cfg b line dm pen metric rest
         ⟨#[], ⟨#[(st.start, false)], false, false⟩, st.start, st.start⟩ _ _ _ rfl
 
-/-- `strokeDPathC` with solid paths streamed point by point (`streamS`; dashed paths as in
-`strokeDPathC`). The compiler runs it for `strokeDPathC` (`strokeDPathC_eq_strokeDPathS`). -/
+/-! ### Dashed strokes streamed chord by chord (task 13.58)
+
+A dashed path used to be flattened whole (`subpaths`) and given every chord (`mkSegs`) before its
+first edge was charged: the dash budget needs every subpath's estimate (`dashEstimate`, from its
+total length) to choose between the dash walk and the solid stroke (a path whose estimates sum
+above `Config.maxDashSteps`), and the walk of a subpath needs its fuel
+(`segs.size + estimate + 1`) before its first step. A long dashed path held about as much as the
+unstreamed solid stroke did (478 MB for a million segments). Now:
+
+* **First pass** (`lenScan`): the sum of the subpaths' estimates, walking the path once and
+  keeping only the current subpath's chord count, length and last point (`LenS`); no chord is
+  stored. `lenScan_eq`: it is the sum `strokeDPathC` compares with `maxDashSteps`.
+* **Fuel of a subpath** (`look`): when a subpath starts, the rest of it is scanned the same way
+  (`LenS`), so its walk starts with exactly `strokeSubC`'s fuel.
+* **Streamed dash walk** (`streamD`, `DashS`): each chord is made as its point arrives and the
+  walk over the *previous* chord runs then (`chordD`), because a dash running past the end of a
+  chord needs the next chord for its join (`dashThroughN`); the subpath's last chord is walked at
+  its end with no next chord (`DashS.finish`). The steps on one chord are `dashOne`, the steps of
+  `dashLoopC` while it stays on that chord (`dashLoopC_some`), so the walk over a subpath's
+  chords is `dashLoopC` (`dashLoopC_walk`, `walkL_chords`, `DashS.finish_ofPts`).
+
+`streamD_eq` (against `streamC` with dashes) and `strokeDPathS_eq` (now streaming both branches)
+give the same checked outline as `strokeDPathC`; the `@[csimp]` lemma
+`strokeDPathC_eq_strokeDPathS` runs it. Each chord's geometry is computed three times (first pass,
+the subpath's fuel, the walk) instead of once; the memory held is the path, the current subpath's
+few chords and the checked edges. -/
+
+/-- `dashThrough` with the next chord given (`nx`) instead of read from the chord array. -/
+def dashThroughN (line : LineStyle) (dm : Int) (pen : Pen) (nx : Option SegG) (es : Array Edge)
+    (g : SegG) (d : DashSt) : Array Edge :=
+  let c0 := Ctr.ofPt (along g d.s)
+  let es1 := if d.fresh then capStart line.cap pen es g c0 else es
+  let es2 := emit pen es1 (quadPts g c0 (.ofFPt g.q))
+  match nx with
+  | some g2 => join line.join dm pen es2 g g2
+  | none => capEnd line.cap pen es2 g (.ofFPt g.q)
+
+/-- `dashThrough` reads only the chord after the current one. -/
+theorem dashThrough_eq_N (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (es : Array Edge) (g : SegG) (d : DashSt) :
+    dashThrough line dm pen segs es g d = dashThroughN line dm pen segs[d.i + 1]? es g d := rfl
+
+/-- A dash walk in progress: the fuel left, the walking state and the checked edges. -/
+structure DW where
+  /-- Fuel left (`dashLoopC`'s). -/
+  fuel : Nat
+  /-- The walking state. -/
+  d : DashSt
+  /-- The checked edges. -/
+  c : Chk
+
+/-- The steps of `dashLoopC` on the chord `g` (followed by the chord `nx`, if any): they run
+until the walk moves on to the next chord, stops, or runs out of fuel. -/
+def dashOne (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (arr : Array Rat) (g : SegG)
+    (nx : Option SegG) : Nat → DashSt → Array Edge → Nat → Nat → DW
+  | 0, d, es, n, est => ⟨0, d, ⟨es, n, est, false⟩⟩
+  | fuel + 1, d, es, n, est =>
+    let left := g.len - d.s
+    if d.rem ≤ left then
+      let es' := if d.idx % 2 = 0 then dashEnd line pen es g d else es
+      let idx' := if d.idx + 1 < arr.size then d.idx + 1 else 0
+      let c := b.step est n es'
+      if c.stop then ⟨fuel, d, c⟩ else
+      dashOne b line dm pen arr g nx fuel
+        { d with s := d.s + d.rem, idx := idx', rem := arr[idx']?.getD 0, fresh := true } es'
+        c.n c.est
+    else if left ≤ 0 then ⟨fuel, { d with i := d.i + 1, s := 0 }, ⟨es, n, est, false⟩⟩
+    else
+      let es' := if d.idx % 2 = 0 then dashThroughN line dm pen nx es g d else es
+      ⟨fuel, { d with i := d.i + 1, s := 0, rem := d.rem - left, fresh := false },
+        b.step est n es'⟩
+
+/-- A checked step keeps the edges it was given. -/
+theorem Budget.step_es (b : Budget) (est n : Nat) (es' : Array Edge) : (b.step est n es').es = es' :=
+  rfl
+
+/-- **`dashLoopC` on a chord**: the steps on the current chord (`dashOne`), then, unless they
+stopped, the walk from where they left off. -/
+theorem dashLoopC_some (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (arr : Array Rat) (g : SegG) : ∀ (fuel : Nat) (d : DashSt) (es : Array Edge) (n est : Nat),
+    segs[d.i]? = some g →
+    dashLoopC b line dm pen segs arr fuel d es n est =
+      (let r := dashOne b line dm pen arr g segs[d.i + 1]? fuel d es n est
+       if r.c.stop then r.c else dashLoopC b line dm pen segs arr r.fuel r.d r.c.es r.c.n r.c.est)
+  | 0, _, _, _, _, _ => rfl
+  | fuel + 1, d, es, n, est, hg => by
+    simp only [dashLoopC, dashOne, hg]
+    by_cases h1 : d.rem ≤ g.len - d.s
+    · simp only [h1, ↓reduceIte]
+      generalize (if d.idx % 2 = 0 then dashEnd line pen es g d else es) = e1
+      by_cases hs : (b.step est n e1).stop = true
+      · simp only [hs, ↓reduceIte]
+      · simp only [hs, Bool.false_eq_true, ↓reduceIte]
+        exact dashLoopC_some b line dm pen segs arr g fuel _ _ _ _ hg
+    · simp only [h1, ↓reduceIte]
+      by_cases h2 : g.len - d.s ≤ 0
+      · simp only [h2, ↓reduceIte, Bool.false_eq_true]
+      · simp only [h2, ↓reduceIte, dashThrough_eq_N, Budget.step_es]
+        rfl
+
+/-- `dashOne` ends on the next chord, out of fuel, or stopped. -/
+theorem dashOne_end (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (arr : Array Rat)
+    (g : SegG) (nx : Option SegG) : ∀ (fuel : Nat) (d : DashSt) (es : Array Edge) (n est : Nat),
+    (dashOne b line dm pen arr g nx fuel d es n est).d.i = d.i + 1 ∨
+      (dashOne b line dm pen arr g nx fuel d es n est).fuel = 0 ∨
+      (dashOne b line dm pen arr g nx fuel d es n est).c.stop = true
+  | 0, _, _, _, _ => Or.inr (Or.inl rfl)
+  | fuel + 1, d, es, n, est => by
+    simp only [dashOne]
+    by_cases h1 : d.rem ≤ g.len - d.s
+    · simp only [h1, ↓reduceIte]
+      generalize (if d.idx % 2 = 0 then dashEnd line pen es g d else es) = e1
+      by_cases hs : (b.step est n e1).stop = true
+      · simp only [hs, ↓reduceIte, or_true]
+      · simp only [hs, Bool.false_eq_true, ↓reduceIte]
+        exact dashOne_end b line dm pen arr g nx fuel _ _ _ _
+    · simp only [h1, ↓reduceIte]
+      by_cases h2 : g.len - d.s ≤ 0
+      · simp only [h2, ↓reduceIte, true_or]
+      · simp only [h2, ↓reduceIte, true_or]
+
+/-- One chord of the walk, unless it stopped: `dashOne` from the walk's state. -/
+def walkStep (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (arr : Array Rat) (w : DW)
+    (g : SegG) (nx : Option SegG) : DW :=
+  if w.c.stop then w else dashOne b line dm pen arr g nx w.fuel w.d w.c.es w.c.n w.c.est
+
+/-- The walk over a list of chords, each followed by the next. -/
+def walkL (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (arr : Array Rat) :
+    List SegG → DW → DW
+  | [], w => w
+  | g :: rest, w => walkL b line dm pen arr rest (walkStep b line dm pen arr w g rest.head?)
+
+/-- A stopped walk stays as it is. -/
+theorem walkL_stop (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (arr : Array Rat) :
+    ∀ (l : List SegG) (w : DW), w.c.stop = true → walkL b line dm pen arr l w = w
+  | [], _, _ => rfl
+  | g :: rest, w, h => by
+    simp only [walkL, walkStep, h, ↓reduceIte]
+    exact walkL_stop b line dm pen arr rest w h
+
+/-- A walk out of fuel stays as it is. -/
+theorem walkL_fuel (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (arr : Array Rat) :
+    ∀ (l : List SegG) (w : DW), w.fuel = 0 → w.c.stop = false → walkL b line dm pen arr l w = w
+  | [], _, _, _ => rfl
+  | g :: rest, w, h0, hs => by
+    obtain ⟨f, d, ⟨es, n, est, st⟩⟩ := w
+    simp only at h0 hs
+    subst h0 hs
+    simp only [walkL, walkStep, Bool.false_eq_true, ↓reduceIte, dashOne]
+    exact walkL_fuel b line dm pen arr rest _ rfl rfl
+
+/-- **The walk over a subpath's chords is `dashLoopC`**: from chord `d.i` on, chord by chord. -/
+theorem dashLoopC_walk (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (arr : Array Rat) : ∀ (gs : List SegG) (fuel : Nat) (d : DashSt) (es : Array Edge) (n est : Nat),
+    segs.toList.drop d.i = gs →
+    dashLoopC b line dm pen segs arr fuel d es n est =
+      (walkL b line dm pen arr gs ⟨fuel, d, ⟨es, n, est, false⟩⟩).c
+  | [], fuel, d, es, n, est, h => by
+    have hn : segs[d.i]? = none := by
+      rw [← Array.getElem?_toList, ← List.head?_drop, h]; rfl
+    cases fuel with
+    | zero => rfl
+    | succ fuel => simp only [dashLoopC, hn, walkL]
+  | g :: rest, fuel, d, es, n, est, h => by
+    have hg : segs[d.i]? = some g := by
+      rw [← Array.getElem?_toList, ← List.head?_drop, h]; rfl
+    have hx : segs[d.i + 1]? = rest.head? := by
+      rw [← Array.getElem?_toList, ← List.head?_drop, ← List.tail_drop, h]; rfl
+    rw [dashLoopC_some b line dm pen segs arr g fuel d es n est hg, hx]
+    simp only [walkL, walkStep, Bool.false_eq_true, ↓reduceIte]
+    have hend := dashOne_end b line dm pen arr g rest.head? fuel d es n est
+    generalize dashOne b line dm pen arr g rest.head? fuel d es n est = r at hend ⊢
+    obtain ⟨rf, rd, ⟨res, rn, rest', rs⟩⟩ := r
+    cases rs
+    · simp only [Bool.false_eq_true, ↓reduceIte, or_false] at hend ⊢
+      rcases hend with hi | h0
+      · exact dashLoopC_walk b line dm pen segs arr rest rf rd res rn rest'
+          (by rw [hi, ← List.tail_drop, h]; rfl)
+      · subst h0
+        rw [walkL_fuel b line dm pen arr rest _ rfl rfl]
+        rfl
+    · simp only [↓reduceIte]
+      rw [walkL_stop b line dm pen arr rest _ rfl]
+
+/-- A new chord of a streamed dashed subpath: the previous chord (if any) is walked now that its
+successor is known, and the new one waits. Nothing happens once stopped. -/
+def chordD (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (arr : Array Rat)
+    (s : DW × Option SegG) (g : SegG) : DW × Option SegG :=
+  if s.1.c.stop then s
+  else
+    match s.2 with
+    | none => (s.1, some g)
+    | some g1 => (walkStep b line dm pen arr s.1 g1 (some g), some g)
+
+/-- Chords added to a stopped walk change nothing. -/
+theorem foldl_chordD_stop (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (arr : Array Rat) : ∀ (l : List SegG) (s : DW × Option SegG), s.1.c.stop = true →
+    l.foldl (chordD b line dm pen arr) s = s
+  | [], _, _ => rfl
+  | g :: rest, s, h => by
+    simp only [List.foldl_cons, chordD, h, ↓reduceIte]
+    exact foldl_chordD_stop b line dm pen arr rest s h
+
+/-- **Walking the waiting chord and the new ones** is walking the chords as they arrive
+(`chordD`), then the one still waiting. -/
+theorem walkL_chords (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (arr : Array Rat) :
+    ∀ (l : List SegG) (w : DW) (pend : Option SegG),
+    walkL b line dm pen arr (pend.toList ++ l) w =
+      walkL b line dm pen arr (l.foldl (chordD b line dm pen arr) (w, pend)).2.toList
+        (l.foldl (chordD b line dm pen arr) (w, pend)).1
+  | [], w, pend => by simp
+  | g :: rest, w, pend => by
+    by_cases hs : w.c.stop = true
+    · rw [walkL_stop b line dm pen arr _ w hs,
+        foldl_chordD_stop b line dm pen arr _ (w, pend) hs, walkL_stop b line dm pen arr _ w hs]
+    · simp only [Bool.not_eq_true] at hs
+      cases pend with
+      | none =>
+        simp only [List.foldl_cons, chordD, hs, Bool.false_eq_true, ↓reduceIte]
+        rw [← walkL_chords b line dm pen arr rest w (some g)]
+        rfl
+      | some g1 =>
+        simp only [List.foldl_cons, chordD, hs, Bool.false_eq_true, ↓reduceIte]
+        rw [← walkL_chords b line dm pen arr rest _ (some g)]
+        rfl
+
+/-- After chords were added, none waits only if none waited before and either no chord came or
+the walk had stopped. -/
+theorem foldl_chordD_none (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (arr : Array Rat) : ∀ (l : List SegG) (s : DW × Option SegG),
+    (l.foldl (chordD b line dm pen arr) s).2 = none → s.2 = none ∧ (l = [] ∨ s.1.c.stop = true)
+  | [], s, h => ⟨h, Or.inl rfl⟩
+  | g :: rest, s, h => by
+    simp only [List.foldl_cons] at h
+    have ih := foldl_chordD_none b line dm pen arr rest _ h
+    by_cases hs : s.1.c.stop = true
+    · simp only [chordD, hs, ↓reduceIte] at ih
+      exact ⟨ih.1, Or.inr hs⟩
+    · simp only [Bool.not_eq_true] at hs
+      simp only [chordD, hs, Bool.false_eq_true, ↓reduceIte] at ih
+      cases h2 : s.2 <;> simp [h2] at ih
+
+/-- A dashed subpath walked as its points arrive: the walk, the chord waiting for its successor,
+the first point and the last point. -/
+structure DashS where
+  /-- The walk over the chords before the waiting one. -/
+  w : DW
+  /-- The last chord, not walked yet. -/
+  pend : Option SegG
+  /-- The first point. -/
+  p0 : Option (FPt × Bool)
+  /-- The last point (`(0, false)` without points). -/
+  lp : FPt × Bool
+
+/-- What a streamed dashed subpath of the points `pts` holds, started with fuel `F` and walking
+state `d0` from the checked edges `es` (`n` of them, charged `est`). -/
+def DashS.ofPts (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (metric : Metric)
+    (arr : Array Rat) (F : Nat) (d0 : DashSt) (pts : Array (FPt × Bool)) (es : Array Edge)
+    (n est : Nat) : DashS :=
+  let A := segAcc pen metric pts
+  let r := A.1.foldl (chordD b line dm pen arr) (⟨F, d0, ⟨es, n, est, false⟩⟩, none)
+  ⟨r.1, r.2, pts[0]?, A.2⟩
+
+/-- One more point of a dashed subpath: its chord (`chordD`), unless it repeats the last point;
+once stopped, the chord is not made. -/
+def DashS.push (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (metric : Metric)
+    (arr : Array Rat) (s : DashS) (q : FPt × Bool) : DashS :=
+  match s with
+  | ⟨w, pend, p0, lp⟩ =>
+    match p0 with
+    | none => ⟨w, pend, some q, q⟩
+    | some p =>
+      if q.1 = lp.1 then ⟨w, pend, some p, lp⟩
+      else if w.c.stop then ⟨w, pend, some p, q⟩
+      else
+        let r := chordD b line dm pen arr (w, pend) (mkSeg pen metric lp.1 q.1 lp.2)
+        ⟨r.1, r.2, some p, q⟩
+
+/-- **Pushing a point to the streamed dashed state is streaming the pushed points.** -/
+theorem DashS.push_ofPts (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (metric : Metric)
+    (arr : Array Rat) (F : Nat) (d0 : DashSt) (pts : Array (FPt × Bool)) (es : Array Edge)
+    (n est : Nat) (q : FPt × Bool) :
+    (DashS.ofPts b line dm pen metric arr F d0 pts es n est).push b line dm pen metric arr q =
+      DashS.ofPts b line dm pen metric arr F d0 (pts.push q) es n est := by
+  unfold DashS.ofPts DashS.push
+  rw [segAcc_push, getElem?_zero_push]
+  by_cases h : pts.size = 0
+  · have he : pts = #[] := Array.eq_empty_of_size_eq_zero h
+    subst he
+    simp [segAcc]
+  · simp only [h, ↓reduceIte]
+    have h0 : 0 < pts.size := by omega
+    obtain ⟨p, hp⟩ : ∃ p, pts[0]? = some p := ⟨pts[0], Array.getElem?_eq_getElem h0⟩
+    rw [hp]
+    dsimp only
+    generalize segAcc pen metric pts = A
+    obtain ⟨segs, lq, ls⟩ := A
+    unfold segStep
+    dsimp only
+    by_cases hq : q.1 = lq
+    · simp [hq]
+    · simp only [hq, ↓reduceIte, Array.foldl_push]
+      generalize segs.foldl (chordD b line dm pen arr) (⟨F, d0, ⟨es, n, est, false⟩⟩, none) = r
+      obtain ⟨w, pend⟩ := r
+      by_cases hs : w.c.stop = true
+      · simp [hs, chordD]
+      · simp only [hs, Bool.false_eq_true, ↓reduceIte]
+
+/-- `cubicPts`, streamed into a dashed subpath: the same points pushed one by one. -/
+def DashS.cubic (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (metric : Metric)
+    (arr : Array Rat) (n : Nat) (p0 p1 p2 p3 : FPt) : (fuel k : Nat) → DashS → DashS
+  | 0, _, s => s
+  | fuel + 1, k, s =>
+    let q := if k = n then (p3, false) else (bezAt n k p0 p1 p2 p3, true)
+    DashS.cubic b line dm pen metric arr n p0 p1 p2 p3 fuel (k + 1)
+      (s.push b line dm pen metric arr q)
+
+/-- Streaming a curve's points into a dashed subpath is streaming the points `cubicPts`
+appends. -/
+theorem DashS.cubic_ofPts (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (metric : Metric)
+    (arr : Array Rat) (n : Nat) (p0 p1 p2 p3 : FPt) (F : Nat) (d0 : DashSt) (es : Array Edge)
+    (m est : Nat) : ∀ (fuel k : Nat) (pts : Array (FPt × Bool)),
+    DashS.cubic b line dm pen metric arr n p0 p1 p2 p3 fuel k
+        (DashS.ofPts b line dm pen metric arr F d0 pts es m est) =
+      DashS.ofPts b line dm pen metric arr F d0 (cubicPts n p0 p1 p2 p3 fuel k pts) es m est
+  | 0, _, _ => rfl
+  | fuel + 1, k, pts => by
+    simp only [DashS.cubic, cubicPts]
+    rw [DashS.push_ofPts]
+    exact DashS.cubic_ofPts b line dm pen metric arr n p0 p1 p2 p3 F d0 es m est fuel (k + 1) _
+
+/-- The end of a streamed dashed subpath: the dot of a subpath without chords, else the walk over
+the waiting (last) chord, which has no successor. -/
+def DashS.finish (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (arr : Array Rat)
+    (s : DashS) (drawn : Bool) : Chk :=
+  match s with
+  | ⟨w, pend, p0, _⟩ =>
+    match pend with
+    | none => b.step w.c.est w.c.n (degenAt line pen p0 drawn w.c.es)
+    | some g => (walkStep b line dm pen arr w g none).c
+
+/-- The walking state a dashed subpath starts with (`strokeSubC`'s). -/
+def dashD0 (arr : Array Rat) (ph : Rat) : DashSt :=
+  let st := dashStartGo arr ph arr.size 0 0
+  { idx := st.1, rem := st.2 }
+
+/-- **Ending the streamed dashed state is stroking the collected subpath** (`strokeSubC`, dashed),
+when it started with the subpath's fuel. -/
+theorem DashS.finish_ofPts (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (metric : Metric) (arr : Array Rat) (per ph : Rat) (pts : Array (FPt × Bool))
+    (closed drawn : Bool) (es : Array Edge) (n est dest F : Nat)
+    (hF : F = (mkSegs pen metric pts).size + dest + 1) :
+    (DashS.ofPts b line dm pen metric arr F (dashD0 arr ph) pts es n est).finish b line dm pen arr
+        drawn =
+      strokeSubC b line dm pen (some (arr, per, ph)) (mkSegs pen metric pts) ⟨pts, closed, drawn⟩
+        dest es n est := by
+  unfold DashS.ofPts DashS.finish strokeSubC
+  rw [mkSegs_eq_segAcc] at hF ⊢
+  generalize segAcc pen metric pts = A at hF ⊢
+  obtain ⟨segs, _, _⟩ := A
+  dsimp only at hF ⊢
+  by_cases hs : segs.size = 0
+  · have he : segs = #[] := Array.eq_empty_of_size_eq_zero hs
+    subst he
+    simp [degenSub_eq_degenAt]
+  · simp only [hs, ↓reduceIte]
+    subst hF
+    have hl := dashLoopC_walk b line dm pen segs arr segs.toList (segs.size + dest + 1)
+      (dashD0 arr ph) es n est (by simp [dashD0])
+    refine Eq.trans ?_ hl.symm
+    have hw := walkL_chords b line dm pen arr segs.toList
+      ⟨segs.size + dest + 1, dashD0 arr ph, ⟨es, n, est, false⟩⟩ none
+    have hnone := foldl_chordD_none b line dm pen arr segs.toList
+      (⟨segs.size + dest + 1, dashD0 arr ph, ⟨es, n, est, false⟩⟩, none)
+    rw [Array.foldl_toList] at hw hnone
+    simp only [Option.toList_none, List.nil_append] at hw
+    rw [hw]
+    generalize segs.foldl (chordD b line dm pen arr)
+      (⟨segs.size + dest + 1, dashD0 arr ph, ⟨es, n, est, false⟩⟩, none) = r at hnone ⊢
+    obtain ⟨w, pend⟩ := r
+    cases pend with
+    | none =>
+      have := (hnone rfl).2
+      simp only [Bool.false_eq_true, or_false] at this
+      exact absurd (Array.toList_eq_nil_iff.1 this) (fun he => hs (by simp [he]))
+    | some g => rfl
+
+/-- The chord count, total length, whether there is a point, and the last point of a subpath being
+scanned (the first pass and the subpath fuel of a streamed dashed stroke). -/
+structure LenS where
+  /-- Chords so far. -/
+  cnt : Nat
+  /-- Their total user length. -/
+  len : Rat
+  /-- A point was seen. -/
+  has : Bool
+  /-- The last point (`(0, false)` without points). -/
+  lp : FPt × Bool
+
+/-- The scan of the points `pts`. -/
+def LenS.ofPts (pen : Pen) (metric : Metric) (pts : Array (FPt × Bool)) : LenS :=
+  let A := segAcc pen metric pts
+  ⟨A.1.size, totalLen A.1, pts.size != 0, A.2⟩
+
+/-- One more point: its chord is counted and its length added, unless it repeats the last
+point. -/
+def LenS.push (pen : Pen) (metric : Metric) (s : LenS) (q : FPt × Bool) : LenS :=
+  if s.has then
+    if q.1 = s.lp.1 then s
+    else ⟨s.cnt + 1, s.len + (mkSeg pen metric s.lp.1 q.1 s.lp.2).len, true, q⟩
+  else ⟨0, 0, true, q⟩
+
+/-- `totalLen` of one more chord. -/
+theorem totalLen_push (segs : Array SegG) (g : SegG) :
+    totalLen (segs.push g) = totalLen segs + g.len := by
+  unfold totalLen
+  rw [Array.foldl_push]
+
+/-- **Pushing a point to the scan is scanning the pushed points.** -/
+theorem LenS.push_ofPts (pen : Pen) (metric : Metric) (pts : Array (FPt × Bool))
+    (q : FPt × Bool) :
+    (LenS.ofPts pen metric pts).push pen metric q = LenS.ofPts pen metric (pts.push q) := by
+  unfold LenS.ofPts LenS.push
+  rw [segAcc_push]
+  by_cases h : pts.size = 0
+  · simp [h, totalLen]
+  · simp only [h, ↓reduceIte, Array.size_push]
+    generalize segAcc pen metric pts = A
+    obtain ⟨segs, lq, ls⟩ := A
+    unfold segStep
+    dsimp only
+    have hne : pts ≠ #[] := fun he => h (by simp [he])
+    by_cases hq : q.1 = lq
+    · simp [hq, h]
+    · simp [hq, totalLen_push, hne]
+
+/-- `cubicPts`, scanned: the same points pushed one by one. -/
+def LenS.cubic (pen : Pen) (metric : Metric) (n : Nat) (p0 p1 p2 p3 : FPt) :
+    (fuel k : Nat) → LenS → LenS
+  | 0, _, s => s
+  | fuel + 1, k, s =>
+    let q := if k = n then (p3, false) else (bezAt n k p0 p1 p2 p3, true)
+    LenS.cubic pen metric n p0 p1 p2 p3 fuel (k + 1) (s.push pen metric q)
+
+/-- Scanning a curve's points is scanning the points `cubicPts` appends. -/
+theorem LenS.cubic_ofPts (pen : Pen) (metric : Metric) (n : Nat) (p0 p1 p2 p3 : FPt) :
+    ∀ (fuel k : Nat) (pts : Array (FPt × Bool)),
+    LenS.cubic pen metric n p0 p1 p2 p3 fuel k (LenS.ofPts pen metric pts) =
+      LenS.ofPts pen metric (cubicPts n p0 p1 p2 p3 fuel k pts)
+  | 0, _, _ => rfl
+  | fuel + 1, k, pts => by
+    simp only [LenS.cubic, cubicPts]
+    rw [LenS.push_ofPts]
+    exact LenS.cubic_ofPts pen metric n p0 p1 p2 p3 fuel (k + 1) _
+
+/-- The dash estimate of a scanned subpath (`dashEstimate` from its length). -/
+def LenS.est (arr : Array Rat) (per : Rat) (s : LenS) : Nat :=
+  arr.size * (((s.len / per).floor).toNat + 2) + 2
+
+/-- The fuel of a scanned subpath's walk (`strokeSubC`'s `segs.size + estimate + 1`). -/
+def LenS.fuel (arr : Array Rat) (per : Rat) (s : LenS) : Nat := s.cnt + s.est arr per + 1
+
+/-- The scan's estimate is `dashEstimate` of the chords. -/
+theorem LenS.est_ofPts (pen : Pen) (metric : Metric) (arr : Array Rat) (per : Rat)
+    (pts : Array (FPt × Bool)) :
+    (LenS.ofPts pen metric pts).est arr per = dashEstimate arr per (mkSegs pen metric pts) := by
+  unfold LenS.ofPts LenS.est dashEstimate
+  rw [mkSegs_eq_segAcc]
+
+/-- The scan's fuel is `strokeSubC`'s. -/
+theorem LenS.fuel_ofPts (pen : Pen) (metric : Metric) (arr : Array Rat) (per : Rat)
+    (pts : Array (FPt × Bool)) :
+    (LenS.ofPts pen metric pts).fuel arr per =
+      (mkSegs pen metric pts).size + dashEstimate arr per (mkSegs pen metric pts) + 1 := by
+  unfold LenS.fuel
+  rw [LenS.est_ofPts, mkSegs_eq_segAcc]
+  rfl
+
+/-- The scan of the rest of the current subpath: its points up to the next `moveTo` or
+`closePath` (whose closing point counts) or the end of the path. -/
+def look (cfg : Config) (pen : Pen) (metric : Metric) : List DSeg → LenS → (start last : FPt) →
+    LenS
+  | [], s, _, _ => s
+  | .moveTo _ :: _, s, _, _ => s
+  | .lineTo p :: rest, s, start, _ => look cfg pen metric rest (s.push pen metric (p, false)) start p
+  | .curveTo c1 c2 p :: rest, s, start, last =>
+    let k := segCount cfg.segCap (flatness last c1 c2 p) cfg.tol
+    look cfg pen metric rest (LenS.cubic pen metric k last c1 c2 p k 1 s) start p
+  | .closePath :: _, s, start, _ => s.push pen metric (start, false)
+
+/-- **First pass of a dashed stroke**: `acc` plus the dash estimates of the current subpath (its
+scan so far `s`) and of every later one, without storing a chord. -/
+def lenScan (cfg : Config) (pen : Pen) (metric : Metric) (arr : Array Rat) (per : Rat) :
+    List DSeg → LenS → (start last : FPt) → Nat → Nat
+  | [], s, _, _, acc => acc + s.est arr per
+  | .moveTo p :: rest, s, _, _, acc =>
+    lenScan cfg pen metric arr per rest (LenS.ofPts pen metric #[(p, false)]) p p
+      (acc + s.est arr per)
+  | .lineTo p :: rest, s, start, _, acc =>
+    lenScan cfg pen metric arr per rest (s.push pen metric (p, false)) start p acc
+  | .curveTo c1 c2 p :: rest, s, start, last, acc =>
+    let k := segCount cfg.segCap (flatness last c1 c2 p) cfg.tol
+    lenScan cfg pen metric arr per rest (LenS.cubic pen metric k last c1 c2 p k 1 s) start p acc
+  | .closePath :: rest, s, start, _, acc =>
+    lenScan cfg pen metric arr per rest (LenS.ofPts pen metric #[(start, false)]) start start
+      (acc + (s.push pen metric (start, false)).est arr per)
+
+/-- **The first pass sums the subpaths' estimates**: from a state without finished subpaths,
+`acc` plus the estimates of the subpaths the fold finishes and of its current one. -/
+theorem lenScan_eq (cfg : Config) (pen : Pen) (metric : Metric) (arr : Array Rat) (per : Rat) :
+    ∀ (l : List DSeg) (st : PState) (acc : Nat), st.done = #[] →
+    lenScan cfg pen metric arr per l (LenS.ofPts pen metric st.cur.pts) st.start st.last acc =
+      acc + (((l.foldl (pSeg cfg) st).done.toList ++ [(l.foldl (pSeg cfg) st).cur]).map
+        fun s => dashEstimate arr per (mkSegs pen metric s.pts)).sum
+  | [], st, acc, hd => by
+    simp [lenScan, hd, LenS.est_ofPts]
+  | .moveTo p :: rest, st, acc, hd => by
+    simp only [lenScan, List.foldl_cons]
+    rw [lenScan_eq cfg pen metric arr per rest ⟨#[], ⟨#[(p, false)], false, false⟩, p, p⟩ _ rfl,
+      foldl_pSeg_done cfg rest (pSeg cfg st (.moveTo p))]
+    simp [pSeg, hd, LenS.est_ofPts, Nat.add_assoc]
+  | .lineTo p :: rest, st, acc, hd => by
+    simp only [lenScan, List.foldl_cons]
+    rw [LenS.push_ofPts]
+    exact lenScan_eq cfg pen metric arr per rest
+      ⟨st.done, ⟨st.cur.pts.push (p, false), st.cur.closed, true⟩, st.start, p⟩ acc hd
+  | .curveTo c1 c2 p :: rest, st, acc, hd => by
+    simp only [lenScan, List.foldl_cons]
+    rw [LenS.cubic_ofPts]
+    exact lenScan_eq cfg pen metric arr per rest
+      ⟨st.done, ⟨cubicPts (segCount cfg.segCap (flatness st.last c1 c2 p) cfg.tol) st.last c1 c2 p
+        (segCount cfg.segCap (flatness st.last c1 c2 p) cfg.tol) 1 st.cur.pts, st.cur.closed,
+        true⟩, st.start, p⟩ acc hd
+  | .closePath :: rest, st, acc, hd => by
+    simp only [lenScan, List.foldl_cons]
+    rw [lenScan_eq cfg pen metric arr per rest
+        ⟨#[], ⟨#[(st.start, false)], false, false⟩, st.start, st.start⟩ _ rfl,
+      foldl_pSeg_done cfg rest (pSeg cfg st .closePath), LenS.push_ofPts]
+    simp [pSeg, hd, LenS.est_ofPts, Nat.add_assoc]
+
+/-- **Dashed strokes, streamed point by point**: `streamC` with dashes, the current subpath held as
+its streamed dash walk (`DashS`, started with the fuel `look` finds) instead of its points;
+`start`, `last` and `drawn` are the rest of `PState`. Same result (`streamD_eq`). -/
+def streamD (cfg : Config) (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (metric : Metric) (arr : Array Rat) (per : Rat) (d0 : DashSt) :
+    List DSeg → DashS → (start last : FPt) → (drawn : Bool) → Chk
+  | [], s, _, _, drawn => s.finish b line dm pen arr drawn
+  | .moveTo p :: rest, s, _, _, drawn =>
+    let c := s.finish b line dm pen arr drawn
+    if c.stop then c
+    else streamD cfg b line dm pen metric arr per d0 rest
+      (DashS.ofPts b line dm pen metric arr
+        ((look cfg pen metric rest (LenS.ofPts pen metric #[(p, false)]) p p).fuel arr per) d0
+        #[(p, false)] c.es c.n c.est) p p false
+  | .lineTo p :: rest, s, start, _, _ =>
+    streamD cfg b line dm pen metric arr per d0 rest (s.push b line dm pen metric arr (p, false))
+      start p true
+  | .curveTo c1 c2 p :: rest, s, start, last, _ =>
+    let k := segCount cfg.segCap (flatness last c1 c2 p) cfg.tol
+    streamD cfg b line dm pen metric arr per d0 rest
+      (DashS.cubic b line dm pen metric arr k last c1 c2 p k 1 s) start p true
+  | .closePath :: rest, s, start, _, _ =>
+    let c := (s.push b line dm pen metric arr (start, false)).finish b line dm pen arr true
+    if c.stop then c
+    else streamD cfg b line dm pen metric arr per d0 rest
+      (DashS.ofPts b line dm pen metric arr
+        ((look cfg pen metric rest (LenS.ofPts pen metric #[(start, false)]) start start).fuel
+          arr per) d0 #[(start, false)] c.es c.n c.est) start start false
+
+/-- **`streamD` is `streamC` with dashes** (chords by `mkSegs`, each subpath's `dashEstimate`),
+from a state without finished subpaths whose current subpath started with the fuel `look`
+finds. -/
+theorem streamD_eq (cfg : Config) (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (metric : Metric) (arr : Array Rat) (per ph : Rat) :
+    ∀ (l : List DSeg) (st : PState) (es : Array Edge) (n est : Nat), st.done = #[] →
+    streamD cfg b line dm pen metric arr per (dashD0 arr ph) l
+        (DashS.ofPts b line dm pen metric arr
+          ((look cfg pen metric l (LenS.ofPts pen metric st.cur.pts) st.start st.last).fuel
+            arr per) (dashD0 arr ph) st.cur.pts es n est)
+        st.start st.last st.cur.drawn =
+      streamC cfg b line dm pen (some (arr, per, ph))
+        (fun s => (mkSegs pen metric s.pts, s, dashEstimate arr per (mkSegs pen metric s.pts)))
+        l st es n est
+  | [], st, es, n, est, hd => by
+    simp only [streamD, look, streamC, hd, List.nil_append, Array.toList_empty,
+      strokeSubsC_single]
+    exact DashS.finish_ofPts b line dm pen metric arr per ph st.cur.pts st.cur.closed
+      st.cur.drawn es n est _ _ (LenS.fuel_ofPts pen metric arr per st.cur.pts)
+  | .moveTo p :: rest, st, es, n, est, hd => by
+    rw [show look cfg pen metric (.moveTo p :: rest) (LenS.ofPts pen metric st.cur.pts) st.start
+      st.last = LenS.ofPts pen metric st.cur.pts from rfl]
+    simp only [streamD, streamC, pSeg, hd, List.push_toArray, List.nil_append,
+      strokeSubsC_single]
+    rw [DashS.finish_ofPts b line dm pen metric arr per ph st.cur.pts st.cur.closed
+      st.cur.drawn es n est _ _ (LenS.fuel_ofPts pen metric arr per st.cur.pts)]
+    split
+    · rfl
+    · exact streamD_eq cfg b line dm pen metric arr per ph rest
+        ⟨#[], ⟨#[(p, false)], false, false⟩, p, p⟩ _ _ _ rfl
+  | .lineTo p :: rest, st, es, n, est, hd => by
+    simp only [streamD, look, streamC, pSeg, hd, Array.toList_empty, strokeSubsC]
+    rw [LenS.push_ofPts, DashS.push_ofPts]
+    exact streamD_eq cfg b line dm pen metric arr per ph rest
+      ⟨#[], ⟨st.cur.pts.push (p, false), st.cur.closed, true⟩, st.start, p⟩ _ _ _ rfl
+  | .curveTo c1 c2 p :: rest, st, es, n, est, hd => by
+    simp only [streamD, look, streamC, pSeg, hd, Array.toList_empty, strokeSubsC]
+    rw [LenS.cubic_ofPts, DashS.cubic_ofPts]
+    exact streamD_eq cfg b line dm pen metric arr per ph rest
+      ⟨#[], ⟨cubicPts (segCount cfg.segCap (flatness st.last c1 c2 p) cfg.tol) st.last c1 c2 p
+        (segCount cfg.segCap (flatness st.last c1 c2 p) cfg.tol) 1 st.cur.pts, st.cur.closed,
+        true⟩, st.start, p⟩ _ _ _ rfl
+  | .closePath :: rest, st, es, n, est, hd => by
+    rw [show look cfg pen metric (.closePath :: rest) (LenS.ofPts pen metric st.cur.pts) st.start
+      st.last = LenS.ofPts pen metric (st.cur.pts.push (st.start, false)) from LenS.push_ofPts ..]
+    simp only [streamD, streamC, pSeg, hd, List.push_toArray, List.nil_append,
+      strokeSubsC_single]
+    rw [DashS.push_ofPts,
+      DashS.finish_ofPts b line dm pen metric arr per ph (st.cur.pts.push (st.start, false)) true
+        true es n est _ _ (LenS.fuel_ofPts pen metric arr per _)]
+    split
+    · rfl
+    · exact streamD_eq cfg b line dm pen metric arr per ph rest
+        ⟨#[], ⟨#[(st.start, false)], false, false⟩, st.start, st.start⟩ _ _ _ rfl
+
+/-- `strokeSubsC` over mapped plans is `strokeSubsC` making the plans on the way. -/
+theorem strokeSubsC_map {α : Type} (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (f : α → Array SegG × Sub × Nat) :
+    ∀ (l : List α) (es : Array Edge) (n est : Nat),
+    strokeSubsC b line dm pen dash id (l.map f) es n est = strokeSubsC b line dm pen dash f l es n est
+  | [], _, _, _ => rfl
+  | x :: rest, es, n, est => by
+    simp only [List.map_cons, strokeSubsC, id]
+    split
+    · rfl
+    · exact strokeSubsC_map b line dm pen dash f rest _ _ _
+
+/-- `strokeDPathC` streamed point by point: solid paths by `streamS`; dashed paths by the first
+pass `lenScan` (the dash budget), then `streamD` (or `streamS` when the estimates exceed the
+budget). The compiler runs it for `strokeDPathC` (`strokeDPathC_eq_strokeDPathS`). -/
 def strokeDPathS (cfg : Config) (b : Budget) (geo : Geo) (line : LineStyle) (p : DPath) : Chk :=
   let dm := dminOf (miterOf line)
   let dash := match geo.metric with
@@ -3554,12 +4198,19 @@ def strokeDPathS (cfg : Config) (b : Budget) (geo : Geo) (line : LineStyle) (p :
     streamS cfg b line dm geo.pen geo.metric p.toList
       (SolidS.ofPts b line.join dm geo.pen geo.metric #[] #[] 0 0) ⟨0, 0⟩ ⟨0, 0⟩ false false
   | some dp =>
-    let subs := (subpaths cfg p).toList
-    let sg := subs.map fun s => (mkSegs geo.pen geo.metric s.pts, s)
-    let ests := sg.map fun x => (x.1, x.2, dashEstimate dp.1 dp.2.1 x.1)
-    if (ests.map (·.2.2)).sum ≤ cfg.maxDashSteps then
-      strokeSubsC b line dm geo.pen (some dp) id ests #[] 0 0
-    else strokeSubsC b line dm geo.pen none id (sg.map fun x => (x.1, x.2, 0)) #[] 0 0
+    let arr := dp.1
+    let per := dp.2.1
+    let ph := dp.2.2
+    let l := p.toList
+    let s0 := LenS.ofPts geo.pen geo.metric #[]
+    if lenScan cfg geo.pen geo.metric arr per l s0 ⟨0, 0⟩ ⟨0, 0⟩ 0 ≤ cfg.maxDashSteps then
+      streamD cfg b line dm geo.pen geo.metric arr per (dashD0 arr ph) l
+        (DashS.ofPts b line dm geo.pen geo.metric arr
+          ((look cfg geo.pen geo.metric l s0 ⟨0, 0⟩ ⟨0, 0⟩).fuel arr per) (dashD0 arr ph) #[]
+          #[] 0 0) ⟨0, 0⟩ ⟨0, 0⟩ false
+    else
+      streamS cfg b line dm geo.pen geo.metric l
+        (SolidS.ofPts b line.join dm geo.pen geo.metric #[] #[] 0 0) ⟨0, 0⟩ ⟨0, 0⟩ false false
 
 /-- **`strokeDPathS` is `strokeDPathC`.** -/
 theorem strokeDPathS_eq (cfg : Config) (b : Budget) (geo : Geo) (line : LineStyle) (p : DPath) :
@@ -3568,7 +4219,27 @@ theorem strokeDPathS_eq (cfg : Config) (b : Budget) (geo : Geo) (line : LineStyl
   dsimp only
   split
   · exact streamS_eq cfg b line _ geo.pen geo.metric p.toList {} #[] 0 0 rfl
-  · rfl
+  · rename_i dp _
+    obtain ⟨arr, per, ph⟩ := dp
+    dsimp only
+    have hsub : (p.toList.foldl (pSeg cfg) {}).done.toList ++ [(p.toList.foldl (pSeg cfg) {}).cur] =
+        (subpaths cfg p).toList := by
+      unfold subpaths
+      rw [Array.toList_push, Array.foldl_toList]
+    have hscan := lenScan_eq cfg geo.pen geo.metric arr per p.toList {} 0 rfl
+    rw [hsub, Nat.zero_add] at hscan
+    have hd := streamD_eq cfg b line (dminOf (miterOf line)) geo.pen geo.metric arr per ph
+      p.toList {} #[] 0 0 rfl
+    have hs := streamS_eq cfg b line (dminOf (miterOf line)) geo.pen geo.metric p.toList {} #[] 0 0
+      rfl
+    rw [streamC_subpaths, ← strokeSubsC_map] at hd hs
+    simp only [hscan, List.map_map, Function.comp_def]
+    by_cases hb : (List.map (fun s => dashEstimate arr per (mkSegs geo.pen geo.metric s.pts))
+        (subpaths cfg p).toList).sum ≤ cfg.maxDashSteps
+    · simp only [hb, ↓reduceIte]
+      exact hd
+    · simp only [hb, ↓reduceIte]
+      exact hs
 
 /-- The compiler runs `strokeDPathS` for `strokeDPathC` (`strokeDPathS_eq`). -/
 @[csimp] theorem strokeDPathC_eq_strokeDPathS : @strokeDPathC = @strokeDPathS := by
@@ -3864,6 +4535,28 @@ private def tcov (w sx : Rat) (l : LineStyle) (p : DPath) : Nat :=
   let p : DPath := #[.moveTo (tp 10 10), .curveTo (tp 40 10) (tp 40 40) (tp 10 50)]
   let g := Geo.make (Aff.scale (3 * 256) 256) 2
   strokeDPath {} g (tstyle .square) p == strokeDPathSpec {} g (tstyle .square) p
+-- The streamed dashed stroker (`strokeDPathC` runs `strokeDPathS`, task 13.58) builds
+-- `strokeDPath`'s outline: several subpaths (closed, curved, repeated points, a lone point with
+-- round caps), a zero-length dash, the solid fallback when the estimates exceed the budget, and
+-- a stop with at most `room / S + 3·polyCap` edges held.
+#guard
+  let p : DPath := #[.moveTo (tp 10 10), .lineTo (tp 30 10), .lineTo (tp 30 10),
+    .curveTo (tp 40 20) (tp 40 40) (tp 20 45), .closePath, .moveTo (tp 50 50), .moveTo (tp 60 60),
+    .lineTo (tp 60 60), .lineTo (tp 90 61), .lineTo (tp 70 90)]
+  let g := Geo.make (Aff.scale 256 256) 3
+  let b : Budget := .ofWin {} 100000000 ⟨0, 0, 100, 100⟩
+  [tstyle .round .round 10 [3, 1], tstyle .square .miter 10 [0, 4], tstyle .butt .bevel 10 [5],
+    tstyle .round .miter 10 [7, 2, 1]].all fun l =>
+    let c := strokeDPathC {} b g l p
+    !c.stop && c.es == strokeDPath {} g l p && c.n == c.es.size &&
+      (strokeDPathC { maxDashSteps := 20 } b g l p).es == strokeDPath { maxDashSteps := 20 } g l p
+#guard
+  let p := tline [(10, 10), (90, 12), (12, 30), (88, 50), (10, 70), (90, 90)]
+  let g := Geo.make (Aff.scale 256 256) 2
+  let l := tstyle .round .round 10 [2, 1]
+  let c := strokeDPathC {} (.ofWin {} 2000 ⟨0, 0, 100, 100⟩) g l p
+  c.stop && c.es.size ≤ 2000 / ({} : Config).samples + 3 * g.pen.polyCap &&
+    (strokeDPath {} g l p).size > c.es.size
 -- Grid values: `dminOf 4 = smoothDmin`, `rnd32` rounds halves up, `gridQ` rounds to 2⁻¹⁶.
 #guard dminOf smoothMiterLimit == smoothDmin
 #guard rnd32 (-2147483648) == 0 && rnd32 2147483648 == 1 && rnd32 (-2147483649) == -1

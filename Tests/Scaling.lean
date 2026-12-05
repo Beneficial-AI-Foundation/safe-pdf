@@ -1030,10 +1030,30 @@ def patternCellP : Probe :=
       (extra := #[xobjCellPattern n, s!"<< {gen n fun i => s!"/R{i} 8 0 R "}>>".toUTF8,
         streamBody "/Type /XObject /Subtype /Form /BBox [0 0 1 1]" "0 0 1 1 re f".toUTF8])
 
+/-! ## Probe added by 13.58
+
+**A long dashed stroke.** A dashed path used to be flattened whole and given every chord before
+its first edge was charged (the dash budget needs every subpath's length estimate). Memory (peak
+resident set of `inspect FILE raster`, binaries run directly) on the `long-stroke.pdf` zig-zag
+(1,000,000 `l` segments) with a dash: `[2000 1000] 0 d` (dash walk, estimate 92,224 steps)
+459 MB / 1.03 s before, 219 MB / 1.39 s after; `[3 2] 0 d` (estimate above `maxDashSteps`, stroked
+solid) 478 MB / 0.92 s before, 219 MB / 0.90 s after. `Stroke.strokeDPathS` (run for
+`strokeDPathC` by its `@[csimp]` lemma) sums the estimates in a first pass without storing chords
+(`lenScan`) and walks the dashes chord by chord (`streamD`); the price is computing each chord's
+geometry three times. The probe checks that the streamed dash walk stays linear: one subpath of
+`n` segments (about 15.4 units each) dashed `[600 200]`, so its estimate (about `n / 26` steps,
+77,000 at `n` = 2,000,000) stays within `maxDashSteps` and the walk runs at every size. -/
+
+/-- The probe of task 13.58: one subpath of `n` segments stroked dashed (streamed dash walk). -/
+def probes1358 : List Probe := [
+  renderP "long-dashed-stroke" 500 1000000 (fun n =>
+    paintPage ("0 0 1 RG [600 200] 0 d 5 5 m " ++ gen n (fun i => s!"{gx i} {gy i} l ") ++ "S"))]
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
-    cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP]
+    cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP] ++
+    probes1358
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do
