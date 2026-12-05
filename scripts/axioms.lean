@@ -2189,3 +2189,17 @@ import SafePdf.Core.Sig.Cms
 #print axioms SafePdf.Core.Sig.Cms.ofEcdsa_ok
 #print axioms SafePdf.Core.Sig.Cms.verifyWith_ok
 #print axioms SafePdf.Core.Sig.Cms.valid_signature
+-- Task 14.8: the signature verdict (SafePdf/Core/Sig/Verify.lean, SafePdf/Api.lean)
+#print axioms SafePdf.Core.Sig.Verify.copySlice_empty
+#print axioms SafePdf.Core.Sig.Verify.copySlice_end
+#print axioms SafePdf.Core.Sig.Verify.coveredBytes_eq
+#print axioms SafePdf.Core.Sig.Verify.summary_valid
+#print axioms SafePdf.Core.Sig.Verify.summary_whole
+#print axioms SafePdf.Core.Sig.Verify.summary_changed
+#print axioms SafePdf.Core.Sig.Verify.verifySignatures_reports
+#print axioms SafePdf.Core.Sig.Verify.verdictOf_coverage
+#print axioms SafePdf.Core.Sig.Verify.cryptoOfResult_chain
+#print axioms SafePdf.Core.Sig.Verify.cryptoOf_chain
+#print axioms SafePdf.Core.Sig.Verify.verdictOf_chain
+#print axioms SafePdf.Core.Sig.Verify.verifySignatures_valid
+#print axioms SafePdf.Api.verifySignatures_valid
