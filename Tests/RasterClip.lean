@@ -1,6 +1,7 @@
 import SafePdf.Core.Raster.Clip
 import SafePdf.Core.Content.Interp
 import SafePdf.Core.Raster.Glyph
+import Tests.CFFText
 
 /-!
 # Clipping and path rendering suite (task 7.2c)
@@ -26,6 +27,11 @@ The coverage bounds, buffer shape and work bound are theorems in
   that covers the work changes nothing (same pixels, same steps as no limit); a stopped page of
   `Glyph.renderPageR` is marked `exceeded` and keeps its `4 · w · h` bytes, its open group
   composited.
+* stroked text (task 13.51, `long-stroked-text`): one `1 Tr` run of 16,000 glyphs (`tiny.ttf`
+  `A`, embedded, 700 pt, all on one spot) stops with the page marked `exceeded`, in seconds
+  (printed; at most 4 s × `SAFEPDF_TIME_SCALE`), because the fill of its stroke outline is
+  charged to the render work allowance; one stroked glyph and a 100-glyph run (modes 1 and 2)
+  render complete and identical under the default allowance and a 10⁶ times larger one.
 
 Set `SAFEPDF_PPM_DIR=<dir>` to also write the rendered test pages as PPM files there.
 -/
@@ -101,6 +107,35 @@ def mkPage (w h : Nat) (rot : Doc.Rotation) : Doc.Page :=
   let r := Doc.Rect.ofCorners ⟨0, 0⟩ ⟨0, 0⟩ ⟨w, 0⟩ ⟨h, 0⟩
   { num := 1, gen := 0, mediaBox := r, mediaBoxDefaulted := false, cropBox := r, rotate := rot,
     resources := none, contents := none, cropBox_sub := Doc.Rect.sub_refl r }
+
+/-- The adversarial page of task 13.51 (`long-stroked-text`): a Letter page showing one run of
+`n` glyphs `A` of `tiny.ttf` (embedded `/FontFile2`), 700 pt, `Tc -420` (zero advance: every
+glyph on the same spot) in render mode `mode`, stroked blue with a 2-unit line. -/
+def longStrokedText (ttf : ByteArray) (n : Nat) (mode : Nat := 1) : ByteArray :=
+  let c := s!"BT /F1 700 Tf -420 Tc {mode} Tr 2 w 0 0 1 RG 1 0 0 rg 100 100 Td (" ++
+    String.ofList (List.replicate n 'A') ++ ") Tj ET"
+  SafePdf.Tests.CFFText.doc
+    "<< /Type /Font /Subtype /TrueType /BaseFont /SafePdfTiny /FirstChar 65 /LastChar 65 /Widths [600] /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>"
+    c [ "<< /Type /FontDescriptor /FontName /SafePdfTiny /Flags 32 /FontFile2 7 0 R >>",
+        SafePdf.Tests.CFFText.strmObj "/Filter /ASCIIHexDecode" (SafePdf.Tests.CFFText.hex ttf) ]
+
+/-- Page 1 of `b` rendered at zoom 1 with `limits` (`Glyph.renderDocPagePartial`). -/
+def renderPartial (limits : Limits) (b : ByteArray) : Option Raster.Glyph.PageRender :=
+  match Doc.openDoc limits b with
+  | .ok d =>
+    match d.pages.toList with
+    | p :: _ =>
+      match (Raster.Glyph.renderDocPagePartial limits d p 1 .r0 (Filter.Budget.init limits)).1 with
+      | .ok r => some r
+      | .error _ => none
+    | [] => none
+  | .error _ => none
+
+/-- Multiplier for the wall-clock bound: `SAFEPDF_TIME_SCALE` (a whole number, default 1). -/
+def timeScale : IO Nat := do
+  match (← IO.getEnv "SAFEPDF_TIME_SCALE") with
+  | some s => pure ((s.toNat?.getD 1).max 1)
+  | none => pure 1
 
 /-- Run the suite; returns the number of failures. -/
 def run : IO Nat := do
@@ -305,6 +340,39 @@ def run : IO Nat := do
       dd.cache.hits != 0 || deep.length != deepB.length then
     failures := failures + 1
     report s!"deep stacks: hits {dd.cache.hits}, steps {da.steps}/{db.steps}/{dd.steps}"
+  -- 14. Stroked text (task 13.51). Small runs render complete, the same under a 10⁶ times
+  -- larger allowance (so the stroke is painted as before); the stroke is visible (blue pixels).
+  let ttf ← IO.FS.readBinFile "Tests/fonts/tiny.ttf"
+  let big : Limits := { renderStepFactor := 128000000 }
+  for (n, mode) in [(1, 1), (100, 1), (100, 2)] do
+    let b := longStrokedText ttf n mode
+    match renderPartial {} b, renderPartial big b with
+    | some r, some rb =>
+      let blue := Id.run do
+        let mut k := 0
+        for y in [0:r.image.h] do
+          for x in [0:r.image.w] do
+            let (pr, _, pb) := px r.image x y
+            if pr < 128 && pb > 200 then k := k + 1
+        return k
+      if r.exceeded || rb.exceeded || r.image.data != rb.image.data || blue == 0 then
+        failures := failures + 1
+        report s!"stroked text n={n} mode={mode}: exceeded {r.exceeded}/{rb.exceeded}, same {r.image.data == rb.image.data}, blue {blue}"
+    | _, _ => failures := failures + 1; report s!"stroked text n={n} mode={mode}: no render"
+  -- `long-stroked-text`: 16,000 stroked glyphs on one spot stop on the allowance (before task 13.51
+  -- the page rendered `ok` in about 4.3 s at 72 dpi).
+  let scale ← timeScale
+  let bL := longStrokedText ttf 16000
+  let t0 ← IO.monoMsNow
+  let rL := renderPartial {} bL
+  let ok := match rL with
+    | some r => r.exceeded && r.image.data.size == 4 * 612 * 792
+    | none => false
+  let t1 ← IO.monoMsNow
+  IO.println s!"  raster-clip: long-stroked-text (16,000 glyphs, 1 Tr) at 72 dpi: {t1 - t0} ms, exceeded {ok}"
+  if !ok || t1 - t0 > 4000 * scale then
+    failures := failures + 1
+    report s!"long-stroked-text: exceeded {ok}, {t1 - t0} ms (bound {4000 * scale} ms)"
   if let some dir ← IO.getEnv "SAFEPDF_PPM_DIR" then
     IO.FS.createDirAll dir
     for (name, img) in dumps do

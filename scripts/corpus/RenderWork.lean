@@ -111,6 +111,7 @@ def replayItem (cfg : Fill.Config) (m : Geom.Aff) (W H : Nat) (stroke : StrokeFn
     else
       let c := clipMaskP cfg m W H a.cc clip.length clip
       let win := itemWindow W H c.1
+      -- task 13.51: a stroke mask carries its outline fill's steps, as the renderer charges it
       let (ms, oc) := runMasks cfg m win pf a.oc r
       -- `paintAll`: the clip's work is charged once, with the first mask (or alone).
       let (steps, pixels, _) := ms.foldl (fun (acc : Nat × Nat × Bool) (mk, col, _, w) =>

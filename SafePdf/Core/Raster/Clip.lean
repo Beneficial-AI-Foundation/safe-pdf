@@ -120,7 +120,10 @@ CMYK → RGB conversion), §11.3.7.2 (constant alpha `CA`/`ca`).
   `fillCountedR_eq`, `level_cost_leR`, `fillCountedR_eq_of_pathCost`). The outline of a stroke
   gets the same treatment (task 13.46, `strokeFill`, `strokeMask`: `strokeFill_steps_le`,
   `strokeFill_room_eq`, `strokeFill_default_eq` — with enough room the default stroker's mask
-  is `Stroke.strokePath`'s, as before).
+  is `Stroke.strokePath`'s, as before). `strokeFillN` is the same fill with an explicit edge cap
+  (`strokeEdgeCapN` of a segment count): glyph-run strokes use it (task 13.51,
+  `Glyph.runStroke`). Glyph runs are not painted by `renderItem`, so the glyph-run arms of
+  `itemCost` (0) and `ItemUnit` (`True`) stay as they are.
 -/
 
 namespace SafePdf.Core.Raster.Clip
@@ -1070,30 +1073,38 @@ stroker's edge bound (`Stroke.strokeEdges_size_le`): `strokeEdgeCap`. An outline
 edges than that (never for `defaultStroke`, `defaultStroke_size_le`) paints nothing and counts
 nothing, so the bound holds for every `StrokeFn`. -/
 
-/-- Most outline edges a stroke of `p` may have: `Stroke.strokeEdges_size_le`'s bound
-`3 · polyCap · (max 2 segCap · n + maxDashSteps + n + 1)` for a path of `n` segments. -/
-def strokeEdgeCap (cfg : Config) (p : Path) : Nat :=
-  3 * cfg.polyCap * (max 2 cfg.segCap * p.segs.size + cfg.maxDashSteps + p.segs.size + 1)
+/-- Most outline edges the stroke of a path of `n` segments may have:
+`Stroke.strokeEdges_size_le`'s bound `3 · polyCap · (max 2 segCap · n + maxDashSteps + n + 1)`
+(also the bound of `Stroke.strokeDPath` on a device path of `n` segments, used for glyph runs,
+task 13.51). -/
+def strokeEdgeCapN (cfg : Config) (n : Nat) : Nat :=
+  3 * cfg.polyCap * (max 2 cfg.segCap * n + cfg.maxDashSteps + n + 1)
+
+/-- Most outline edges a stroke of `p` may have: `strokeEdgeCapN` for its segment count. -/
+def strokeEdgeCap (cfg : Config) (p : Path) : Nat := strokeEdgeCapN cfg p.segs.size
 
 /-- The default stroker's outline is within `strokeEdgeCap`. -/
 theorem defaultStroke_size_le (cfg : Config) (m : Aff) (win : IRect) (p : Path)
     (s : StrokeStyle) : (defaultStroke cfg m win p s).size ≤ strokeEdgeCap cfg p :=
   Stroke.strokeEdges_size_le m p s cfg
 
+/-- **Fill a stroke outline** `es` over the window `win` within the work allowance `room`, given
+an edge cap `cap`: `Fill.fillEdgesCountedR room es .nonzero win`, with its counted steps; an
+outline of more than `cap` edges paints nothing and counts 0 (tasks 13.46, 13.51). -/
+def strokeFillN (cfg : Config) (room cap : Nat) (es : Array Edge) (win : IRect) : Mask × Nat :=
+  if es.size ≤ cap then fillEdgesCountedR room es .nonzero win cfg else ({}, 0)
+
 /-- **Fill a stroke outline** `es` (of the path `p`) over the window `win` within the work
-allowance `room`: `Fill.fillEdgesCountedR room es .nonzero win`, with its counted steps; an
-outline of more than `strokeEdgeCap cfg p` edges paints nothing and counts 0. -/
+allowance `room`: `strokeFillN` with the cap `strokeEdgeCap cfg p`. -/
 def strokeFill (cfg : Config) (room : Nat) (p : Path) (es : Array Edge) (win : IRect) :
     Mask × Nat :=
-  if es.size ≤ strokeEdgeCap cfg p then fillEdgesCountedR room es .nonzero win cfg else ({}, 0)
+  strokeFillN cfg room (strokeEdgeCap cfg p) es win
 
-/-- **Work bound of a stroke's fill**: at most `h · (S · strokeEdgeCap + w + 1)` for the window's
-height `h` and width `w`, whatever the stroker and the room. -/
-theorem strokeFill_steps_le (cfg : Config) (room : Nat) (p : Path) (es : Array Edge)
-    (win : IRect) :
-    (strokeFill cfg room p es win).2 ≤
-      win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) := by
-  unfold strokeFill
+/-- **Work bound of a capped stroke fill**: at most `h · (S · cap + w + 1)` for the window's
+height `h` and width `w`, whatever the edges and the room. -/
+theorem strokeFillN_steps_le (cfg : Config) (room cap : Nat) (es : Array Edge) (win : IRect) :
+    (strokeFillN cfg room cap es win).2 ≤ win.height * (cfg.samples * cap + win.width + 1) := by
+  unfold strokeFillN
   split
   · rename_i hs
     have h1 := fillEdgesCountedR_steps_le room es .nonzero win cfg
@@ -1107,21 +1118,20 @@ theorem strokeFill_steps_le (cfg : Config) (room : Nat) (p : Path) (es : Array E
     omega
   · exact Nat.zero_le _
 
-/-- With `room` covering the bound of `strokeFill_steps_le`, `strokeFill` does not depend on
-`room` (it is the plain fill `Fill.fillEdgesCounted`, or the empty mask over the cap). -/
-theorem strokeFill_room_eq (cfg : Config) (r1 r2 : Nat) (p : Path) (es : Array Edge)
-    (win : IRect)
-    (h1 : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ r1)
-    (h2 : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ r2) :
-    strokeFill cfg r1 p es win = strokeFill cfg r2 p es win := by
-  unfold strokeFill
+/-- With `room` covering the bound of `strokeFillN_steps_le`, `strokeFillN` does not depend on
+`room`. -/
+theorem strokeFillN_room_eq (cfg : Config) (r1 r2 cap : Nat) (es : Array Edge) (win : IRect)
+    (h1 : win.height * (cfg.samples * cap + win.width + 1) ≤ r1)
+    (h2 : win.height * (cfg.samples * cap + win.width + 1) ≤ r2) :
+    strokeFillN cfg r1 cap es win = strokeFillN cfg r2 cap es win := by
+  unfold strokeFillN
   split
   · rename_i hs
     have hw := fillEdgesCounted_w_le es .nonzero win cfg
     have hh := fillEdgesCounted_h_le es .nonzero win cfg
     have hb : (fillEdgesCounted es .nonzero win cfg).1.h *
         (cfg.samples * es.size + (fillEdgesCounted es .nonzero win cfg).1.w + 1) ≤
-        win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) := by
+        win.height * (cfg.samples * cap + win.width + 1) := by
       refine Nat.mul_le_mul hh ?_
       have := Nat.mul_le_mul_left cfg.samples hs
       omega
@@ -1129,25 +1139,47 @@ theorem strokeFill_room_eq (cfg : Config) (r1 r2 : Nat) (p : Path) (es : Array E
       fillEdgesCountedR_eq r2 es .nonzero win cfg (Nat.le_trans hb h2)]
   · rfl
 
+/-- **Same mask as the plain fill**: an outline within the cap, filled with room covering the
+bound of `strokeFillN_steps_le`, is `Fill.fillEdges es .nonzero win`. -/
+theorem strokeFillN_eq_fillEdges (cfg : Config) (room cap : Nat) (es : Array Edge) (win : IRect)
+    (hs : es.size ≤ cap) (h : win.height * (cfg.samples * cap + win.width + 1) ≤ room) :
+    (strokeFillN cfg room cap es win).1 = fillEdges es .nonzero win cfg := by
+  have hw := fillEdgesCounted_w_le es .nonzero win cfg
+  have hh := fillEdgesCounted_h_le es .nonzero win cfg
+  have hb : (fillEdgesCounted es .nonzero win cfg).1.h *
+      (cfg.samples * es.size + (fillEdgesCounted es .nonzero win cfg).1.w + 1) ≤ room := by
+    refine Nat.le_trans (Nat.mul_le_mul hh ?_) h
+    have := Nat.mul_le_mul_left cfg.samples hs
+    omega
+  unfold strokeFillN
+  simp only [hs, ↓reduceIte]
+  rw [fillEdgesCountedR_eq room _ .nonzero win cfg hb]
+  rfl
+
+/-- **Work bound of a stroke's fill**: at most `h · (S · strokeEdgeCap + w + 1)` for the window's
+height `h` and width `w`, whatever the stroker and the room. -/
+theorem strokeFill_steps_le (cfg : Config) (room : Nat) (p : Path) (es : Array Edge)
+    (win : IRect) :
+    (strokeFill cfg room p es win).2 ≤
+      win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) :=
+  strokeFillN_steps_le cfg room (strokeEdgeCap cfg p) es win
+
+/-- With `room` covering the bound of `strokeFill_steps_le`, `strokeFill` does not depend on
+`room` (it is the plain fill `Fill.fillEdgesCounted`, or the empty mask over the cap). -/
+theorem strokeFill_room_eq (cfg : Config) (r1 r2 : Nat) (p : Path) (es : Array Edge)
+    (win : IRect)
+    (h1 : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ r1)
+    (h2 : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ r2) :
+    strokeFill cfg r1 p es win = strokeFill cfg r2 p es win :=
+  strokeFillN_room_eq cfg r1 r2 (strokeEdgeCap cfg p) es win h1 h2
+
 /-- **Same mask as before task 13.46**: the default stroker's outline filled with enough room
 is `Stroke.strokePath`'s coverage mask. -/
 theorem strokeFill_default_eq (cfg : Config) (room : Nat) (m : Aff) (win : IRect) (p : Path)
     (s : StrokeStyle)
     (h : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ room) :
-    (strokeFill cfg room p (defaultStroke cfg m win p s) win).1 = Stroke.strokePath m p s win cfg := by
-  have hs := defaultStroke_size_le cfg m win p s
-  have hw := fillEdgesCounted_w_le (defaultStroke cfg m win p s) .nonzero win cfg
-  have hh := fillEdgesCounted_h_le (defaultStroke cfg m win p s) .nonzero win cfg
-  have hb : (fillEdgesCounted (defaultStroke cfg m win p s) .nonzero win cfg).1.h *
-      (cfg.samples * (defaultStroke cfg m win p s).size +
-        (fillEdgesCounted (defaultStroke cfg m win p s) .nonzero win cfg).1.w + 1) ≤ room := by
-    refine Nat.le_trans (Nat.mul_le_mul hh ?_) h
-    have := Nat.mul_le_mul_left cfg.samples hs
-    omega
-  unfold strokeFill
-  simp only [hs, ↓reduceIte]
-  rw [fillEdgesCountedR_eq room _ .nonzero win cfg hb]
-  rfl
+    (strokeFill cfg room p (defaultStroke cfg m win p s) win).1 = Stroke.strokePath m p s win cfg :=
+  strokeFillN_eq_fillEdges cfg room (strokeEdgeCap cfg p) _ win (defaultStroke_size_le cfg m win p s) h
 
 /-! ## 7. Rendering path items -/
 
