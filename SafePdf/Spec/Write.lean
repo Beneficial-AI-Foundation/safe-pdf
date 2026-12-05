@@ -28,13 +28,15 @@ spec. This file proves, for every successful `Core.Write.Incremental.writeAnnots
 5. **Annotations** (`writeAnnots_annots`): for each page of `marks`, `annotsOf` on the
    original gives the old list, and on the result the old list followed by references to
    the new objects, each of which fetches to exactly the given annotation dictionary; the
-   new objects are fresh (numbers at or above the old `/Size`); every key of the page
+   new objects are fresh (numbers at or above the old `/Size`; task 13.44 strengthens this
+   to fact 9); every key of the page
    dictionary other than `/Annots` is unchanged (`newDict_lookup_ne`); the plan covers
    exactly `marks` (`plan_marks`) and each planned page is the page at that index
    (`plan_page`).
 5a. **Auxiliary streams** (`writeAnnots_aux`, rule W9, task 9.5b): the appearance streams
-   passed with the annotations are numbered from the old `/Size` plus the annotation count,
-   in order, and each fetches back exactly (dictionary with `/Length`, raw data).
+   passed with the annotations are numbered from `firstNew` (the old `/Size`, raised by task
+   13.44) plus the annotation count, in order, and each fetches back exactly (dictionary with
+   `/Length`, raw data).
 5b. **Encrypted documents** (task 9.5f, rule W10): no statement is weakened. `getObject`
    of the re-opened result decrypts, so facts 4 and 5 say that every written object
    *decrypts* back to exactly the planned plaintext; `writeAnnots_crypt` adds that the result
@@ -97,8 +99,27 @@ spec. This file proves, for every successful `Core.Write.Incremental.writeAnnots
    corollaries; `WritePrefix.crypt_eq_of_ref` (the 9.5e route for an indirect `/Encrypt`) is
    kept, no longer needed.
 
+9. **New numbers collide with nothing in the original** (task 13.44, rule W3;
+   `writeUpdate_fresh`, `writeAnnots_fresh`): the plan numbers from `firstNew doc` (the old
+   `/Size` raised above every number the strict parser sees in the original), and no number
+   given to a new object (annotation, auxiliary stream, xref stream) is `RefOrDef`: a key of
+   the merged cross-reference section, an object-stream container named by it, a reference
+   in the newest trailer, or a reference in the body of any object (any number and
+   generation) whose fetch on the original under the document's open limits
+   (`doc.objs.limits`) succeeds (`firstNew_entries`, `firstNew_container`,
+   `trailer_lt_firstNew`, `firstNew_getObject`). So a dangling reference of the original
+   (read as `null`) never resolves to a new object. Not covered (never followed by the strict
+   parser): references in objects whose fetch fails, in earlier revisions' superseded objects
+   and trailers, and in bytes no entry points to. Statements changed by task 13.44, because
+   they pinned the numbering base to the old `/Size`, which is the bug: `planUpdate_ok` and
+   `plan_ok` (`p.size`, the page numbering and the auxiliary numbering now say `firstNew doc`
+   instead of `doc.file.trailer.size`), `writeUpdate_aux` and `writeAnnots_aux` (auxiliary
+   numbering from `firstNew doc`). Every other statement is unchanged (`size_le_firstNew`
+   gives the old `/Size` bounds: `plan_page`, `planUpdate_page`, `writeUpdate_annots`,
+   `writeAnnots_annots`, `keys_cases`).
+
 `c7` bundles 1–5; `c7Update` bundles 1–5 and 7 for the general writer; `c7Value` adds 8,
-`c7Value'` adds 8a.
+`c7Value'` adds 8a, `writeUpdate_fresh` adds 9.
 
 ## What is proved by construction, what by the writer's self-check
 
@@ -447,6 +468,11 @@ structure PageOk (limits : Limits) (doc : Doc.Doc) (next : Nat) (pp : PagePlan) 
   /-- The new annotations are numbered from `next` on. -/
   fresh : ∀ a ∈ pp.annots, next ≤ a.1
 
+/-- `PageOk` for a lower start number. -/
+theorem PageOk.mono {limits : Limits} {doc : Doc.Doc} {next next' : Nat} {pp : PagePlan}
+    (h : PageOk limits doc next pp) (hle : next' ≤ next) : PageOk limits doc next' pp :=
+  ⟨h.page, h.dict, h.old, fun a ha => Nat.le_trans hle (h.fresh a ha)⟩
+
 /-- What a planned page edit adds to `PageOk` (rule W11): the removed references, each on
 the page's old list. -/
 theorem planEditPage_ok {limits : Limits} {doc : Doc.Doc} {next : Nat} {pe : PageEdit}
@@ -569,9 +595,9 @@ theorem planUpdate_ok {limits : Limits} {doc : Doc.Doc} {edits : Edits} {sups : 
     {aux : List AuxStream} {p : Plan}
     (h : planUpdate limits doc edits sups aux ivSeed = .ok p) :
     doc.file.repaired = false ∧ p.crypt = doc.file.crypt ∧
-      p.size = doc.file.trailer.size ∧
-      planEditPages limits doc doc.file.trailer.size edits = .ok p.pages ∧
-      p.aux = numberAux (doc.file.trailer.size + (p.pages.map fun pp => pp.annots.length).sum)
+      p.size = firstNew doc ∧
+      planEditPages limits doc (firstNew doc) edits = .ok p.pages ∧
+      p.aux = numberAux (firstNew doc + (p.pages.map fun pp => pp.annots.length).sum)
         aux ∧
       p.sups = sups ∧ (sups.map Prod.fst).Nodup ∧
       ∀ s ∈ sups, supOk limits doc doc.file.trailer.size s = true := by
@@ -615,9 +641,9 @@ theorem plan_ok {limits : Limits} {doc : Doc.Doc} {marks : Marks} {aux : List Au
     {p : Plan}
     (h : plan limits doc marks aux ivSeed = .ok p) :
     doc.file.repaired = false ∧ p.crypt = doc.file.crypt ∧
-      p.size = doc.file.trailer.size ∧
-      planPages limits doc doc.file.trailer.size marks = .ok p.pages ∧
-      p.aux = numberAux (doc.file.trailer.size + (p.pages.map fun pp => pp.annots.length).sum)
+      p.size = firstNew doc ∧
+      planPages limits doc (firstNew doc) marks = .ok p.pages ∧
+      p.aux = numberAux (firstNew doc + (p.pages.map fun pp => pp.annots.length).sum)
         aux := by
   obtain ⟨h1, h2, h3, h4, h5, _⟩ := planUpdate_ok h
   exact ⟨h1, h2, h3, h4, h5⟩
@@ -645,7 +671,7 @@ theorem plan_page {limits : Limits} {doc : Doc.Doc} {marks : Marks} {aux : List 
     {p : Plan}
     (h : plan limits doc marks aux ivSeed = .ok p) {pp : PagePlan} (hpp : pp ∈ p.pages) :
     PageOk limits doc doc.file.trailer.size pp :=
-  (planPages_ok (plan_ok h).2.2.2.1).2 pp hpp
+  ((planPages_ok (plan_ok h).2.2.2.1).2 pp hpp).mono (size_le_firstNew doc)
 
 /-- **The general plan covers exactly `edits`** (rule W11): page indices, removed references
 and added dictionaries, in order. -/
@@ -661,7 +687,8 @@ theorem planUpdate_page {limits : Limits} {doc : Doc.Doc} {edits : Edits}
     {sups : List Supersede} {aux : List AuxStream} {p : Plan}
     (h : planUpdate limits doc edits sups aux ivSeed = .ok p) {pp : PagePlan} (hpp : pp ∈ p.pages) :
     PageOk limits doc doc.file.trailer.size pp ∧ ∀ r ∈ pp.removed, r ∈ pp.old :=
-  (planEditPages_ok (planUpdate_ok h).2.2.2.1).2 pp hpp
+  let h' := (planEditPages_ok (planUpdate_ok h).2.2.2.1).2 pp hpp
+  ⟨h'.1.mono (size_le_firstNew doc), h'.2⟩
 
 /-! ## Page dictionaries -/
 
@@ -808,15 +835,16 @@ theorem numberAux_fst (n : Nat) (as : List AuxStream) :
     simp only [Function.comp, Nat.succ_eq_add_one]
     omega
 
-/-- **Auxiliary streams, general writer** (rules W9–W11): numbered from the original `/Size`
-plus the number of added annotations (superseded objects take no new numbers). -/
+/-- **Auxiliary streams, general writer** (rules W9–W11): numbered from `firstNew` (the original
+`/Size`, raised above every defined or referenced number, task 13.44) plus the number of added
+annotations (superseded objects take no new numbers). -/
 theorem writeUpdate_aux {limits : Limits} {doc : Doc.Doc} {edits : Edits}
     {sups : List Supersede} {aux : List AuxStream}
     {out : ByteArray} (h : writeUpdate limits doc edits sups aux ivSeed = .ok out) :
     ∃ p d', planUpdate limits doc edits sups aux ivSeed = .ok p ∧ Open.openFile limits out = .ok d' ∧
       p.aux.map Prod.snd = aux ∧
       p.aux.map Prod.fst = (List.range aux.length).map
-        (doc.file.trailer.size + (p.pages.map fun pp => pp.annots.length).sum + ·) ∧
+        (firstNew doc + (p.pages.map fun pp => pp.annots.length).sum + ·) ∧
       ∀ a ∈ p.aux, d'.getObject limits a.1 0 = .ok (auxBody doc.file.crypt a.2) := by
   obtain ⟨p, d', hp, hd, _, _, haux, _⟩ := writeUpdate_open h
   have hn := (planUpdate_ok hp).2.2.2.2.1
@@ -825,8 +853,8 @@ theorem writeUpdate_aux {limits : Limits} {doc : Doc.Doc} {edits : Edits}
     fun a ha => hc ▸ haux a ha⟩
 
 /-- **Auxiliary streams (rules W9, W10).** For a successful write with auxiliary streams
-`aux` (task 9.5b: appearance streams), the plan numbers them consecutively from the original
-`/Size` plus the number of new annotations, in order, and each fetches from the strictly
+`aux` (task 9.5b: appearance streams), the plan numbers them consecutively from `firstNew`
+(the original `/Size`, raised by task 13.44) plus the number of new annotations, in order, and each fetches from the strictly
 re-opened result as exactly that stream with `/Length` set to the length of its written
 data (`auxBody`: the data length for an unencrypted document, see `writeAnnots_aux_plain`;
 the encrypted length `Encrypt.encLen` for an encrypted one, whose data the reader decrypts
@@ -836,7 +864,7 @@ theorem writeAnnots_aux {limits : Limits} {doc : Doc.Doc} {marks : Marks} {aux :
     ∃ p d', plan limits doc marks aux ivSeed = .ok p ∧ Open.openFile limits out = .ok d' ∧
       p.aux.map Prod.snd = aux ∧
       p.aux.map Prod.fst = (List.range aux.length).map
-        (doc.file.trailer.size + (p.pages.map fun pp => pp.annots.length).sum + ·) ∧
+        (firstNew doc + (p.pages.map fun pp => pp.annots.length).sum + ·) ∧
       ∀ a ∈ p.aux, d'.getObject limits a.1 0 = .ok (auxBody doc.file.crypt a.2) :=
   writeUpdate_aux h
 
@@ -914,6 +942,7 @@ theorem keys_cases {limits : Limits} {doc : Doc.Doc} {edits : Edits} {sups : Lis
     doc.file.trailer.size ≤ m ∨
       ∃ gk dd, doc.file.getObject limits m gk = .ok (.obj (.dict dd)) := by
   obtain ⟨_, _, hsize, _, haux, hsups, _, hsok⟩ := planUpdate_ok hp
+  have hle := size_le_firstNew doc
   unfold Plan.keys at hm
   rw [List.mem_mergeSort] at hm
   simp only [List.mem_append, List.mem_map] at hm
@@ -1243,5 +1272,134 @@ theorem c7ValueAnnots' {limits : Limits} {doc : Doc.Doc} {marks : Marks} {aux : 
       ∀ n, n ∉ p.keys → ∀ g v, doc.file.getObject limits n g = .ok v →
         d'.getObject limits n g = .ok v :=
   c7Value' h hd0
+
+/-! ## New object numbers are fresh (task 13.44) -/
+
+/-- Every key of the original's merged cross-reference section is below `firstNew`. -/
+theorem firstNew_entries (doc : Doc.Doc) : ∀ x ∈ doc.file.xref.entries, x.1 < firstNew doc := by
+  intro x hx
+  have h := entryRefMax_le_firstNew doc hx
+  obtain ⟨n, e⟩ := x
+  cases e <;> simp only [entryRefMax] at h <;> omega
+
+/-- Every object-stream container named by the original's section is below `firstNew`. -/
+theorem firstNew_container (doc : Doc.Doc) {n c i : Nat}
+    (hx : (n, XrefEntry.compressed c i) ∈ doc.file.xref.entries) : c < firstNew doc := by
+  have h := entryRefMax_le_firstNew doc hx
+  simp only [entryRefMax] at h
+  omega
+
+/-- A lookup hit is an entry of the merged section. -/
+theorem lookup_mem {d : Open.OpenDoc} {n : Nat} {e : XrefEntry} (h : d.lookup n = some e) :
+    (n, e) ∈ d.xref.entries := by
+  have hm := WritePrefix.bsearch_sound d.index n 0 d.index.size h
+  rw [d.index_eq] at hm
+  simpa using hm
+
+/-- The fetch of a number without an entry, or under another generation than its entry's, is
+`null`. -/
+theorem getObject_null {d : Open.OpenDoc} {limits : Limits} {n g : Nat}
+    (h : d.lookup n = none ∨ (∃ a b, d.lookup n = some (.free a b)) ∨
+      (∃ off g', d.lookup n = some (.inUse off g') ∧ g ≠ g') ∨
+      (∃ c i, d.lookup n = some (.compressed c i) ∧ g ≠ 0)) :
+    d.getObject limits n g = .ok Open.nullBody := by
+  rcases h with h | ⟨a, b, h⟩ | ⟨off, g', h, hg⟩ | ⟨c, i, h, hg⟩
+  · simp [Open.OpenDoc.getObject, Open.OpenDoc.getObjectTrace, h]
+  · simp [Open.OpenDoc.getObject, Open.OpenDoc.getObjectTrace, h]
+  · simp [Open.OpenDoc.getObject, Open.OpenDoc.getObjectTrace, h, Ne.symm hg]
+  · simp [Open.OpenDoc.getObject, Open.OpenDoc.getObjectTrace, h, hg]
+
+/-- **Every reference the original's objects hold is below `firstNew`**: for every object
+number and generation whose fetch on the original, under the document's open limits
+(`doc.objs.limits`), succeeds (direct objects, streams — their dictionaries —, object-stream
+members, decrypted bodies; `null` for undefined objects), every reference in the body is below
+`firstNew doc`. -/
+theorem firstNew_getObject (doc : Doc.Doc) {n g : Nat} {b : IndirectBody}
+    (h : doc.file.getObject doc.objs.limits n g = .ok b) : ∀ m ∈ bodyRefs b, m < firstNew doc := by
+  intro m hm
+  have hb := lt_bodyRefMax b m hm
+  have hnull : doc.file.getObject doc.objs.limits n g = .ok Open.nullBody → False := by
+    intro h0
+    rw [h0] at h
+    cases h
+    simp [Open.nullBody, bodyRefs, objRefs] at hm
+  rcases hl : doc.file.lookup n with _ | e
+  · exact (hnull (getObject_null (Or.inl hl))).elim
+  · have hle := entryRefMax_le_firstNew doc (lookup_mem hl)
+    cases e with
+    | free a c => exact (hnull (getObject_null (Or.inr (Or.inl ⟨a, c, hl⟩)))).elim
+    | inUse off g' =>
+      by_cases hg : g = g'
+      · subst hg
+        simp only [entryRefMax, Doc.Doc.getObjectC_eq, h, fetchRefMax] at hle
+        omega
+      · exact (hnull (getObject_null (Or.inr (Or.inr (Or.inl ⟨off, g', hl, hg⟩))))).elim
+    | compressed c i =>
+      by_cases hg : g = 0
+      · subst hg
+        simp only [entryRefMax, Doc.Doc.getObjectC_eq, h, fetchRefMax] at hle
+        omega
+      · exact (hnull (getObject_null (Or.inr (Or.inr (Or.inr ⟨c, i, hl, hg⟩))))).elim
+
+/-- **What the original defines or refers to**, as the strict parser sees it (task 13.44):
+`m` is a key of the merged cross-reference section, an object-stream container named by it,
+a reference in the newest trailer, or a reference in the body of an object the original
+fetches successfully (any number, any generation, under the document's open limits
+`doc.objs.limits`). Not covered: references inside objects whose fetch fails (they can never
+be followed), in earlier revisions' superseded objects and trailers, and in bytes no
+cross-reference entry points to (the strict parser never reads them). -/
+def RefOrDef (doc : Doc.Doc) (m : Nat) : Prop :=
+  (∃ e, (m, e) ∈ doc.file.xref.entries) ∨
+    (∃ n i, (n, XrefEntry.compressed m i) ∈ doc.file.xref.entries) ∨
+    m ∈ dictRefs doc.file.trailer.dict ∨
+    ∃ n g b, doc.file.getObject doc.objs.limits n g = .ok b ∧ m ∈ bodyRefs b
+
+/-- **Numbers from `firstNew` on are neither defined nor referenced** by the original. -/
+theorem not_refOrDef {doc : Doc.Doc} {m : Nat} (h : firstNew doc ≤ m) : ¬ RefOrDef doc m := by
+  rintro (⟨e, he⟩ | ⟨n, i, he⟩ | ht | ⟨n, g, b, hg, hb⟩)
+  · have := firstNew_entries doc _ he
+    simp only at this
+    omega
+  · have := firstNew_container doc he
+    omega
+  · have := trailer_lt_firstNew doc m ht
+    omega
+  · have := firstNew_getObject doc hg m hb
+    omega
+
+/-- **No new object number collides with the original** (task 13.44, rule W3). For a
+successful general write, the plan numbers from `firstNew doc`, and every number it gives to a
+new object — each added annotation, each auxiliary stream, the xref stream of an xref-stream
+update — is neither defined nor referenced in the original (`RefOrDef`): in particular no
+dangling reference of the original resolves to a new object. (The other numbers of the
+update's section are the rewritten pages and the superseded objects, which exist in the
+original: `keys_cases`.) -/
+theorem writeUpdate_fresh {limits : Limits} {doc : Doc.Doc} {edits : Edits}
+    {sups : List Supersede} {aux : List AuxStream} {out : ByteArray}
+    (h : writeUpdate limits doc edits sups aux ivSeed = .ok out) :
+    ∃ p, planUpdate limits doc edits sups aux ivSeed = .ok p ∧ p.size = firstNew doc ∧
+      (∀ pp ∈ p.pages, ∀ a ∈ pp.annots, ¬ RefOrDef doc a.1) ∧
+      (∀ a ∈ p.aux, ¬ RefOrDef doc a.1) ∧
+      (p.stream = true → ¬ RefOrDef doc p.xrefNum) := by
+  obtain ⟨p, hp, _⟩ := writeUpdate_ok h
+  obtain ⟨_, _, hsize, hpages, haux, _⟩ := planUpdate_ok hp
+  refine ⟨p, hp, hsize, fun pp hpp a ha => ?_, fun a ha => ?_, fun _ => ?_⟩
+  · exact not_refOrDef ((((planEditPages_ok hpages).2 pp hpp).1).fresh a ha)
+  · rw [haux] at ha
+    have := numberAux_ge ha
+    exact not_refOrDef (by omega)
+  · apply not_refOrDef
+    unfold Plan.xrefNum
+    omega
+
+/-- **No new object number collides with the original**, for `writeAnnots` (task 13.44): see
+`writeUpdate_fresh`. -/
+theorem writeAnnots_fresh {limits : Limits} {doc : Doc.Doc} {marks : Marks}
+    {aux : List AuxStream} {out : ByteArray} (h : writeAnnots limits doc marks aux ivSeed = .ok out) :
+    ∃ p, plan limits doc marks aux ivSeed = .ok p ∧ p.size = firstNew doc ∧
+      (∀ pp ∈ p.pages, ∀ a ∈ pp.annots, ¬ RefOrDef doc a.1) ∧
+      (∀ a ∈ p.aux, ¬ RefOrDef doc a.1) ∧
+      (p.stream = true → ¬ RefOrDef doc p.xrefNum) :=
+  writeUpdate_fresh h
 
 end SafePdf.Spec.Write

@@ -59,9 +59,10 @@ fallback), an RGB colour in `[0, 1]`, an opacity, the comment text, the stable i
   the lower-left, ceiling for the upper-right corner), colours and opacities clamped to
   `[0, 1]` and rounded to 1/10000; always canonical (`decRound_canonical`).
 * A8. **Object numbers** (`build`): marks are grouped by page in order of first occurrence;
-  the annotations of all pages are numbered from the document's `/Size` in that order (a
-  highlight with comment takes two: highlight, popup), exactly as `writeAnnots` numbers
-  them (rule W3); the appearance streams follow in the same mark order (rule W9). `/P` is
+  the annotations of all pages are numbered from `Incremental.firstNew doc` (the document's
+  `/Size`, raised above every object number the file defines or refers to; task 13.44) in
+  that order (a highlight with comment takes two: highlight, popup), exactly as
+  `writeAnnots` numbers them (rule W3); the appearance streams follow in the same mark order (rule W9). `/P` is
   the page's own object reference from `Doc.pages`.
 * A9. **Validation**: a page index out of range is `Error.malformed`; a highlight without
   quads is `Error.malformed`. The writer then checks every dictionary (canonical, references
@@ -760,7 +761,7 @@ def build (doc : Doc.Doc) (marks : List Mark) : Except Error (Marks × List AuxS
   | some why => .error (.malformed 0 why)
   | none =>
     let gs := grouped marks
-    let base := doc.file.trailer.size
+    let base := Incremental.firstNew doc
     let flat := gs.flatMap Prod.snd
     match buildPages doc base (base + slotCount flat) gs with
     | .error e => .error e
@@ -890,7 +891,7 @@ def buildEdits (doc : Doc.Doc) (e : EditSet) :
   | some why => .error (.malformed 0 why)
   | none =>
     let pages := e.pages
-    let base := doc.file.trailer.size
+    let base := Incremental.firstNew doc
     let nAnn := (pages.map fun p =>
       slotCount (e.adds.filter (·.page == p)) +
         (e.sups.filter fun s => s.mark.page == p && s.freshPopup).length).sum

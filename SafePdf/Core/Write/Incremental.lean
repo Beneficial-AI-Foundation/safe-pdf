@@ -11,7 +11,8 @@ import SafePdf.Core.Write.Encrypt
 original bytes untouched (S8). `marks` lists, per page index, already-built annotation
 dictionaries (task 9.5b builds `/Highlight` and `/Text` ones). The update holds:
 
-* the new annotation objects, numbered from the old trailer's `/Size` upwards (W3);
+* the new annotation objects, numbered upwards from the old trailer's `/Size`, raised above
+  every object number the original defines or refers to (`firstNew`, W3);
 * superseded annotation objects under their own numbers, and page `/Annots` without removed
   references (W11, task 9.5g; `writeUpdate`);
 * each affected page dictionary, rewritten under its own object number and generation with
@@ -50,8 +51,18 @@ dictionaries (task 9.5b builds `/Highlight` and `/Text` ones). The update holds:
   canonical with in-range references (the printer's round-trip hypotheses,
   `Spec.RoundTripCore.parseObject_print`) and nests within `limits.maxObjectDepth`.
 * W3. Annotation `k` (in `marks` order, over all pages) gets object number `size + k`,
-  generation 0, where `size` is the newest trailer's `/Size`. The new `/Size` must stay within
-  `limits.maxObjects + 1` (else `limitExceeded .objects`).
+  generation 0, where `size` is `firstNew doc` (task 13.44): the newest trailer's `/Size`,
+  raised to one more than the highest object number the strict parser sees in the original
+  — the keys of the merged cross-reference section, the object-stream containers it names,
+  the references in the newest trailer, and the references in every object it fetches
+  (`doc.objs.limits`, the document's own open limits; a fetch that fails contributes
+  nothing). `/Size` alone is not enough: a file may refer to an object it does not define
+  (`Tests/golden/pages/tree.pdf`'s page tree has a dangling kid `99 0 R` with `/Size 11`);
+  such a reference reads as `null`, but once an update writes object 99 it resolves to the
+  new object, and the result no longer reopens strictly. `Spec.Write.writeUpdate_fresh`: no
+  new number is defined or referenced in the original (`RefOrDef`). The new `/Size` must stay
+  within `limits.maxObjects + 1` (else `limitExceeded .objects`; so a file with a dangling
+  reference at or above `limits.maxObjects` cannot take an update).
 * W4. **`/Annots` is rewritten on the page, never in a shared array object.** The page's old
   annotation list is its `/Annots` value: a direct array, or an indirect reference to an
   array (resolved one level, as `Core.Annot.collect` does); absent or `null` is empty. The
@@ -79,7 +90,7 @@ dictionaries (task 9.5b builds `/Highlight` and `/Text` ones). The update holds:
   pass stream objects (`AuxStream`: a dictionary and raw data), e.g. the annotations'
   appearance streams (`/AP /N`). Stream `j` gets object number `size + annotCount + j`,
   generation 0 (after all annotations, before an xref stream), so the caller, which knows
-  `size` (the trailer's `/Size`) and how many annotations it passes, can reference it from
+  `size` (`firstNew doc`, W3) and how many annotations it passes, can reference it from
   its annotation dictionaries. The writer sets the stream's `/Length` (`setKey`); the
   dictionary must satisfy the W2 conditions. They are written as stream objects (S1), listed
   in the section, and checked by the self-check (W8) to fetch back exactly.
@@ -193,6 +204,183 @@ def annotsOf (d : OpenDoc) (limits : Limits) (num gen : Nat) : Except Error (Lis
   | .ok (.obj (.dict pd)) => annotItems d limits pd
   | .ok _ => .error (.malformed 0 s!"page {num} {gen} is not a dictionary")
   | .error e => .error e
+
+/-! ## The first new object number (rule W3, task 13.44) -/
+
+mutual
+/-- The object numbers of the references `n g R` in an object, in order (the spec of
+`objRefMax`). -/
+def objRefs : PdfObject → List Nat
+  | .ref n _ => [n]
+  | .array xs => listRefs xs
+  | .dict es => dictRefs es
+  | _ => []
+
+/-- `objRefs` of every member of a list. -/
+def listRefs : List PdfObject → List Nat
+  | [] => []
+  | x :: xs => objRefs x ++ listRefs xs
+
+/-- `objRefs` of every value of a dictionary. -/
+def dictRefs : List (Name × PdfObject) → List Nat
+  | [] => []
+  | (_, v) :: es => objRefs v ++ dictRefs es
+end
+
+/-- The references of an object body: those of the object, or of the stream's dictionary
+(stream data holds no object references). -/
+def bodyRefs : IndirectBody → List Nat
+  | .obj o => objRefs o
+  | .stream s => dictRefs s.dict
+
+mutual
+/-- One more than the highest object number referenced in an object (`0` without
+references). -/
+def objRefMax : PdfObject → Nat
+  | .ref n _ => n + 1
+  | .array xs => listRefMax xs
+  | .dict es => dictRefMax es
+  | _ => 0
+
+/-- `objRefMax` over a list. -/
+def listRefMax : List PdfObject → Nat
+  | [] => 0
+  | x :: xs => max (objRefMax x) (listRefMax xs)
+
+/-- `objRefMax` over a dictionary's values. -/
+def dictRefMax : List (Name × PdfObject) → Nat
+  | [] => 0
+  | (_, v) :: es => max (objRefMax v) (dictRefMax es)
+end
+
+/-- `objRefMax` of an object body (`bodyRefs`). -/
+def bodyRefMax : IndirectBody → Nat
+  | .obj o => objRefMax o
+  | .stream s => dictRefMax s.dict
+
+mutual
+/-- Every reference of an object is below `objRefMax`. -/
+theorem lt_objRefMax : (o : PdfObject) → ∀ m ∈ objRefs o, m < objRefMax o
+  | .null, _, h => by simp [objRefs] at h
+  | .bool _, _, h => by simp [objRefs] at h
+  | .int _, _, h => by simp [objRefs] at h
+  | .real _, _, h => by simp [objRefs] at h
+  | .string _, _, h => by simp [objRefs] at h
+  | .name _, _, h => by simp [objRefs] at h
+  | .ref n _, m, h => by
+    simp only [objRefs, List.mem_singleton] at h
+    simp only [objRefMax]
+    omega
+  | .array xs, m, h => by
+    simp only [objRefs] at h
+    simp only [objRefMax]
+    exact lt_listRefMax xs m h
+  | .dict es, m, h => by
+    simp only [objRefs] at h
+    simp only [objRefMax]
+    exact lt_dictRefMax es m h
+
+/-- Every reference of a list's members is below `listRefMax`. -/
+theorem lt_listRefMax : (xs : List PdfObject) → ∀ m ∈ listRefs xs, m < listRefMax xs
+  | [], _, h => by simp [listRefs] at h
+  | x :: xs, m, h => by
+    simp only [listRefs, List.mem_append] at h
+    simp only [listRefMax]
+    rcases h with h | h
+    · have := lt_objRefMax x m h
+      omega
+    · have := lt_listRefMax xs m h
+      omega
+
+/-- Every reference of a dictionary's values is below `dictRefMax`. -/
+theorem lt_dictRefMax : (es : List (Name × PdfObject)) → ∀ m ∈ dictRefs es, m < dictRefMax es
+  | [], _, h => by simp [dictRefs] at h
+  | (_, v) :: es, m, h => by
+    simp only [dictRefs, List.mem_append] at h
+    simp only [dictRefMax]
+    rcases h with h | h
+    · have := lt_objRefMax v m h
+      omega
+    · have := lt_dictRefMax es m h
+      omega
+end
+
+/-- Every reference of a body is below `bodyRefMax`. -/
+theorem lt_bodyRefMax (b : IndirectBody) : ∀ m ∈ bodyRefs b, m < bodyRefMax b := by
+  cases b with
+  | obj o => exact lt_objRefMax o
+  | stream s => exact lt_dictRefMax s.dict
+
+/-- `bodyRefMax` of a fetch result; `0` for an error. -/
+def fetchRefMax (r : Except Error IndirectBody) : Nat :=
+  match r with
+  | .ok b => bodyRefMax b
+  | .error _ => 0
+
+/-- What one cross-reference entry `(n, e)` of `doc` contributes to `firstNew`: `n + 1`; for an
+object-stream member also its container's number + 1; for an in-use entry or a member, the
+references of its body, fetched (cached, `Doc.getObjectC`) under the limits the document was
+opened with (`doc.objs.limits`) and under the entry's own generation (any other generation
+fetches `null`). A fetch that fails contributes no references. -/
+def entryRefMax (doc : Doc.Doc) : Nat × XrefEntry → Nat
+  | (n, .inUse _ g) => max (n + 1) (fetchRefMax (doc.getObjectC doc.objs.limits n g))
+  | (n, .compressed c _) =>
+    max (max (n + 1) (c + 1)) (fetchRefMax (doc.getObjectC doc.objs.limits n 0))
+  | (n, .free _ _) => n + 1
+
+/-- **The first object number of an update** (rule W3, task 13.44): the old trailer's
+`/Size`, raised above every object number the strict parser sees in the original — every
+key of the merged cross-reference section, every object-stream container named by it, every
+reference in the newest trailer, and every reference in every object it fetches. A file may
+refer to an object that it does not define (a dangling `99 0 R`, read as `null`); numbering
+new objects from `/Size` alone could give such a reference a target. One pass over the
+section, one (cached) fetch per entry; the bound is `firstNew_getObject` and friends in
+`Spec.Write`. -/
+def firstNew (doc : Doc.Doc) : Nat :=
+  doc.file.xref.entries.foldl (fun acc x => max acc (entryRefMax doc x))
+    (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict))
+
+/-- A max-fold is at least its start. -/
+theorem le_foldl_max {α : Type} (f : α → Nat) :
+    ∀ (l : List α) (acc : Nat), acc ≤ l.foldl (fun a x => max a (f x)) acc
+  | [], _ => Nat.le_refl _
+  | x :: xs, acc => by
+    simp only [List.foldl_cons]
+    have := le_foldl_max f xs (max acc (f x))
+    omega
+
+/-- A max-fold is at least every value. -/
+theorem le_foldl_max_of_mem {α : Type} (f : α → Nat) :
+    ∀ (l : List α) (acc : Nat) {x : α}, x ∈ l → f x ≤ l.foldl (fun a x => max a (f x)) acc
+  | [], _, _, h => by cases h
+  | y :: ys, acc, x, h => by
+    simp only [List.foldl_cons]
+    rcases List.mem_cons.mp h with rfl | h
+    · have := le_foldl_max f ys (max acc (f x))
+      omega
+    · exact le_foldl_max_of_mem f ys _ h
+
+/-- `firstNew` is at least the old `/Size`. -/
+theorem size_le_firstNew (doc : Doc.Doc) : doc.file.trailer.size ≤ firstNew doc := by
+  have := le_foldl_max (entryRefMax doc) doc.file.xref.entries
+    (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict))
+  unfold firstNew
+  omega
+
+/-- Every reference of the newest trailer is below `firstNew`. -/
+theorem trailer_lt_firstNew (doc : Doc.Doc) :
+    ∀ m ∈ dictRefs doc.file.trailer.dict, m < firstNew doc := by
+  intro m hm
+  have h1 := lt_dictRefMax _ m hm
+  have := le_foldl_max (entryRefMax doc) doc.file.xref.entries
+    (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict))
+  unfold firstNew
+  omega
+
+/-- An entry's contribution is at most `firstNew`. -/
+theorem entryRefMax_le_firstNew (doc : Doc.Doc) {x : Nat × XrefEntry}
+    (hx : x ∈ doc.file.xref.entries) : entryRefMax doc x ≤ firstNew doc :=
+  le_foldl_max_of_mem (entryRefMax doc) _ _ hx
 
 /-! ## The plan -/
 
@@ -352,7 +540,8 @@ structure Plan where
   start : Nat
   /-- Whether the update's section is an xref stream (rule W5). -/
   stream : Bool
-  /-- The original trailer's `/Size`. -/
+  /-- The first new object number (rule W3): `firstNew`, the original trailer's `/Size` raised
+  above every object number the original defines or refers to (task 13.44). -/
   size : Nat
   /-- The pages to rewrite. -/
   pages : List PagePlan
@@ -432,11 +621,12 @@ def planUpdate (limits : Limits) (doc : Doc.Doc) (edits : Edits) (sups : List Su
     match Xref.findStartxref d.bytes with
     | .error e => .error e
     | .ok start =>
-      match planEditPages limits doc d.trailer.size edits with
+      let base := firstNew doc
+      match planEditPages limits doc base edits with
       | .error e => .error e
       | .ok pps =>
-        let n0 := d.trailer.size + (pps.map fun pp => pp.annots.length).sum
-        let p : Plan := ⟨start, !Xref.matchAt d.bytes start Xref.kwXref, d.trailer.size, pps,
+        let n0 := base + (pps.map fun pp => pp.annots.length).sum
+        let p : Plan := ⟨start, !Xref.matchAt d.bytes start Xref.kwXref, base, pps,
           d.trailer.dict, numberAux n0 aux, sups, d.crypt, [], []⟩
         if limits.maxObjects + 1 < p.newSize then .error (.limitExceeded .objects)
         else

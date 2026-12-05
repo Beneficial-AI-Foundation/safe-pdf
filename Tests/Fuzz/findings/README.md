@@ -183,7 +183,17 @@ over-budget sizes are the same recipe with more entries (tables below).
   so the 89th new object becomes a page-tree kid and the update no longer reopens strictly.
   `writeMarks` of 45 highlights on that host already reproduces it (44 do not); `Save.build`
   refuses such a save through its strict-reopen check. Left for a new task (owner of
-  `SafePdf/Core/Write/`).
+  `SafePdf/Core/Write/`). **Fixed by task 13.44**: new objects are numbered from
+  `Write.Incremental.firstNew` — `/Size` raised to one more than the highest object number the
+  strict parser sees in the original (section keys, object-stream containers, trailer
+  references, references in every object that fetches), so `tree.pdf` numbers from 100; theorem
+  `Spec.Write.writeUpdate_fresh` (no new number is defined or referenced in the original).
+  Regression tests in `Tests/WriteAnnots.lean` (`runFresh`: `tree.pdf` with 45 and 60
+  highlights and a 45-highlight `Save.build`, synthetic hosts with dangling `500 0 R`,
+  `700 0 R`, `900 0 R`). Runs after the fix: `FUZZ_LONG_TARGET_SECONDS=120 scripts/fuzz.sh long
+  --target writer --seed 7`: 44 iterations, violations=0, over-budget=0, `failures=0` (the host
+  list has grown since, so iteration 17 now draws `page-gen.pdf`, not `tree.pdf`); the same
+  with the default seed: 28 iterations, `failures=0`; `scripts/fuzz.sh` (smoke) `failures=0`.
 
 ## F5 — the writer puts more annotations on a page than the readers read
 
