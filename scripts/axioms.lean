@@ -1883,3 +1883,25 @@ import SafePdf.Spec.WriteCap
 #print axioms SafePdf.Spec.LexEquiv.lexNumber_bounds
 #print axioms SafePdf.Spec.LexEquiv.spec_next_bounds
 #print axioms SafePdf.Spec.LexEquiv.spec_lexAll_bounds
+-- Task 13.58: dashed strokes streamed chord by chord (first pass `lenScan`, walk `streamD`)
+#print axioms SafePdf.Core.Raster.Stroke.dashThrough_eq_N
+#print axioms SafePdf.Core.Raster.Stroke.Budget.step_es
+#print axioms SafePdf.Core.Raster.Stroke.dashLoopC_some
+#print axioms SafePdf.Core.Raster.Stroke.dashOne_end
+#print axioms SafePdf.Core.Raster.Stroke.walkL_stop
+#print axioms SafePdf.Core.Raster.Stroke.walkL_fuel
+#print axioms SafePdf.Core.Raster.Stroke.dashLoopC_walk
+#print axioms SafePdf.Core.Raster.Stroke.foldl_chordD_stop
+#print axioms SafePdf.Core.Raster.Stroke.walkL_chords
+#print axioms SafePdf.Core.Raster.Stroke.foldl_chordD_none
+#print axioms SafePdf.Core.Raster.Stroke.DashS.push_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.DashS.cubic_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.DashS.finish_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.totalLen_push
+#print axioms SafePdf.Core.Raster.Stroke.LenS.push_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.LenS.cubic_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.LenS.est_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.LenS.fuel_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.lenScan_eq
+#print axioms SafePdf.Core.Raster.Stroke.streamD_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_map
