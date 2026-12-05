@@ -2,6 +2,8 @@ import SafePdf.Api
 import SafePdf.Shell.Worker.Client
 import SafePdf.Shell.Worker.Serve
 import Tests.OptionalContent
+import Tests.Attachments
+import Tests.OpenSettings
 
 /-!
 # Document worker, end to end (tasks 12.2a, 12.2d)
@@ -55,6 +57,19 @@ executable (`.lake/build/bin/worker`, a default build target) through
   under a larger allowance, answer `complete = true`; a tiny allowance (passed with `--limits`)
   stops the fills page; the flag round-trips through the framing, a corrupted flag byte, a cut frame
   and an oversized frame are refused (`partialPage`).
+* **Task 13.13a, document facts and attachments** (`factsAttachments`): on golden files, the
+  attachments, open-settings and layers fixtures, a file with marks saved by `Save.build`, a
+  labelled file with rotations and CropBox origins, encrypted, signed and certified files and the
+  13.5 long-structure files (`page-tree-kids.pdf`: 30,000 pages in one answer, its size printed
+  and checked against `responseCap`; `flat-outline.pdf`, `wide-dict.pdf`, …), the worker's
+  `docFacts` answer equals the in-process calls field for field (pages, open settings, layers,
+  attachments list, protection, saved-marks scan, marks), the wire forms convert back to the core
+  values, and the answer equals `Serve.answer`'s; every kind of fact is non-empty in some case.
+  `attachment i` equals `Attachments.decode` byte for byte (or its error text), out of range is
+  `pageFailed`. Malformed facts and attachment frames are `malformed` and the worker keeps
+  serving; the client refuses a facts frame above the cap, a cut one and a corrupted one; a
+  worker whose facts exceed its response cap (`maxPageSide` 0: 1 MiB; 3,000 labels of 500 bytes)
+  answers `responseTooLarge` and keeps serving.
 -/
 
 namespace SafePdf.Tests.Worker
@@ -701,6 +716,269 @@ def partialPage (exe : System.FilePath) : IO Nat := do
     (match Protocol.decodeFrame Protocol.response 4 frame 0 with | .error _ => true | _ => false))
   return f
 
+/-! ## Task 13.13a: document facts and attachments -/
+
+/-- A PDF of three pages with page labels, CropBoxes with an origin away from 0 and the four
+rotations, and an open action. -/
+def labelledPdf : ByteArray :=
+  Tests.Attachments.mkPdf
+    [Tests.Attachments.T "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >> 2 << /S /A /P (App-) /St 3 >>] >> /PageLayout /TwoColumnRight /OpenAction [4 0 R /FitH 500] >>",
+     Tests.Attachments.T "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 612 792] /Rotate 90 >>",
+     Tests.Attachments.T "<< /Type /Page /Parent 2 0 R /CropBox [10.5 -20 300.25 400] >>",
+     Tests.Attachments.T "<< /Type /Page /Parent 2 0 R /Rotate 180 /MediaBox [-100 -50 500 700] >>",
+     Tests.Attachments.T "<< /Type /Page /Parent 2 0 R /Rotate 270 /CropBox [0 0 1000 50] >>"]
+
+/-- A PDF of `n` pages whose labels carry a prefix of `k` bytes (the label reader keeps 500 of
+them: an answer of about `n · min k 500` bytes). -/
+def longLabelsPdf (n k : Nat) : ByteArray :=
+  let kids := String.intercalate " " ((List.range n).map fun i => s!"{i + 3} 0 R")
+  Tests.Attachments.mkPdf
+    ([Tests.Attachments.T s!"<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /D /P ({String.ofList (List.replicate k 'p')}) >>] >> >>",
+      Tests.Attachments.T s!"<< /Type /Pages /Kids [{kids}] /Count {n} /MediaBox [0 0 612 792] >>"] ++
+     (List.range n).map fun _ => Tests.Attachments.T "<< /Type /Page /Parent 2 0 R >>")
+
+/-- `bytes` with our marks saved into it by `Save.build` (highlight with a comment, note,
+free text, ink), or `none`. -/
+def withSavedMarks (bytes : ByteArray) : Option ByteArray := do
+  let limits := Limits.default
+  let d ← (Api.openBytes bytes).toOption
+  let s : Shell.App.Marks.Store := {}
+  let (s, _) ← s.addHighlight 0 .green [⟨72, 700, 200, 712⟩]
+  let (s, _) := s.addNote 0 .yellow "a comment, grüße" (.quads [⟨72, 700, 200, 712⟩])
+  let (s, _) := s.addNote 0 .blue "a note" (.point ⟨300, 500⟩)
+  let (s, _) := s.add 0 .yellow (.freeText "free text" ⟨100, 400⟩ 14 (255, 0, 0))
+  let (s, _) := s.add 0 .yellow (.ink [[⟨10, 10⟩, ⟨50, 80⟩, ⟨90, 20⟩]] 3 60 (0, 0, 255))
+  let (out, _, _) ← (Shell.App.Save.build limits d.doc s "D:20261204120000Z" .empty).toOption
+  return out
+
+/-- The facts in process, with the shells' calls one by one (not through `Serve.factsOf`): what
+the worker's answer must equal field for field. -/
+def localFacts (limits : Limits) (doc : Doc.Doc) : Protocol.DocFacts :=
+  let labels := Shell.App.Links.labels doc limits
+  let es := Shell.App.Save.scan doc limits
+  { pages := (List.range doc.pages.size).filterMap fun i => doc.pages[i]?.map fun p =>
+      ⟨Raster.Geom.Box.ofRect p.cropBox, rotationToNat p.rotate, labels[i]?.getD ""⟩
+    openSettings := .ofSettings (Doc.OpenSettings.read doc limits)
+    layers := ((Doc.OptionalContent.read (Content.Run.resolve (Text.docSource limits doc)) limits
+      (Filter.Budget.init limits) doc.catalog).1).map .ofConfig
+    attachments := Doc.Attachments.list doc limits
+    protection := Serve.protectionOf (Shell.App.Save.protection doc limits)
+    saved := es.map Serve.savedOf
+    marks := Shell.App.Save.readMarks doc limits }
+
+/-- Field-by-field comparison of the worker's facts `w` with the in-process facts of `d`;
+returns failures. Also checks that the wire forms convert back to the core values the shells
+use (open settings, layers configuration, scan entries, protection) and that the pages agree
+with `Api.pageInfo` (CropBox, size, rotation) and the macOS geometry (`Box.ofRect` of
+`Api.page`'s CropBox). -/
+def compareFacts (name : String) (limits : Limits) (d : Api.Document) (w : Protocol.DocFacts) :
+    IO Nat := do
+  let mut f := 0
+  let l := localFacts limits d.doc
+  f := f + (← check s!"{name}: facts list {d.pageCount} pages ({w.pages.length})"
+    (w.pages.length == d.pageCount))
+  f := f + (← check s!"{name}: page facts (CropBox, /Rotate, label) equal in-process"
+    (w.pages == l.pages))
+  let api := (List.range (min d.pageCount 50)).all fun i =>
+    match Api.pageInfo d i, d.page i, w.pages[i]? with
+    | .ok pi, .ok p, some pf =>
+      pf.rotation == rotationToNat pi.rotation && pf.crop == pi.cropBox &&
+        pf.crop == Raster.Geom.Box.ofRect p.cropBox &&
+        Raster.Geom.screenSize 1 pi.rotation pf.crop == pi.size
+    | _, _, _ => false
+  f := f + (← check s!"{name}: page facts agree with Api.pageInfo and Api.page" api)
+  f := f + (← check s!"{name}: open settings equal in-process" (w.openSettings == l.openSettings))
+  let os := Doc.OpenSettings.read d.doc limits
+  f := f + (← check s!"{name}: open settings convert back"
+    (Protocol.OpenFacts.ofSettings (w.openSettings.toSettings d.doc.pages.size) == l.openSettings &&
+      ((w.openSettings.toSettings d.doc.pages.size).dest.map (·.page)) == os.dest.map (·.page)))
+  f := f + (← check s!"{name}: layers configuration equal in-process" (w.layers == l.layers))
+  f := f + (← check s!"{name}: layers configuration converts back"
+    ((w.layers.map fun x => Protocol.LayersFacts.ofConfig x.toConfig) == l.layers &&
+      (w.layers.map fun x => x.toConfig.initial) ==
+        (Serve.layersOf limits d.doc).map (·.initial)))
+  f := f + (← check s!"{name}: attachments list equal in-process ({w.attachments.entries.length})"
+    (w.attachments == l.attachments))
+  f := f + (← check s!"{name}: protection equal in-process" (w.protection == l.protection))
+  let pr := Shell.App.Save.protection d.doc limits
+  f := f + (← check s!"{name}: protection converts back (refusal, notes)"
+    (Shell.App.Save.refusal (Serve.toProtection w.protection) == Shell.App.Save.refusal pr &&
+      Shell.App.Save.notes (Serve.toProtection w.protection) == Shell.App.Save.notes pr))
+  f := f + (← check s!"{name}: saved-marks scan equal in-process ({w.saved.length})"
+    (w.saved == l.saved))
+  let es := Shell.App.Save.scan d.doc limits
+  f := f + (← check s!"{name}: scan entries convert back (refs, popups, dates)"
+    (Shell.App.Save.marksOf (w.saved.map Serve.entryOfSaved) == Shell.App.Save.marksOf es &&
+      (w.saved.map Serve.entryOfSaved).map (fun e => (e.ref, e.popup, e.created, e.commentId)) ==
+        es.map (fun e => (e.ref, e.popup, e.created, e.commentId))))
+  f := f + (← check s!"{name}: marks equal Save.readMarks ({w.marks.length})" (w.marks == l.marks))
+  return f
+
+/-- Opens `bytes` in process and in the worker `c`, asks for the facts and compares them
+(`compareFacts`) and with `Serve.answer`'s; returns failures and the encoded answer's size. -/
+def factsCase (c : Client) (name : String) (bytes : ByteArray) (limits : Limits := Limits.default) :
+    IO (Nat × Nat) := do
+  let some d := (Api.openBytes bytes { limits }).toOption
+    | return (← check s!"{name} opens in process" false, 0)
+  let r0 ← c.request (.openDoc bytes true) (some 30000)
+  unless isDoc d.pageCount r0 do return (← check s!"{name}: openDoc ({describe r0})" false, 0)
+  let t0 ← nowMs
+  let r ← c.request .docFacts (some 30000)
+  let t1 ← nowMs
+  match r with
+  | .ok (.docFacts w) =>
+    let size := (Protocol.response.enc (.docFacts w)).size
+    let mut f ← compareFacts name limits d w
+    let (st, _) := Serve.answer {} (.openDoc bytes true) limits
+    f := f + (← check s!"{name}: the worker's facts equal Serve.answer's"
+      ((Serve.answer st .docFacts limits).2 == .docFacts w))
+    IO.println s!"  worker facts: {name}: {w.pages.length} pages, {size} bytes, {t1 - t0} ms"
+    return (f, size)
+  | r => return (← check s!"{name}: docFacts ({describe r})" false, 0)
+
+/-- Task 13.13a: the facts and attachment requests against the in-process results, on golden
+files, fixtures of the attachments, open-settings and layers suites, a file with saved marks,
+encrypted and signed files and the 13.5 long-structure files (the 30,000-page tree in one
+answer); attachments byte for byte; malformed and oversized frames; an answer above the cap is
+an error and the worker keeps serving. -/
+def factsAttachments (exe : System.FilePath) : IO Nat := do
+  let mut f := 0
+  let limits := Limits.default
+  let c ← spawn exe limits
+  -- Before any open.
+  f := f + (← check "docFacts before open is noDocument" (isErr .noDocument (← c.request .docFacts)))
+  f := f + (← check "attachment before open is noDocument"
+    (isErr .noDocument (← c.request (.attachment 0))))
+  let latin ← IO.FS.readBinFile "Tests/golden/text/latin.pdf"
+  let some saved := withSavedMarks latin | return (← check "Save.build writes marks into latin.pdf" false)
+  let ocProps := "<< /OCGs [5 0 R 6 0 R] /D << /Name (Default) /OFF [6 0 R] " ++
+    "/Order [5 0 R [(Sub) 6 0 R] [6 0 R [5 0 R]]] /RBGroups [[5 0 R 6 0 R]] /Locked [5 0 R] >> >>"
+  let mut cases : List (String × ByteArray) :=
+    [("latin.pdf", latin), ("latin.pdf with saved marks", saved),
+     ("labelled pages", labelledPdf),
+     ("attachments fixture", Tests.Attachments.treePdf),
+     ("attachments (odd)", Tests.Attachments.oddPdf),
+     ("open settings fixture", Tests.OpenSettings.fixture
+       "/PageLayout /TwoPageRight /PageMode /UseOC /OpenAction [5 0 R /XYZ 72 700 1.5] /ViewerPreferences << /HideToolbar true /Direction /R2L /NonFullScreenPageMode /UseThumbs >> /PageLabels 99")
+     , ("open settings with issues, certified", Tests.OpenSettings.fixture
+       "/PageLayout /Diagonal /OpenAction << /S /Launch /F (x) >> /Perms << /DocMDP << /Type /Sig /Reference [<< /TransformMethod /DocMDP /TransformParams << /P 1 >> >>] >> >> /AcroForm << /SigFlags 3 >>")
+     , ("layers fixture", Tests.OptionalContent.fixture ocProps)]
+  for file in ["Tests/golden/pages/outline.pdf", "Tests/golden/pages/tree.pdf",
+      "Tests/golden/text/unicode.pdf",
+      "Tests/golden/text/enc-rc4-40.pdf", "Tests/golden/text/enc-aes-256.pdf",
+      "Tests/adversarial/encrypted/sig-aesv2.pdf", "Tests/adversarial/encrypted/rc4-v4.pdf",
+      "Tests/adversarial/flat-outline.pdf", "Tests/adversarial/wide-dict.pdf",
+      "Tests/adversarial/dests-name-tree.pdf", "Tests/adversarial/many-revisions.pdf",
+      "Tests/adversarial/objstm-annots.pdf", "Tests/adversarial/page-tree-kids.pdf"] do
+    cases := cases ++ [(file, ← IO.FS.readBinFile file)]
+  let mut nonEmpty : List String := []
+  for (name, bytes) in cases do
+    let (g, size) ← factsCase c name bytes
+    f := f + g
+    if name == "Tests/adversarial/page-tree-kids.pdf" then
+      f := f + (← check s!"the 30,000-page tree's facts fit one answer ({size} bytes ≤ {Protocol.responseCap limits})"
+        (size > 0 && size ≤ Protocol.responseCap limits))
+    -- Which kinds of facts the cases exercise (so that no field is compared only empty).
+    if let some d := (Api.openBytes bytes).toOption then
+      let l := localFacts limits d.doc
+      if l.layers.isSome then nonEmpty := "layers" :: nonEmpty
+      if !l.attachments.entries.isEmpty then nonEmpty := "attachments" :: nonEmpty
+      if !l.attachments.icons.isEmpty then nonEmpty := "icons" :: nonEmpty
+      if !l.saved.isEmpty then nonEmpty := "saved" :: nonEmpty
+      if l.saved.any (·.popup.isSome) then nonEmpty := "popups" :: nonEmpty
+      if l.openSettings.dest.isSome then nonEmpty := "dest" :: nonEmpty
+      if !l.openSettings.issues.isEmpty then nonEmpty := "issues" :: nonEmpty
+      if l.protection.methods.isSome then nonEmpty := "encrypted" :: nonEmpty
+      if l.protection.sig != .unsigned then nonEmpty := "signed" :: nonEmpty
+      if l.pages.any (·.rotation != 0) then nonEmpty := "rotation" :: nonEmpty
+      if l.pages.any (fun p => p.crop.llx != 0) then nonEmpty := "origin" :: nonEmpty
+      if l.pages.any (fun p => !p.label.isEmpty && p.label.toNat?.isNone) then
+        nonEmpty := "labels" :: nonEmpty
+  for k in ["layers", "attachments", "icons", "saved", "popups", "dest", "issues", "encrypted",
+      "signed", "rotation", "origin", "labels"] do
+    f := f + (← check s!"some case has non-empty {k}" (nonEmpty.contains k))
+  -- Attachments, byte for byte against `Attachments.decode`, and out of range.
+  let tree := Tests.Attachments.treePdf
+  let some td := (Api.openBytes tree).toOption | return (← check "attachments fixture opens" false)
+  discard <| c.request (.openDoc tree true)
+  let entries := (Doc.Attachments.list td.doc limits).entries
+  let mut decoded := 0
+  for i in [0:entries.length + 1] do
+    let r ← c.request (.attachment i)
+    match entries[i]?, r with
+    | some a, .ok (.attachment b) =>
+      match Doc.Attachments.decode td.doc limits a with
+      | .ok b' =>
+        decoded := decoded + 1
+        f := f + (← check s!"attachment {i} ({a.name}): bytes equal Attachments.decode ({b.size})"
+          (b == b' && b.size ≤ limits.maxDecodedStreamBytes))
+      | .error e => f := f + (← check s!"attachment {i}: worker decoded, in process {Shell.renderError e}" false)
+    | some a, .ok (.error .pageFailed m) =>
+      match Doc.Attachments.decode td.doc limits a with
+      | .error e => f := f + (← check s!"attachment {i} ({a.name}): same error ({m})" (m == Shell.renderError e))
+      | .ok _ => f := f + (← check s!"attachment {i}: in process decoded, worker {m}" false)
+    | none, .ok (.error .pageFailed m) =>
+      f := f + (← check s!"attachment {i} out of range: {m}"
+        (m == s!"no attachment {i} (the document lists {entries.length})"))
+    | _, r => f := f + (← check s!"attachment {i} ({describe r})" false)
+  f := f + (← check s!"some attachments decode ({decoded})" (decoded ≥ 2))
+  f := f + (← check "an attachment index of 2^100 is pageFailed"
+    (isErr .pageFailed (← c.request (.attachment (2 ^ 100)))))
+  -- Malformed facts and attachment frames: refused, the worker keeps serving.
+  let payloads : List (String × ByteArray) :=
+    [("docFacts with a trailing byte", ⟨#[11, 0]⟩), ("attachment without its index", ⟨#[12]⟩),
+     ("attachment with an over-long index", ⟨#[12] ++ (List.replicate 25 (0x80 : UInt8)).toArray⟩),
+     ("attachment index then a trailing byte", ⟨#[12, 1, 0]⟩), ("tag 13", ⟨#[13]⟩)]
+  for (what, p) in payloads do
+    discard <| c.sendRaw (Protocol.header p.size ++ p)
+    let r ← c.awaitResponse (some 5000)
+    f := f + (← check s!"{what} → malformed ({describe r})" (isErr .malformed r))
+  match ← c.request .docFacts (some 30000) with
+  | .ok (.docFacts w) => f := f + (← check "still serving facts after malformed frames"
+      (w.attachments.entries.length == entries.length))
+  | r => f := f + (← check s!"facts after malformed frames ({describe r})" false)
+  c.close
+  -- The client side: a facts frame above the cap, a cut facts frame, a corrupted facts answer.
+  let some sd := (Api.openBytes saved).toOption | return (← check "saved file opens" false)
+  let facts : Response := .docFacts (localFacts limits sd.doc)
+  let frame := Protocol.encodeFrame Protocol.response facts
+  f := f + (← check "a facts frame above the cap is refused (tooLong)"
+    (match Protocol.decodeFrame Protocol.response 64 frame 0 with
+     | .error (.tooLong _ 64) => true | _ => false))
+  f := f + (← check "a cut facts frame is incomplete"
+    (match Protocol.decodeFrame Protocol.response (Protocol.responseCap limits)
+        (frame.extract 0 (frame.size - 1)) 0 with | .incomplete => true | _ => false))
+  f := f + (← check "a facts frame decodes back to the facts"
+    (match Protocol.decodeFrame Protocol.response (Protocol.responseCap limits) frame 0 with
+     | .ok m _ => m == facts | _ => false))
+  let body := Protocol.response.enc facts
+  f := f + (← check "a facts answer with a trailing byte is refused"
+    (match Protocol.decodeBody Protocol.response (body.push 0) with | .error _ => true | .ok _ => false))
+  f := f + (← check "a facts answer cut by one byte is refused"
+    (match Protocol.decodeBody Protocol.response (body.extract 0 (body.size - 1)) with
+     | .error _ => true | .ok _ => false))
+  -- A worker whose answer would exceed its cap (`maxPageSide` 0: a 1 MiB response cap) answers
+  -- an error, not a crash, and keeps serving.
+  let small : Limits := { limits with maxPageSide := 0 }
+  let big := longLabelsPdf 3000 1000
+  let c ← spawn exe small
+  match ← c.request (.openDoc big true) (some 30000) with
+  | .ok (.docInfo 3000 _ _) =>
+    let r ← c.request .docFacts (some 30000)
+    f := f + (← check s!"facts above the response cap → responseTooLarge ({describe r})"
+      (isErr .responseTooLarge r))
+    f := f + (← check "the worker serves after a facts answer above the cap"
+      (isDoc 3000 (← c.request .info (some 5000))))
+    match ← c.request (.openDoc latin true) (some 10000) with
+    | .ok (.docInfo _ _ _) =>
+      match ← c.request .docFacts (some 10000) with
+      | .ok (.docFacts w) => f := f + (← check "a smaller document's facts still fit" (w.pages.length == 1))
+      | r => f := f + (← check s!"smaller facts ({describe r})" false)
+    | r => f := f + (← check s!"reopen ({describe r})" false)
+  | r => f := f + (← check s!"long-label document opens ({describe r})" false)
+  c.close
+  return f
+
 /-- Run the suite. -/
 def run : IO Nat := do
   let some exe ← workerExe
@@ -714,6 +992,7 @@ def run : IO Nat := do
   f := f + (← startupFlags exe)
   f := f + (← fences exe)
   f := f + (← partialPage exe)
+  f := f + (← factsAttachments exe)
   return f
 
 end SafePdf.Tests.Worker
