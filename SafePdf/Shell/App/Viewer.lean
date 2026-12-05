@@ -585,6 +585,10 @@ structure State where
   query : Array Char := #[]
   /-- The current search hit: page and index among that page's hits. -/
   hit : Option (Nat × Nat) := none
+  /-- The last search's status text (task 13.68) with the render key of the page shown when it
+  ended: `showStatus` keeps it while the search is open and that page is current, so a later
+  redraw of the page does not replace the search result (`findStatusText`). -/
+  findNote : Option (View.Key × String) := none
   /-- Search hits are stippled fills (X11); `false` on Aqua, which has no stipples:
   translucent photo fills (`::safepdf::tint`, task 10.10). The selection is a photo fill on
   both (task 10.18). -/
@@ -3381,9 +3385,32 @@ def setMirror (st : IO.Ref State) (sl : Slot) : IO Unit :=
     { s with shown := some k, imgX := sl.place.x, imgY := sl.place.y, shownZoom := sl.vp.zoom,
              shownRot := sl.vp.rot }
 
+/-- The status line `full` of the page with render key `key` under the last search's note
+(task 13.68, `State.findNote`, already dropped by `showStatus` when it belongs to another page
+or generation or the search is closed). A redraw that changes nothing the status reports
+beyond how the image was obtained (the same key, `quiet`: no notes, no error) keeps the search
+text alone, as the search left it; otherwise the full status with the search text appended.
+So a render finishing late, or the page coming back from the cache, never hides the search
+result. -/
+def findStatusText (note : Option (View.Key × String)) (key : View.Key) (quiet : Bool)
+    (full : String) : String :=
+  match note with
+  | some (k, t) => if quiet && k == key then t else s!"{full}; {t}"
+  | none => full
+
+-- The same page redrawn: the search text alone; zoomed (another key) or with a note: appended.
+#guard findStatusText (some (default, "\"q\": hit 1/2 on page 1")) default true "F, from cache" ==
+  "\"q\": hit 1/2 on page 1"
+#guard findStatusText (some ({ (default : View.Key) with zoom := 2 }, "\"q\": not found")) default
+  true "F, 200%" == "F, 200%; \"q\": not found"
+#guard findStatusText (some (default, "\"q\": not found")) default false "F; cropped" ==
+  "F; cropped; \"q\": not found"
+#guard findStatusText none default true "F" == "F"
+
 /-- The status line for the current page: file, page, zoom, rotation, image size, `how` it
 was obtained (render time, "from cache", "rendering…"), notes (zoom limited, cropped), the
-view mode (task 9.3); or the page's render error. -/
+view mode (task 9.3); or the page's render error. An open search's result is kept
+(`findStatusText`, task 13.68). -/
 def showStatus (st : IO.Ref State) (how : String) : IO Unit := do
   let s ← st.get
   let some path := s.path | return
@@ -3391,8 +3418,15 @@ def showStatus (st : IO.Ref State) (how : String) : IO Unit := do
   let vp := sl.vp
   let page := Links.pageText s.labels s.page s.pageCount
   let r : Option (Except String Clip.Image) := (s.photos.find? (·.1 == s.page)).map (·.2)
+  let key := keyOf s sl
+  -- Task 13.68: a search note of another page or generation is dropped.
+  if let some (k, _) := s.findNote then
+    if s.query.isEmpty || k.gen != s.gen || k.page != s.page then
+      st.modify ({ · with findNote := none })
+  let s ← st.get
   match r with
-  | some (.error e) => setStatus s!"{path}: {page}: cannot render: {e}"
+  | some (.error e) =>
+    setStatus (findStatusText s.findNote key false s!"{path}: {page}: cannot render: {e}")
   | r =>
     let (w, h) := match r with
       | some (.ok img) => (img.w, img.h)
@@ -3405,8 +3439,8 @@ def showStatus (st : IO.Ref State) (how : String) : IO Unit := do
       (if vp.capped then
         s!"; zoom limited to {Budget.ceilings.pagePixels / 1048576} Mpx per page" else "") ++
       (if vp.cropped then s!"; cropped to {limits.maxPageSide} px per side" else "")
-    setStatus s!"{path}: {page}, {pct}% ({modeName s.zoomSel}), \
-      rotation {View.rotDeg s.rot}, {w}x{h} px, {how}{notes}{modeNote s}{s.openNote}"
+    setStatus <| findStatusText s.findNote key notes.isEmpty s!"{path}: {page}, {pct}% \
+      ({modeName s.zoomSel}), rotation {View.rotDeg s.rot}, {w}x{h} px, {how}{notes}{modeNote s}{s.openNote}"
 
 /-- Shows the current page in the toolbar's page field (`Toolbar.entryText`: the number, or
 the label when the document has labels) and the "of N" label next to it (task 9.7). -/
@@ -7019,11 +7053,19 @@ def nextHit (st : IO.Ref State) (forward : Bool) : IO SearchEnd := do
         return .hit p (Select.firstHitOn forward c) c (Select.wrappedTo forward s.page p)
   return .none
 
+/-- Shows a search's result `msg` in the status line and keeps it as `State.findNote` with the
+current page's render key (task 13.68), so that a later redraw of that page keeps it
+(`showStatus`, `findStatusText`). -/
+def setFindStatus (st : IO.Ref State) (msg : String) : IO Unit := do
+  let s ← st.get
+  st.modify ({ · with findNote := (slotOf s s.page).map fun sl => (keyOf s sl, msg) })
+  setStatus msg
+
 /-- Handles `find next|prev QUERY` and `find close`. -/
 def find (st : IO.Ref State) (args : List String) : IO Unit := do
   match args with
   | ["close"] =>
-    st.modify ({ · with query := #[], hit := none })
+    st.modify ({ · with query := #[], hit := none, findNote := none })
     drawOverlay st
   | [dir, query] =>
     let s ← st.get
@@ -7031,26 +7073,27 @@ def find (st : IO.Ref State) (args : List String) : IO Unit := do
     let q := Select.normQuery query
     let qs := String.ofList q.toList
     if q.isEmpty then
-      st.modify ({ · with query := #[], hit := none })
+      st.modify ({ · with query := #[], hit := none, findNote := none })
       drawOverlay st
       setStatus "search: empty query"
       return
     if q != s.query then st.modify ({ · with query := q, hit := none })
+    st.modify ({ · with findNote := none })
     match ← nextHit st (dir != "prev") with
     | .none =>
       st.modify ({ · with hit := none })
       drawOverlay st
-      setStatus s!"\"{qs}\": not found"
+      setFindStatus st s!"\"{qs}\": not found"
     | .stopped n =>
       drawOverlay st
-      setStatus s!"\"{qs}\": not found in the {n} pages searched so far (this search's work \
+      setFindStatus st s!"\"{qs}\": not found in the {n} pages searched so far (this search's work \
         allowance is used up); search again to go on"
     | .hit p k c wrapped =>
       st.modify ({ · with hit := some (p, k) })
       if p != s.page then goTo st p
       drawOverlay st
       scrollToHit st
-      setStatus s!"\"{qs}\": hit {k + 1}/{c} on page {p + 1}{if wrapped then " (wrapped)" else ""}"
+      setFindStatus st s!"\"{qs}\": hit {k + 1}/{c} on page {p + 1}{if wrapped then " (wrapped)" else ""}"
   | _ => setStatus s!"internal: bad find {args}"
 
 /-! ## Smoke mode -/
@@ -11623,6 +11666,22 @@ def smokeTint (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run ["set", "::safepdf::query", "safe"]
   sendEvent ".find.e" "<Key-Return>"
   discard <| run ["update"]
+  -- Task 13.68: wait by condition (at most 5 s times `SAFEPDF_TIME_SCALE`) until the search
+  -- status shows and no render, poll, deferred resize (the find bar's `<Configure>`, 100 ms
+  -- later) or redraw of the page is pending, three checks 10 ms apart in a row; a redraw that
+  -- lands meanwhile (late under load) must keep the search result in the status line.
+  let scale ← smokeTimeScale
+  let mut calm := 0
+  for _ in [0:500 * scale] do
+    discard <| run ["update"]
+    let s ← st.get
+    let shown := ((← run [".status", "cget", "-text"]).splitOn "hit ").length > 1
+    let resizing := (← Shim.eval "expr {![catch {after info $::safepdf::resizeId}]}") == "1"
+    calm := if shown && !resizing && s.jobs.isEmpty && !s.renderQueued && !s.pollQueued
+      then calm + 1 else 0
+    if calm ≥ 3 then break
+    IO.sleep 10
+  out := out.push s!"hit-settled: {decide (calm ≥ 3)} canvas={(← st.get).canvasW}x{(← st.get).canvasH}"
   out := out.push s!"hit: kind={← kindOf "hit"} items={← tagCount "hit"} photos={← tintImages} status={← run [".status", "cget", "-text"]}"
   out := out.push s!"hit-ink: {← probe inkPt}"
   out := out.push s!"hit-paper: {← probe (centre other)}"

@@ -37,7 +37,7 @@ never compile the shim or link Tk (the shim is a custom `target` attached only t
   (see *View modes* below; `SAFEPDF_VIEWER_VIEW=single|continuous|facing|continuous-facing`
   sets the one for files without `/PageLayout`) —, a status line (file, page, zoom, rotation, pixel size, render time
   or "from cache", notes, the view mode when it is not the default, notes about open settings
-  that were not honoured, or the error). Every open starts afresh (task 9.r8): a mode or zoom
+  that were not honoured, or the error; after a search its result, see *Search*). Every open starts afresh (task 9.r8): a mode or zoom
   chosen for one file does not carry over to the next; only the reopen after Save keeps them.
 * Title: `NAME - page k/n - SafePDF`, with page labels `NAME - page iii (3/120) - SafePDF`.
 * About (task 10.5): the app presents as **SafePDF** (the executable stays `viewer`). Help → About SafePDF (all platforms; on macOS also the application menu's About, `tkAboutDialog`) opens a message box. The macOS application menu's own name comes from the process (`viewer`) until a bundle exists (task 11.x).
@@ -1434,7 +1434,13 @@ page copies exactly the page text of the text view.
   following (or preceding) pages, wrapping around; pages are extracted lazily as it goes.
   All hits of the shown page are highlighted in yellow, the current one in orange, and the
   current hit is scrolled into view. The status line says `"q": hit k/n on page p` (k of the
-  n hits on that page, `(wrapped)` after wrapping around) or `"q": not found`.
+  n hits on that page, `(wrapped)` after wrapping around) or `"q": not found`. The result stays
+  while the search is open and its page is current (task 13.68, `State.findNote`,
+  `Viewer.findStatusText`): a later redraw of that page (a render finishing late, the page
+  coming back from the cache after the find bar's resize) leaves it as it is, and one that
+  changes what the status reports (zoom, rotation, a note or a render error) shows the page
+  status with the search result appended (`FILE: page …; "q": hit k/n on page p`).
+  Another page, closing the bar or a new search drops it.
 * Not done: selection across pages, hits counted over the whole document (the count is per
   page, so that a search never has to extract every page first), full Unicode case folding.
 

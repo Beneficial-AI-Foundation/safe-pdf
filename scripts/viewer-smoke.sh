@@ -2728,6 +2728,9 @@ case_begin "10.10 tint"
 # joined to them (paragraph break); a selection from mid line 3 to mid line 5 draws 3 bands
 # (start glyph to line end, full line, line start to end glyph) that touch, and the paper
 # between two selected lines is tinted (a sel photo pixel with alpha there).
+# Search status (13.68): the viewer reads it once the page has settled (`hit-settled`: no render,
+# poll or deferred resize pending, bounded by 5 s times SAFEPDF_TIME_SCALE), so the late redraw
+# from the find bar's resize has happened and must have kept "hit 1/561 on page 1".
 python3 -I -c '
 import sys
 lines = b"".join(b"0 -15 Td (%s) Tj\n" % (b"safe " * 14) for _ in range(40))
@@ -2795,6 +2798,7 @@ gap = re.search(r"sel=image\((\d+) (\d+) (\d+) (\d+)\)", v.get("sel3-gap", ""))
 if not gap or int(gap.group(4)) == 0: errs.append("paper between selected lines not tinted: %r" % v.get("sel3-gap"))
 if int(hit.get("items", 0)) != 561: errs.append("search: %r hit items, want 561" % hit.get("items"))
 if "hit 1/561 on page 1" not in v.get("hit", ""): errs.append("search status: %r" % v.get("hit"))
+if not v.get("hit-settled", "").startswith("true"): errs.append("search: page not settled: %r" % v.get("hit-settled"))
 if closed != {"items": "0", "photos": "0"}: errs.append("after closing: %r" % v.get("closed"))
 if aqua and int(hit.get("photos", 99)) > 12:
     errs.append("561 hits made %r photos (one per colour and size expected)" % hit.get("photos"))
