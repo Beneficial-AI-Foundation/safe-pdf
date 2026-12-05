@@ -85,11 +85,17 @@ watchlog="$work/front-app.log"
 # run_session NAME SCRIPT: runs the app on SCRIPT under the watcher (hard limit
 # ${session_timeout:-300} s); its log is in $work/out-NAME/session.txt. Fails the case on a
 # non-zero exit, a timeout or a watcher alert; a session's `skip` lines become skipped variants.
+# `session_env` (an array of NAME=VALUE, empty by default) is added to the app's environment:
+# the C API's test settings for opens with default options (macos/safepdf_core.h, "Tests only":
+# SAFEPDF_TEST_WORKER_STALL_MS / _STALL_ON, SAFEPDF_TEST_DEADLINE_MS,
+# SAFEPDF_TEST_ZERO_RENDER_WORK).
+session_env=()
 run_session() {
   local name="$1" script="$2" out="$work/out-$1" pid rc=0 t=0 leaked=0 limit
   limit=$(( ${session_timeout:-300} * 5 ))
   mkdir -p "$out"
-  SAFEPDF_MACOS_SESSION="$script" SAFEPDF_MACOS_SESSION_OUT="$out" SAFEPDF_SESSION_IN="$work" \
+  env ${session_env[@]+"${session_env[@]}"} \
+    SAFEPDF_MACOS_SESSION="$script" SAFEPDF_MACOS_SESSION_OUT="$out" SAFEPDF_SESSION_IN="$work" \
     "$bin" 2>"$out/stderr.log" &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
@@ -1156,6 +1162,61 @@ run_session cw "$work/cw.txt"
 if grep -q '^session: worker ' "$work/out-cw/stderr.log"; then echo "  $(grep '^session: worker ' "$work/out-cw/stderr.log")"
 else echo "FAIL: 12.2c: no worker" >&2; fail=1; fi
 skip_case "12.2c worker (stalled render)" "the Tk test hook for a stalled render has no native counterpart; the core's deadline is the C API's (macos/tests)"
+fi
+
+# 13.15 (Tk 13.14's smoke cases): one parse per open, in the worker. A worker stalled in its
+# open facts (`docFacts`) fails the open at the deadline with "the document took too long"; a
+# worker stalled in the save's build (`saveBuild`) or in the fresh worker's strict check
+# (`strictCheck`) fails the save the same way, writes nothing and keeps the marks unsaved. The
+# stalls use the worker hook's request names (`--test-stall-ms` extended by task 13.14a),
+# passed through the C API's test environment. Both run on the main thread today (the app's
+# open and Save are synchronous; docs/macos-design.md lists the Swift change that moves them
+# off it), so these cases check the bound and the message, not a heartbeat.
+if wanted "13.15 stalled"; then
+case_begin "13.15 stalled open"
+cat > "$work/c1315o.txt" <<'EOF'
+open-error $IN/two.pdf
+expect error ~ too long
+open-error $IN/latin.pdf
+expect error ~ too long
+EOF
+session_env=(SAFEPDF_TEST_WORKER_STALL_MS=8000 SAFEPDF_TEST_WORKER_STALL_ON=docFacts SAFEPDF_TEST_DEADLINE_MS=1500)
+run_session c1315o "$work/c1315o.txt"
+session_env=()
+for stage in saveBuild strictCheck; do
+case_begin "13.15 stalled save ($stage)"
+cat > "$work/c1315s-$stage.txt" <<'EOF'
+fixture text3 $OUT/orig.pdf
+copy-file $OUT/orig.pdf $OUT/s.pdf
+open $OUT/s.pdf
+dblclick 1 0
+cmd highlight
+expect edited = 1
+remember size0 size:$OUT/s.pdf
+key cmd+s
+expect size:$OUT/s.pdf = @size0
+expect dirty = 1
+expect pill ~ too long
+EOF
+session_env=(SAFEPDF_TEST_WORKER_STALL_MS=8000 "SAFEPDF_TEST_WORKER_STALL_ON=$stage" SAFEPDF_TEST_DEADLINE_MS=1500)
+run_session "c1315s-$stage" "$work/c1315s-$stage.txt"
+session_env=()
+done
+fi
+
+# 13.32 (Tk 13.4d): a page the worker stops at the render work allowance is shown with
+# "page drawn partly: render work limit reached" (the allowance set to zero for the session).
+if wanted "13.32 partial"; then
+case_begin "13.32 stopped page"
+cat > "$work/c1332.txt" <<'EOF'
+open $IN/two.pdf
+wait
+expect errors = 0
+expect pills ~ page drawn partly: render work limit reached
+EOF
+session_env=(SAFEPDF_TEST_ZERO_RENDER_WORK=1)
+run_session c1332 "$work/c1332.txt"
+session_env=()
 fi
 
 # Not applicable to the native app (docs/macos-smoke.md says why).

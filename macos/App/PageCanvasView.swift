@@ -73,6 +73,10 @@ final class PageCanvasView: NSView {
     private var inflight: [Int: (key: ZoomKey, id: safepdf_request_id)] = [:]
     /// The last render error per page (the status pill shows it, task 11.3c2).
     private(set) var errors: [Int: String] = [:]
+    /// The pages whose image shown was stopped by the render work allowance, with its zoom key
+    /// (task 13.32; the Tk viewer's `partialKeys`): the image stays and that key is not
+    /// rendered again while it is shown.
+    private(set) var partialPages: [Int: ZoomKey] = [:]
     private(set) var currentPage = 0
     /// The view modes (every open starts with continuous vertical scrolling, no spreads).
     var modes = ViewModes.start
@@ -90,6 +94,9 @@ final class PageCanvasView: NSView {
     var onCurrentPageChange: ((Int) -> Void)?
     /// Called with a page and its render error (the status pill shows it).
     var onRenderError: ((Int, String) -> Void)?
+    /// Called with a page whose render the worker stopped at the render work allowance (task
+    /// 13.32: the status pill says "page drawn partly: render work limit reached").
+    var onRenderPartial: ((Int) -> Void)?
     /// Called when a layout cannot be computed (the window shows it as a sheet).
     var onError: ((String) -> Void)?
     /// Called just before a sharp render replaces a scaled (stale-zoom) image of a page in
@@ -149,6 +156,7 @@ final class PageCanvasView: NSView {
         inflight.removeAll()
         cache.removeAll()
         errors.removeAll()
+        partialPages.removeAll()
         document = doc
         currentPage = 0
         zoomChoice = ZoomModel.auto
@@ -322,7 +330,10 @@ final class PageCanvasView: NSView {
             request(page, doc: doc, priority: prio)
         }
         if let lo = wanted.min(), let hi = wanted.max() {
-            for page in cache.keys where page < lo - 2 || page > hi + 2 { cache[page] = nil }
+            for page in cache.keys where page < lo - 2 || page > hi + 2 {
+                cache[page] = nil
+                partialPages[page] = nil
+            }
         }
     }
 
@@ -355,7 +366,9 @@ final class PageCanvasView: NSView {
                 }
                 cache[res.page] = (res.key, image)
                 errors[res.page] = nil
+                partialPages[res.page] = res.partial ? res.key : nil
                 if let r = rect(ofPage: res.page) { setNeedsDisplay(r) }
+                if res.partial { onRenderPartial?(res.page) }
             }
         } else if let e = res.error {
             errors[res.page] = e
@@ -378,6 +391,7 @@ final class PageCanvasView: NSView {
             cache[page] = (ZoomKey(num: 0, den: 1, rotation: entry.key.rotation), entry.image)
         }
         errors.removeAll()
+        partialPages.removeAll()
         updateRenders(visible: visibleRect)
         return inflight.count
     }

@@ -2,16 +2,23 @@
  * marks_test.c — tests of the C API v2 for marks, Save and XFDF (task 11.3a3,
  * macos/safepdf_marks.h). Built and run by macos/tests/run_marks.sh:
  *
- *   marks_test PLAIN.pdf AES.pdf RC4.pdf OUTDIR
+ *   marks_test PLAIN.pdf AES.pdf RC4.pdf OUTDIR WORKER
  *
  * Writes OUTDIR/saved.pdf (the first save, for an external `qpdf --check`) and
  * OUTDIR/export.xfdf. Exit status 0 when every check passes. Never opens a window.
+ *
+ * Task 13.15: stores are made from documents opened through the confined WORKER (no parse in
+ * this process); saves and previews go through it, the strict check of a save through a fresh
+ * one. test_stalled_save checks that a worker stalled in `saveBuild` or `strictCheck` fails the
+ * save at the deadline and leaves the store as it was (the stalls use the worker hook's request
+ * names of task 13.14a).
  */
 #include "../safepdf_marks.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures = 0;
 static int checks = 0;
@@ -65,14 +72,59 @@ static const safepdf_mark *find(const safepdf_mark_list *l, uint64_t id) {
 
 static const char *fixed_date = "D:20261124120000Z";
 
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+/* Task 13.15: a store from an open document; a worker stalled in the save's build or its
+   strict check fails the save at the deadline, and the store keeps its unsaved mark. */
+static void test_stalled_save(const uint8_t *plain, size_t plen) {
+    const char *kinds[] = { "saveBuild", "strictCheck" };
+    safepdf_box q = {100, 698, 166, 708};
+    for (int k = 0; k < 2; k++) {
+        char *err = NULL;
+        safepdf_open_options o = { .deadline_ms = 1000, .test_stall_ms = 6000,
+                                   .test_stall_on = kinds[k] };
+        safepdf_document *d = safepdf_doc_open_bytes(plain, plen, &o, &err);
+        CHECK(d != NULL, "open for a stalled save: %s", nz(err));
+        free(err); err = NULL;
+        if (!d) continue;
+        safepdf_marks *m = safepdf_marks_create_doc(d, &err);
+        safepdf_doc_release(d); /* the store keeps its own reference */
+        CHECK(m != NULL, "create_doc: %s", nz(err));
+        free(err); err = NULL;
+        if (!m) continue;
+        CHECK(safepdf_marks_add_highlight(m, 0, SAFEPDF_COLOR_YELLOW, &q, 1, NULL, &err) == 0,
+              "highlight: %s", nz(err));
+        safepdf_save_result sr;
+        double t0 = now_ms();
+        int rc = safepdf_marks_save_build(m, NULL, 0, fixed_date, 0, &sr, &err);
+        double dt = now_ms() - t0;
+        CHECK(rc == SAFEPDF_SAVE_ERR_BUILD && err && strstr(err, "too long"),
+              "save stalled in %s -> error: %d %s", kinds[k], rc, nz(err));
+        CHECK(dt < 5000, "the save stalled in %s ended at the deadline (%.0f ms)", kinds[k], dt);
+        printf("stalled save (%s): %.0f ms: \"%s\"\n", kinds[k], dt, nz(err));
+        if (rc == SAFEPDF_SAVE_OK) safepdf_free_save_result(&sr);
+        free(err); err = NULL;
+        safepdf_marks_state st;
+        safepdf_marks_get_state(m, &st);
+        CHECK(st.dirty && st.mark_count == 1, "the store is unchanged after a stalled save");
+        safepdf_marks_release(m);
+    }
+    CHECK(safepdf_marks_create_doc(NULL, NULL) == NULL, "create_doc without a document");
+}
+
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        fprintf(stderr, "usage: %s PLAIN.pdf AES.pdf RC4.pdf OUTDIR\n", argv[0]);
+    if (argc != 6) {
+        fprintf(stderr, "usage: %s PLAIN.pdf AES.pdf RC4.pdf OUTDIR WORKER\n", argv[0]);
         return 2;
     }
     char path[4096];
     CHECK(safepdf_marks_init() == 0, "init");
     CHECK(safepdf_marks_init() == 0, "init is idempotent");
+    CHECK(safepdf_set_worker_path(argv[5]) == 0, "worker path");
 
     size_t plen;
     uint8_t *plain = read_all(argv[1], &plen);
@@ -567,6 +619,8 @@ int main(int argc, char **argv) {
     CHECK(safepdf_marks_create((const uint8_t *)"not a pdf", 9, &err) == NULL && err,
           "garbage refused");
     free(err);
+
+    test_stalled_save(plain, plen);
 
     free(plain); free(aes); free(rc4);
     printf("marks_test: %d checks, %d failures\n", checks, failures);
