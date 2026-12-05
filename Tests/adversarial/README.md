@@ -66,5 +66,6 @@ object stream's header and the SHA-256 table `MANIFEST` in `generate.py`.
 | `dests-names.pdf` | 1,000 links to names in a 30,000-entry catalog `/Dests` | `dests-names`, 13.24 | Finishes; every link resolves to page 1 |
 | `dests-name-tree.pdf` | 1,000 links to strings in a flat 10,000-entry `/Names /Dests` tree | `dests-name-tree`, 13.31 | Finishes; every link resolves to page 1 |
 | `objstm-annots.pdf` | 5,000 link annotations, catalog, page tree, page and font in one object stream | `objstm-fetch`, 13.25, 13.37 | Finishes; 4,096 links read (`Core.Annot.maxAnnots`); each container decoded once |
+| `objstm-cache.pdf` | 64 pages, each page's font dictionary alone in an object stream padded to 1,000,000 (odd pages) or 3 MiB (even pages) decoded bytes: 132 MB decoded from 149 KB | 13.43 | Finishes; the document's container cache keeps the 32 small containers (each within its 1 MiB share of `Limits.maxCachedObjStmBytes`, 64 MiB) and decodes the 32 large ones again at each fetch, so it holds 32 MB, not 132 MB |
 | `flat-outline.pdf` | Outline of 30,000 sibling items, in object streams | `outline-items`, 13.26 | Finishes, 30,000 items |
 | `unclosed-brackets.pdf` | Two pages: 1,000,000 unclosed `[`, and 1,000,000 unclosed `<<` | 13.29 | Finishes (with warnings) |
