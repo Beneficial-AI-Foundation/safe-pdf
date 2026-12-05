@@ -491,15 +491,17 @@ def _cl_runs(lens):
 _zcache = {}
 
 
-def zdeflate(data, hints=()):
+def zdeflate(data, hints=(), toks=None):
     """zlib stream (RFC 1950) of `data`: one dynamic-Huffman DEFLATE block (RFC 1951) over
     greedy LZ77 tokens (`_lz77`; `hints` are extra match distances, e.g. the period of a
-    repeated pattern). Deterministic and independent of the zlib library; checked by a round
-    trip through `zlib.decompress`."""
+    repeated pattern), or over the given tokens `toks` (which must spell `data`).
+    Deterministic and independent of the zlib library; checked by a round trip through
+    `zlib.decompress`."""
     key = (hashlib.sha256(data).digest(), tuple(hints))
     if key in _zcache:
         return _zcache[key]
-    toks = _lz77(data, hints)
+    if toks is None:
+        toks = _lz77(data, hints)
     lf, df = [0] * 286, [0] * 30
     lf[256] = 1
     lf[0] = max(lf[0], 1)          # at least two literal/length codes
@@ -970,6 +972,96 @@ def objstm_redecode():
     return p.finish(x)
 
 
+# Files that decode far more than their size in the plain paths (the strict parser's fetch,
+# the repair scan, the writer), so they are kept out of the fuzzers' seed directories (every
+# file under Tests/adversarial except bombs/ seeds the parser, repair, writer, content, filters
+# and fonts targets, whose time budgets scale with the input size): written to
+# Tests/adversarial-heavy, read by the adversarial suite from there.
+HEAVY = "../adversarial-heavy/"
+
+OVERSHARE_CONTAINERS = 8
+OVERSHARE_SIZE = 130 << 20
+OVERSHARE_FONTS = 64
+OVERSHARE_LINKS = 4097  # past Core.Annot.maxAnnots, as objstm-redecode.pdf (writer fuzzer F5)
+
+
+def run_tokens(prefix, size):
+    """DEFLATE tokens of `prefix` followed by spaces up to `size` bytes: the prefix as
+    literals, one space, then matches at distance 1 (no LZ77 search over the padding)."""
+    toks = list(prefix)
+    left = size - len(prefix)
+    if left > 0:
+        toks.append(32)
+        left -= 1
+    while left >= 258:
+        toks.append((258, 1))
+        left -= 258
+    if left >= 3:
+        toks.append((left, 1))
+    else:
+        toks.extend([32] * left)
+    return toks
+
+
+def objstm_double(n, members, size):
+    """Object stream `n` holding `members` [(num, direct object text)], padded with spaces to
+    `size` decoded bytes, encoded twice with /FlateDecode (`/Filter [/FlateDecode
+    /FlateDecode]`): 130 MiB of padding is about 130 KB after one pass, under 1 KB after two."""
+    pairs, parts, off = [], [], 0
+    for num, obj in members:
+        pairs.append(b"%d %d" % (num, off))
+        parts.append(obj.encode() + b"\n")
+        off += len(parts[-1])
+    hdr = b" ".join(pairs) + b"\n"
+    prefix = hdr + b"".join(parts)
+    data = prefix + b" " * (size - len(prefix))
+    inner = zdeflate(data, toks=run_tokens(prefix, size))
+    return stream_obj(n, "/Type /ObjStm /N %d /First %d /Filter [/FlateDecode /FlateDecode]"
+                      % (len(members), len(hdr)), zdeflate(inner))
+
+
+def objstm_overshare():
+    # Eight object streams of 130 MiB decoded each (13.57): together over the call's decode
+    # budget (`Limits.maxDecodedTotalBytes`, 1 GiB), so each is over its 128 MiB share of a
+    # call window (13.53) and was decoded again at every fetch. Container k holds font k and
+    # link annotation k. The page uses 64 font names (font k mod 8) and lists 4,097 annotation
+    # references (annotation i mod 8), so text, render, links and annotation listing fetch
+    # from every container many times. Since 13.57 a viewer-path decode of a container is
+    # capped at its share (`Doc.shareLimits`, 96 MiB here), so each container is decoded once
+    # per document and its members fail with `limitExceeded`. Catalog, page tree, page and
+    # content are plain objects, so opening decodes no container. 16 distinct members in all,
+    # so that the writer's plain fetch of every object (`Write.Incremental.firstNew`) stays at
+    # 16 decodes.
+    n = OVERSHARE_CONTAINERS
+    font0, annot0, c0 = 5, 5 + n, 5 + 2 * n
+    p = Pdf()
+    types = {}
+    fonts = " ".join("/F%d %d 0 R" % (k, font0 + k % n) for k in range(OVERSHARE_FONTS))
+    annots = " ".join("%d 0 R" % (annot0 + i % n) for i in range(OVERSHARE_LINKS))
+    content = b"".join(b"BT /F%d 10 Tf %d %d Td (F%d) Tj ET\n"
+                       % (k, 72 + 60 * (k % 8), 700 - 40 * (k // 8), k)
+                       for k in range(OVERSHARE_FONTS))
+    p.add(1, plain_obj(1, "<< /Type /Catalog /Pages 2 0 R >>"))
+    p.add(2, plain_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"))
+    p.add(3, plain_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox %s /Contents 4 0 R "
+                       "/Resources << /Font << %s >> >> /Annots [%s] >>" % (LETTER, fonts, annots)))
+    p.add(4, stream_obj(4, "", content))
+    for k in range(1, 5):
+        types[k] = (1, p.offs[k], 0)
+    for c in range(n):
+        cn = c0 + c
+        members = [(font0 + c, HELV),
+                   (annot0 + c, "<< /Type /Annot /Subtype /Link /Rect [%d 72 %d 82] "
+                    "/Border [0 0 0] /Dest [3 0 R /Fit] >>" % (72 + 20 * c, 82 + 20 * c))]
+        p.add(cn, objstm_double(cn, members, OVERSHARE_SIZE))
+        types[cn] = (1, p.offs[cn], 0)
+        for k, (num, _) in enumerate(members):
+            types[num] = (2, cn, k)
+    nx = c0 + n
+    x = p.xref_stream(nx, nx + 1, types, flate=True)
+    return p.finish(x)
+
+
 OUTLINE_ITEMS = 30_000
 
 
@@ -1050,6 +1142,7 @@ LONG_FILES = {
     "objstm-annots.pdf": objstm_annots,
     "objstm-cache.pdf": objstm_cache,
     "objstm-redecode.pdf": objstm_redecode,
+    HEAVY + "objstm-overshare.pdf": objstm_overshare,
     "flat-outline.pdf": flat_outline,
     "unclosed-brackets.pdf": unclosed_brackets,
 }
@@ -1059,6 +1152,7 @@ FILES.update(LONG_FILES)
 # compares each file with the generator output and with this table; after a deliberate change,
 # regenerate and paste the table the generator prints.
 MANIFEST = """
+b6e80ab4b1b9b5042c5b60f0eddd6ed364d3bfd26dcc11ccc48651b0f68ddd44  39756  ../adversarial-heavy/objstm-overshare.pdf
 778468f298d016180793a9c35f5e4a388a574187d067cd13bb9d7a9d9e5cce0c  28391  clip-stack.pdf
 8c23d3dfbf834ad6114209146baaf3177d245235eb1b37ccfb99aa57176f76f7  200443  deep-nesting.pdf
 623376f79b7a5c6abb2d45d4e37d0d4bbe0cf13558363f17c9ab4de4959bbe74  39536  dests-name-tree.pdf
@@ -1103,7 +1197,9 @@ c6f505f6e2493f84a8362a807bca0c4a69a5418c503b801820cd604aece08f59  852  xref-prev
 def generate():
     for name, fn in FILES.items():
         data = fn()
-        with open(os.path.join(HERE, name), "wb") as f:
+        path = os.path.join(HERE, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
             f.write(data)
         print("wrote %-28s %7d bytes" % (name, len(data)))
     lines = manifest_lines()
@@ -1208,6 +1304,9 @@ def objstm_members(data, rows, n):
     body = data[hm.end():hm.end() + ln]
     if b"/Filter /FlateDecode" in d:
         body = zlib.decompress(body)
+    elif b"/Filter [/FlateDecode /FlateDecode]" in d:
+        # only the header is needed: inflate the inner layer up to `first` bytes
+        body = zlib.decompressobj().decompress(zlib.decompress(body), first)
     nums = [int(x) for x in body[:first].split()]
     if len(nums) != 2 * cnt:
         return None

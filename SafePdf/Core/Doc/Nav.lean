@@ -17,11 +17,14 @@ counted in a `warnings` field (where the result has one), never an `Error`.
 
 * N1. **Lenient resolution.** Values are resolved one level (`Doc.resolve`); a fetch error or a
   stream counts as `null` (`res`, `getL`).
-  Fetches go through `Doc.getObjectC` (task 13.25), which is `OpenDoc.getObject` (`Doc.getObjectC_eq`)
-  with each object-stream container decoded once per document instead of once per member.
-  `pageLinks` and `outline` run on the document with a fresh call window (`Doc.withWindow`,
-  task 13.53; `pageLinksW_withWindow`, `outline_eq_outlineW`), so a container over its share of
-  the document's cache is decoded once per call, not once per member.
+  Fetches go through `Doc.getObjectV` (tasks 13.25, 13.57), which is `getObjectShared`
+  (`Doc.getObjectV_eq`: `OpenDoc.getObject`, with an object-stream container decoded under its
+  share of a call's decode budget, `Doc.shareLimits`; a larger container is `limitExceeded`, a
+  fetch error), each container decoded once per document instead of once per member.
+  `pageLinks`, `outline` and `labelTable` run on the document with a call window
+  (`Doc.withWindow`, tasks 13.53, 13.57; `pageLinksW_withWindow`, `outline_eq_outlineW`,
+  `labelTable_eq_W`), so a container over its share of the document's cache is decoded once per
+  call, not once per member.
 * N2. **Trees** (name trees, number trees; `treeWalk`). A worklist in preorder: the root (a
   reference, or a direct dictionary processed before the loop) and then `/Kids` entries, which
   must be indirect references (§7.9.6). Popping a reference whose object number was already
@@ -120,7 +123,7 @@ open SafePdf.Core.Doc
 /-- Resolve one level, leniently: a reference is fetched once; a fetch error or a stream is
 `null` (rule N1). -/
 def res (doc : Doc) (limits : Limits) (o : PdfObject) : PdfObject :=
-  match doc.resolveC limits o with
+  match doc.resolveV limits o with
   | .ok v => v
   | .error _ => .null
 
@@ -135,7 +138,7 @@ def raw (nd : Dict) (k : String) : Option PdfObject := Dict.get? nd (Name.ofStri
 
 /-- Fetch object `n g` as a dictionary; `none` for anything else or a fetch error. -/
 def fetchDict (doc : Doc) (limits : Limits) (n g : Nat) : Option Dict :=
-  match doc.getObjectC limits n g with
+  match doc.getObjectV limits n g with
   | .ok (.obj (.dict nd)) => some nd
   | _ => none
 
@@ -877,8 +880,8 @@ theorem destsDict_eq (doc : Doc) (limits : Limits) :
   cases Dict.get? doc.catalog (Name.ofString "Dests") with
   | none => rfl
   | some o =>
-    simp only [Doc.resolveC_eq]
-    cases resolve doc.file limits o with
+    simp only [Doc.resolveV_eq]
+    cases resolveShared doc.file limits o with
     | error e => rfl
     | ok v => cases v <;> rfl
 
@@ -1605,14 +1608,25 @@ def rangesOf (doc : Doc) (limits : Limits) : List (Int × PdfObject) → List La
     | some x => (x :: r.1, r.2)
     | none => (r.1, r.2 + 1)
 
-/-- **The page-label table** (rule N8): the `/PageLabels` number tree, enumerated once. -/
-def labelTable (doc : Doc) (limits : Limits) : LabelTable :=
+/-- `labelTable` on a document as given (without a fresh call window). -/
+@[noinline] def labelTableW (doc : Doc) (limits : Limits) : LabelTable :=
   match raw doc.catalog "PageLabels" with
   | none => ⟨[], 0, []⟩
   | some root =>
     let st := treeWalk doc limits numberTree none root
     let r := rangesOf doc limits st.out.reverse
     ⟨r.1, st.warnings + r.2, st.visited⟩
+
+/-- **The page-label table** (rule N8): the `/PageLabels` number tree, enumerated once, on the
+document with a call window (`Doc.withWindow`, task 13.57; `labelTable_eq_W`). -/
+def labelTable (doc : Doc) (limits : Limits) : LabelTable :=
+  labelTableW doc.withWindow limits
+
+/-- The call window changes nothing (task 13.57). -/
+theorem labelTable_eq_W (doc : Doc) (limits : Limits) :
+    labelTable doc limits = labelTableW doc limits := by
+  unfold labelTable
+  rw [Doc.withWindow_eq]
 
 /-- One step of `rangeFor`: keep the range with the greatest start `≤ i`, the later one on
 ties. -/
@@ -2131,14 +2145,16 @@ theorem outline_items_le (doc : Doc) (limits : Limits) :
 /-- **Page-label work bound**: the label tree walk visits at most `objectCount` nodes. -/
 theorem labelTable_visited_le (doc : Doc) (limits : Limits) :
     (labelTable doc limits).visited.length ≤ doc.file.objectCount := by
-  unfold labelTable
+  rw [labelTable_eq_W]
+  unfold labelTableW
   split
   · simp
   · exact treeWalk_visited_le doc limits numberTree none _
 
 /-- No page-label tree node is visited twice. -/
 theorem labelTable_nodup (doc : Doc) (limits : Limits) : (labelTable doc limits).visited.Nodup := by
-  unfold labelTable
+  rw [labelTable_eq_W]
+  unfold labelTableW
   split
   · exact List.nodup_nil
   · exact treeWalk_nodup doc limits numberTree none _

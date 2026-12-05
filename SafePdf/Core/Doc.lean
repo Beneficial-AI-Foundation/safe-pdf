@@ -117,6 +117,13 @@ return exactly what they return (`ofSession_eq`, `openDocS_eq`).
   `maxCachedObjStmBytes`), `Doc.withWindow_eq` (a call window changes nothing),
   `ObjStmWin.over_held_le`, `Doc.withWindow_held_le` (a call's window holds at most
   `maxDecodedTotalBytes`).
+* Viewer fetch (task 13.57): `Doc.getObjectV_eq`, `Doc.resolveV_eq` (the fetch of navigation,
+  text, rendering and annotations is `getObjectShared`: an object-stream container decoded under
+  its share of a call's decode budget, `shareLimits`); `objStmCost_le_share` (such a decode fits
+  its window slot), `windowTableS_kept`, `ObjStmWin.over_decodes`, `Doc.withWindow_decodes`
+  (in a call's window each container is decoded at most once, each decode outputs at most the
+  share's per-stream cap, and the `N` caps sum to at most `maxDecodedTotalBytes`:
+  `shareLimits_mul_le`); `Doc.objsS_held_le`, `ObjStmWin.over_heldS_le` (held bytes).
 -/
 
 set_option autoImplicit false
@@ -518,13 +525,87 @@ def walk (d : OpenDoc) (limits : Limits) (n g : Nat) : Except Error WalkState :=
 
 deriving instance DecidableEq for Limits
 
+/-! ### Object streams in the viewer paths (task 13.57)
+
+A call (a page's text or render, an annotation listing, the outline) decodes each object-stream
+container through a call window (task 13.53) that gives each of the `N` containers of the file
+an equal share `maxDecodedTotalBytes / N` of the call's decode budget. A container larger than
+its share (only possible when the containers together decode to more than the budget) used to
+be decoded again at every fetch. The viewer paths (`Doc.getObjectV`, used by navigation, text,
+rendering and annotations) therefore decode a container under **its share**
+(`shareLimits limits N`): the per-stream output cap becomes three quarters of the share and the
+member count a 512th of it, so every decode that succeeds fits its window slot
+(`objStmCost_le_share`) and is decoded at most once per call (`ObjStmWin.over_decodes`), and the
+`N` decodes of a call output at most `maxDecodedTotalBytes` (`shareLimits_mul_le`). A larger
+container ends in `limitExceeded` (its members read as fetch errors, which every viewer path
+already treats leniently). The writer keeps the plain fetch (`Doc.getObjectC`, the strict
+parser's view, `Spec.Write`). -/
+
+/-- Bytes charged per header entry of a cached container, for its constant-time index
+(task 13.43): a list cell (24 bytes) and a pair (24) of `ObjStm.entries`, an array slot (8) of
+`ObjStmIx.arr` and a tree node (48) of `ObjStmIx.ix`, 104 bytes on a 64-bit runtime, rounded
+up. -/
+def objStmEntryCost : Nat := 128
+
+/-- The container numbers named by compressed cross-reference entries. -/
+def objStmKeys (file : OpenDoc) : Std.TreeMap Nat Unit compare :=
+  file.xref.entries.foldl (fun m e =>
+    match e.2 with
+    | .compressed c _ => m.insert c ()
+    | _ => m) ∅
+
+/-- The number of object-stream containers of a file (task 13.57): the containers named by its
+compressed cross-reference entries. -/
+def objStmCount (file : OpenDoc) : Nat := (objStmKeys file).size
+
+/-- **The limits a container is decoded under in the viewer paths** (task 13.57), for a file of
+`n` containers: `limits` with the per-stream output cap lowered to `s - 128 · ⌊s / 512⌋` and the
+member count (`/N`) to `⌊s / 512⌋`, where `s = maxDecodedTotalBytes / n` is the container's
+share of a call's decode budget. A container decoded under them costs at most `s`
+(`objStmCost_le_share`); the `n` containers together output at most `maxDecodedTotalBytes`
+(`shareLimits_mul_le`). At the defaults a file of 48 containers gets 16 MiB and 43,690 members
+per container. -/
+def shareLimits (limits : Limits) (n : Nat) : Limits :=
+  { limits with
+    maxDecodedStreamBytes := min limits.maxDecodedStreamBytes
+      (limits.maxDecodedTotalBytes / n - objStmEntryCost * (limits.maxDecodedTotalBytes / n / 512))
+    maxObjects := min limits.maxObjects (limits.maxDecodedTotalBytes / n / 512) }
+
+/-- **The `n` containers of a call together output at most its decode budget** (task 13.57):
+`n` times the per-stream cap of `shareLimits limits n` is at most `maxDecodedTotalBytes`. -/
+theorem shareLimits_mul_le (limits : Limits) (n : Nat) :
+    n * (shareLimits limits n).maxDecodedStreamBytes ≤ limits.maxDecodedTotalBytes := by
+  simp only [shareLimits]
+  refine Nat.le_trans (Nat.mul_le_mul_left n (Nat.le_trans (Nat.min_le_right _ _)
+    (Nat.sub_le _ _))) ?_
+  exact Nat.mul_div_le _ _
+
+/-- **Object fetch of the viewer paths** (task 13.57), the specification of `Doc.getObjectV`:
+`OpenDoc.getObject`, except that an object-stream member is fetched under `shareLimits`, so
+that its container is decoded under its share of a call's decode budget. -/
+def getObjectShared (file : OpenDoc) (limits : Limits) (num gen : Nat) :
+    Except Error IndirectBody :=
+  match file.lookup num with
+  | some (.compressed _ _) => file.getObject (shareLimits limits (objStmCount file)) num gen
+  | _ => file.getObject limits num gen
+
+/-- `resolve` with the fetch of the viewer paths (`getObjectShared`, task 13.57). -/
+def resolveShared (d : OpenDoc) (limits : Limits) : PdfObject → Except Error PdfObject
+  | .ref n g =>
+    match getObjectShared d limits n g with
+    | .error e => .error e
+    | .ok (.obj o) => .ok o
+    | .ok (.stream _) => .ok .null
+  | o => .ok o
+
 /-- The catalog's `/Dests` dictionary (PDF 1.1; the entry resolved one level, leniently: a
-fetch error or a non-dictionary is no dictionary). -/
+fetch error or a non-dictionary is no dictionary), fetched as the viewer paths fetch
+(`resolveShared`, task 13.57). -/
 def destsDictOf (d : OpenDoc) (limits : Limits) (cat : Dict) : Option Dict :=
   match Dict.get? cat (Name.ofString "Dests") with
   | none => none
   | some o =>
-    match resolve d limits o with
+    match resolveShared d limits o with
     | .ok (.dict dd) => some dd
     | _ => none
 
@@ -569,12 +650,6 @@ later fetch from that container decodes it again through the uncached container 
 gives the same result (`Doc.getObjectC_eq` is unchanged). The cache's charged bytes, counted
 as if every container were decoded, are at most the cap (`ObjStmIdx.held_le`,
 `Doc.objs_held_le`). -/
-
-/-- Bytes charged per header entry of a cached container, for its constant-time index
-(task 13.43): a list cell (24 bytes) and a pair (24) of `ObjStm.entries`, an array slot (8) of
-`ObjStmIx.arr` and a tree node (48) of `ObjStmIx.ix`, 104 bytes on a 64-bit runtime, rounded
-up. -/
-def objStmEntryCost : Nat := 128
 
 /-- The bytes a cached container is charged (task 13.43): its decoded data plus
 `objStmEntryCost` per header entry. -/
@@ -634,13 +709,6 @@ theorem slotDec_admitSlot (share : Nat) (r : Unit → Except Error Xref.ObjStm.O
     · rw [show admitSlot share (.ok x) = .ok none from ite_eq_right h]
       exact hv
 
-/-- The container numbers named by compressed cross-reference entries. -/
-def objStmKeys (file : OpenDoc) : Std.TreeMap Nat Unit compare :=
-  file.xref.entries.foldl (fun m e =>
-    match e.2 with
-    | .compressed c _ => m.insert c ()
-    | _ => m) ∅
-
 /-- The lazily decoded containers: for each container number named by a compressed entry, a
 `Thunk` of its slot. The table only holds thunks (nothing is decoded when it is built); a
 container is decoded the first time one of its members is fetched and then reused by every
@@ -693,6 +761,120 @@ theorem objStmTable_get (file : OpenDoc) (limits : Limits) (c : Nat) (t : Thunk 
     subst ht
     exact ⟨_, thunk_get_mk _⟩
 
+/-! ### Decoding under the share (task 13.57) -/
+
+private theorem mkObjStm_data {first : Nat} {ext : Option (Nat × Nat)} {data : ByteArray}
+    {entries : List (Nat × Nat)} {os : Xref.ObjStm.ObjStm}
+    (h : Xref.ObjStm.mkObjStm first ext data entries = .ok os) : os.data = data := by
+  unfold Xref.ObjStm.mkObjStm at h
+  repeat' split at h
+  all_goals first | (cases h; rfl) | cases h
+
+/-- **The data of a decoded object stream is within the per-stream cap** of the limits it was
+decoded under. -/
+theorem decodeObjStm_data_le {limits : Limits} {st : SafePdf.Stream} {os : Xref.ObjStm.ObjStm}
+    (h : Xref.ObjStm.decodeObjStm limits st = .ok os) :
+    os.data.size ≤ limits.maxDecodedStreamBytes := by
+  unfold Xref.ObjStm.decodeObjStm at h
+  split at h
+  · split at h
+    · cases h
+    · rename_i data hd
+      split at h
+      · split at h
+        · cases h
+        · rw [mkObjStm_data h]
+          exact Xref.ObjStm.decodeData_size_le hd
+      · cases h
+  all_goals cases h
+
+/-- **A decoded container is within the decode limits** (task 13.57): its data within the
+per-stream cap, its header within the member count `maxObjects`. -/
+theorem containerOf_le {file : OpenDoc} {limits : Limits} {c : Nat} {x : Xref.ObjStm.ObjStmIx}
+    (h : containerOf file limits c = .ok x) :
+    x.os.data.size ≤ limits.maxDecodedStreamBytes ∧ x.arr.size ≤ limits.maxObjects := by
+  unfold containerOf at h
+  split at h
+  · unfold Xref.ObjStm.containerDecode at h
+    split at h
+    · cases h
+    · split at h
+      · split at h
+        · cases h
+        · split at h
+          · cases h
+          · rename_i st _
+            cases hd : Xref.ObjStm.decodeObjStm limits st with
+            | error e => rw [hd] at h; cases h
+            | ok os =>
+              rw [hd] at h
+              simp only [Except.map, Except.ok.injEq] at h
+              subst h
+              refine ⟨decodeObjStm_data_le hd, ?_⟩
+              simp only [Xref.ObjStm.ObjStmIx.of, List.size_toArray]
+              exact Xref.ObjStm.decodeObjStm_count_le hd
+      · cases h
+  · cases h
+
+/-- **A container decoded under its share fits it** (task 13.57): a decode under
+`shareLimits limits n` costs (`objStmCost`: decoded data plus `objStmEntryCost` per header
+entry) at most the share `maxDecodedTotalBytes / n`. -/
+theorem objStmCost_le_share {file : OpenDoc} {limits : Limits} {n c : Nat}
+    {x : Xref.ObjStm.ObjStmIx} (h : containerOf file (shareLimits limits n) c = .ok x) :
+    objStmCost x ≤ limits.maxDecodedTotalBytes / n := by
+  obtain ⟨hd, ha⟩ := containerOf_le h
+  simp only [shareLimits] at hd ha
+  have hd' := Nat.le_trans hd (Nat.min_le_right _ _)
+  have ha' := Nat.le_trans ha (Nat.min_le_right _ _)
+  unfold objStmCost
+  unfold objStmEntryCost at hd' ⊢
+  generalize limits.maxDecodedTotalBytes / n = s at hd' ha' ⊢
+  have : 128 * (s / 512) ≤ s := by omega
+  have := Nat.mul_le_mul_left 128 ha'
+  omega
+
+/-- The document's table of containers **decoded under their share** (task 13.57), for the
+viewer paths (`Doc.getObjectV`): as `objStmTable` (lazily decoded, each of the `N` containers
+kept if it fits `maxCachedObjStmBytes / N`), but each decoded under `shareLimits limits N`. -/
+def objStmTableS (file : OpenDoc) (limits : Limits) :
+    Std.TreeMap Nat (Thunk ObjStmSlot) compare :=
+  let ks := objStmKeys file
+  let share := limits.maxCachedObjStmBytes / ks.size
+  let dl := shareLimits limits ks.size
+  ks.map fun c _ => Thunk.mk fun _ => admitSlot share (containerOf file dl c)
+
+/-- **The shared table holds at most the cap** (task 13.57). -/
+theorem objStmTableS_held_le (file : OpenDoc) (limits : Limits) :
+    objStmHeld (objStmTableS file limits) ≤ limits.maxCachedObjStmBytes := by
+  unfold objStmHeld objStmTableS
+  simp only [Std.TreeMap.toList_map, List.map_map]
+  refine Nat.le_trans (sum_map_le_length_mul _
+    (limits.maxCachedObjStmBytes / (objStmKeys file).size) _ ?_) ?_
+  · intro a _
+    simp only [Function.comp_def, thunk_get_mk]
+    exact slotCost_admitSlot_le _ _
+  · rw [Std.TreeMap.length_toList]
+    exact Nat.mul_div_le _ _
+
+/-- Every slot of the shared table is a container decoded under its share. -/
+theorem objStmTableS_get (file : OpenDoc) (limits : Limits) (c : Nat) (t : Thunk ObjStmSlot)
+    (ht : (objStmTableS file limits)[c]? = some t) :
+    ∃ s, t.get = admitSlot s (containerOf file (shareLimits limits (objStmCount file)) c) := by
+  unfold objStmTableS at ht
+  simp only [Std.TreeMap.getElem?_map] at ht
+  cases hk : (objStmKeys file)[c]? with
+  | none => simp [hk] at ht
+  | some u =>
+    simp only [hk, Option.map_some, Option.some.injEq] at ht
+    subst ht
+    exact ⟨_, thunk_get_mk _⟩
+
+/-- The shared table has one slot per container. -/
+theorem objStmTableS_size (file : OpenDoc) (limits : Limits) :
+    (objStmTableS file limits).size = objStmCount file := by
+  unfold objStmTableS objStmCount
+  exact Std.TreeMap.size_map
+
 /-! ### The call window (task 13.53)
 
 A container over its share of the document's cache was decoded again at every fetch, so `n`
@@ -702,8 +884,13 @@ an annotation listing): it gives each of the `N` containers an equal share of th
 decode budget `Limits.maxDecodedTotalBytes / N` (16 times the document share at the defaults)
 and keeps a decode that fits it for as long as the call holds the window, so every later fetch
 of the call from that container reuses it. The window is made by `Doc.withWindow` at the start
-of a call (`Text.docSource`, `Api.pageAnnotations`, `Nav.pageLinks`, `Nav.outline`) and freed
-with it; the document itself holds an empty window. It is kept in a `Squash`, so a document
+of a call (`Text.docSource`, `Text.extractDocPage`, `Annot.extractDocPageAnnots`,
+`Raster.Glyph.renderDocPagePartial`, `Api.pageAnnotations`, `Nav.pageLinks`, `Nav.outline`,
+`Nav.labelTable`) and freed with it; the document itself holds an empty window. Since task
+13.57 `Doc.withWindow` keeps a window already opened (`ObjStmWin.fresh`), so the nested entry
+points of one call share the outermost one's window, and the window has a second table for the
+viewer paths (`ObjStmWin.tblS`: containers decoded under their share, `windowTableS`), in which
+no container is over its share (`windowTableS_kept`). It is kept in a `Squash`, so a document
 with a window **is** the document (`Doc.withWindow_eq`): every result and every theorem about a
 document holds unchanged for the windowed one. Its slots hold at most the call's decode budget
 (`ObjStmWin.held_le`, `ObjStmWin.over_held_le`). -/
@@ -745,9 +932,63 @@ theorem windowTable_get (file : OpenDoc) (limits : Limits)
     subst ht
     exact ⟨_, thunk_get_mk _⟩
 
+/-- The slots of a call window for the viewer paths (task 13.57): as `windowTable`, each of
+the `N` keys under the share `limits.maxDecodedTotalBytes / N`, but decoded under that share
+(`shareLimits limits N`), so that every decode fits its slot (`windowTableS_kept`). -/
+def windowTableS (file : OpenDoc) (limits : Limits)
+    (keys : Std.TreeMap Nat (Thunk ObjStmSlot) compare) :
+    Std.TreeMap Nat (Thunk ObjStmSlot) compare :=
+  let share := limits.maxDecodedTotalBytes / keys.size
+  let dl := shareLimits limits keys.size
+  keys.map fun c _ => Thunk.mk fun _ => admitSlot share (containerOf file dl c)
+
+/-- **A shared window table holds at most the call's decode budget** (task 13.57). -/
+theorem windowTableS_held_le (file : OpenDoc) (limits : Limits)
+    (keys : Std.TreeMap Nat (Thunk ObjStmSlot) compare) :
+    objStmHeld (windowTableS file limits keys) ≤ limits.maxDecodedTotalBytes := by
+  unfold objStmHeld windowTableS
+  simp only [Std.TreeMap.toList_map, List.map_map]
+  refine Nat.le_trans (sum_map_le_length_mul _
+    (limits.maxDecodedTotalBytes / keys.size) _ ?_) ?_
+  · intro a _
+    simp only [Function.comp_def, thunk_get_mk]
+    exact slotCost_admitSlot_le _ _
+  · rw [Std.TreeMap.length_toList]
+    exact Nat.mul_div_le _ _
+
+/-- Every slot of a shared window table is a container decoded under its share. -/
+theorem windowTableS_get (file : OpenDoc) (limits : Limits)
+    (keys : Std.TreeMap Nat (Thunk ObjStmSlot) compare) (c : Nat) (t : Thunk ObjStmSlot)
+    (ht : (windowTableS file limits keys)[c]? = some t) :
+    t.get = admitSlot (limits.maxDecodedTotalBytes / keys.size)
+      (containerOf file (shareLimits limits keys.size) c) := by
+  unfold windowTableS at ht
+  simp only [Std.TreeMap.getElem?_map] at ht
+  cases hk : keys[c]? with
+  | none => simp [hk] at ht
+  | some u =>
+    simp only [hk, Option.map_some, Option.some.injEq] at ht
+    subst ht
+    exact thunk_get_mk _
+
+/-- **A shared window keeps every decode** (task 13.57): no slot of a shared window table is
+over its share (`.ok none`), so a fetch through it never decodes its container again; each
+slot holds the decode or its error. -/
+theorem windowTableS_kept (file : OpenDoc) (limits : Limits)
+    (keys : Std.TreeMap Nat (Thunk ObjStmSlot) compare) (c : Nat) (t : Thunk ObjStmSlot)
+    (ht : (windowTableS file limits keys)[c]? = some t) : t.get ≠ .ok none := by
+  rw [windowTableS_get file limits keys c t ht]
+  cases hx : containerOf file (shareLimits limits keys.size) c with
+  | error e => simp [admitSlot]
+  | ok x =>
+    have hc := objStmCost_le_share hx
+    simp [admitSlot, hc]
+
 /-- **A call window** (task 13.53) over the containers of `file`, for fetches under `limits`:
 slots tied to `containerOf` (`h`) that hold at most the call's decode budget
-`limits.maxDecodedTotalBytes` (`held_le`). -/
+`limits.maxDecodedTotalBytes` (`held_le`); since task 13.57 also the slots of the viewer paths,
+decoded under their share (`tblS`, `kS`, `hS`, `heldS_le`), and whether it was opened for a
+call (`fresh`). -/
 structure ObjStmWin (file : OpenDoc) (limits : Limits) where
   /-- The window's slots, built on the first fetch through the window. -/
   tbl : Thunk (Std.TreeMap Nat (Thunk ObjStmSlot) compare)
@@ -755,19 +996,39 @@ structure ObjStmWin (file : OpenDoc) (limits : Limits) where
   h : ∀ c t, tbl.get[c]? = some t → ∃ s, t.get = admitSlot s (containerOf file limits c)
   /-- The slots hold at most the call's decode budget, counting every container as decoded. -/
   held_le : objStmHeld tbl.get ≤ limits.maxDecodedTotalBytes
+  /-- `true` for a window opened for a call (`ObjStmWin.over`), `false` for the empty window a
+  document holds between calls; `ObjStmIdx.withWindow` keeps a fresh window (task 13.57). -/
+  fresh : Bool
+  /-- The viewer paths' slots (task 13.57), built on the first fetch through them. -/
+  tblS : Thunk (Std.TreeMap Nat (Thunk ObjStmSlot) compare)
+  /-- The container count the viewer paths' slots were decoded for (`shareLimits`). -/
+  kS : Thunk Nat
+  /-- Every viewer slot is a container decoded under `shareLimits limits kS`. -/
+  hS : ∀ c t, tblS.get[c]? = some t →
+    ∃ s, t.get = admitSlot s (containerOf file (shareLimits limits kS.get) c)
+  /-- The viewer slots hold at most the call's decode budget. -/
+  heldS_le : objStmHeld tblS.get ≤ limits.maxDecodedTotalBytes
 
 /-- The window of one call over the containers `keys` (the keys of the document's table): its
-slots are made on the first fetch through it (`windowTable`). -/
+slots are made on the first fetch through it (`windowTable`, `windowTableS`). -/
 def ObjStmWin.over (file : OpenDoc) (limits : Limits)
     (keys : Thunk (Std.TreeMap Nat (Thunk ObjStmSlot) compare)) : ObjStmWin file limits :=
   ⟨Thunk.mk fun _ => windowTable file limits keys.get,
     fun c t ht => windowTable_get file limits keys.get c t (by rwa [thunk_get_mk] at ht),
-    by rw [thunk_get_mk]; exact windowTable_held_le file limits keys.get⟩
+    by rw [thunk_get_mk]; exact windowTable_held_le file limits keys.get,
+    true,
+    Thunk.mk fun _ => windowTableS file limits keys.get,
+    Thunk.mk fun _ => keys.get.size,
+    fun c t ht => ⟨_, by
+      rw [thunk_get_mk]
+      exact windowTableS_get file limits keys.get c t (by rwa [thunk_get_mk] at ht)⟩,
+    by rw [thunk_get_mk]; exact windowTableS_held_le file limits keys.get⟩
 
 /-- The empty window (the one a document holds between calls): a window over no container, so
-a fetch from a container over its document share decodes it again. -/
+a fetch from a container over its document share decodes it again. Not fresh, so the next call
+opens its own (`ObjStmIdx.withWindow`). -/
 def ObjStmWin.empty (file : OpenDoc) (limits : Limits) : ObjStmWin file limits :=
-  ObjStmWin.over file limits (Thunk.mk fun _ => ∅)
+  { ObjStmWin.over file limits (Thunk.mk fun _ => ∅) with fresh := false }
 
 /-- **A call window holds at most the call's decode budget** (task 13.53): the bytes the
 slots of `ObjStmWin.over` keep for one call — counting every container as decoded, decoded
@@ -796,6 +1057,55 @@ theorem ObjStmWin.dec_eq {file : OpenDoc} {limits : Limits} (w : ObjStmWin file 
     exact slotDec_admitSlot s _ _ rfl
   · rfl
 
+/-- The decode of container `c` through the window's viewer slots (task 13.57): the kept
+decode or its error, else (never, for a window opened by `ObjStmWin.over`:
+`ObjStmWin.over_decodes`) the container decoded under `shareLimits limits kS`. -/
+def ObjStmWin.decS {file : OpenDoc} {limits : Limits} (w : ObjStmWin file limits) (c : Nat) :
+    Except Error Xref.ObjStm.ObjStmIx :=
+  match w.tblS.get[c]? with
+  | some t => slotDec t.get fun _ => containerOf file (shareLimits limits w.kS.get) c
+  | none => containerOf file (shareLimits limits w.kS.get) c
+
+/-- **Decoding through the viewer slots is the container decoded under its share.** -/
+theorem ObjStmWin.decS_eq {file : OpenDoc} {limits : Limits} (w : ObjStmWin file limits)
+    (c : Nat) : w.decS c = containerOf file (shareLimits limits w.kS.get) c := by
+  unfold ObjStmWin.decS
+  split
+  · rename_i t ht
+    obtain ⟨s, hs⟩ := w.hS c t ht
+    rw [hs]
+    exact slotDec_admitSlot s _ _ rfl
+  · rfl
+
+/-- **A call's decodes stay within its budget** (task 13.57): in the window a call opens
+(`ObjStmWin.over`), (1) no viewer slot is over its share, so each of the `N` containers is
+decoded at most once in the call (its slot keeps the decode or its error, `windowTableS_kept`);
+(2) a decode outputs at most the per-stream cap of `shareLimits limits N` (every filter stage
+is held to it, `Filter.decodeBytes_size_le`; here the data of a successful decode); (3) `N`
+times that cap is at most `limits.maxDecodedTotalBytes`. So the bytes a call decodes from object
+streams are within its decode budget, not only the bytes it holds (`over_held_le`). -/
+theorem ObjStmWin.over_decodes (file : OpenDoc) (limits : Limits)
+    (keys : Thunk (Std.TreeMap Nat (Thunk ObjStmSlot) compare)) :
+    (∀ (c : Nat) (t : Thunk ObjStmSlot),
+      (ObjStmWin.over file limits keys).tblS.get[c]? = some t → t.get ≠ .ok none) ∧
+    (∀ c x, containerOf file (shareLimits limits (ObjStmWin.over file limits keys).kS.get) c =
+        .ok x →
+      x.os.data.size ≤
+        (shareLimits limits (ObjStmWin.over file limits keys).kS.get).maxDecodedStreamBytes) ∧
+    (ObjStmWin.over file limits keys).kS.get *
+        (shareLimits limits (ObjStmWin.over file limits keys).kS.get).maxDecodedStreamBytes ≤
+      limits.maxDecodedTotalBytes :=
+  ⟨fun c t ht => windowTableS_kept file limits keys.get c t ht,
+    fun _ _ hx => (containerOf_le hx).1,
+    shareLimits_mul_le limits _⟩
+
+/-- **The viewer slots of a call window hold at most the call's decode budget** (task
+13.57). -/
+theorem ObjStmWin.over_heldS_le (file : OpenDoc) (limits : Limits)
+    (keys : Thunk (Std.TreeMap Nat (Thunk ObjStmSlot) compare)) :
+    objStmHeld (ObjStmWin.over file limits keys).tblS.get ≤ limits.maxDecodedTotalBytes :=
+  (ObjStmWin.over file limits keys).heldS_le
+
 /-- The decoded containers of a document, for the limits it was opened with. `h` ties every
 slot to `containerOf` (the uncached container stage); `held_le` bounds the bytes the slots hold
 by `Limits.maxCachedObjStmBytes` (task 13.43). -/
@@ -808,6 +1118,16 @@ structure ObjStmIdx (file : OpenDoc) where
   h : ∀ c t, tbl.get[c]? = some t → ∃ s, t.get = admitSlot s (containerOf file limits c)
   /-- The slots hold at most the cap, counting every container as decoded. -/
   held_le : objStmHeld tbl.get ≤ limits.maxCachedObjStmBytes
+  /-- The containers decoded under their share, for the viewer paths (task 13.57,
+  `objStmTableS`). -/
+  tblS : Thunk (Std.TreeMap Nat (Thunk ObjStmSlot) compare)
+  /-- Every viewer slot is a container decoded under its share. -/
+  hS : ∀ c t, tblS.get[c]? = some t →
+    ∃ s, t.get = admitSlot s (containerOf file (shareLimits limits (objStmCount file)) c)
+  /-- The viewer slots hold at most the cap. -/
+  heldS_le : objStmHeld tblS.get ≤ limits.maxCachedObjStmBytes
+  /-- One viewer slot per container (so the table's size is the container count). -/
+  sizeS : tblS.get.size = objStmCount file
   /-- The window of the current call (task 13.53): empty in a document between calls, fresh
   in the copy a call makes with `Doc.withWindow`. A `Squash`, so it never tells two indexes
   apart (`ObjStmIdx.withWindow_eq`). -/
@@ -819,6 +1139,10 @@ def ObjStmIdx.of (limits : Limits) (file : OpenDoc) : ObjStmIdx file :=
   ⟨limits, Thunk.mk fun _ => objStmTable file limits,
     fun c t ht => objStmTable_get file limits c t (by rwa [thunk_get_mk] at ht),
     by rw [thunk_get_mk]; exact objStmTable_held_le file limits,
+    Thunk.mk fun _ => objStmTableS file limits,
+    fun c t ht => objStmTableS_get file limits c t (by rwa [thunk_get_mk] at ht),
+    by rw [thunk_get_mk]; exact objStmTableS_held_le file limits,
+    by rw [thunk_get_mk]; exact objStmTableS_size file limits,
     Squash.mk (ObjStmWin.empty file limits)⟩
 
 /-- The decode of container `c` through the index's window (task 13.53). The window is read
@@ -837,19 +1161,73 @@ theorem ObjStmIdx.winDec_eq {file : OpenDoc} (idx : ObjStmIdx file) (c : Nat) :
         (fun a b _ => by rw [a.dec_eq, b.dec_eq]) q = containerOf file idx.limits c)
     idx.win fun w => w.dec_eq c
 
-/-- The index with a fresh window for one call (task 13.53): its slots cover the containers of
-the index's table, each with its share of `limits.maxDecodedTotalBytes`. -/
+/-- The decode of container `c` under its share through the index's window (task 13.57): the
+window's viewer slots when they were made for this file's container count, else the container
+decoded under its share. Read through `Quot.lift`, sound because both are that decode
+(`ObjStmWin.decS_eq`). -/
+def ObjStmIdx.winDecS {file : OpenDoc} (idx : ObjStmIdx file) (c : Nat) :
+    Except Error Xref.ObjStm.ObjStmIx :=
+  Quot.lift (fun w : ObjStmWin file idx.limits =>
+      if w.kS.get = idx.tblS.get.size then w.decS c
+      else containerOf file (shareLimits idx.limits idx.tblS.get.size) c)
+    (fun a b _ => by
+      have e : ∀ w : ObjStmWin file idx.limits,
+          (if w.kS.get = idx.tblS.get.size then w.decS c
+            else containerOf file (shareLimits idx.limits idx.tblS.get.size) c) =
+          containerOf file (shareLimits idx.limits idx.tblS.get.size) c := fun w => by
+        split
+        · rename_i hk; rw [w.decS_eq, hk]
+        · rfl
+      rw [e a, e b]) idx.win
+
+/-- **The window's decode under the share is the container decoded under its share.** -/
+theorem ObjStmIdx.winDecS_eq {file : OpenDoc} (idx : ObjStmIdx file) (c : Nat) :
+    idx.winDecS c = containerOf file (shareLimits idx.limits (objStmCount file)) c := by
+  unfold ObjStmIdx.winDecS
+  rw [← idx.sizeS]
+  generalize idx.win = q
+  induction q using Quot.ind with
+  | mk w =>
+    show (if w.kS.get = idx.tblS.get.size then w.decS c
+      else containerOf file (shareLimits idx.limits idx.tblS.get.size) c) = _
+    split
+    · rename_i hk; rw [w.decS_eq, hk]
+    · rfl
+
+/-- The index for one call given the window it holds (task 13.57): itself when that window
+was opened for a call (`fresh`), else with a fresh window over the containers of the index's
+table (`ObjStmWin.over`, each container with its share of `limits.maxDecodedTotalBytes`). -/
+def ObjStmIdx.renew {file : OpenDoc} (idx : ObjStmIdx file) (w : ObjStmWin file idx.limits) :
+    ObjStmIdx file :=
+  if w.fresh then idx else { idx with win := Squash.mk (ObjStmWin.over file idx.limits idx.tbl) }
+
+/-- `renew` does not change the index (the window lives in a `Squash`). -/
+theorem ObjStmIdx.renew_eq {file : OpenDoc} (idx : ObjStmIdx file)
+    (w : ObjStmWin file idx.limits) : idx.renew w = idx := by
+  unfold ObjStmIdx.renew
+  split
+  · rfl
+  · cases idx with
+    | mk limits tbl h held_le tblS hS heldS_le sizeS win =>
+      simp only
+      congr 1
+      exact Subsingleton.elim _ _
+
+/-- The index with a window for one call (task 13.53): its slots cover the containers of the
+index's table, each with its share of `limits.maxDecodedTotalBytes`. Since task 13.57 a window
+already opened for a call is kept (`ObjStmIdx.renew`), so the nested entry points of one call
+(a render runs the text extraction, the annotation pass and several resource loaders) share
+the window of the outermost one. -/
 def ObjStmIdx.withWindow {file : OpenDoc} (idx : ObjStmIdx file) : ObjStmIdx file :=
-  { idx with win := Squash.mk (ObjStmWin.over file idx.limits idx.tbl) }
+  Quot.lift idx.renew (fun a b _ => by rw [idx.renew_eq a, idx.renew_eq b]) idx.win
 
 /-- **A fresh window does not change the index** (it lives in a `Squash`). -/
 theorem ObjStmIdx.withWindow_eq {file : OpenDoc} (idx : ObjStmIdx file) :
     idx.withWindow = idx := by
-  cases idx with
-  | mk limits tbl h held_le win =>
-    simp only [ObjStmIdx.withWindow]
-    congr 1
-    exact Subsingleton.elim _ _
+  unfold ObjStmIdx.withWindow
+  generalize idx.win = q
+  induction q using Quot.ind with
+  | mk w => exact idx.renew_eq w
 
 /-- **Debug accessor** (task 13.43, tests only): the bytes the cache holds once every container
 is decoded. Forces every container decode. -/
@@ -860,6 +1238,15 @@ def ObjStmIdx.heldBytes {file : OpenDoc} (idx : ObjStmIdx file) : Nat :=
 share (not kept) and failed, once every container is decoded. Forces every container decode. -/
 def ObjStmIdx.slotCounts {file : OpenDoc} (idx : ObjStmIdx file) : Nat × Nat × Nat :=
   idx.tbl.get.foldl (fun (k, o, e) _ t =>
+    match t.get with
+    | .ok (some _) => (k + 1, o, e)
+    | .ok none => (k, o + 1, e)
+    | .error _ => (k, o, e + 1)) (0, 0, 0)
+
+/-- **Debug accessor** (task 13.57, tests only): `slotCounts` of the viewer slots (containers
+decoded under their share). Forces every container decode. -/
+def ObjStmIdx.slotCountsS {file : OpenDoc} (idx : ObjStmIdx file) : Nat × Nat × Nat :=
+  idx.tblS.get.foldl (fun (k, o, e) _ t =>
     match t.get with
     | .ok (some _) => (k + 1, o, e)
     | .ok none => (k, o + 1, e)
@@ -958,6 +1345,88 @@ theorem Doc.resolveC_eq (doc : Doc) (limits : Limits) (o : PdfObject) :
     doc.resolveC limits o = resolve doc.file limits o := by
   cases o <;> simp only [Doc.resolveC, resolve, Doc.getObjectC_eq]
 
+/-- The decoder of container `c` for the viewer paths (task 13.57), under its share: the decode
+through its viewer slot (`slotDec`: kept, failed, or over the document share and then decoded
+through the call window's viewer slots `ObjStmIdx.winDecS`) when `limits` are the limits of the
+index, else the container decoded under its share. -/
+def Doc.containerDecS (doc : Doc) (limits : Limits) (c : Nat) (_off : Nat) :
+    Except Error Xref.ObjStm.ObjStmIx :=
+  match doc.objs.tblS.get[c]? with
+  | some t =>
+    if limits = doc.objs.limits then slotDec t.get fun _ => doc.objs.winDecS c
+    else containerOf doc.file (shareLimits limits doc.objs.tblS.get.size) c
+  | none => containerOf doc.file (shareLimits limits doc.objs.tblS.get.size) c
+
+/-- **Object fetch of the viewer paths** (task 13.57): `getObjectShared` (an object-stream
+member is read from its container decoded under its share of a call's decode budget), through
+the document's viewer slots and the call window (`Doc.getObjectV_eq`). Navigation, text,
+rendering and annotations fetch with it. -/
+def Doc.getObjectV (doc : Doc) (limits : Limits) (num gen : Nat) :
+    Except Error IndirectBody :=
+  match doc.file.lookup num with
+  | some (.compressed _ _) =>
+    if gen = 0 then
+      (Xref.ObjStm.fetchCompressedVia doc.file.lookup (shareLimits limits doc.objs.tblS.get.size)
+        (doc.containerDecS limits) num).map IndirectBody.obj
+    else .ok Core.Open.nullBody
+  | _ => doc.file.getObject limits num gen
+
+/-- **The viewer fetch is its specification** `getObjectShared`, for every document, limits,
+object and generation, whatever window the document holds. -/
+theorem Doc.getObjectV_eq (doc : Doc) (limits : Limits) (num gen : Nat) :
+    doc.getObjectV limits num gen = getObjectShared doc.file limits num gen := by
+  unfold Doc.getObjectV getObjectShared
+  rw [doc.objs.sizeS]
+  rcases hl : doc.file.lookup num with _ | (⟨_, _⟩ | ⟨_, _⟩ | ⟨c, idx⟩)
+  all_goals simp only
+  by_cases hg : gen = 0
+  · simp only [hg, ↓reduceIte]
+    unfold OpenDoc.getObject OpenDoc.getObjectTrace
+    rw [hl]
+    simp only [↓reduceIte]
+    refine congrArg (Except.map IndirectBody.obj)
+      (Xref.ObjStm.fetchCompressedVia_eq doc.file.pre doc.file.lookup _ doc.file.bytes
+        doc.file.objectCount num (doc.containerDecS limits) ?_)
+    intro c off g hc
+    unfold Doc.containerDecS
+    rw [doc.objs.sizeS]
+    cases ht : doc.objs.tblS.get[c]? with
+    | none => simp only [containerOf, hc]
+    | some t =>
+      simp only
+      split
+      · rename_i hlim
+        subst hlim
+        obtain ⟨s, hs⟩ := doc.objs.hS c t ht
+        rw [hs, slotDec_admitSlot s (fun _ => doc.objs.winDecS c) _ (doc.objs.winDecS_eq c)]
+        simp only [containerOf, hc]
+      · simp only [containerOf, hc]
+  · simp only [hg, ↓reduceIte]
+    unfold OpenDoc.getObject OpenDoc.getObjectTrace
+    rw [hl]
+    simp only [hg, ↓reduceIte]
+
+/-- `resolve` with the viewer fetch `Doc.getObjectV` (task 13.57). -/
+def Doc.resolveV (doc : Doc) (limits : Limits) : PdfObject → Except Error PdfObject
+  | .ref n g =>
+    match doc.getObjectV limits n g with
+    | .error e => .error e
+    | .ok (.obj o) => .ok o
+    | .ok (.stream _) => .ok .null
+  | o => .ok o
+
+/-- `resolveV` is `resolveShared` on the file. -/
+theorem Doc.resolveV_eq (doc : Doc) (limits : Limits) (o : PdfObject) :
+    doc.resolveV limits o = resolveShared doc.file limits o := by
+  cases o <;> simp only [Doc.resolveV, resolveShared, Doc.getObjectV_eq]
+
+/-- **The viewer slots of the document are bounded** (task 13.57): at most the
+`maxCachedObjStmBytes` of the limits it was opened with, as the plain cache
+(`Doc.objs_held_le`). -/
+theorem Doc.objsS_held_le (doc : Doc) :
+    objStmHeld doc.objs.tblS.get ≤ doc.objs.limits.maxCachedObjStmBytes :=
+  doc.objs.heldS_le
+
 /-- **The container cache is bounded** (task 13.43): for every document, the bytes its cache of
 decoded object streams holds — counting every container as decoded, decoded data plus
 `objStmEntryCost` per header entry — are at most the `maxCachedObjStmBytes` of the limits it
@@ -990,6 +1459,20 @@ theorem Doc.withWindow_held_le (doc : Doc) :
         objStmHeld (ObjStmWin.over doc.file doc.objs.limits doc.objs.tbl).tbl.get ≤
       doc.objs.limits.maxCachedObjStmBytes + doc.objs.limits.maxDecodedTotalBytes :=
   Nat.add_le_add doc.objs.held_le (ObjStmWin.over_held_le _ _ _)
+
+/-- **The bytes a call decodes from object streams stay within its decode budget** (task
+13.57), for the window a call on `doc.withWindow` opens over the `N` containers of the
+document: no viewer slot is over its share, so each container is decoded at most once in the
+call; a decode outputs at most the per-stream cap of `shareLimits` for `N` containers; and `N`
+times that cap is at most `maxDecodedTotalBytes` (`ObjStmWin.over_decodes`). -/
+theorem Doc.withWindow_decodes (doc : Doc) :
+    let w := ObjStmWin.over doc.file doc.objs.limits doc.objs.tbl
+    (∀ (c : Nat) (t : Thunk ObjStmSlot), w.tblS.get[c]? = some t → t.get ≠ .ok none) ∧
+    (∀ c x, containerOf doc.file (shareLimits doc.objs.limits w.kS.get) c = .ok x →
+      x.os.data.size ≤ (shareLimits doc.objs.limits w.kS.get).maxDecodedStreamBytes) ∧
+    w.kS.get * (shareLimits doc.objs.limits w.kS.get).maxDecodedStreamBytes ≤
+      doc.objs.limits.maxDecodedTotalBytes :=
+  ObjStmWin.over_decodes doc.file doc.objs.limits doc.objs.tbl
 
 /-- Number of pages. -/
 def Doc.pageCount (doc : Doc) : Nat := doc.pages.size

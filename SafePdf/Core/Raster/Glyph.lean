@@ -1605,8 +1605,9 @@ allowance was spent (task 13.4b: `PageRender.exceeded`): decode its content, bui
 list with the fonts' advances (`Text.extractDocPage`), load the glyph programs, render. Total;
 charges `budget` for every decoded stream. Content hidden by optional content (task 9.r11a; marked
 content, XObjects and annotations with `/OC`) is not painted: under `oc` when given (a layers
-panel's state), else under the document's default configuration (`Text.docOCState`). -/
-def renderDocPagePartial (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zoom : Rat)
+panel's state), else under the document's default configuration (`Text.docOCState`). This
+is `renderDocPagePartial` on the document as given (the object-stream window it holds). -/
+@[noinline] def renderDocPagePartialW (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zoom : Rat)
     (rot : Doc.Rotation) (budget : Filter.Budget) (cfg : Fill.Config := Fill.Config.ofLimits limits)
     (subst : Subst.SubstFonts := {}) (oc : Option Doc.OptionalContent.State := none) :
     (Except Error PageRender) × Filter.Budget :=
@@ -1663,6 +1664,17 @@ def renderDocPagePartial (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zo
       { fonts := tabulateWidths ft.1, sources := srcs, images := imgs, shadings := shs, tilings := tls
         fallback := hailMarySource subst } items cfg (Clip.tableStroke (pageGeoTable cfg view items))), b)
 
+/-- **Render a page of an opened document**, keeping the pixels of a page whose render work
+allowance was spent (`renderDocPagePartialW`), on the document with an object-stream call window
+(`Doc.Doc.withWindow`, task 13.57: the caller's when it opened one), so that the text pass, the
+annotations and every resource loader of the render share one window and an object-stream
+container is decoded at most once per render. -/
+def renderDocPagePartial (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zoom : Rat)
+    (rot : Doc.Rotation) (budget : Filter.Budget) (cfg : Fill.Config := Fill.Config.ofLimits limits)
+    (subst : Subst.SubstFonts := {}) (oc : Option Doc.OptionalContent.State := none) :
+    (Except Error PageRender) × Filter.Budget :=
+  renderDocPagePartialW limits doc.withWindow page zoom rot budget cfg subst oc
+
 /-- **Render a page of an opened document** (as `renderDocPagePartial`), complete or an error:
 a page whose render work allowance was spent (task 13.4b) is `limitExceeded .renderWork`, the
 pixels so far being left to `renderDocPagePartial`. A page that returns `ok` is complete. -/
@@ -1682,6 +1694,8 @@ theorem renderDocPagePartial_size (limits : Limits) (doc : Doc.Doc) (page : Doc.
     (h : renderDocPagePartial limits doc page zoom rot budget cfg subst oc = (.ok r, b)) :
     r.image.data.size = 4 * r.image.w * r.image.h := by
   unfold renderDocPagePartial at h
+  rw [Doc.Doc.withWindow_eq] at h
+  unfold renderDocPagePartialW at h
   generalize Text.ocStateFor limits doc budget oc = q at h
   obtain ⟨ocs, b0⟩ := q
   cases hx : Text.extractDocPage limits doc page b0 {} (some ocs) with

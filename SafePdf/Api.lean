@@ -446,7 +446,8 @@ theorem pageText_glyphs {d : Document} {i : Nat} {o : TextOptions} {t : PageText
   | error e => simp [hp, bind, Except.bind, Except.map] at h
   | ok p =>
     simp only [hp, ho, bind, Except.bind, Bool.false_eq_true, ite_false] at h
-    unfold Text.extractDocPage at h
+    rw [Text.extractDocPage_eq_W] at h
+    unfold Text.extractDocPageW at h
     cases hdc : d.doc.decodeContentsB d.limits (Filter.Budget.init d.limits) p with
     | mk r b =>
       cases r with
