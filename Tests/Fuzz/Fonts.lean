@@ -10,7 +10,7 @@ Every case picks one font format and calls its entry point:
 | `truetype` | `Core.Font.TrueType.parse` (each face of a collection: `parseFace`), then `glyphOutline` of every glyph |
 | `cff` | `Core.Font.CFF.parse` (charstrings run under `fontFuel`), then `outline` of every glyph |
 | `type1` | `Core.Font.Type1.parse` (cleartext, eexec, charstrings), then `outline` of every glyph |
-| `cmap` | `Core.Font.CMap.parse`, then `CMap.decode` of the first 4 KiB of the input |
+| `cmap` | `Core.Font.CMap.parse`, then `CMap.decode` of the whole input |
 
 Seeds: the font files of `Tests/fonts` and `Tests/fixtures-subst`, and the decoded streams of the
 seed PDFs (`Tests/golden`, `Tests/adversarial`), sorted by sniffing (`sfnt`/`true`/`OTTO`/`ttcf`
@@ -22,10 +22,12 @@ charstrings calling local subroutines (`cffFont`), a Type 1 font with an eexec s
 charstrings and subroutines (`t1Font`), CMap repetition recipes, and repeated slices of seeds.
 
 The calls are total; no property beyond the linear budget. The size a budget scales with is
-the input's. Findings F2 and F3 (`Tests/Fuzz/findings/README.md`: `CMap.parse` quadratic in the
-entries, `CMap.lookup` scanning every range per code) are left out of the gating run by capping
-CMap inputs at 32 KiB and the decoded text at 512 bytes (`cmapGateBytes`, `cmapGateDecode`);
-`--findings` lifts both.
+the input's. CMap inputs are as large as any other kind (`--long-bytes`) and the whole input is
+decoded with the CMap parsed from it: findings F2 and F3 (`Tests/Fuzz/findings/README.md`:
+`CMap.parse` quadratic in the entries, `CMap.lookup` scanning every range per code) are fixed
+(task 13.39), and the former caps (32 KiB of CMap, 512 decoded bytes) are gone. One shape stays
+filtered: finding F6, unterminated literal strings, which make `CMap.tokenize` quadratic
+(`runCMap`, counted as known; `--findings` lifts it).
 -/
 
 namespace SafePdf.Fuzz.Fonts
@@ -309,20 +311,34 @@ def runType1 (b : ByteArray) : Outcome :=
     ⟨if n ≥ 0 then 0 else 1, none, none⟩
   | .error _ => Outcome.of r
 
-/-- Gating run (findings F2 and F3 excluded, `Tests/Fuzz/findings/README.md`): CMap inputs are
-at most this many bytes. `CMap.parse` is quadratic in the number of entries (F2) and
-`CMap.lookup` scans every `bfrange` per code (F3); within 32 KiB both stay far inside the
-budget. `--findings` lifts the cap (inputs up to `--long-bytes`). -/
-def cmapGateBytes : Nat := 32768
-
-/-- Gating run: the number of input bytes decoded with a CMap (`--findings`: 4096). -/
-def cmapGateDecode : Nat := 512
-
-/-- Parse a CMap and decode the first `decodeBytes` bytes of the input with it. -/
-def runCMap (b : ByteArray) (decodeBytes : Nat) : Outcome :=
+/-- Parse a CMap and decode the whole input with it (a shown string as long as the CMap
+stream: parsing is linear in the entries and each code is looked up in `O(log n)`, task
+13.39). -/
+def runCMapAll (b : ByteArray) : Outcome :=
   let m := Font.CMap.parse b
-  let d := m.decode (b.extract 0 decodeBytes).toList
+  let d := m.decode b.toList
   ⟨if d.isEmpty then 1 else 0, none, none⟩
+
+/-- The number of `(` without a later `)` (escapes ignored): the shape of finding F6. -/
+def unmatchedOpen (b : ByteArray) : Nat :=
+  b.foldl (fun d x => if x == 40 then d + 1 else if x == 41 && d > 0 then d - 1 else d) 0
+
+/-- Finding F6 (`Tests/Fuzz/findings/README.md`, found once task 13.39 lifted the CMap caps):
+`CMap.tokenize` is quadratic in the number of unterminated literal strings (`Lex.next` scans each
+one to the end of the input and reports the error at its start; lexing resumes one byte later).
+The gating run cuts a CMap input of more than 32 KiB with more than `f6Unmatched` unmatched `(`
+to its first 32 KiB and counts the case as known; `--findings` lifts the filter. -/
+def f6Unmatched : Nat := 64
+
+/-- The length an F6-shaped CMap input is cut to in the gating run. -/
+def f6Bytes : Nat := 32768
+
+/-- Parse a CMap and decode the whole input with it, under the F6 filter unless `findings`. -/
+def runCMap (b : ByteArray) (findings : Bool) : Outcome :=
+  if !findings && b.size > f6Bytes && unmatchedOpen b > f6Unmatched then
+    { runCMapAll (b.extract 0 f6Bytes) with
+      known := some "F6: unterminated literal strings, input cut to 32 KiB" }
+  else runCMapAll b
 
 /-- The case of font kind `k` on `input`. -/
 def caseOf (cfg : Config) (k : Nat) (input : ByteArray) (desc : String) : Case :=
@@ -332,7 +348,7 @@ def caseOf (cfg : Config) (k : Nat) (input : ByteArray) (desc : String) : Case :
     | 0 => runTrueType input
     | 1 => runCFF input
     | 2 => runType1 input
-    | _ => runCMap input (if cfg.findings then 4096 else cmapGateDecode)
+    | _ => runCMap input cfg.findings
   { input, work := input.size, desc := s!"{kinds[k]?.getD "?"} {desc}", run }
 
 /-- One case: a kind and an input. -/
@@ -340,7 +356,6 @@ def genCase (cfg : Config) (pool : Array (Array ByteArray)) (g : Rng) : Case × 
   let (k, g) := g.below kinds.size
   -- the recipes are CMap shapes: `--recipe` selects the CMap kind
   let k := if cfg.recipe.isSome then 3 else k
-  let cmapCap := if cfg.findings then cfg.longBytes else cmapGateBytes
   let kp := pool[k]?.getD #[]
   let (mode, g) := g.below 3
   let (input, desc, g) : ByteArray × String × Rng :=
@@ -363,9 +378,9 @@ def genCase (cfg : Config) (pool : Array (Array ByteArray)) (g : Rng) : Case × 
         let pts := max 1 (n / (glyphs * 3 + 1))
         (t1Font glyphs pts subrs, s!"t1Font glyphs {glyphs} segs {pts} subrs {subrs}", g)
       | _ =>
-        genLongWith recipes g cmapCap kp (recipeIndex recipes cfg.recipe) (pdfHeader := false)
+        genLongWith recipes g cfg.longBytes kp (recipeIndex recipes cfg.recipe) (pdfHeader := false)
     else if cfg.long then
-      genLongWith #[] g (if k == 3 then cmapCap else cfg.longBytes) kp none (pdfHeader := false)
+      genLongWith #[] g cfg.longBytes kp none (pdfHeader := false)
     else genShortBytes g cfg.maxLen kp
   (caseOf cfg k input desc, g)
 

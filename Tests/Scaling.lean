@@ -724,8 +724,43 @@ def saveMarksP : Probe :=
     | .ok (out, got, k) => (got.length == n && k == n && out.size > d.doc.file.bytes.size, out.size)
     | .error _ => (false, 0)
 
+/-! ## Probe added by 13.39 -/
+
+/-- `v` as 8 hex digits. -/
+def hex8 (v : Nat) : String :=
+  let s := String.ofList (Nat.toDigits 16 (v % 4294967296))
+  String.ofList (List.replicate (8 - s.length) '0') ++ s
+
+/-- A ToUnicode CMap of `n` entries over 4-byte codes: entry `i` covers code `4i` (every fourth
+entry a `bfchar`, the others a two-code `bfrange`), and `n` codes, one in each entry in a
+scattered order. -/
+def cmapOf (n : Nat) : ByteArray × List UInt8 :=
+  let body := gen n fun i =>
+    if i % 4 == 0 then s!"1 beginbfchar <{hex8 (4 * i)}> <0041> endbfchar\n"
+    else s!"1 beginbfrange <{hex8 (4 * i)}> <{hex8 (4 * i + 1)}> <0042> endbfrange\n"
+  let cm := "1 begincodespacerange <00000000> <FFFFFFFF> endcodespacerange\n" ++ body
+  let codes := (List.range n).flatMap fun j => (be 4 (4 * (j * 7919 % n))).toList
+  (cm.toUTF8, codes)
+
+/-- The probe of task 13.39 (fuzz findings F2, F3): a ToUnicode CMap of `n` entries parsed
+(`CMap.parse`, which was quadratic in the entries) and `n` codes decoded with it
+(`CMap.decode`, which scanned every `bfrange` per code). `n` codes of 4 bytes are also `n`
+codespace tests. Every code must be mapped. -/
+def cmapEntriesP : Probe where
+  name := "cmap-entries"
+  entry := "CMap.parse + CMap.decode"
+  n0 := 1000
+  maxN := 65536
+  setup n :=
+    let (bytes, codes) := cmapOf n
+    prep (bytes, codes) fun (bytes, codes) =>
+      let m := Font.CMap.parse bytes
+      let d := m.decode codes
+      let mapped := d.foldl (fun k (_, t) => if t.isSome then k + 1 else k) 0
+      (d.length == n && mapped == n && !m.truncated, mapped + m.ranges.length + 1)
+
 /-- Every probe. -/
-def probes : List Probe := baseline ++ newProbes ++ probes1333 ++ [saveMarksP]
+def probes : List Probe := baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

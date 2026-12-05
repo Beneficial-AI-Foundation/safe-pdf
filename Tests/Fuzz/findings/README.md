@@ -36,7 +36,9 @@ over-budget sizes are the same recipe with more entries (tables below).
   import as the export does, or export the unclamped point (a note's own position), or compare
   notes by clamped icon box in `importItems`' duplicate test.
 
-## F2 — `CMap.parse` is quadratic in the number of entries
+## F2 — `CMap.parse` was quadratic in the number of entries (fixed, task 13.39)
+
+**Status: fixed** by task 13.39 (below, after the original report); the filter is gone.
 
 * Target and entry point: `fonts` / `cmap` (`Tests/Fuzz/Fonts.lean`, `runCMap`).
 * Found by the long profile: `lake exe fuzz --long --seed 20260128 --target fonts` (before the
@@ -63,12 +65,37 @@ over-budget sizes are the same recipe with more entries (tables below).
   `m.entries < maxEntries` takes the lengths of the three lists, so entry `n` costs `O(n)`.
 * Reach: `Core.Text` parses every font's `/ToUnicode` with `CMap.parse` (text extraction, the
   selection index, search).
-* Filter: the gating run caps CMap inputs at 32 KiB (`Fonts.cmapGateBytes`, about 2,400
-  entries, about 15 ms); `--findings` lifts the cap. Reproduce:
-  `lake exe fuzz --target fonts --long --recipe bfchar --findings --iters 20` (over budget or
-  abandoned on the large inputs).
+* Filter (until task 13.39): the gating run capped CMap inputs at 32 KiB
+  (`Fonts.cmapGateBytes`, about 2,400 entries, about 15 ms); `--findings` lifted the cap.
+* **Fix (task 13.39).** `CMap.parseTokens` folds an accumulator (`Acc`) that conses each entry
+  onto a reversed list and counts the entries for the cap; the lists are reversed once at the
+  end. The old fold is kept as the specification `parseTokensSpec`, and `parseTokens_eq` proves
+  the parser equal to it (plus the indexes of F3); `parse_entries_le_tokens` and
+  `parse_entries_le_max` are unchanged. The gating cap is gone: CMap inputs go up to
+  `--long-bytes`, and the replay decodes the whole input (it decoded 4,096 bytes before). Same
+  inputs, compiled replay `lake exe fuzz --target fonts --replay FILE` (this sandbox, 2026-12-05):
 
-## F3 — `CMap.lookup` scans every `bfrange` per code (decoding is `O(codes × ranges)`)
+  | `bfchar` entries | bytes | before (decode 4 KiB) | after (decode the whole input) |
+  |---:|---:|---:|---:|
+  | 16,000 | 229,129 | 741 ms | 24 ms |
+  | 32,000 | 469,129 | 3,403 ms (over budget) | 51 ms |
+  | 64,000 | 949,129 | abandoned after 7,561 ms | 101 ms |
+  | 128,000 | 1,937,129 | abandoned after 13,350 ms | 219 ms |
+
+  In the inspector (`inspect FILE text`, a Type0 font whose `/ToUnicode` holds `n` one-code
+  `bfrange` sections, a page of 2,000 glyphs): 16,000 / 32,000 / 64,000 ranges 578 / 2,215 /
+  10,595 ms before, 47 / 79 / 148 ms after. Scaling probe `cmap-entries` (`Tests/Scaling.lean`:
+  `n` entries parsed and `n` codes decoded) is within the 3× rule.
+* Still quadratic (not part of this finding): `CMap.buildTable` sorts the `bfchar` table with
+  `Array.qsort`, whose Lomuto partition is quadratic when many entries share one source code
+  (the same `bfchar` repeated: 8,000 / 16,000 / 32,000 copies 49 / 169 / 648 ms). Which of
+  several entries of one code the binary search returns depends on that sort (the corpus has
+  such a code: `arxiv-2412.19437.pdf`, `<40>` mapped twice, the second wins), so a faster sort
+  must first fix that choice; left to a follow-up row.
+
+## F3 — `CMap.lookup` scanned every `bfrange` per code (decoding was `O(codes × ranges)`; fixed, task 13.39)
+
+**Status: fixed** by task 13.39 (below, after the original report); the filter is gone.
 
 * Target and entry point: `fonts` / `cmap` (`runCMap` decodes the first bytes of the input with
   the CMap it parsed).
@@ -95,11 +122,40 @@ over-budget sizes are the same recipe with more entries (tables below).
   (`m.codespace.any`).
 * Reach: `Core.Text` looks up every shown code in the font's ToUnicode CMap (`tu.bind
   (·.lookup c)`).
-* Filter: as F2 (CMap inputs at most 32 KiB), and the gating run decodes 512 bytes, not 4096
-  (`Fonts.cmapGateDecode`); `--findings` restores both.
-* Possible fixes (for the owner of `SafePdf/Core/Font/CMap.lean`): accumulate entries in reverse
-  (or in an `Array`) with a counter for the cap (F2); sort the ranges once by their low bound and
-  binary-search them, with the bound values precomputed (F3).
+* Filter (until task 13.39): as F2 (CMap inputs at most 32 KiB), and the gating run decoded 512
+  bytes, not 4096 (`Fonts.cmapGateDecode`); `--findings` restored both.
+* Possible fixes (as reported): accumulate entries in reverse (or in an `Array`) with a counter
+  for the cap (F2); sort the ranges once by their low bound and binary-search them, with the
+  bound values precomputed (F3).
+* **Fix (task 13.39).** `parse` builds a `RangeIndex`: each range's codes are a half-open key
+  interval (`BfRange.keyIv`: code length and value; an array-form range ends at the end of its
+  array, where the scan goes on to the next range), the bounds form a sorted grid, and a segment
+  tree over the grid cells keeps the least range index covering each node. `CMap.lookup`
+  binary-searches the code's cell and takes the least index on its path, `O(log n)`; the least
+  index is the scan's first match, so overlapping ranges answer as before.
+  `RangeIndex.find_build` proves the result equal to `ranges.findSome? (·.lookup c)` for every
+  list (the binary search is checked, `cellOk`, not proved; a failed check scans), hence
+  `lookup_eq_list` / `parse_lookup` against the old definition, kept as `lookupList`. The
+  codespace scan per code is replaced by the distinct ranges of each length (`CsIndex`,
+  `codeLen_eq_list`), and `CodeRange.matches` no longer measures the rest of the string per code
+  (`matchesF`, `matchesF_eq`), which made splitting one long string quadratic once the whole
+  input is decoded. Compiled replay, the whole input decoded (before: 4,096 bytes):
+
+  | ranges (`bfrange-array`) | before | after |
+  |---:|---:|---:|
+  | 8,000 | 392 ms | 34 ms |
+  | 16,000 | 1,130 ms | 68 ms |
+  | 32,000 | 3,750 ms | 133 ms |
+  | 64,000 | 14,197 ms (over budget) | 276 ms |
+  | 128,000 | abandoned after 29,750 ms | 564 ms |
+
+  Many identical codespace ranges that miss the text (`<8140> <9FFC>` repeated, then ASCII):
+  4,000 copies 17,772 ms before (4 KiB decoded), 7 ms after; 64,000 copies 129 ms. A long page
+  against a large map (`inspect FILE text`: 16,000 two-code ranges, 5,000 / 10,000 / 20,000
+  glyphs spread over the map): 2,117 / 3,415 / 6,811 ms before, 62 / 79 / 113 ms after.
+* Left: many *distinct* codespace ranges of one length are still tested one by one per code
+  (they are per-byte rectangles; no index over them). Real CMaps have a handful; the fuzz
+  recipes and repeated seed slices produce repetitions, which are kept once.
 
 ## F4 — `Save.build` was cubic in the number of marks on a page (fixed, task 13.40)
 
@@ -215,3 +271,28 @@ over-budget sizes are the same recipe with more entries (tables below).
 * Possible fixes (owner of `SafePdf/Core/Write/`): refuse (`Error.limitExceeded`) an update that
   would leave a page with more than `Annot.maxAnnots` annotation references, so writer and
   readers share one cap.
+
+## F6 — `CMap.tokenize` is quadratic in the number of unterminated literal strings
+
+* Target and entry point: `fonts` / `cmap` (`Tests/Fuzz/Fonts.lean`, `runCMap`). Found by task
+  13.39's bounded long run once the CMap caps of F2/F3 were lifted (the 32 KiB cap had hidden
+  it): `FUZZ_LONG_TARGET_SECONDS=600 scripts/fuzz.sh long --target fonts` abandoned two `cmap`
+  calls, a seed slice ` stream(UNI_PA` repeated 80,000 times (1.1 MB, no result after 8.6 s,
+  budget 4.3 s) and `try (Ad` repeated 599,186 times (4.2 MB, 26.6 s, budget 13.3 s).
+* Input: no file; the shape is `begincmap 1 beginbfchar` followed by
+  ` stream(UNI_PA` repeated `n` times. Compiled replay, the same before and after task 13.39:
+  2,000 / 4,000 / 8,000 / 16,000 copies 115 / 467 / 1,882 ms (over budget) / abandoned after
+  3.3 s. Doubling the copies multiplies the time by four.
+* Cause (reading `SafePdf/Core/Font/CMap.lean` and `Core/Lex.lean`): every `(` starts a literal
+  string; `Lex.next` scans it to the end of the input looking for the balancing `)` and reports
+  `unterminatedString` at the string's **start**, and `CMap.tokenizeAux` resumes one byte
+  later, so each unterminated `(` costs the rest of the input. Not every later `(` is
+  unterminated too (in `((a)` the second string closes), so the tokenizer cannot simply skip to
+  the end; an exact fix needs the depth profile of the first failed scan (the matching `)` of
+  each later `(` is where that scan's depth returns to its value there), or a decision to drop
+  the rest of the stream after an unterminated string (a behaviour change).
+* Reach: every `/ToUnicode` and embedded CMap stream (`Core.Text`); bounded by
+  `Limits.maxDecodedStreamBytes` and `maxTokens`, but a stream of a few MB of `(` takes minutes.
+* Filter (lifted by `--findings`): a CMap input of more than 32 KiB with more than 64 `(` that
+  have no later `)` (`Fonts.unmatchedOpen`, escapes ignored) is cut to its first 32 KiB and
+  counted as known (`Fonts.f6Unmatched`, `Fonts.f6Bytes`).
