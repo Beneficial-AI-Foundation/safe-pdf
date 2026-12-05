@@ -1806,3 +1806,8 @@ import SafePdf.Spec.ContentTokenize
 #print axioms SafePdf.Core.Doc.Nav.outline_eq_outlineW
 #print axioms SafePdf.Api.Document.withWindow_eq
 #print axioms SafePdf.Core.Write.Incremental.firstNew_eq_W
+-- Task 13.35: cached frames for annotation appearances, pattern cells and Type 3 charprocs
+-- (SafePdf/Core/Annot.lean, SafePdf/Core/Raster/Tiling.lean, SafePdf/Core/Raster/Type3.lean)
+#print axioms SafePdf.Core.Annot.pageFrame_valid
+#print axioms SafePdf.Core.Raster.Tiling.cellFrame_valid
+#print axioms SafePdf.Core.Raster.Type3.glyphFrame_valid

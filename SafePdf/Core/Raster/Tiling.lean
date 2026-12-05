@@ -168,6 +168,17 @@ def header (d : Dict) : Option (Nat × (Fixed × Fixed × Fixed × Fixed) × Rat
     else none
   | _, _, _, _, _ => none
 
+/-- The frame a cell (pattern object `num`, resources `res`) runs in: the pattern on the
+nesting path and as owner, identity base, with the category cache of `res` over `src`
+resolved in state `s` (task 13.35). -/
+def cellFrame {σ : Type} (src : Source σ) (s : σ) (num : Nat) (res : Dict) : Frame :=
+  Content.Frame.mkC src s res [num] num 0 Matrix.identity
+
+/-- A cell frame's category cache is valid (`Frame.mkC_valid`). -/
+theorem cellFrame_valid {σ : Type} (src : Source σ) (s : σ) (num : Nat) (res : Dict) :
+    (cellFrame src s num res).cats.Valid src res :=
+  Content.Frame.mkC_valid src s res [num] num 0 Matrix.identity
+
 /-- Run a cell's content (`bytes`) with resources `res` under the budget `bud`: the runner's
 operator cap becomes `bud.ops`, its form cap `bud.forms`. Returns the items, the source and
 observer states and the remaining budget. -/
@@ -178,7 +189,7 @@ def runCell {σ ω : Type} (env : Env σ ω) (s : σ) (obs : ω) (bud : Budget) 
     { env with cfg := { env.cfg with limits := { lim with maxOpsPerPage := bud.ops } },
                maxForms := bud.forms }
   let t := Content.Ops.tokenize lim bytes
-  let r := Content.Run.runOps env' lim.maxXObjectDepth (Content.Frame.mk' res [num] num 0 Matrix.identity) (St.init s obs) t.ops
+  let r := Content.Run.runOps env' lim.maxXObjectDepth (cellFrame env.src s num res) (St.init s obs) t.ops
   (r.items, r.s, r.obs, { ops := bud.ops - r.ops, forms := bud.forms - r.forms })
 
 /-- **Load a tiling pattern** with a growing context (task 7.3h2): as `loadTiling`, but
