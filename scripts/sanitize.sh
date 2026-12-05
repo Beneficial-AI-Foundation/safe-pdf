@@ -41,6 +41,10 @@
 # confined worker cannot open files. The options are compiled in for the same reason:
 # halt_on_error, exit code 86, no leak check (LeakSanitizer's stop-the-world needs ptrace
 # and a non-thread clone, which the worker's seccomp filter refuses).
+# Task 13.c7 (docs/sanitizers.md section 7): a worker that misses a deadline in the viewer smoke
+# is stopped with SIGABRT first (SAFEPDF_WORKER_ABORT_FIRST_MS); a hook in the same object then
+# writes the request thread's stack to its log. Logs holding only such stacks are listed as
+# diagnostics, not reports; the viewer's stderr names the request that was outstanding.
 # Exit status: 0 when every step passed and no sanitizer report was written, 1 otherwise,
 # 2 on a usage or setup error.
 #
@@ -138,6 +142,7 @@ cat > "$obj/san_options.c" <<'EOF'
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
+static int safepdf_san_fd = -1; /* this process's report file (the constructor below) */
 const char *__asan_default_options(void) {
   return "detect_leaks=0:halt_on_error=1:exitcode=86:print_summary=1:"
          "strict_string_checks=1:check_initialization_order=1";
@@ -174,6 +179,90 @@ __attribute__((constructor)) static void safepdf_san_report_file(void) {
     int fd2 = fcntl(fd, F_DUPFD_CLOEXEC, 20);
     if (fd2 >= 0) safepdf_san_route(ub, fd2);
   }
+  safepdf_san_fd = fd;
+}
+
+/* Task 13.c7: where a worker was when it got SIGABRT. c/worker_sandbox.c's SIGABRT handler
+ * (installed at confinement) calls this hook when it is linked (only here). The viewer's smoke
+ * mode, under this script, stops a worker that missed its deadline with SIGABRT before it
+ * kills it (SAFEPDF_WORKER_ABORT_FIRST_MS), so the log names the request's stuck frame. Writes
+ * a marker line (who sent the signal), the interrupted program counter, and the stack of the
+ * thread that serves the requests (`serving_tid`, the thread that confined the worker: Lean's
+ * `main` thread, not the process's first thread, which the kernel prefers for a signal sent to
+ * the process and which only waits for it); ASan's slow unwinder crosses the signal frame. A
+ * signal that landed on another thread is forwarded once to the serving thread. A runtime
+ * abort() (raised in the process itself) is logged the same way. */
+#include <signal.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <ucontext.h>
+void __sanitizer_print_stack_trace(void);
+void __sanitizer_symbolize_pc(void *pc, const char *fmt, char *out, size_t n);
+static void safepdf_san_put(const char *s) {
+  if (safepdf_san_fd >= 0) { ssize_t w = write(safepdf_san_fd, s, strlen(s)); (void)w; }
+}
+static uintptr_t safepdf_san_pc(void *uctx) {
+  if (uctx == NULL) return 0;
+#if defined(__x86_64__)
+  return (uintptr_t)((ucontext_t *)uctx)->uc_mcontext.gregs[REG_RIP];
+#elif defined(__aarch64__)
+  return (uintptr_t)((ucontext_t *)uctx)->uc_mcontext.pc;
+#else
+  return 0;
+#endif
+}
+static void safepdf_san_head(siginfo_t *info, long serving, const char *note) {
+  char b[768];
+  long tid = (long)syscall(SYS_gettid), pid = (long)getpid();
+  int code = info != NULL ? info->si_code : 0;
+  long from = info != NULL ? (long)info->si_pid : 0;
+  snprintf(b, sizeof b, "safe-pdf worker (sanitizer build): SIGABRT %s: si_code %d, sender pid %ld; "
+           "on thread %ld of process %ld (request thread %ld)%s\n",
+           code == SI_USER && from != pid ? "sent by another process (the client stopping an overdue request)"
+                                          : "raised in this process (abort)",
+           code, from, tid, pid, serving, note);
+  safepdf_san_put(b);
+}
+static void safepdf_san_stack(void *uctx) {
+  char b[768], sym[512];
+  uintptr_t pc = safepdf_san_pc(uctx);
+  snprintf(sym, sizeof sym, "?");
+  if (pc != 0) __sanitizer_symbolize_pc((void *)pc, "%p %F %L", sym, sizeof sym);
+  snprintf(b, sizeof b, "safe-pdf worker (sanitizer build): interrupted at %s\n"
+           "safe-pdf worker (sanitizer build): stack of that thread (the first frames are this handler):\n", sym);
+  safepdf_san_put(b);
+  __sanitizer_print_stack_trace();
+  safepdf_san_put("safe-pdf worker (sanitizer build): end of stack\n");
+}
+static volatile long safepdf_san_serving = 0;
+static void safepdf_san_on_serving(int sig, siginfo_t *info, void *uctx) {
+  safepdf_san_head(info, safepdf_san_serving, " (forwarded)");
+  safepdf_san_stack(uctx);
+  raise(sig); /* SA_RESETHAND: the default action now ends the process */
+}
+void safepdf_san_abort_hook(int sig, siginfo_t *info, void *uctx, long serving_tid);
+void safepdf_san_abort_hook(int sig, siginfo_t *info, void *uctx, long serving_tid) {
+  long tid = (long)syscall(SYS_gettid), pid = (long)getpid();
+  if (serving_tid <= 0 || tid == serving_tid) {
+    safepdf_san_head(info, serving_tid, "");
+    safepdf_san_stack(uctx);
+    return; /* the handler re-raises: the process ends */
+  }
+  safepdf_san_head(info, serving_tid, ": forwarding it to the request thread");
+  safepdf_san_serving = serving_tid;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = safepdf_san_on_serving;
+  sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction(sig, &sa, NULL) != 0 || syscall(SYS_tgkill, pid, serving_tid, sig) != 0) {
+    safepdf_san_put("safe-pdf worker (sanitizer build): forwarding failed; stack of this thread:\n");
+    safepdf_san_stack(uctx);
+    return;
+  }
+  struct timespec ts = { 5, 0 };
+  nanosleep(&ts, NULL); /* the request thread ends the process meanwhile */
 }
 EOF
 for e in "${exes[@]}"; do
@@ -396,12 +485,26 @@ step no-prompt no_prompt
 # bounds, step bounds and run timeouts (task 13.c5; scripts/viewer-smoke.sh says which).
 export SAFEPDF_TIME_SCALE="${SAFEPDF_TIME_SCALE:-4}"
 echo "== time scale $SAFEPDF_TIME_SCALE (SAFEPDF_TIME_SCALE)"
+# Task 13.c7: the viewer's smoke mode stops a worker that missed its deadline with SIGABRT
+# first and waits this long before SIGKILL, so the worker's log names where it was stuck (the
+# hook in san_options.c above); each such stop is also logged on the viewer's stderr (the
+# request outstanding, the worker's pid and /proc state). The viewer smoke's state files are
+# kept in $logs/smoke when that step fails (SAFEPDF_SMOKE_SAVE_TXT).
+export SAFEPDF_WORKER_ABORT_FIRST_MS="${SAFEPDF_WORKER_ABORT_FIRST_MS:-10000}"
 step confinement "$out/tree/scripts/worker-confinement-test.sh" --no-build
 if [ "$tests" = 1 ]; then
   step tests env -C "$out/tree" "$bin/tests"
 fi
 if [ "$have_tk" = 1 ]; then
+  rm -rf "$out/smoke-txt"
+  export SAFEPDF_SMOKE_SAVE_TXT="$out/smoke-txt"
   step viewer "$out/tree/scripts/viewer-smoke.sh" --no-build
+  unset SAFEPDF_SMOKE_SAVE_TXT
+  case " ${failed[*]-} " in
+    *" viewer "*) [ -d "$out/smoke-txt" ] && mv "$out/smoke-txt" "$logs/smoke" \
+                    && echo "   the smoke's state files: $logs/smoke" ;;
+  esac
+  rm -rf "$out/smoke-txt"
 else
   if [ "$viewer" = 0 ]; then why="--no-viewer"; else why="no Tk pkg-config file"; fi
   echo "== viewer: skipped ($why)"
@@ -423,14 +526,49 @@ else
   echo "== glue: skipped (--no-glue)"
 fi
 
-# Reports. Empty files are processes that ran clean.
+# Reports. Empty files are processes that ran clean. Task 13.c7: a worker log holding only
+# SIGABRT stacks written by the hook (a deadline stop by the viewer, or a runtime abort, e.g.
+# the memory fence tests) is a diagnostic, not a sanitizer report: listed with the stuck frames,
+# kept in the logs, never a failure by itself (the step that hit the deadline fails on its own).
 echo "== sanitized processes: $(find "$san_logs" -type f -name '*.log' | sed 's|.*/||; s|\.[0-9]*\.log$||' \
   | sort | uniq -c | awk '{printf "%s%s %s", sep, $2, $1; sep=", "}')"
 find "$san_logs" -type f -empty -delete
-nproc_logs="$(find "$san_logs" -type f | wc -l | tr -d ' ')"
-echo "== sanitizer reports: $nproc_logs"
-if [ "$nproc_logs" != 0 ]; then
-  for f in "$san_logs"/*.log; do
+reports=(); stops=()
+for f in "$san_logs"/*.log; do
+  [ -e "$f" ] || continue
+  if ! grep -q -E 'ERROR: [A-Za-z]+Sanitizer|runtime error:|SUMMARY: ' "$f" \
+      && grep -q '^safe-pdf worker (sanitizer build): SIGABRT' "$f"; then
+    stops+=("$f")
+  else
+    reports+=("$f")
+  fi
+done
+echo "== worker stacks at SIGABRT (deadline stops, runtime aborts): ${#stops[@]}"
+stalled=0
+for f in "${stops[@]}"; do
+  symbolize "$f"
+  # The smoke's deliberate stalls (cases 12.2c, 13.14a, 13.14b) sleep in the stall hook: one
+  # line each. Any other stack is printed: the marker lines and the frames below the hook (its
+  # own 3-4 frames left out), module paths and build ids shortened.
+  if grep -q 'Worker_TestHooks_beforeRequest' "$f.sym"; then
+    stalled=$((stalled + 1))
+    echo "   $(basename "$f"): the smoke's stall hook (TestHooks.beforeRequest, sleeping), as intended"
+    continue
+  fi
+  echo "   $f(.sym):"
+  awk '/^safe-pdf worker \(sanitizer build\): (SIGABRT|interrupted)/ { print "   | " $0; n = 0; next }
+       /^ *#[0-9]+ / { n++; if (n > 3 && n <= 24) print "   | " $0 }' "$f.sym" \
+    | sed -E 's/ \(BuildId: [0-9a-f]+\)//; s| \(/[^ )]*/([^/ )]+\+0x[0-9a-f]+)\)| (\1)|'
+done
+# The stall cases always end workers this way: none at all means the SIGABRT path is broken
+# and a real deadline failure would again leave no stack.
+if [ "$have_tk" = 1 ] && [ "$stalled" = 0 ]; then
+  echo "   no stack from the smoke's stall cases: the SIGABRT diagnostics did not work"
+  failed+=(stop-diagnostics)
+fi
+echo "== sanitizer reports: ${#reports[@]}"
+if [ "${#reports[@]}" != 0 ]; then
+  for f in "${reports[@]}"; do
     symbolize "$f"
     echo "   $f(.sym): $(grep -m 1 -E 'SUMMARY: |runtime error:' "$f" || head -n 1 "$f")"
   done

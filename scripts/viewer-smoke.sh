@@ -260,10 +260,22 @@ ts() { echo $(($1 * tscale)); }
 
 work="$(mktemp -d)"
 tcl_log="$work/tcl-errors.log"
+# Task 13.c7: SAFEPDF_SMOKE_SAVE_TXT=DIR (set by scripts/sanitize.sh) copies the runs' text state
+# files (*.txt, each under 1 MB, with their case directories) into DIR at exit, for the CI
+# artifact; the photos stay out.
+save_txt() {
+  [ -n "${SAFEPDF_SMOKE_SAVE_TXT:-}" ] || return 0
+  mkdir -p "$SAFEPDF_SMOKE_SAVE_TXT"
+  (cd "$work" && find . -name '*.txt' -size -1000k -print) | while IFS= read -r f; do
+    mkdir -p "$SAFEPDF_SMOKE_SAVE_TXT/$(dirname "$f")"
+    cp "$work/$f" "$SAFEPDF_SMOKE_SAVE_TXT/$f"
+  done
+}
 if [ -n "${SAFEPDF_SMOKE_KEEP:-}" ]; then
   echo "viewer-smoke: keeping the outputs in $work (SAFEPDF_SMOKE_KEEP)"
+  trap 'save_txt' EXIT
 else
-  trap 'rm -rf "$work"' EXIT
+  trap 'save_txt; rm -rf "$work"' EXIT
 fi
 
 # run_viewer DIR FILE: smoke-mode run with a 60 s timeout (`viewer_timeout=S` before the call: S s;

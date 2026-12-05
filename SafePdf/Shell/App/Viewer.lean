@@ -10286,13 +10286,20 @@ def smokeM9 (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run [".menubar.file", "invoke", Menu.Cmd.exportXfdf.label]
   discard <| run ["set", "::safepdf::autoPath", ""]
   out := out.push s!"export: {← k.status}"
+  let d0 ← IO.monoMsNow
   for m in saved do deleteMark st m.id
   settle st
   out := out.push s!"removed: {(← st.get).marks.marks.size} {← m9Pixels st saved}"
+  -- Task 13.c7: no pixels left can also mean no page at all; what the page shows, and how long
+  -- the four deletions (each a new preview, rendered by a fresh preview worker) took.
+  out := out.push s!"removed-page: {(← IO.monoMsNow) - d0} ms; page {photoKind (← st.get) (← st.get).page}; \
+    previewing {(← st.get).previewing}"
+  let i0 ← IO.monoMsNow
   discard <| run ["set", "::safepdf::autoPath", file "m9.xfdf"]
   discard <| run [".menubar.file", "invoke", Menu.Cmd.importXfdf.label]
   discard <| run ["set", "::safepdf::autoPath", ""]
   settle st
+  let importMs := (← IO.monoMsNow) - i0
   out := out.push s!"import: {← k.status}"
   out := out.push s!"marks-imported: {← m9Marks st}"
   -- Task 13.c5: the imported highlight is sampled once the page shows it, waited for by
@@ -10313,6 +10320,14 @@ def smokeM9 (st : IO.Ref State) (dir : String) : IO Unit := do
   out := out.push s!"imported-hl: {hl}"
   out := out.push s!"imported-wait: {(← IO.monoMsNow) - w0} ms; page {photoKind (← st.get) (← st.get).page}; \
     status {← k.status}"
+  -- Task 13.c7: which session renders the page, and each session's worker history.
+  let sesDesc (o : Option Worker.Session) : IO String := do
+    let some x := o | return "none"
+    let ss ← x.state.get
+    return s!"{ss.spawns} spawns, {ss.timeouts} timeouts, {ss.kills} kills, doc {ss.doc.map (·.1)}"
+  out := out.push s!"imported-sessions: import and settle {importMs} ms; previewing \
+    {(← st.get).previewing}; document session \
+    {← sesDesc (← st.get).worker}; preview session {← sesDesc (← st.get).previewWorker}"
   out := out.push s!"imported-canvas: {← tagCount "note"} {← tagCount "ft"} {← tagCount "ink"}"
   IO.FS.writeFile (file "m9.txt") ("\n".intercalate out.toList ++ "\n")
   discard <| run ["destroy", "."]
@@ -12200,7 +12215,9 @@ does). Only where `Fallback.allowed` (the development build `viewer-dev`) do
 line always says so. Returns the session, the status note and whether everything runs in this
 process. In smoke mode `SAFEPDF_WORKER_DEADLINE_MS` sets the deadline and
 `SAFEPDF_VIEWER_WORKER_EXE` another worker executable (to test a missing one; `smokeWorker`
-sets the test hook's variable of the workers it starts, `Worker.TestHooks`). -/
+sets the test hook's variable of the workers it starts, `Worker.TestHooks`); task 13.c7: every
+worker stopped for the deadline is logged on stderr and `SAFEPDF_WORKER_ABORT_FIRST_MS` (set by
+`scripts/sanitize.sh`) stops it with `SIGABRT` first (`SessionConfig.abortFirstMs`). -/
 def startWorker (smoke : Bool) : IO (Option Worker.Session × String × Option Fallback.Ops) := do
   let fallback ← Fallback.installed.get
   let off := (← IO.getEnv "SAFEPDF_VIEWER_WORKER") == some "0"
@@ -12216,7 +12233,14 @@ def startWorker (smoke : Bool) : IO (Option Worker.Session × String × Option F
   let deadlineMs ← if smoke then
       pure (((← IO.getEnv "SAFEPDF_WORKER_DEADLINE_MS").bind String.toNat?).getD workerDeadlineMs)
     else pure workerDeadlineMs
-  let ses ← Worker.Session.start { exe, limits, deadlineMs, start := ← workerStart }
+  -- Task 13.c7, smoke mode only: a worker stopped for the deadline is logged on stderr, and
+  -- under scripts/sanitize.sh (`SAFEPDF_WORKER_ABORT_FIRST_MS`) gets SIGABRT first, so the
+  -- sanitizer build's worker writes its stack to its log (`Worker.Client.stopOverdue`).
+  let abortFirstMs ← if smoke then
+      pure (((← IO.getEnv "SAFEPDF_WORKER_ABORT_FIRST_MS").bind String.toNat?).getD 0)
+    else pure 0
+  let ses ← Worker.Session.start { exe, limits, deadlineMs, start := ← workerStart,
+                                   abortFirstMs, logStops := smoke }
   let note := if off then
       "SAFEPDF_VIEWER_WORKER=0 ignored: only a development build renders in this process"
     else ""
