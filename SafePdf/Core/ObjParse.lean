@@ -52,6 +52,10 @@ grammar (rules G1–G6 below) is the one the object grammar spec `SafePdf/Spec/O
   with `Lex.nextT` (a shared table of literal-string ends), proven equal to the originals
   (`parseObjTokT_eq`, `parseArrayT_eq`, `parseDictT_eq`), for a caller that parses again after
   failures (the content tokenizer's inline image dictionaries).
+* Task 13.52: `parseObjT`, `parseObjectT`, `expectKeywordT`, `parseStreamBodyWithT`,
+  `parseIndirectBodyWithT`, `parseHeaderT`, `parseIndirectT`: the indirect-object entry points
+  with the table, proven equal to the originals (`parseIndirectT_eq` and the lemmas before it),
+  for the `objects` view, which parses an object at every `n g obj` header it meets.
 
 Everything is pure and total.
 -/
@@ -721,6 +725,149 @@ theorem parseDictT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (fue
     (acc : List (Name × PdfObject)) (seen : KeySet) :
     parseDictT fuel bytes tb pos acc seen = parseDict fuel bytes pos acc seen :=
   (parseT_eq_succ bytes tb fuel (parseObjTokT_eq bytes tb fuel)).2 pos acc seen
+
+/-! ## Indirect objects with the literal-end table (task 13.52)
+
+`parseObjT`, `parseObjectT`, `expectKeywordT`, `parseStreamBodyWithT`, `parseIndirectBodyWithT`,
+`parseHeaderT` and `parseIndirectT` are the entry points above with every `Lex.next` replaced by
+`Lex.nextT bytes tb` (and `Lex.tokenAt` by `Lex.tokenAtT`). Each is equal to its original
+(`parseIndirectT_eq` and the lemmas before it). The shell's `objects` view parses an object at
+every `n g obj` header it meets; with `1 0 obj (` repeated, each failed parse scanned the
+unterminated string to the end of the input, so `n` headers cost `n` times the input. Once
+armed, the view parses with these and one table per file, so each failed header costs `O(1)`. -/
+
+/-- `parseObj` with `Lex.nextT`. -/
+def parseObjT (fuel : Nat) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat) :
+    Except Error (PdfObject × Nat) :=
+  match Lex.nextT bytes tb pos with
+  | .error e => .error (lexErr e)
+  | .ok none => .error (.malformed pos "unexpected end of input")
+  | .ok (some (t, q)) => parseObjTokT fuel bytes tb pos t q
+
+/-- `parseObjT` is `parseObj`. -/
+theorem parseObjT_eq (fuel : Nat) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) : parseObjT fuel bytes tb pos = parseObj fuel bytes pos := by
+  simp only [parseObjT, parseObj, Lex.nextT_eq, parseObjTokT_eq]
+
+/-- `parseObject` with `Lex.nextT`. -/
+def parseObjectT (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) : Except Error (PdfObject × Nat) :=
+  parseObjT limits.maxObjectDepth bytes tb pos
+
+/-- `parseObjectT` is `parseObject`. -/
+theorem parseObjectT_eq (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) : parseObjectT limits bytes tb pos = parseObject limits bytes pos :=
+  parseObjT_eq _ _ _ _
+
+/-- `expectKeyword` with `Lex.nextT`. -/
+def expectKeywordT (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat)
+    (kw : List UInt8) (msg : String) : Except Error Nat :=
+  match Lex.nextT bytes tb pos with
+  | .error e => .error (lexErr e)
+  | .ok (some (.keyword k, q)) => if k = kw then .ok q else .error (errAt bytes pos msg)
+  | .ok _ => .error (errAt bytes pos msg)
+
+/-- `expectKeywordT` is `expectKeyword`. -/
+theorem expectKeywordT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat)
+    (kw : List UInt8) (msg : String) :
+    expectKeywordT bytes tb pos kw msg = expectKeyword bytes pos kw msg := by
+  simp only [expectKeywordT, expectKeyword, Lex.nextT_eq]
+
+/-- `parseStreamBodyWith` with `Lex.tokenAtT` and `expectKeywordT`. -/
+def parseStreamBodyWithT (len : LengthResolver) (bytes : ByteArray)
+    (tb : Thunk (Lex.LitTable bytes)) (p : Nat) (d : Dict) : Except Error (Stream × Nat) :=
+  match streamDataStart bytes p with
+  | none => .error (.malformed p "stream keyword not followed by CR LF or LF")
+  | some s =>
+    match len d p with
+    | .error e => .error e
+    | .ok len =>
+      if s + len ≤ bytes.size then
+        let e := skipEol bytes (s + len)
+        match Lex.tokenAtT bytes tb e with
+        | .ok (some (.keyword k, e2)) =>
+          if k = kwEndstream then
+            match expectKeywordT bytes tb e2 kwEndobj "expected endobj" with
+            | .ok r => .ok (⟨d, bytes.extract s (s + len)⟩, r)
+            | .error err => .error err
+          else .error (.malformed e "expected endstream")
+        | .error err => .error (lexErr err)
+        | .ok _ => .error (.malformed e "expected endstream")
+      else .error (.malformed s "stream data extends past end of input")
+
+/-- `parseStreamBodyWithT` is `parseStreamBodyWith`. -/
+theorem parseStreamBodyWithT_eq (len : LengthResolver) (bytes : ByteArray)
+    (tb : Thunk (Lex.LitTable bytes)) (p : Nat) (d : Dict) :
+    parseStreamBodyWithT len bytes tb p d = parseStreamBodyWith len bytes p d := by
+  simp only [parseStreamBodyWithT, parseStreamBodyWith, Lex.tokenAtT_eq, expectKeywordT_eq]
+
+/-- `parseIndirectBodyWith` with `Lex.nextT`. -/
+def parseIndirectBodyWithT (len : LengthResolver) (limits : Limits) (bytes : ByteArray)
+    (tb : Thunk (Lex.LitTable bytes)) (p : Nat) : Except Error (IndirectBody × Nat) :=
+  match parseObjectT limits bytes tb p with
+  | .error e => .error e
+  | .ok (o, r) =>
+    match Lex.nextT bytes tb r with
+    | .error e => .error (lexErr e)
+    | .ok (some (.keyword k, r2)) =>
+      if k = kwEndobj then .ok (.obj o, r2)
+      else if k = kwStream then
+        match o with
+        | .dict d =>
+          match parseStreamBodyWithT len bytes tb r2 d with
+          | .ok (s, r3) => .ok (.stream s, r3)
+          | .error e => .error e
+        | _ => .error (errAt bytes r "stream without a dictionary")
+      else .error (errAt bytes r "expected endobj or stream")
+    | .ok _ => .error (errAt bytes r "expected endobj or stream")
+
+/-- `parseIndirectBodyWithT` is `parseIndirectBodyWith`. -/
+theorem parseIndirectBodyWithT_eq (len : LengthResolver) (limits : Limits) (bytes : ByteArray)
+    (tb : Thunk (Lex.LitTable bytes)) (p : Nat) :
+    parseIndirectBodyWithT len limits bytes tb p = parseIndirectBodyWith len limits bytes p := by
+  simp only [parseIndirectBodyWithT, parseIndirectBodyWith, parseObjectT_eq, Lex.nextT_eq,
+    parseStreamBodyWithT_eq]
+
+/-- `parseHeader` with `Lex.nextT`. -/
+def parseHeaderT (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat) :
+    Except Error (Int × Int × Nat) :=
+  match Lex.nextT bytes tb pos with
+  | .ok (some (.int n, q1)) =>
+    match Lex.nextT bytes tb q1 with
+    | .ok (some (.int g, q2)) =>
+      match Lex.nextT bytes tb q2 with
+      | .ok (some (.keyword k, q3)) =>
+        if k = kwObj then
+          if refOk n g then .ok (n, g, q3)
+          else .error (errAt bytes pos "bad object number")
+        else .error (errAt bytes q2 "expected obj")
+      | .error e => .error (lexErr e)
+      | .ok _ => .error (errAt bytes q2 "expected obj")
+    | .error e => .error (lexErr e)
+    | .ok _ => .error (errAt bytes q1 "expected generation number")
+  | .error e => .error (lexErr e)
+  | .ok _ => .error (errAt bytes pos "expected object number")
+
+/-- `parseHeaderT` is `parseHeader`. -/
+theorem parseHeaderT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat) :
+    parseHeaderT bytes tb pos = parseHeader bytes pos := by
+  simp only [parseHeaderT, parseHeader, Lex.nextT_eq]
+
+/-- `parseIndirect` with `Lex.nextT` (the header, then the body with a direct `/Length`). -/
+def parseIndirectT (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) : Except Error (IndirectObject × Nat) :=
+  match parseHeaderT bytes tb pos with
+  | .error e => .error e
+  | .ok (n, g, q) =>
+    match parseIndirectBodyWithT streamLength limits bytes tb q with
+    | .ok (b, r) => .ok (⟨n.toNat, g.toNat, b⟩, r)
+    | .error e => .error e
+
+/-- **`parseIndirectT` is `parseIndirect`**, whatever the table. -/
+theorem parseIndirectT_eq (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) : parseIndirectT limits bytes tb pos = parseIndirect limits bytes pos := by
+  simp only [parseIndirectT, parseIndirect, parseHeaderT_eq, parseIndirectBodyWithT_eq,
+    parseIndirectBody]
 
 /-- **Progress** of `parseObj`: the object ends strictly after `pos` and within the input. -/
 theorem parseObj_pos {fuel : Nat} {bytes : ByteArray} {pos : Nat} {o : PdfObject} {r : Nat}

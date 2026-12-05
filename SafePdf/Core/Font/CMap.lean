@@ -22,7 +22,10 @@ lexical error resumes one byte later, every unterminated literal string `(` used
 the end of the input (fuzz finding F6, quadratic); `tokenize` runs `tokenizeAuxT`, which lexes
 with `Lex.nextA` (after the first unterminated string, `Lex.nextT`: an unterminated `(` is
 answered from a literal-end table built once, task 13.47), and `tokenizeAuxT_eq` proves it equal
-to the reference loop `tokenizeAux`.
+to the reference loop `tokenizeAux`. A malformed number run (`++++…`) was quadratic the same way
+(each resume one byte later re-reads the rest of the run); after a `badNumber` error
+`tokenizeAuxT` jumps to `Lex.badEnd` at once, charging one token of fuel per skipped position, so
+the tokens are the reference loop's (`tokenizeAux_skip`, task 13.52).
 
 ## Operators
 
@@ -98,7 +101,8 @@ read) and `parse_entries_le_max`, `codes_flatten` and `decode_flatten` (decoding
 input exactly), `codes_ne_nil` (every code is non-empty). `parse` is total by construction
 (a fold over a finite token list). Task 13.39: `parseTokens_eq`, `parse_indexed`,
 `RangeIndex.find_build`, `STree.build_query`, `lookup_isSome_iff`, `CsIndex.has_build` and the
-equalities above. Task 13.47: `tokenizeAuxT_eq`, `tokenize_eq_aux`. Task 13.48:
+equalities above. Task 13.47: `tokenizeAuxT_eq`, `tokenize_eq_aux` (task 13.52: also over the
+`badNumber` jump, `tokenizeAux_skip`). Task 13.48:
 `binSearch_buildTable`, `CMap.lookupList_eq_spec`, `CMap.lookup_eq_spec`, `parse_lookup_spec`,
 `keyOf_inj`, `binSearch_some`, `binSearch_isSome`.
 -/
@@ -129,35 +133,83 @@ def tokenizeAux (bytes : ByteArray) : Nat → Nat → List Token → List Token
       if bytes.size ≤ pos then acc.reverse
       else tokenizeAux bytes fuel (max (pos + 1) (e.offset + 1)) acc
 
+/-- **Skipping a run of `badNumber` errors.** If the `c` positions from `k` are each a
+`badNumber` error at that position, the reference loop spends one step on each and resumes
+after them. -/
+theorem tokenizeAux_skip (bytes : ByteArray) : ∀ (c fuel k : Nat) (acc : List Token),
+    (∀ i, i < c → Lex.next bytes (k + i) = .error ⟨k + i, .badNumber⟩) →
+      tokenizeAux bytes fuel k acc =
+        if fuel ≤ c then acc.reverse else tokenizeAux bytes (fuel - c) (k + c) acc
+  | 0, fuel, k, acc, _ => by
+    cases fuel with
+    | zero => rfl
+    | succ f => simp
+  | c + 1, 0, k, acc, _ => by simp [tokenizeAux]
+  | c + 1, f + 1, k, acc, hb => by
+    have h0 := hb 0 (by omega)
+    simp only [Nat.add_zero] at h0
+    have hk : ¬ bytes.size ≤ k := fun hle => by rw [Lex.next_ge hle] at h0; cases h0
+    rw [tokenizeAux, h0]
+    simp only [hk, ite_false, Nat.max_self]
+    rw [tokenizeAux_skip bytes c f (k + 1) acc
+      (fun i hi => by rw [show k + 1 + i = k + (i + 1) by omega]; exact hb (i + 1) (by omega))]
+    simp only [Nat.add_le_add_iff_right, Nat.add_sub_add_right, Nat.add_right_comm k 1 c,
+      Nat.add_assoc]
+
 /-- `tokenizeAux` with the literal-end table `tb` (task 13.47): lexes with `Lex.nextA`, armed by
 the first unterminated literal string, so every later unterminated `(` is answered from the
-table instead of being scanned again. -/
-def tokenizeAuxT (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (armed : Bool) :
-    Nat → Nat → List Token → List Token
-  | 0, _, acc => acc.reverse
-  | fuel + 1, pos, acc =>
+table instead of being scanned again. Task 13.52: after a `badNumber` error it jumps over the
+rest of the malformed run at once (`Lex.badEnd`, one step charged per skipped position), so a
+run like `++++…` is read a constant number of times instead of once per byte. -/
+def tokenizeAuxT (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (armed : Bool)
+    (fuel pos : Nat) (acc : List Token) : List Token :=
+  match fuel with
+  | 0 => acc.reverse
+  | fuel + 1 =>
     match Lex.nextA bytes tb armed pos with
     | .ok none => acc.reverse
     | .ok (some (t, pos')) => tokenizeAuxT bytes tb armed fuel pos' (t :: acc)
     | .error e =>
       if bytes.size ≤ pos then acc.reverse
       else
-        tokenizeAuxT bytes tb (armed || e.kind == .unterminatedString) fuel
-          (max (pos + 1) (e.offset + 1)) acc
+        let q := max (pos + 1) (e.offset + 1)
+        if e.kind == .badNumber then
+          let c := Lex.badEnd bytes q - q
+          if fuel ≤ c then acc.reverse
+          else tokenizeAuxT bytes tb armed (fuel - c) (q + c) acc
+        else tokenizeAuxT bytes tb (armed || e.kind == .unterminatedString) fuel q acc
+termination_by fuel
 
 /-- `tokenizeAuxT` is the reference loop `tokenizeAux`, whatever the table and arming. -/
 theorem tokenizeAuxT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) :
     ∀ (armed : Bool) (fuel pos : Nat) (acc : List Token),
-      tokenizeAuxT bytes tb armed fuel pos acc = tokenizeAux bytes fuel pos acc
-  | _, 0, _, _ => rfl
-  | armed, fuel + 1, pos, acc => by
-    rw [tokenizeAuxT, tokenizeAux, Lex.nextA_eq]
-    split
-    · rfl
-    · exact tokenizeAuxT_eq bytes tb _ fuel _ _
-    · split
+      tokenizeAuxT bytes tb armed fuel pos acc = tokenizeAux bytes fuel pos acc := by
+  intro armed fuel
+  induction fuel using Nat.strongRecOn generalizing armed with
+  | _ fuel ih =>
+    intro pos acc
+    cases fuel with
+    | zero => rw [tokenizeAuxT, tokenizeAux]
+    | succ fuel =>
+      rw [tokenizeAuxT, tokenizeAux, Lex.nextA_eq]
+      split
       · rfl
-      · exact tokenizeAuxT_eq bytes tb _ fuel _ _
+      · exact ih fuel (by omega) _ _ _
+      · split
+        · rfl
+        · rename_i e _ _
+          simp only
+          split
+          · have hs := tokenizeAux_skip bytes
+              (Lex.badEnd bytes (max (pos + 1) (e.offset + 1)) - max (pos + 1) (e.offset + 1))
+              fuel (max (pos + 1) (e.offset + 1)) acc
+              (fun i hi => Lex.badEnd_bad bytes (max (pos + 1) (e.offset + 1))
+                (max (pos + 1) (e.offset + 1) + i) (by omega) (by omega))
+            rw [hs]
+            split
+            · rfl
+            · exact ih _ (by omega) _ _ _
+          · exact ih fuel (by omega) _ _ _
 
 /-- The tokens of a CMap program (at most `maxTokens`), errors skipped. -/
 def tokenize (bytes : ByteArray) : List Token :=

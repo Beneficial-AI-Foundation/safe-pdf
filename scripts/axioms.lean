@@ -18,6 +18,7 @@ import SafePdf.Shell.App.Bubble
 import SafePdf.Shell.App.Select
 import SafePdf.Shell.App.Links
 import SafePdf.Shell.App.Toolbar
+import SafePdf.Shell.Views.Objects
 import SafePdf.Shell.App.Budget
 import SafePdf.Shell.Worker.Serve
 import SafePdf.Shell.Worker.Protocol
@@ -1682,6 +1683,29 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.ObjParse.parseObjTokT_eq
 #print axioms SafePdf.Core.ObjParse.parseArrayT_eq
 #print axioms SafePdf.Core.ObjParse.parseDictT_eq
+-- Task 13.52: packed literal-end table, `nextU`, `tokenAtT`, malformed-number runs (`badEnd`),
+-- the CMap tokenizer's jump, the indirect-object parse with the table, the `objects` view scan
+#print axioms SafePdf.Core.Lex.rd32_wr32_eq
+#print axioms SafePdf.Core.Lex.rd32_wr32_lt
+#print axioms SafePdf.Core.Lex.nextU_eq
+#print axioms SafePdf.Core.Lex.tokenAtT_eq
+#print axioms SafePdf.Core.Lex.parseNumber_none
+#print axioms SafePdf.Core.Lex.classifyRun_of_headOk
+#print axioms SafePdf.Core.Lex.readRun_eq
+#print axioms SafePdf.Core.Lex.next_of_regular
+#print axioms SafePdf.Core.Lex.badLoop_bad
+#print axioms SafePdf.Core.Lex.badEnd_bad
+#print axioms SafePdf.Core.Lex.next_ge
+#print axioms SafePdf.Core.Font.CMap.tokenizeAux_skip
+#print axioms SafePdf.Core.ObjParse.parseObjT_eq
+#print axioms SafePdf.Core.ObjParse.parseObjectT_eq
+#print axioms SafePdf.Core.ObjParse.expectKeywordT_eq
+#print axioms SafePdf.Core.ObjParse.parseStreamBodyWithT_eq
+#print axioms SafePdf.Core.ObjParse.parseIndirectBodyWithT_eq
+#print axioms SafePdf.Core.ObjParse.parseHeaderT_eq
+#print axioms SafePdf.Core.ObjParse.parseIndirectT_eq
+#print axioms SafePdf.Shell.Views.Objects.scanRef_skip
+#print axioms SafePdf.Shell.Views.Objects.scan_eq
 #print axioms SafePdf.Core.Content.Ops.inlineDictT_eq
 #print axioms SafePdf.Core.Content.Ops.inlineImageT_eq
 #print axioms SafePdf.Core.Content.Ops.stepTokT_eq
