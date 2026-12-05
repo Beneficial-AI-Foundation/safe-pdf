@@ -1679,3 +1679,14 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Content.Ops.stepKT_eq
 #print axioms SafePdf.Core.Content.Ops.runKT_eq
 #print axioms SafePdf.Core.Content.Ops.run_eq_runK
+
+-- Task 13.48: duplicate CMap codes, the last bfchar entry in file order wins
+#print axioms SafePdf.Core.Font.CMap.keyOf_inj
+#print axioms SafePdf.Core.Font.CMap.binSearch_some
+#print axioms SafePdf.Core.Font.CMap.binSearch_isSome
+#print axioms SafePdf.Core.Font.CMap.mem_buildTable
+#print axioms SafePdf.Core.Font.CMap.buildTable_sorted
+#print axioms SafePdf.Core.Font.CMap.binSearch_buildTable
+#print axioms SafePdf.Core.Font.CMap.CMap.lookupList_eq_spec
+#print axioms SafePdf.Core.Font.CMap.CMap.lookup_eq_spec
+#print axioms SafePdf.Core.Font.CMap.parse_lookup_spec

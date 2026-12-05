@@ -92,6 +92,15 @@ over-budget sizes are the same recipe with more entries (tables below).
   several entries of one code the binary search returns depends on that sort (the corpus has
   such a code: `arxiv-2412.19437.pdf`, `<40>` mapped twice, the second wins), so a faster sort
   must first fix that choice; left to a follow-up row.
+  **Fixed by task 13.48:** the last entry of a code in file order wins (Decisions). `buildTable`
+  inserts the entries in file order into a `Std.TreeMap` (a later insert overwrites) and lists
+  it: one entry per code, `O(n log n)`; `binSearch_buildTable` / `parse_lookup_spec` prove the
+  lookup equal to that rule. The same build made the 13.47 long-run worst case quadratic (the
+  `sections` recipe: one `bfchar` repeated in its own section). Compiled replay
+  (`--findings --replay`, this sandbox, 2026-12-05), before → after: `n` copies of one code in
+  one block, 8,000 / 16,000 / 32,000 / 64,000: 42 / 152 / 531 / 2,114 ms → 8 / 17 / 37 / 74 ms;
+  `sections` at 1 / 2 / 4 MiB: 570 / 2,105 / 7,921 ms → 80 / 170 / 335 ms; 120,000 distinct
+  3-byte codes unchanged (about 200 ms). Scaling probes `cmap-duplicates`, `cmap-sections`.
 
 ## F3 — `CMap.lookup` scanned every `bfrange` per code (decoding was `O(codes × ranges)`; fixed, task 13.39)
 
