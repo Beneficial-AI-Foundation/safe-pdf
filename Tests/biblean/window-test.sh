@@ -122,7 +122,7 @@ out="$work/smoke/biblean.txt"
 [ "$rc" = 0 ] && [ "$up" = 0 ] && grep -qx done "$out"
 check $? "W1 the window run exits 0 after the scripted steps" \
   "exit $rc: $(cat "$work/win.err" "$out" 2>/dev/null | tail -20)"
-grep -qxF "title: * $title - page 2/2 - safe-pdf" "$out"
+grep -qxF "title: * $title - page 2/2 - SafePDF" "$out"
 check $? "W2 the window title is the library's title (unsaved stored marks: * )" "$(cat "$out" 2>/dev/null)"
 grep -qx 'page: 2/2' "$out"
 check $? "W3 BIBLEAN_PAGE=1 shows page 2 of 2" "$(cat "$out" 2>/dev/null)"
@@ -169,7 +169,7 @@ for h in re.findall(rb"/NM\s*<([0-9A-Fa-f\s]*)>", put):
 assert mine and mine <= names, (mine, names)
 EOF
 r=$?
-grep -qxF "after-save: 4 saved 4 dirty false title $title - page 2/2 - safe-pdf" "$out" &&
+grep -qxF "after-save: 4 saved 4 dirty false title $title - page 2/2 - SafePDF" "$out" &&
   grep -q '^after-save-path: .* in-memory true library true page 2$' "$out"
 check $((r + $?)) "W8 Save: PUT (original a prefix, the marks inside) then POST (the note, other viewers' elements); marks saved, window stays on the library's document" \
   "$(cat "$out" "$work/log" 2>/dev/null | tail -20)"
