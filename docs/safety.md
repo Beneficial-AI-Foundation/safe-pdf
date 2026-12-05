@@ -155,14 +155,22 @@ byte-equal to in-process rendering through the confined worker.
   resolves links in-process (when the worker runs), but as of 2026-12-04 it still **parses the
   document itself** for the facts it needs at open, at Save and for previews. The inventory
   (task 13.12, 23 call sites in both shells, timed on the long-structure adversarial files):
-  * **Tk viewer**, UI thread: the open parse (`Inspect.load`, `Views.Pages.docOf`; about
+  * **Tk viewer**, UI thread: ~~the open parse (`Inspect.load`, `Views.Pages.docOf`; about
     90 ms on a 100k-key catalog), saved marks (`Save.readMarks`), page labels, attachments
-    list and bytes, layers configuration, open settings, `Save.preview` on every edit of a
-    saved mark (a strict reparse), `Save.build` with its strict reopen and read-back (145 +
-    87 ms on the wide catalog), the reopen after a save, and — with a preview shown or
-    without the worker — page text and links on pointer motion (3–3.8 s on hover on two
-    adversarial files). At open it also waits on the worker's outline for up to the 20 s
-    deadline on the UI thread.
+    list and bytes, layers configuration, open settings~~ — **done (task 13.14a)**: the open
+    reads the bytes through the cap and fills the window from the worker's `docFacts`;
+    attachment bytes come from `attachment i`; the open waits at most 100 ms on the UI thread
+    and one past the worker deadline ends with "cannot open: the document took too long". ~~—
+    with a preview shown or without the worker — page text and links on pointer motion (3–3.8 s
+    on hover on two adversarial files)~~ — **done (13.14a)**: pointer motion asks the worker
+    (also during a preview) and never extracts in this process. ~~At open it also waits on the
+    worker's outline for up to the 20 s deadline on the UI thread~~ — **done (13.14a)**: the
+    outline is asynchronous. bib-lean's open before the window and its page text/text index
+    (`Launch`, `Sync.pageInfo`) go through a worker session too (13.14a). **Still here (task
+    13.14b):** `Save.preview` on every edit of a saved mark (a strict reparse), `Save.build`
+    with its strict reopen and read-back (145 + 87 ms on the wide catalog), on a parse of the
+    read bytes made on first use (`Viewer.localDoc`); the reopen after a save now goes through
+    the worker.
   * **macOS app** (until task 13.15): `Api.openBytes` three times per open on the main thread
     (the document, the marks model, and the worker), a fourth time per saved-mark preview; Save,
     XFDF import and export on the main thread. **Since 13.15** the app process parses nothing
@@ -183,7 +191,12 @@ byte-equal to in-process rendering through the confined worker.
     executable, renders run on a GUI-process thread (the 1M-segment adversarial page: 59 s
     before the render work allowance stops it) and text, links and outline on the UI thread;
     a worker that fails the outline falls back to an in-process outline parse. macOS has no
-    fallback (the open fails with an error).
+    fallback (the open fails with an error). **Changed (task 13.14a):** the release `viewer`
+    has no fallback — a missing worker refuses the open, `SAFEPDF_VIEWER_WORKER=0` is ignored
+    (said on the status line); only the development build `viewer-dev` keeps it, always said on
+    the status line; no build reads the outline in-process after a worker failure ("outline
+    unavailable: …"). The policy is one switch, `Fallback.inReleaseBuilds` in
+    `SafePdf/Shell/App/Fallback.lean` (`false`).
 
   **Decided (13.12, Decisions 2026-12-04):** the worker serves all of it — document facts at
   open (page boxes, rotation, labels, open settings, layers, attachments, protection, the
@@ -197,7 +210,9 @@ byte-equal to in-process rendering through the confined worker.
   rename; the IV seed; XFDF parsing and writing (XFDF bytes, not the PDF, under
   `Xfdf.Limits`); layout arithmetic on worker-supplied numbers. The release builds keep **no
   in-process fallback** (pending the human's confirmation, see the ledger's Blocked list).
-  Implemented by tasks 13.13–13.16; until then the bullets above describe the shipped state.
+  Implemented by tasks 13.13–13.16: 13.13a/b (the requests) and 13.14a (the Tk open, outline,
+  hover, bib-lean and the fallback switch) are done, as marked in the bullets above; Save and
+  the preview (13.14b), the macOS shell (13.15) and the reach guard (13.16) are not yet.
 * Running the worker inside an already sandboxed app (e.g. a future App-Sandboxed macOS
   shell) may make `sandbox_init` fail; the worker then refuses to serve (task 11.x decides).
 

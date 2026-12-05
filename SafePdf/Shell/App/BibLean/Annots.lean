@@ -624,8 +624,10 @@ structure SyncState where
 structure Sync where
   /-- Server, key and token. -/
   session : Launch.Session
-  /-- The document as opened (page text, CropBoxes). -/
-  document : SafePdf.Api.Document
+  /-- The document worker session of the launch (task 13.14a; the page text index). -/
+  docWorker : Shell.Worker.Session
+  /-- The document facts of the launch (CropBoxes, page count). -/
+  facts : Shell.Worker.Protocol.DocFacts
   /-- The stored set of the launch (neutral elements, in the answer's order). -/
   stored : Array JVal
   /-- Debounce delay in milliseconds. -/
@@ -644,8 +646,8 @@ def putLimits : Http.Limits := { maxBodyBytes := 64 * 1024, timeoutMs := 120000 
 /-- The sync of an opened session (`stored`: the elements of `Opened.detail`). -/
 def Sync.create (o : Launch.Opened) : IO Sync := do
   let stored := (o.detail.map storedOf).getD #[]
-  let pages := Array.replicate o.document.pageCount none
-  return { session := o.session, document := o.document, stored,
+  let pages := Array.replicate o.pageCount none
+  return { session := o.session, docWorker := o.worker, facts := o.facts, stored,
            state := ← IO.mkRef { pages } }
 
 /-- **`loadInitial`**: the store to show, `fileStore` (the marks read back from the PDF)
@@ -655,14 +657,22 @@ def Sync.load (y : Sync) (fileStore : Store) : IO Store := do
   y.state.modify ({ · with passthrough := other })
   return s
 
-/-- The page info of page `i` (cached). -/
+/-- The number of pages. -/
+def Sync.pageCount (y : Sync) : Nat := y.facts.pages.length
+
+/-- The page info of page `i` (cached). Task 13.14a: the CropBox from the worker's facts (the
+`Box.ofRect page.cropBox` of `Save.pageBox`) and the cells from the worker's text index
+(`pageIndex i none`: `Select.cellsOf {}` of `Annot.extractDocPageAnnots` with the default
+options and layers, the cells `Api.pageTextCore` gave before), so this process never parses
+the PDF; no cells when the worker gives none. -/
 def Sync.pageInfo (y : Sync) (i : Nat) : IO PageInfo := do
   if let some (some pi) := (← y.state.get).pages[i]? then return pi
-  let d := y.document
-  let box := (Save.pageBox d.doc i).getD ⟨0, 0, 612, 792⟩
-  let cells := match SafePdf.Api.pageTextCore d i with
-    | .ok pt => Select.cellsOf {} pt.lines
-    | .error _ => #[]
+  let box := ((y.facts.pages[i]?).map (·.crop)).getD ⟨0, 0, 612, 792⟩
+  let (_, t) ← y.docWorker.submit Launch.docId (.pageIndex i none) 1
+  let cells := match ← IO.wait t with
+    | .response (.pageIndex cs _ _) _ =>
+      (cs.map fun c => ({ text := c.text, sep := c.sep, box := c.box, line := c.line } : Select.Cell)).toArray
+    | _ => #[]
   let pi : PageInfo := { box, cells }
   y.state.modify fun st => { st with pages := st.pages.setIfInBounds i (some pi) }
   return pi
@@ -688,7 +698,7 @@ def Sync.sendFile (y : Sync) (bytes : ByteArray) : IO Unit := do
 /-- Posts the set of `s` unless the server already has exactly this body. -/
 def Sync.sendSet (y : Sync) (s : Store) : IO Unit := do
   let mut infos : Array PageInfo := #[]
-  for i in [0:y.document.pageCount] do
+  for i in [0:y.pageCount] do
     if s.marks.any (·.page == i) then infos := infos.push (← y.pageInfo i)
     else infos := infos.push default
   let st ← y.state.get

@@ -60,14 +60,17 @@ instance : ToString ClientError := ⟨fun e => reprStr e⟩
 environment (the worker refuses anything else, task 12.2b). Its configuration goes on the
 command line (task 12.2d, `Protocol.StartConfig.toArgs`): `limits` and the font search of
 `start` (its own `limits` field is replaced by `limits`). `env` carries test settings only:
-`SAFEPDF_WORKER_TEST_STALL_MS=N` becomes the worker's `--test-stall-ms=N` flag
+`SAFEPDF_WORKER_TEST_STALL_MS=N` becomes the worker's `--test-stall-ms=N` flag and (tasks
+13.14a/13.15) `SAFEPDF_WORKER_TEST_STALL_ON=NAMES` its `--test-stall-on=NAMES` flag
 (`SafePdf.Shell.Worker.TestHooks`); other entries are ignored. -/
 def spawn (exe : System.FilePath) (limits : Limits := {})
     (env : Array (String × Option String) := #[]) (start : Protocol.StartConfig := {}) :
     IO Client := do
   let stall := (env.findSome? fun (k, v) =>
     if k == "SAFEPDF_WORKER_TEST_STALL_MS" then v.bind String.toNat? else none).getD 0
-  let args := { start with limits, stallMs := stall }.toArgs
+  let on := env.findSome? fun (k, v) => if k == "SAFEPDF_WORKER_TEST_STALL_ON" then v else none
+  let args := { start with limits, stallMs := stall }.toArgs ++
+    (match on with | some s => #["--test-stall-on=" ++ s] | none => #[])
   let child ← IO.Process.spawn
     { toStdioConfig := workerStdio, cmd := exe.toString, args, cwd := some "/", env := #[],
       inheritEnv := false }

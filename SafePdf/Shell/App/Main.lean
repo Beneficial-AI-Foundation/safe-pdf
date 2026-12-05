@@ -97,7 +97,8 @@ same hooks since 10.1b): a highlight over the first word of page 1, recoloured t
 one post), a note near the CropBox's upper-left corner, then Save (`Save.build`'s bytes go to
 `onSaved`, i.e. the `PUT`; the marks become saved, which changes nothing in the posted set).
 Returns a line for the probe output. -/
-def annotsDemo (y : BibLean.Annots.Sync) (s : Marks.Store) : IO String := do
+def annotsDemo (o : BibLean.Launch.Opened) (y : BibLean.Annots.Sync) (s : Marks.Store) :
+    IO String := do
   let pi ← y.pageInfo 0
   if pi.cells.isEmpty then return "no text on page 1"
   let (a, b) := Select.wordAt pi.cells 0
@@ -111,8 +112,10 @@ def annotsDemo (y : BibLean.Annots.Sync) (s : Marks.Store) : IO String := do
     y.onMarksChanged s
   s := (s.addNote 0 .yellow "demo note" (.point ⟨pi.box.llx + 20, pi.box.ury - 20⟩)).1
   y.onMarksChanged s
-  let d := y.document
-  match ← Save.buildNow d.limits d.doc s with
+  -- Task 13.14b moves Save to the worker; until then it parses here (`Opened.forSave`).
+  match ← (match o.forSave with
+      | .ok d => Save.buildNow d.limits d.doc s
+      | .error e => pure (.error e)) with
   | .error e => return s!"save failed: {e}"
   | .ok (bytes, _) =>
     y.onSaved bytes
@@ -132,16 +135,16 @@ def windowInit (o : BibLean.Launch.Opened) (sync : BibLean.Annots.Sync)
                                         onSaved := sync.onSaved,
                                         flush := sync.flush annotsGraceMs } })
   Viewer.setSaveLabels true
-  Viewer.openBytes st (BibLean.Launch.fileNameOf o.session.key o.title) o.bytes
-  let s ← st.get
-  if s.doc.isNone then return
-  -- `s.marks` is the file's store (`Store.load (Save.readMarks …)`, read by `openBytes`).
-  let marks ← sync.load s.marks
-  st.modify ({ · with marks })
-  if marks.marks.size != s.marks.marks.size then
-    Viewer.repaint st
-    Viewer.setStatus s!"{marks.marks.size - s.marks.marks.size} mark(s) loaded from the library"
-  if let some p := o.page then Viewer.goTo st p
+  -- Task 13.14a: the open goes through the document worker; once the document is shown,
+  -- `s.marks` is the file's store (`Store.load` of the worker's saved marks).
+  Viewer.openBytes st (BibLean.Launch.fileNameOf o.session.key o.title) o.bytes (after := do
+    let s ← st.get
+    let marks ← sync.load s.marks
+    st.modify ({ · with marks })
+    if marks.marks.size != s.marks.marks.size then
+      Viewer.repaint st
+      Viewer.setStatus s!"{marks.marks.size - s.marks.marks.size} mark(s) loaded from the library"
+    if let some p := o.page then Viewer.goTo st p)
 
 /-- Ends the window run of `viewer --biblean` (task 8.9): flushes stdout and stderr, then exits
 the process with `code` (0 after the window closed; anything above 255 becomes 1) through
@@ -173,27 +176,32 @@ def bibleanMain (args : List String) : IO UInt32 := do
   | .ok o =>
     if a.probe then
       let fmt (o : Option Nat) : String := (o.map toString).getD "none"
-      IO.println s!"key: {o.session.key}\ntitle: {o.title}\npages: {o.document.pageCount}\n\
+      IO.println s!"key: {o.session.key}\ntitle: {o.title}\npages: {o.pageCount}\n\
         requested: {fmt o.requested}\npage: {fmt o.page}\nbytes: {o.bytes.size}"
       let r ← BibLean.Launch.afterOpen o
       IO.println s!"doi: {BibLean.Text.foundLine r.detection.dois}\n\
         arxiv: {BibLean.Text.foundLine r.detection.arxivs}\ndetected: {r.detected}\n\
         fulltext: {r.fulltext} ({r.fulltextPages} pages, {r.fulltextBytes} bytes)"
       let y ← BibLean.Annots.Sync.create o
-      let fileStore := Marks.Store.load (Save.readMarks o.document.doc o.document.limits)
+      let fileStore := Marks.Store.load o.facts.marks
       let s ← y.load fileStore
       IO.println s!"annotations: {y.stored.size} stored, {s.marks.size} marks \
         ({fileStore.marks.size} from the file), {(← y.state.get).passthrough.size} kept as they are"
+      -- Task 13.14a: the launch's document worker session ends with the probe (its dispatcher
+      -- is a dedicated task the runtime would wait for).
       match a.annots with
-      | none => return 0
+      | none =>
+        o.worker.shutdown
+        return 0
       | some m =>
-        if m == "demo" then IO.println s!"demo: {← annotsDemo y s}"
+        if m == "demo" then IO.println s!"demo: {← annotsDemo o y s}"
         else y.onMarksChanged s
         let done ← y.flush (annotsGraceMs + 2000)
         for l in ← y.outcomes do IO.println s!"sync: {l}"
         IO.println s!"sync-done: {done}"
         -- A request stuck in a server that never answers must not hold the process.
         unless done do IO.Process.exit 0
+        o.worker.shutdown
         return 0
     let text ← IO.asTask (prio := .dedicated) do
       let r ← BibLean.Launch.afterOpen o

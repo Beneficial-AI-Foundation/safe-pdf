@@ -38,7 +38,7 @@ cd "$repo"
 if [ "${1:-}" = "--no-build" ]; then
   shift
 else
-  lake build viewer
+  lake build viewer worker
 fi
 viewer="$repo/.lake/build/bin/viewer"
 [ -x "$viewer" ] || { echo "annots-test: $viewer not built" >&2; exit 1; }

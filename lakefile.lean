@@ -230,6 +230,15 @@ lean_exe viewer where
   moreLinkObjs := #[tkShim]
   moreLinkArgs := tkLinkArgs
 
+/-- The development/test build of the Tk viewer (task 13.14a, ledger Decision 13.12): `viewer`
+with the in-process fallback (`SAFEPDF_VIEWER_WORKER=0`, a missing worker), which release
+builds do not have (`SafePdf.Shell.App.Fallback`). Not a default target. -/
+lean_exe «viewer-dev» where
+  srcDir := "apps"
+  root := `SafePdfViewerDev
+  moreLinkObjs := #[tkShim]
+  moreLinkArgs := tkLinkArgs
+
 /-! ## macOS AppKit spike (task 11.1; not a default target) -/
 
 /-- The modules of the C API (`macos/README.md`): the first C ABI over the core
