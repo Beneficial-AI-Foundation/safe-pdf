@@ -2033,3 +2033,17 @@ import SafePdf.Spec.WriteCap
 #print axioms SafePdf.Core.Text.closeAllI_eq
 #print axioms SafePdf.Core.Text.shownAux_eq_impl
 #print axioms SafePdf.Core.Text.shownItems_eq_impl
+
+-- Task 13.c6: slice back-reference copy and block Adler-32 (SafePdf/Core/Filter/Flate.lean)
+#print axioms SafePdf.Core.Filter.Flate.getElem_push_lt'
+#print axioms SafePdf.Core.Filter.Flate.getElem_push_eq'
+#print axioms SafePdf.Core.Filter.Flate.copyBack_getElem
+#print axioms SafePdf.Core.Filter.Flate.repeatTo_spec
+#print axioms SafePdf.Core.Filter.Flate.copyBack_eq_fast
+#print axioms SafePdf.Core.Filter.Flate.adlerU_eq
+#print axioms SafePdf.Core.Filter.Flate.toUSize_toNat_le
+#print axioms SafePdf.Core.Filter.Flate.adlerGo_end
+#print axioms SafePdf.Core.Filter.Flate.adlerGo_plain
+#print axioms SafePdf.Core.Filter.Flate.adlerU_block
+#print axioms SafePdf.Core.Filter.Flate.adlerBlocks_eq
+#print axioms SafePdf.Core.Filter.Flate.adler32_eq_fast
