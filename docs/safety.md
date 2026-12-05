@@ -503,9 +503,11 @@ none is proven small:
   document's first call may decode up to twice the budget. Where such a container is still
   read (the writer and Save use the cached fetch, not the share cap), a container over both its
   document and its window share decodes twice on first touch and once more per fetch of each
-  further member (13.66; the held-bytes bounds forbid keeping it). The writer decodes a whole
-  container to read its header (`firstNew`; a save on `objstm-overshare.pdf` takes about 1.5 s
-  in a release build): task 13.c6, a header-only decode, is in progress.
+  further member (13.66; the held-bytes bounds forbid keeping it). The writer's `firstNew` must
+  decode every container in full — it collects the references inside every member's body
+  (rule W3) — so a writer call on `objstm-overshare.pdf`'s 1 GiB of decoded containers takes
+  about 2 s even after the faster inflate of task 13.c6 (half of it skipping the containers'
+  white-space tails); the fuzz entry points refuse that file's over-cap page before it.
 * **Inspector timings of the long-structure files** were measured by task 13.5 before the
   fixes of 13.33–13.38 and not re-measured since; the suite's budgets are measured in the
   library.

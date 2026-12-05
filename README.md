@@ -27,7 +27,8 @@ processes. The design is in [Plan.md](Plan.md); progress, decisions and known ga
 The full list, with what is proven and what is only tested, is in [Plan.md §4](Plan.md#4-the-properties-what-verified-means-here).
 In short:
 
-* **Security (proven):** memory safety (no `unsafe`, no FFI in the core); **totality** — every
+* **Security:** memory safety — an argument from Lean's safe fragment, its premises enforced by
+  CI (no `unsafe`, no FFI in the core; [docs/safety.md](docs/safety.md) §2.2); **totality** — every
   core function terminates on every byte string, including xref cycles, self-referencing
   `/Length`, cyclic page trees and recursive XObjects; **bounded resources**, per operation —
   exceeding an explicit limit returns `Error.limitExceeded` instead of slowing down; no ambient authority;

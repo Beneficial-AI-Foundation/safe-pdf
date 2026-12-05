@@ -154,7 +154,8 @@ structure Limits where
   `Fill.fillEdgesCounted_steps_le` bound) one page render may spend are
   `max renderStepFloor (renderStepFactor · W · H)` for a page of `W × H` pixels at the
   requested zoom (`Limits.renderAllowance`). Default 128: Letter at 72 dpi gets 62,042,112,
-  4.06 times the heaviest corpus page (`docs/render-work-calibration.md`); the allowance is per
+  2.13 times the heaviest corpus page since stroke fills are charged (task 13.46;
+  `docs/render-work-calibration.md`); the allowance is per
   pixel because a page's work grows with its area. Once the allowance is spent the render
   stops after the current inner unit (one clip-mask level or one fill, `Clip.clipMaskC`): the
   pixels so far are returned marked incomplete (`Glyph.renderDocPagePartial`), and
