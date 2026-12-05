@@ -32,6 +32,8 @@ import SafePdf.Spec.WriteCap
 import SafePdf.Spec.SigCoverage
 -- Task 14.4 (until `SafePdf.lean` imports it; harmless afterwards; brings in 14.3's Rsa too)
 import SafePdf.Core.Crypt.Ecdsa
+-- Task 14.6 (until `SafePdf.lean` imports it; harmless afterwards)
+import SafePdf.Core.Sig.Cms
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -2139,3 +2141,22 @@ import SafePdf.Core.Crypt.Ecdsa
 #print axioms SafePdf.Core.Crypt.Ecdsa.add_infinity_right
 #print axioms SafePdf.Core.Crypt.Ecdsa.double_infinity
 #print axioms SafePdf.Core.Crypt.Ecdsa.verifyDigestOn_ok
+-- Task 14.6: CMS SignedData — /Contents padding, what the signature covers, never-pass
+-- (SafePdf/Core/Sig/Cms.lean)
+#print axioms SafePdf.Core.Sig.Cms.zeroTail_iff
+#print axioms SafePdf.Core.Sig.Cms.parseContents_ok_iff
+#print axioms SafePdf.Core.Sig.Cms.parseContents_padded
+#print axioms SafePdf.Core.Sig.Cms.parseContents_of_parse
+#print axioms SafePdf.Core.Sig.Cms.spanned_kid
+#print axioms SafePdf.Core.Sig.Cms.win_succ_tail
+#print axioms SafePdf.Core.Sig.Cms.retagSet_spanned
+#print axioms SafePdf.Core.Sig.Cms.signedDataOf_mem
+#print axioms SafePdf.Core.Sig.Cms.signerInfosOf_mem
+#print axioms SafePdf.Core.Sig.Cms.signedAttrsOf_mem
+#print axioms SafePdf.Core.Sig.Cms.signedInput_spec
+#print axioms SafePdf.Core.Sig.Cms.checkSignature_unresolved
+#print axioms SafePdf.Core.Sig.Cms.checkSignature_ok
+#print axioms SafePdf.Core.Sig.Cms.ofRsa_ok
+#print axioms SafePdf.Core.Sig.Cms.ofEcdsa_ok
+#print axioms SafePdf.Core.Sig.Cms.verifyWith_ok
+#print axioms SafePdf.Core.Sig.Cms.valid_signature
