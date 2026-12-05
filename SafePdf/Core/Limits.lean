@@ -190,6 +190,12 @@ structure Limits where
   at about 150 MB. Signature `/Contents` are typically 8–64 KiB (a few hundred KiB with embedded
   revocation data). Excess is the decoder's `DerError.tooLarge`, not an `Error`. -/
   maxDerBytes : Nat := 4 <<< 20
+  /-- **Maximum certificates on a chain** (task 14.5, `Core.Sig.X509.buildChain`), signer and
+  trust anchor included (values below 1 act as 1). Real document-signing chains have 2–4;
+  the bound caps chain building at `maxCertChain · (anchors + bag)` signature checks. A path
+  that would be longer is reported as an `unsupported` chain (`Reason.chainTooLong`), not an
+  `Error`. -/
+  maxCertChain : Nat := 10
   deriving Repr, Inhabited
 
 namespace Limits
