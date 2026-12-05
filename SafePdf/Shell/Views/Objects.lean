@@ -392,7 +392,7 @@ def jsonValue : PdfObject → String
   | .bool b => if b then "true" else "false"
   | .int i => toString i
   | .real d => decimalText d
-  | .string s => jsonString ("b:" ++ hexText s)
+  | .string s => jsonString ("b:" ++ hexText s.data.toList)
   | .name n => jsonString (nameText n)
   | .ref n g => jsonString s!"{n} {g} R"
   | .array xs => "[" ++ ", ".intercalate (jsonItems xs) ++ "]"
@@ -443,7 +443,7 @@ def scalarText : PdfObject → Option String
   | .bool b => some (if b then "true" else "false")
   | .int i => some (toString i)
   | .real d => some (decimalText d)
-  | .string s => some (stringText s)
+  | .string s => some (stringText s.data.toList)
   | .name n => some (nameText n)
   | .ref n g => some s!"{n} {g} R"
   | .array _ | .dict _ => none

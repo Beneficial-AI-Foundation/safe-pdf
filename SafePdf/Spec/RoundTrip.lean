@@ -410,21 +410,22 @@ theorem packNibbles_nibbles (s : List UInt8) : packNibbles (nibbles s) = s := by
     simp [packNibbles, hb, ih]
 
 /-- A hex-string token lexes back. -/
-theorem lex_hex (s rest : List UInt8) :
+theorem lex_hex (s : ByteArray) (rest : List UInt8) :
     (∀ off, nextAt off (tokBytes (.hexString s) ++ rest) = .ok (some (.hexString s, rest))) ∧
       skipWs (tokBytes (.hexString s) ++ rest) = tokBytes (.hexString s) ++ rest := by
   refine ⟨fun off => ?_, skipWs_head _ _ (by decide) (by decide)⟩
   simp only [tokBytes, List.cons_append, List.append_assoc, List.nil_append]
-  obtain ⟨c, cs, hc, hc60⟩ : ∃ c cs, hexBytes s ++ 62 :: rest = c :: cs ∧ (c == 60) = false := by
-    cases s with
+  obtain ⟨c, cs, hc, hc60⟩ : ∃ c cs, hexBytes s.data.toList ++ 62 :: rest = c :: cs ∧
+      (c == 60) = false := by
+    cases s.data.toList with
     | nil => exact ⟨62, rest, rfl, by decide⟩
     | cons b bs =>
       obtain ⟨-, -, rh, -, -, -⟩ := hexDigit_facts b
       obtain ⟨-, -, -, -, -, -, h60, -, -, -, -⟩ := regular_facts _ rh
       exact ⟨_, _, by simp [hexBytes, hexPair]; rfl, h60⟩
-  have hb := hexBody_print s rest
+  have hb := hexBody_print s.data.toList rest
   rw [hc] at hb ⊢
-  simp [nextAt, hc60, hb, packNibbles_nibbles]
+  simp [nextAt, hc60, hb, packNibbles_nibbles, Core.Lex.toByteArray_data_toList]
 
 /-- A keyword (a regular run not starting like a number) of at most `maxKeywordLen` bytes (task
 13.64) lexes back. -/
@@ -756,7 +757,7 @@ private def nm (s : String) : Name := Name.ofString s
 private def samples : List PdfObject :=
   [ .null, .bool true, .bool false, .int 0, .int (-1), .int 12345678901234567890,
     .real ⟨0, 0⟩, .real ⟨5, 0⟩, .real ⟨-35, 1⟩, .real ⟨5, 3⟩, .real ⟨-123456789, 9⟩,
-    .string [], .string [0, 40, 41, 92, 255], .name ⟨[]⟩, .name (nm "A B#/c%(x)"),
+    .string [].toByteArray, .string [0, 40, 41, 92, 255].toByteArray, .name ⟨[]⟩, .name (nm "A B#/c%(x)"),
     .name ⟨[1, 0x23, 0x7F, 0x80, 0xFF]⟩, .ref 1 0, .ref 4294967296 65535,
     .array [], .dict [],
     .array [.int 1, .int 2, .ref 3 0, .int 4, .int 5],

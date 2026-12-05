@@ -262,14 +262,14 @@ def boxesOf : List Rat → List Box
 /-- The text of a text-string value (empty when it is not a string). -/
 def textOf (o : PdfObject) : String :=
   match o with
-  | .string bs => Api.textString bs
+  | .string bs => Api.textString bs.data.toList
   | _ => ""
 
 /-- The mark of one annotation dictionary `ad` on page `page`, when it is one of ours. -/
 def markOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (ad : Dict) : Option Mark := do
   let get := Doc.Nav.getL doc limits ad
   let nmStr ← match get "NM" with
-    | .string bs => some (Api.textString bs)
+    | .string bs => some (Api.textString bs.data.toList)
     | _ => none
   let id ← Marks.idOfNm nmStr
   let nums (o : PdfObject) : List Rat := match o with
@@ -292,7 +292,7 @@ def markOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (ad : Dict) : Option M
       let r ← Doc.rectOf (get "Rect")
       let b := Box.ofRect r
       let da := match get "DA" with
-        | .string bs => Annot.parseDA bs
+        | .string bs => Annot.parseDA bs.data.toList
         | _ => {}
       some ⟨id, page, .yellow, .freeText (textOf (get "Contents")) ⟨b.llx, b.ury⟩
         (max 1 (roundNat da.size)) (rgbOf da.color)⟩
@@ -345,7 +345,7 @@ def entryOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (a : PdfObject) : Opt
     | .ref n g => some (n, g)
     | _ => none
   let created := match Doc.Nav.getL doc limits ad "CreationDate" with
-    | .string bs => String.fromUTF8? ⟨bs.toArray⟩ |>.getD ""
+    | .string bs => String.fromUTF8? bs |>.getD ""
     | _ => ""
   if !m.isHighlight then return { mark := m, ref, created }
   let popup := match Doc.Nav.raw ad "Popup" with

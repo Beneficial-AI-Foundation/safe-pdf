@@ -913,7 +913,7 @@ def sortEntries (es : List (Nat × Nat × Nat)) : List (Nat × Nat × Nat) :=
 def bumpId (d : Dict) (seed : List UInt8) : Dict :=
   match Dict.get? d nameID with
   | some (.array [.string a, .string b]) =>
-    setKey d nameID (.array [.string a, .string (Crypt.Md5.md5 ⟨(b ++ seed).toArray⟩).toList])
+    setKey d nameID (.array [.string a, .string (Crypt.Md5.md5 (b ++ seed.toByteArray))])
   | _ => d
 
 /-- Rule W6, classic: the old trailer without `/Size`, `/Prev`, `/XRefStm`. -/

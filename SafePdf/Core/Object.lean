@@ -212,6 +212,9 @@ ISO 32000-1 Annex C gives 127 bytes as an implementation limit; the longest name
 and the test fixtures has 38 bytes. -/
 def maxNameLen : Nat := 255
 
+/-- `Repr` of a byte array as its byte list (task 13.67a prototype). -/
+instance : Repr ByteArray := ⟨fun b p => reprPrec b.data.toList p⟩
+
 /-! ## Direct objects -/
 
 /-- A direct PDF object (ISO 32000-2 §7.3). Streams are not direct objects; see
@@ -226,7 +229,7 @@ inductive PdfObject where
   /-- A real (§7.3.3) as an exact decimal. -/
   | real (r : Decimal)
   /-- A string (§7.3.4): its decoded bytes, literal or hex form forgotten. -/
-  | string (s : List UInt8)
+  | string (s : ByteArray)
   /-- A name (§7.3.5). -/
   | name (n : Name)
   /-- An array (§7.3.6). -/
@@ -266,7 +269,7 @@ def reprAux : PdfObject → Nat → Std.Format
       ("SafePdf.PdfObject.real" ++ Std.Format.line ++ reprArg r))) prec
   | .string s, prec =>
     Repr.addAppParen (Std.Format.group (Std.Format.nest (if prec >= 1024 then 1 else 2)
-      ("SafePdf.PdfObject.string" ++ Std.Format.line ++ reprArg s))) prec
+      ("SafePdf.PdfObject.string" ++ Std.Format.line ++ reprArg s.data.toList))) prec
   | .name n, prec =>
     Repr.addAppParen (Std.Format.group (Std.Format.nest (if prec >= 1024 then 1 else 2)
       ("SafePdf.PdfObject.name" ++ Std.Format.line ++ reprArg n))) prec
