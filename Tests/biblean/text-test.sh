@@ -24,7 +24,7 @@ cd "$repo"
 if [ "${1:-}" = "--no-build" ]; then
   shift
 else
-  lake build viewer inspect
+  lake build viewer worker inspect
 fi
 viewer="$repo/.lake/build/bin/viewer"
 inspect="$repo/.lake/build/bin/inspect"

@@ -34,7 +34,7 @@ repo="$(cd "$here/../.." && pwd)"
 cd "$repo"
 
 if [ "${1:-}" != "--no-build" ]; then
-  lake build viewer
+  lake build viewer worker
 fi
 viewer="$repo/.lake/build/bin/viewer"
 [ -x "$viewer" ] || { echo "window-test: $viewer not built" >&2; exit 1; }

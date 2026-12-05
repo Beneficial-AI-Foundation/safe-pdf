@@ -123,6 +123,10 @@
 #      after the deadline with the status saying so, a fresh worker for the same document and
 #      for the next file, render times in-process vs through the worker; (12.2d) the page text
 #      index and links read by the worker equal the in-process ones.
+#   13.14a. the open through the worker (SAFEPDF_VIEWER_SMOKE_MODE=open): a stalled open ends
+#      after the deadline with "cannot open: the document took too long" while the window
+#      stays responsive, the next file opens, the wide-dictionary and long-path files open;
+#      the fallback switch (SAFEPDF_VIEWER_SMOKE_MODE=fallback): release `viewer` vs `viewer-dev`.
 # Uses $DISPLAY when an X server answers there, else `xvfb-run -a`; on macOS the viewer runs
 # natively on Tk Aqua (task 10.11, docs/viewer.md "Smoke test on macOS"). Ends with a summary of
 # the cases passed / skipped / failed. Exit 0 on success.
@@ -134,7 +138,7 @@ cd "$repo"
 
 if [ "${1:-}" != "--no-build" ]; then
   # Task 12.2c: the viewer renders through the `worker` executable next to it.
-  lake build viewer worker
+  lake build viewer viewer-dev worker
 fi
 viewer="$repo/.lake/build/bin/viewer"
 [ -x "$repo/.lake/build/bin/worker" ] || echo "viewer-smoke: WARNING: no worker executable; pages render in the viewer process" >&2
@@ -3000,6 +3004,108 @@ for k in ["measure-a", "measure-b"]: print("worker: %s: %s" % (k, v.get(k)))
 for e in errs: print("FAIL: worker: " + e, file=sys.stderr)
 sys.exit(1 if errs else 0)
 ' "$work/out-worker/worker.txt" || fail=1
+fi
+
+case_begin "13.14a open"
+# 13.14a. The open through the document worker (SAFEPDF_VIEWER_SMOKE_MODE=open,
+#     `Viewer.smokeOpen`, deadline SAFEPDF_WORKER_DEADLINE_MS=4000): the viewer reads the file
+#     and the worker answers the document facts (no parse in the viewer process). Each open
+#     returns at once while a 10 ms Tcl heartbeat runs: (stall) workers that sleep ten minutes
+#     before `openDoc`/`docFacts`: the open event returns at once, the heartbeat's largest gap
+#     stays under 250 ms, after the deadline there is no document and the status line says
+#     "cannot open: the document took too long"; (next) the next file (as in 12.2c) opens in a
+#     fresh worker, its outline arriving asynchronously; (wide, long) the wide-dictionary and
+#     long-path adversarial files open without freezing the window.
+mkdir -p "$work/out-open"
+cp "$work/two.pdf" "$work/out-open/stall.pdf"
+cp "$work/out-worker/next.pdf" "$work/out-open/next.pdf" 2>/dev/null || cp "$work/nav.pdf" "$work/out-open/next.pdf"
+cp "$repo/Tests/adversarial/wide-dict.pdf" "$work/out-open/wide.pdf"
+cp "$repo/Tests/adversarial/long-path.pdf" "$work/out-open/long.pdf"
+if [ ! -x "$repo/.lake/build/bin/worker" ]; then
+  echo "FAIL: open: no worker executable" >&2; fail=1
+else
+  SAFEPDF_VIEWER_SMOKE_MODE=open SAFEPDF_WORKER_DEADLINE_MS=4000 viewer_timeout=120 \
+    run_viewer "$work/out-open" "$work/two.pdf" || { echo "FAIL: open run failed" >&2; fail=1; }
+  cat "$work/out-open/open.txt" 2>/dev/null || true
+  python3 -I -c '
+import re, sys
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: open: no open.txt", file=sys.stderr); sys.exit(1)
+v = dict(l.split(": ", 1) for l in lines if ": " in l)
+errs = []
+def need(cond, msg):
+    if not cond: errs.append(msg)
+def num(k, rx):
+    m = re.search(rx, v.get(k, ""))
+    return int(m.group(1)) if m else -1
+if "error" in v: errs.append("smoke step failed: %s" % v["error"])
+need(re.match(r"doc true pages 2 image ", v.get("open", "")), "open: %r" % v.get("open"))
+for p in ["stall", "next", "wide", "long"]:
+    need(0 <= num(p + "-event-ms", r"(\d+)") < 250, "%s: the open event blocked: %r" % (p, v.get(p + "-event-ms")))
+    need(0 <= num(p, r"max-gap-ms (\d+)") < 250, "%s: the heartbeat stalled: %r" % (p, v.get(p)))
+need(v.get("stall", "").startswith("doc false pages 0"), "stall: a document opened: %r" % v.get("stall"))
+need(4000 <= num("stall", r"elapsed-ms (\d+)") < 30000, "stall: elapsed: %r" % v.get("stall"))
+need(num("stall", r"timeouts (\d+)") >= 1, "stall: no timeout counted: %r" % v.get("stall"))
+need("cannot open: the document took too long" in v.get("stall-status", ""), "stall status: %r" % v.get("stall-status"))
+need(re.match(r"doc true pages [1-9]\d* image \d+x\d+ outline [1-9]", v.get("next", "")), "next file: %r" % v.get("next"))
+need(num("next", r"spawns (\d+)") > num("stall", r"spawns (\d+)"), "next file: no fresh worker: %r" % v.get("next"))
+need(re.match(r"doc true pages [1-9]", v.get("wide", "")), "wide-dict: %r" % v.get("wide"))
+need("cannot open" not in v.get("wide-status", ""), "wide-dict status: %r" % v.get("wide-status"))
+need(re.match(r"doc true pages [1-9]", v.get("long", "")), "long-path: %r" % v.get("long"))
+need("cannot open" not in v.get("long-status", ""), "long-path status: %r" % v.get("long-status"))
+need("done" in lines, "the run did not finish")
+for p in ["stall", "next", "wide", "long"]: print("open: %s: %s" % (p, v.get(p)))
+for e in errs: print("FAIL: open: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work/out-open/open.txt" || fail=1
+fi
+
+case_end
+# 13.14a. The in-process fallback (ledger Decision 13.12, `Fallback`; SAFEPDF_VIEWER_SMOKE_MODE=
+#     fallback, `Viewer.smokeFallback`): the release `viewer` ignores SAFEPDF_VIEWER_WORKER=0
+#     (the worker renders, the status line says so) and, without a worker executable
+#     (SAFEPDF_VIEWER_WORKER_EXE names a missing one), opens nothing and says "cannot open: no
+#     document worker"; the development build `viewer-dev` renders in-process in both
+#     situations and always says so on the status line. The release opens parse nothing in
+#     the viewer process (`parsed false`).
+viewer_dev="$repo/.lake/build/bin/viewer-dev"
+if [ ! -x "$viewer_dev" ]; then
+  # `--no-build` after a build without it (CI builds `viewer inspect worker`).
+  skip_case "13.14a fallback switch" "viewer-dev not built (lake build viewer-dev)"
+else
+  case_begin "13.14a fallback switch"
+  for variant in rel-off rel-missing dev-off dev-missing; do
+    mkdir -p "$work/out-fb-$variant"
+    exe="$viewer"; envs=(SAFEPDF_VIEWER_SMOKE_MODE=fallback)
+    case "$variant" in dev-*) exe="$viewer_dev";; esac
+    case "$variant" in
+      *-off) envs+=(SAFEPDF_VIEWER_WORKER=0);;
+      *-missing) envs+=(SAFEPDF_VIEWER_WORKER_EXE="$work/no-such-worker");;
+    esac
+    ( export "${envs[@]}"; viewer="$exe"
+      run_viewer "$work/out-fb-$variant" "$work/two.pdf" >/dev/null 2>&1 ) || true
+  done
+  python3 -I -c '
+import sys
+errs = []
+def get(variant):
+    try: lines = open("%s/out-fb-%s/fallback.txt" % (sys.argv[1], variant), encoding="utf-8").read().splitlines()
+    except OSError: errs.append("%s: no fallback.txt" % variant); return {}
+    return dict(l.split(": ", 1) for l in lines if ": " in l)
+want = {
+  "rel-off": ("doc true worker true in-process false parsed false pages 2 image ", "SAFEPDF_VIEWER_WORKER=0 ignored"),
+  "rel-missing": ("doc false worker false in-process false parsed false pages 0", "cannot open: no document worker at"),
+  "dev-off": ("doc true worker false in-process true parsed true pages 2 image ", "development build: pages render in this process"),
+  "dev-missing": ("doc true worker false in-process true parsed true pages 2 image ", "development build: no document worker at"),
+}
+for k, (state, status) in want.items():
+    v = get(k)
+    print("fallback: %s: %s | %s" % (k, v.get("state"), v.get("status")))
+    if not v.get("state", "").startswith(state): errs.append("%s: state %r" % (k, v.get("state")))
+    if status not in v.get("status", ""): errs.append("%s: status %r" % (k, v.get("status")))
+for e in errs: print("FAIL: fallback: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work" || fail=1
 fi
 
 # Summary (task 10.11): cases passed / skipped (with the reason) / failed on this platform.

@@ -6,9 +6,16 @@ replaceable; everything it shows comes from the verified core.
 
 ## Build and run
 
-    lake build viewer                 # needs Tcl/Tk development files (pkg-config tk)
+    lake build viewer worker          # needs Tcl/Tk development files (pkg-config tk)
     .lake/build/bin/viewer FILE.pdf   # or `lake exe viewer FILE.pdf`
     .lake/build/bin/viewer            # asks for a file (tk_getOpenFile)
+    lake build viewer-dev             # the development/test build (in-process fallback)
+
+Since task 13.14a the viewer opens documents **only through the document worker** (`worker`,
+next to `viewer`; see "The document worker" below): without it every open is refused with
+`cannot open: no document worker at …`. `viewer-dev` (`apps/SafePdfViewerDev.lean`) is the
+same program with the in-process fallback of the development builds
+(`SafePdf.Shell.App.Fallback`).
 
 Dependencies: Debian/Ubuntu `tk-dev` (Tk 8.6 or 9.0; the lean-tools sandbox has Debian's Tk
 9.0), macOS `brew install tcl-tk` (the lakefile adds Homebrew's keg `pkgconfig` directories
@@ -655,20 +662,41 @@ mode, an animated spinner (the placeholder is a static "Rendering…").
 * Smoke mode waits for every render (`syncWaitMs = none`, `settle` waits for all running
   renders), so its steps see the pages at once; the `async` case runs with no wait at all.
 
-## The document worker (12.2c, 12.2d)
+## The document worker (12.2c, 12.2d, 13.14a)
 
 Since task 12.2c the viewer renders pages and thumbnails, and reads the outline, in a separate
 process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confinement task
 12.2b), found next to the viewer (`.lake/build/bin/worker`; `lake build` builds it,
-`scripts/viewer-smoke.sh` builds `viewer worker`). The client side is
-`Worker.Session` (`SafePdf/Shell/Worker/Client.lean`).
+`scripts/viewer-smoke.sh` builds `viewer viewer-dev worker`). The client side is
+`Worker.Session` (`SafePdf/Shell/Worker/Client.lean`). Since task 13.14a the **open** goes
+through it too: the viewer no longer parses the document to show it.
 
-* **One process per open document.** The viewer still reads the file itself (capped at
-  `maxInputBytes`, task 12.1) and parses it for the page layout, labels, open settings,
-  attachments, layers and Save; the worker gets **the same bytes** in an `openDoc` request, never
-  a path. A new file, Close, or a preview of edited saved marks (9.5g, the preview's bytes)
-  gives the session a new document id (`State.srcSerial`): the old worker is killed and the next
-  request spawns a new one. Save keeps using the bytes the viewer read.
+* **One process per open document.** The viewer reads the file itself (capped at
+  `maxInputBytes`, task 12.1: `Shell.Read.readFile`; `openBytes` takes bib-lean's bytes) and
+  keeps **the bytes** (`Viewer.Opened`); the worker gets the same bytes in an `openDoc`
+  request, never a path. A new file, Close, or a preview of edited saved marks (9.5g, the
+  preview's bytes) gives the session a new document id (`State.srcSerial`): the old worker is
+  killed and the next request spawns a new one. Save keeps using the bytes the viewer read.
+* **Open (13.14a).** `openWith` sends the bytes and asks for `docFacts` (task 13.13a, priority
+  0): per page the CropBox and `/Rotate` (`Opened.pages`: the layout, page sizes, thumbnails,
+  `/FitWindow`), page labels, the open settings (`OpenFacts.toSettings` →
+  `applyOpenSettings`), the layers configuration (`LayersFacts.toConfig` → `loadLayers`), the
+  attachments list, the protection state and the saved marks (`Marks.Store.load` of the facts'
+  marks; the scan entries and protection are kept in `Opened.facts` for Save, 13.14b). The
+  event waits for the answer at most `State.openWaitMs` = 100 ms (as `showNow` waits for a
+  render; smoke mode: until it is there), then returns; the `openPoll` event (`checkOpen`,
+  every 15 ms while an open is awaited) fills the window when the answer arrives
+  (`finishOpen`). The window stays responsive meanwhile (status `opening NAME…`). An open
+  without an answer within the worker deadline ends with **`cannot open: the document took
+  too long (no answer within 20 s; its worker was stopped)`** and no document; the next file
+  opens in a fresh worker. A document the worker cannot open shows the worker's message
+  (`cannot open: the document worker could not open the document: …`); a worker that ends
+  before it answers — e.g. one that cannot confine itself on this system (12.2b) — says so.
+  The reopen after Save / Save to library and bib-lean's window start pass what follows the
+  open as `after` (go to the page, report), run once the document is shown.
+* **Attachments (13.14a).** The tooltip probe and Save attachment as… get the decoded bytes
+  from the worker (`attachment i`, `attachmentBytes`; the probe calls a file above
+  `Attach.probeLimit` large).
 * **Asynchronous, queued.** `Viewer.renderTask` queues a `render` request and returns a task (a
   promise the session resolves), so `poll`, `showNow` and `settle` work exactly as with the
   8.8 render threads and no event waits on the worker's pipes. The worker answers one request
@@ -704,11 +732,16 @@ process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confin
   (`Viewer.renderPageP`).
 * **Images are checked** before Tk sees them: `4·w·h` bytes or the page shows an error
   (`Viewer.outOfReply`). Worker errors show their own text (`Viewer.workerErr`, `pageErr`).
-* **Outline**: asked for right after the `openDoc` and waited for during the open (after
-  labels, attachments and layers are read here); items become `Links.Entry`s with the same
-  display rules (`safeText`: controls and bidi overrides as spaces, 500 characters; URIs
-  percent-encoded by `Links.uriText`). A worker without an outline answer falls back to the
-  in-process outline with a status note.
+* **Outline (13.14a: asynchronous)**: asked for once the facts are there (not together with
+  them: a request queued behind a failed open would start another worker for the dead
+  document), waited for only within the open's 100 ms budget; otherwise it arrives through
+  `checkOpen` (`State.outlineTask`, `applyOutline`): the panel is filled and, on a first open
+  whose sidebar is still closed, the sidebar opens as the page mode says (`Sidebar.onLoad`). No
+  event waits on it (before 13.14a the open waited up to the 20 s deadline). Items become
+  `Links.Entry`s with the same display rules (`safeText`: controls and bidi overrides as
+  spaces, 500 characters; URIs percent-encoded by `Links.uriText`). A worker that gives no
+  outline leaves the panel empty with the status note `outline unavailable: …` — nothing is
+  read in this process (ledger Decision 13.12).
 * **Text, links, layers, fonts and limits (12.2d).** The protocol gained `pageIndex PAGE OC`
   (answered with the viewer's selection/search index: `Select.PageIndex.ofText` of
   `Annot.extractDocPageAnnots` — cells in reading order with text, separator, page-space box
@@ -723,7 +756,10 @@ process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confin
   `wait := false` and never waits (no link or I-beam until the reply is there); selection,
   copy, search and clicks wait for the reply (raised to priority 0; bounded by the deadline).
   A failed request is cached as an error / no links: the page is then not parsed in this
-  process. Startup data are **flags** parsed before `Sandbox.prepare` (the fonts are read
+  process. Since 13.14a this holds while edited saved marks are previewed too (the worker then
+  holds the preview's bytes, which differ only in our own marks), and pointer motion never
+  extracts in this process, not even in the in-process fallback (only a waiting call does
+  there). Startup data are **flags** parsed before `Sandbox.prepare` (the fonts are read
   before confinement and the worker reads no environment; `Protocol.StartConfig`,
   `Viewer.workerStart`): `--limits=HEX` (the viewer's `Limits`, `limitsC` in hex,
   `limitsOfHex_limitsHex`), `--no-subst` (`SAFEPDF_SUBST_FONTS=0`), `--home=DIR` (`$HOME`, for
@@ -731,17 +767,33 @@ process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confin
   and since 12.3 `--mem-limit-mib=N` / `--cpu-limit-s=N` (the resource fences, "Budgets and
   ceilings" below) and `--test-spin-ms=N`; an unknown argument ends the worker with status 5. So the worker searches exactly the fonts the
   viewer would, and no render stays in-process for its layers state or font configuration.
-* **Still in this process:**
-  * the parse the GUI keeps for layout, page sizes and labels, open settings, attachments, the
-    layers panel, the 9.5c marks read from the file and Save;
-  * the text index and links while edited saved marks are previewed (`State.view`: the worker
-    then holds the preview's bytes, while text and links are read from the opened document);
-  * everything, when the worker executable is missing (a build of only `viewer`; the status
-    line says `no document worker at …: pages render in this process`) or with
-    `SAFEPDF_VIEWER_WORKER=0` (for comparisons). This fallback keeps development builds
-    usable; a release should ship the worker and could refuse instead.
-  * The macOS FFI shell (`SafePdf/Shell/Ffi`, task 11.x) keeps rendering in-process until 11.2
-    decides.
+* **No in-process fallback in release builds (13.14a, ledger Decision 13.12, pending the
+  human's confirmation).** The policy is one module, `SafePdf/Shell/App/Fallback.lean`:
+  `Fallback.inReleaseBuilds` (`false`) is **the switch**; `Fallback.devBuild` is set only by the
+  development/test executable `viewer-dev` (`lake build viewer-dev`; its root
+  `apps/SafePdfViewerDev.lean` sets it before `main`), never by `viewer`, an environment
+  variable or an argument. `startWorker`:
+  * release `viewer`: always the worker. A missing worker executable leaves no session and
+    every open is refused (`cannot open: no document worker at … (this viewer opens documents
+    only through it)`), as the macOS app does; a worker that cannot confine itself exits before
+    it answers and the open says so. `SAFEPDF_VIEWER_WORKER=0` is ignored, with the status note
+    `SAFEPDF_VIEWER_WORKER=0 ignored: only a development build renders in this process`.
+  * `viewer-dev` (or any build once `inReleaseBuilds` is flipped): `SAFEPDF_VIEWER_WORKER=0`
+    or a missing executable give the in-process fallback (`State.inProcess`): the open parses
+    here (`Fallback.openLocal`: `Api.openBytes` and the worker's own `Serve.factsOf`, so both
+    paths fill the window from the same `DocFacts`), pages render on 8.8 threads, the outline,
+    links and the text index (only for waiting calls) are read here — and the status line
+    always says `development build: pages render in this process (…)`.
+  * No in-process outline after a worker failure in any build (`outline unavailable: …`).
+  * Smoke mode only: `SAFEPDF_VIEWER_WORKER_EXE` names another worker executable (smoke case
+    `13.14a fallback switch` points it at a missing one).
+* **Still in this process (task 13.14b):** Save (`Save.build` with its strict reopen), Save to
+  library, Save As…, and the preview of edited saved marks (`Save.preview`) work on a parse of
+  the bytes made on first use (`Viewer.localDoc`, `State.parsed`; `Api.openBytes`, the
+  worker's own call) and kept until the next open; XFDF import parses XFDF bytes only, XFDF
+  export takes the page boxes from the facts. The smoke test's in-process comparisons
+  (`measureRender`, 12.2d's same-text check) use the same parse. The macOS FFI shell
+  (`SafePdf/Shell/Ffi`) is task 13.15.
 * **Measurements** (macOS, the smoke case 12.2c, medians of 3): page 1 of the two-page fixture
   at 124 % (1014×1312 px) 8.2 ms in-process, 9.1 ms through the worker; page 1 of the
   Transformer paper at 82 % (670×867 px) 64.6 ms in-process, 58.1 ms through the worker. The
@@ -750,7 +802,11 @@ process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confin
   never missed more than 16 ms.
 * **Test hook** (`SafePdf/Shell/Worker/TestHooks.lean`): `SAFEPDF_WORKER_TEST_STALL_MS=N` in a
   session's test environment (`Worker.Session.setEnv`, only the smoke step) becomes the
-  worker's `--test-stall-ms=N` flag: it sleeps `N` ms before every render. The worker's own
+  worker's `--test-stall-ms=N` flag: it sleeps `N` ms before every `render`. Since 13.14a/13.15
+  `SAFEPDF_WORKER_TEST_STALL_ON=NAMES` (comma-separated: `render`, `openDoc`, `docFacts`,
+  `saveBuild`, `strictCheck`, `preview`) becomes `--test-stall-on=NAMES` and moves the stall to
+  exactly those requests (`TestHooks.stalls`; smoke case `13.14a open` uses
+  `openDoc,docFacts`). The worker's own
   environment stays empty (Lean 4.36's `IO.Process.spawn` crashes the child when
   `inheritEnv := false` comes with a non-empty `env`, and the confined worker refuses one).
 
@@ -1480,7 +1536,7 @@ system library directories as `-Wl,-L…` (searched after the toolchain's) plus
 
     scripts/viewer-smoke.sh [--no-build]
 
-Builds `viewer`, then runs it with `SAFEPDF_VIEWER_SMOKE=DIR` (on Linux: uses `$DISPLAY` when
+Builds `viewer`, `viewer-dev` and `worker`, then runs `viewer` with `SAFEPDF_VIEWER_SMOKE=DIR` (on Linux: uses `$DISPLAY` when
 an X server answers, else `xvfb-run -a`; on macOS see below). It ends with a summary: cases
 passed, skipped (with the reason) and failed on this platform (`case_begin NAME` starts a case;
 a new case appended to the script starts with it too). `SAFEPDF_SMOKE_KEEP=1` keeps the work
@@ -1498,6 +1554,19 @@ centre (C2 anchoring, both axes within 1 %); `Down` and `Next` scroll within pag
 `Next` reaches the top of page 2, `Prior` there the bottom of page 1; the odd file name above;
 and that a non-PDF, `Tests/adversarial/pages-kids-cycle.pdf` and a missing file each end
 normally with the error in the status line.
+
+The open through the worker (13.14a) has two cases. `13.14a open`
+(`SAFEPDF_VIEWER_SMOKE_MODE=open`, `Viewer.smokeOpen`, deadline 4 s): every open returns at once
+while a 10 ms Tcl heartbeat runs; a stalled open (workers sleeping ten minutes before
+`openDoc`/`docFacts`) ends after the deadline with no document and `cannot open: the document
+took too long`; the next file opens in a fresh worker with its outline arriving
+asynchronously; `Tests/adversarial/wide-dict.pdf` and `long-path.pdf` open; each open event
+returns in under 250 ms and the heartbeat's largest gap stays under 250 ms (Linux sandbox,
+2026-12-05: events 0–1 ms, gaps 13–17 ms; the stalled open ended after 4,019 ms). `13.14a
+fallback switch` (`SAFEPDF_VIEWER_SMOKE_MODE=fallback`): the release `viewer` ignores
+`SAFEPDF_VIEWER_WORKER=0` and refuses the open without a worker executable; `viewer-dev`
+renders in-process in both cases and says so; release opens make no parse here
+(`parsed false`).
 
 Selection and search (8.2c) run in a second smoke variant
 (`SAFEPDF_VIEWER_SMOKE_MODE=text`, `Viewer.smokeText`) on a generated two-page Helvetica PDF:
