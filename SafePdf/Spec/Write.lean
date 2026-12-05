@@ -162,11 +162,13 @@ variable {ivSeed : ByteArray}
 /-! ## The serializer round trip -/
 
 /-- **Serializer round trip** (M1 reused): the strict object parser reads the serialized
-bytes of a canonical object with in-range references back to the same object. -/
+bytes of a canonical object with in-range references and numbers that fit the lexer
+(`NumbersFit`, task 13.61) back to the same object. -/
 theorem serialize_roundtrip (limits : Limits) (o : PdfObject) (hc : o.Canonical)
-    (hr : Print.RefsInRange o) (hd : o.depth ≤ limits.maxObjectDepth) :
+    (hr : Print.RefsInRange o) (hd : o.depth ≤ limits.maxObjectDepth)
+    (hf : Spec.RoundTrip.NumbersFit o) :
     ∃ r, ObjParse.parseObject limits ⟨(Write.Serialize.serialize o).toArray⟩ 0 = .ok (o, r) :=
-  Spec.RoundTripCore.parseObject_print limits o hc hr hd
+  Spec.RoundTripCore.parseObject_print limits o hc hr hd hf
 
 /-! ## Unfolding the writer -/
 

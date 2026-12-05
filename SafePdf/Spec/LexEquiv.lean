@@ -755,6 +755,23 @@ theorem next_eq (bytes : ByteArray) (pos : Nat) :
   have h2 := skipWs_bound bytes pos false
   omega
 
+/-! ## Bounded numbers in the spec (task 13.61) -/
+
+/-- Every number the spec's `lexNumber` returns fits `maxNumberLen` (`parseNumber_bounds`). -/
+theorem lexNumber_bounds {l : List UInt8} {t : Token} (h : Spec.Lex.lexNumber l = some t) :
+    Core.Lex.NumBounded t :=
+  Core.Lex.parseNumber_bounds (by rw [parseNumber_eq]; exact h)
+
+/-- **Every number the spec lexer returns fits `maxNumberLen`** (task 13.61): an integer has
+`|i| < 10 ^ maxNumberLen`, a real `scale ≤ maxNumberLen` and `|mantissa| < 10 ^ maxNumberLen`
+(through `next_eq` and `Core.Lex.next_bounds`). -/
+theorem spec_next_bounds {l : List UInt8} {t : Token} {r : List UInt8}
+    (h : Spec.Lex.next l = .ok (some (t, r))) : Core.Lex.NumBounded t := by
+  have he := next_eq ⟨l.toArray⟩ 0
+  have hl : (ByteArray.mk l.toArray).data.toList.drop 0 = l := by simp
+  rw [hl, h] at he
+  exact Core.Lex.next_bounds he
+
 /-! ## Suffixes: a spec rest is a position in the input -/
 
 /-- Mapping a function that keeps the rest preserves a suffix bound on the rest. -/
@@ -972,5 +989,13 @@ theorem lexAll_eq (bytes : ByteArray) :
   have : restAt bytes 0 = bytes.data.toList := by simp [restAt]
   rw [this]
   cases Spec.Lex.lexAll bytes.data.toList <;> simp
+
+/-- Every token of a successful spec `lexAll` fits `maxNumberLen` (task 13.61). -/
+theorem spec_lexAll_bounds {l : List UInt8} {ts : List Token} (h : Spec.Lex.lexAll l = .ok ts) :
+    ∀ t ∈ ts, Core.Lex.NumBounded t := by
+  have he := lexAll_eq ⟨l.toArray⟩
+  have hl : (ByteArray.mk l.toArray).data.toList = l := by simp
+  rw [hl, h] at he
+  exact Core.Lex.lexAll_bounds he
 
 end SafePdf.Spec.LexEquiv
