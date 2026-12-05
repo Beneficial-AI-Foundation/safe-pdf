@@ -266,10 +266,11 @@ inductive DisplayItem where
   mask's contents automatically. -/
   | softMask (id : Nat) (info : SoftMaskInfo) (items : Array DisplayItem)
   /-- Start of a marked-content sequence with an `/ActualText` entry (task 6.8d, ISO 32000-2
-  §14.9.4): `text` is the entry's raw string (a PDF text string, decoded by its consumer). The
-  glyphs shown up to the matching `actualTextEnd` are replaced by these characters in text
-  extraction (as MuPDF's structured-text device); painting ignores the item. -/
-  | actualTextBegin (text : List UInt8)
+  §14.9.4): `text` is the entry's raw string (a PDF text string, decoded by its consumer), the
+  packed payload itself (task 13.69). The glyphs shown up to the matching `actualTextEnd` are
+  replaced by these characters in text extraction (as MuPDF's structured-text device); painting
+  ignores the item. -/
+  | actualTextBegin (text : ByteArray)
   /-- End of the innermost open `/ActualText` sequence (the `EMC` matching an
   `actualTextBegin`). -/
   | actualTextEnd
@@ -408,7 +409,7 @@ private def sampleRun : GlyphRun :=
 #guard (DisplayItem.groupBegin {}).kind == "groupBegin"
 #guard DisplayItem.groupEnd.kind == "groupEnd"
 #guard (DisplayItem.softMask 3 { kind := .luminosity } #[.groupEnd]).kind == "softMask"
-#guard (DisplayItem.actualTextBegin [46]).kind == "actualTextBegin"
+#guard (DisplayItem.actualTextBegin [46].toByteArray).kind == "actualTextBegin"
 #guard DisplayItem.actualTextEnd.kind == "actualTextEnd"
 #guard ({ ({} : GState) with blendMode := .multiply, softMask := some 4 }).fillStyle.smask
     == some 4

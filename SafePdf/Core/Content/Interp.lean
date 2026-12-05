@@ -400,18 +400,19 @@ def textPart? : PdfObject → Option TextPart
 /-! ## Marked content (§14.6, task 6.8d) -/
 
 /-- The `/ActualText` string of a `BDC` property list given inline (`/Tag << … >> BDC`; the
-runner replaces a `/Properties` resource name by its dictionary before `exec`, `Run.bdcOp`). -/
-def actualTextOf (o : List PdfObject) : Option (List UInt8) :=
+runner replaces a `/Properties` resource name by its dictionary before `exec`, `Run.bdcOp`).
+The packed payload itself (task 13.69: no byte list). -/
+def actualTextOf (o : List PdfObject) : Option ByteArray :=
   match lastN 2 o with
   | some [.name _, .dict d] =>
     match d.lookup (Name.ofString "ActualText") with
-    | some (.string s) => some (byteList s)
+    | some (.string s) => some s
     | _ => none
   | _ => none
 
 /-- Open a marked-content sequence (`BMC`, `BDC`) whose `/ActualText` is `atx`: tracked below
 `lim` open sequences (emitting `actualTextBegin` for `/ActualText`), else only counted. -/
-def openMark (lim : Nat) (c : Core) (atx : Option (List UInt8)) : Out :=
+def openMark (lim : Nat) (c : Core) (atx : Option ByteArray) : Out :=
   if c.marks.length < lim then
     ({ c with marks := atx.isSome :: c.marks }, atx.map .actualTextBegin, 0, 0)
   else ok { c with markOver := c.markOver + 1 }
@@ -989,7 +990,7 @@ private def txt : String :=
 #guard kinds "/P BMC /Span <</ActualText (x)>> BDC /Q BMC EMC EMC EMC" ==
   ["actualTextBegin", "actualTextEnd"]
 #guard (match item "/Span <</ActualText <feff002e>>> BDC EMC" 0 with
-  | some (.actualTextBegin t) => t == [0xfe, 0xff, 0, 46]
+  | some (.actualTextBegin t) => byteList t == [0xfe, 0xff, 0, 46]
   | _ => false)
 #guard kinds "/Span /MC0 BDC EMC /Span <</ActualText 3>> BDC EMC" == []
 #guard (run "EMC /Span <</ActualText (x)>> BDC").warnings == 0

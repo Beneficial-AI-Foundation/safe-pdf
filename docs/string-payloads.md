@@ -329,3 +329,47 @@ A string shown with a font still costs per glyph (`Glyph` records, layout): a 1 
 shown with the substitute font costs 719,184 KB for `text` before and 698,512 KB after. Glyph
 output is inherent to showing the text and is not a string payload. `actualTextOf`
 (`/ActualText`) and the `DisplayItem.actualTextBegin` payload are still byte lists.
+
+## Done in 13.69
+
+* **`/ActualText`.** `Interp.actualTextOf` returns the packed payload and
+  `DisplayItem.actualTextBegin` carries it (`ByteArray`; was its byte list). Text extraction keeps
+  `shownItems` as the specification (`actItem` opens a sequence with `actualChars (byteList t)`).
+  `@[csimp] shownItems_eq_impl` and `shownAux_eq_impl` run `shownItemsImpl`, where an open sequence
+  is a cursor over the payload (`ActCur`: PDFDocEncoding or UTF-16BE/LE by index, valid UTF-8
+  through a `String.Slice`). It decodes one character when a glyph takes it
+  (`ActCur.chars_next?`, `actualSrc_chars`). The characters a closing sequence leaves are decoded
+  only when they are placed (`flushCur`), and they become glyphs.
+* **CMap code splitting.** `Font.CMap.CMap.codesOf m a` is `m.codes (byteList a)`.
+  `@[csimp] codesOf_eq_impl` runs a loop over the array with an accumulator. It reads each code
+  length from at most four bytes (`CMap.codeLen_take`) and builds each code from the array
+  (`sliceList_eq`, `CMap.codes_drop`). `SplitKind.codesOfImpl` uses it, and `advanceFnImpl` sums
+  the CMap code advances in an index loop that builds no codes (`advCMap_eq`). Making the code
+  length depend on four bytes for every CMap needs one definition change: `CsIndex.has` also
+  checks that a bucket range has length `n`. For a built index this is always true, so
+  `has_build` keeps its statement.
+* Both old paths recursed once per element (`CMap.codes`, `CMap.utf16` under `actualChars`). At
+  64 MiB the process **aborted with a stack overflow**. The loops now run in constant stack.
+
+Peak RSS (binaries run directly). The 64 MiB `/ActualText` is inline in a `BDC` property list,
+with no glyph on the page:
+
+| input | view | before | after |
+|---|---|---|---|
+| literal `/ActualText` (64 MiB) | `ops` / `text` / `raster` | 1,822,304 / 4,939,824 (21.6 s) / 4,954,480 KB | 271,216 / 271,760 (0.26 s) / 273,776 KB |
+| UTF-16BE hex `/ActualText` (64 MiB decoded, 128 MiB file) | `ops` / `text` | 1,986,128 KB / **abort** (stack overflow, 2,870,352 KB) | 435,072 / 434,688 KB |
+| string (64 MiB) shown with an embedded two-byte CMap font | `text` | **abort** (stack overflow in the advance, 2,773,840 KB) | output-bound: ≈ 700 B per glyph (32 Mi glyphs), not run |
+| same string, 1 MiB | `text` / `raster` | 336,016 / 345,728 KB | 338,288 / 360,304 KB (glyph-bound; the Identity-H twin costs 337,920 / 360,320 KB) |
+
+At 64 MiB the CMap pieces were measured in a scratch executable (not committed) on a 64 MiB array
+of `l` under the CMap `<0000> <FFFF>`. The floor (the array alone) is 79,632 KB.
+
+| operation | before (13.67c path) | after |
+|---|---|---|
+| advance (`advanceFn`) | abort (stack overflow, 2,639,120 KB) | 79,696 KB (the floor, 5.2 s) |
+| codes (`SplitKind.codesOf`) | abort (stack overflow, 2,638,832 KB) | 2,444,112 KB: the 32 Mi codes themselves (≈ 72 B per two-byte code) |
+| advance, 4 MiB | 326,400 KB | 18,256 KB (the floor) |
+| codes, 4 MiB | 325,456 KB | 165,696 KB |
+
+The codes list is what layout reads per glyph (as 13.67c kept it). A string shown with a font
+still costs about 700 bytes per glyph in glyph records. That is output, not payload.

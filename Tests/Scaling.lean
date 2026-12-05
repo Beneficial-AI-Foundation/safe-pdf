@@ -1337,12 +1337,61 @@ def shownStringP : Probe where
         txt.length + printed.length + json.length + adv.raw.toNat % 1000)
 
 
+/-! ## Probe added by 13.69
+
+**`/ActualText` and CMap splitting.** 13.67c left two readers of a string payload as a byte
+list: the `/ActualText` of marked content (`Interp.actualTextOf`, the `actualTextBegin` item,
+and text extraction's `actualChars`, a recursion per UTF-16 unit) and the splitting of a shown
+string by a CMap (`CMap.codes` of the byte list, in `Text.advanceFn` and
+`SplitKind.codesOf`). The item now carries the payload, text extraction decodes it through a
+cursor one character per glyph (`Text.shownItems_eq_impl`), and a CMap splits the array
+(`Font.CMap.CMap.codesOf_eq_impl`, `Text.advCMap_eq`). A 64 MiB literal `/ActualText`: `ops`
+1,822,304 KB before, `text` 4,939,824 KB and 21.6 s before; a 64 MiB UTF-16BE `/ActualText` aborted
+`text` with a stack overflow (see `docs/string-payloads.md`, "Done in 13.69", for the figures
+after).
+
+The probe: a page with an `n`-byte literal `/ActualText` and an `n`-byte UTF-16BE hex
+`/ActualText` in `BDC` property lists and no glyph (`Api.pageText`), the codes of an `n`-byte
+string under a two-byte embedded CMap (`SplitKind.codesOf`, `n/2` codes) and its advance
+(`Text.advanceFn`, no codes built). -/
+
+/-- The probe of task 13.69: long `/ActualText` payloads and a long string split by a CMap. -/
+def actualTextCMapP : Probe where
+  name := "actualtext-cmap-payload"
+  entry := "Api.pageText, Text.SplitKind.codesOf, Text.advanceFn"
+  n0 := 100000
+  maxN := 8000000
+  setup n :=
+    let lit := "(" ++ String.ofList (List.replicate n 'l') ++ ")"
+    let hex := "<FEFF" ++ String.join (List.replicate (n / 2) "0041") ++ ">"
+    let doc := page1 "[0 0 612 792]"
+      s!"/Span << /ActualText {lit} >> BDC EMC /Span << /ActualText {hex} >> BDC EMC"
+      (resources := "")
+    let bytes := (String.ofList (List.replicate n 'l')).toUTF8
+    let m := Font.CMap.parse "1 begincodespacerange <0000> <FFFF> endcodespacerange".toUTF8
+    let f : Content.FontRef := { name := Name.ofString "F1", size := Content.Fixed.ofInt 1 }
+    let fi : Text.FontInfo :=
+      { Text.FontInfo.unknown with split := .cmap m, width := fun _ => Content.Fixed.one }
+    let fonts := Text.KeyTable.ofList [(Text.fontKey f, fi)]
+    let ts : Content.TextState := { font := some f }
+    prep (doc, bytes) fun (doc, bytes) =>
+      let glyphs := match Api.openBytes doc {} with
+        | .ok d => match Api.pageText d 0 with
+          | .ok t => some (t.glyphs.size + t.core.shown.length)
+          | .error _ => none
+        | .error _ => none
+      let codes := (Text.SplitKind.cmap m).codesOf bytes
+      let adv := Text.advanceFn fonts ts bytes
+      (glyphs == some 0 && codes.length == n / 2 && adv.raw > 0,
+        codes.length + adv.raw.toNat % 1000)
+
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
     cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP,
     longNumberP] ++ probes1358 ++ [writeMarksObjStmP, longTokensP] ++ [saveMarksPagesP, longStringP,
-    saveLongTextP, shownStringP]
+    saveLongTextP, shownStringP, actualTextCMapP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

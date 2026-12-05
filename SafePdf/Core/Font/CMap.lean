@@ -58,7 +58,8 @@ shortest codespace length is taken (a partial match); without any codespace, the
 first `bfchar`/`bfrange` source, else 1. Each code has 1–4 bytes, never runs past the input,
 and the codes concatenate back to the input (`codes_flatten`). `CMap.lookup` looks a code up
 in the `bfchar` table (built once, binary search), then in the ranges: the first range in file
-order that maps the code wins, overlapping or not.
+order that maps the code wins, overlapping or not. A shown string is split by `CMap.codesOf`
+(task 13.69: `m.codes (byteList a)`, compiled as a loop over the array, `codesOf_eq_impl`).
 
 ## Duplicate codes (task 13.48)
 
@@ -104,7 +105,9 @@ input exactly), `codes_ne_nil` (every code is non-empty). `parse` is total by co
 equalities above. Task 13.47: `tokenizeAuxT_eq`, `tokenize_eq_aux` (task 13.52: also over the
 `badNumber` jump, `tokenizeAux_skip`). Task 13.48:
 `binSearch_buildTable`, `CMap.lookupList_eq_spec`, `CMap.lookup_eq_spec`, `parse_lookup_spec`,
-`keyOf_inj`, `binSearch_some`, `binSearch_isSome`.
+`keyOf_inj`, `binSearch_some`, `binSearch_isSome`. Task 13.69: `CMap.codeLen_take` (the code
+length depends on four bytes), `sliceList_eq`, `CMap.codes_drop`, `CMap.codesGo_eq`,
+`CMap.codesOf_eq_impl`.
 -/
 
 namespace SafePdf.Core.Font.CMap
@@ -889,9 +892,10 @@ def CsIndex.bucket (x : CsIndex) : Nat → List CodeRange
   | _ => []
 
 /-- Whether a codespace range of length `n` matches the head of `bs` (the bucket when the index
-is usable, else the scan of `cs`). -/
+is usable, else the scan of `cs`). A bucket range is also checked to have length `n` (true of a
+built index; task 13.69: so the answer depends only on the first `n` bytes, `has_take`). -/
 def CsIndex.has (x : CsIndex) (cs : List CodeRange) (n : Nat) (bs : List UInt8) : Bool :=
-  if x.ok then (x.bucket n).any (·.matchesF bs)
+  if x.ok then (x.bucket n).any fun r => r.lo.length == n && r.matchesF bs
   else cs.any fun r => r.lo.length == n && r.matches bs
 
 /-- The shortest codespace length (stored when the index is usable). -/
@@ -1757,7 +1761,7 @@ theorem CsIndex.has_build (cs : List CodeRange) (n : Nat) (hn : n ∈ [1, 2, 3, 
   simp only [List.mem_cons, List.mem_nil_iff, or_false] at hn
   rcases hn with rfl | rfl | rfl | rfl <;>
     simp only [CsIndex.has, CsIndex.build, CsIndex.bucket, ite_true, any_bucketOf,
-      CodeRange.matchesF_eq]
+      CodeRange.matchesF_eq, ← Bool.and_assoc, Bool.and_self]
 
 /-- `find?` with predicates that agree on the list. -/
 theorem find?_congr' {α : Type} {p q : α → Bool} :
@@ -1830,6 +1834,123 @@ theorem parse_decode (bytes : ByteArray) (bs : List UInt8) :
     (parse bytes).decode bs = (parse bytes).decodeList bs :=
   (parse bytes).decode_eq_list (parse_indexed bytes) bs
 
+/-! ## Splitting a packed string (task 13.69)
+
+`CMap.codesOf m a` is `m.codes (byteList a)`. The compiler runs `codesOfImpl`
+(`codesOf_eq_impl`): the code length is read from a window of at most four bytes of the array
+(`codeLen_take`), each code is built from the array (`sliceList`), and the codes are consed
+onto an accumulator reversed once at the end, so no byte list of the string is made and the loop
+runs in constant stack. `CMap.stepAt` and `CMap.codes_drop` are the step the loops (here and
+`Text.advCMap`) are proved with. -/
+
+/-- A codespace range of at most four bytes matches as on the first four bytes. -/
+theorem CodeRange.matches_take (r : CodeRange) (bs : List UInt8) (h : r.lo.length ≤ 4) :
+    r.matches (bs.take 4) = r.matches bs := by
+  unfold CodeRange.matches
+  dsimp only
+  rw [List.take_take, Nat.min_eq_left h, List.length_take]
+  congr 1
+  simp only [decide_eq_decide]
+  omega
+
+/-- `matchesF` of a range of at most four bytes reads only the first four bytes. -/
+theorem CodeRange.matchesF_take (r : CodeRange) (bs : List UInt8) (h : r.lo.length ≤ 4) :
+    r.matchesF (bs.take 4) = r.matchesF bs := by
+  unfold CodeRange.matchesF
+  dsimp only
+  rw [List.take_take, Nat.min_eq_left h]
+
+/-- `CsIndex.has` for a length of at most four reads only the first four bytes. -/
+theorem CsIndex.has_take (x : CsIndex) (cs : List CodeRange) (n : Nat) (hn : n ≤ 4)
+    (bs : List UInt8) : x.has cs n (bs.take 4) = x.has cs n bs := by
+  have k1 : ∀ r : CodeRange, (r.lo.length == n && r.matchesF (bs.take 4)) =
+      (r.lo.length == n && r.matchesF bs) := by
+    intro r
+    by_cases hr : r.lo.length = n
+    · rw [CodeRange.matchesF_take r bs (by omega)]
+    · simp only [show (r.lo.length == n) = false from by simpa using hr, Bool.false_and]
+  have k2 : ∀ r : CodeRange, (r.lo.length == n && r.matches (bs.take 4)) =
+      (r.lo.length == n && r.matches bs) := by
+    intro r
+    by_cases hr : r.lo.length = n
+    · rw [CodeRange.matches_take r bs (by omega)]
+    · simp only [show (r.lo.length == n) = false from by simpa using hr, Bool.false_and]
+  unfold CsIndex.has
+  simp only [k1, k2]
+
+/-- **The code length depends only on the first four bytes** (task 13.69). -/
+theorem CMap.codeLen_take (m : CMap) (bs : List UInt8) :
+    m.codeLen (bs.take 4) = m.codeLen bs := by
+  unfold CMap.codeLen
+  rw [find?_congr' (q := fun n => m.csIndex.has m.codespace n bs)
+    (fun n hn => CsIndex.has_take _ _ n (by simp at hn; omega) bs)]
+
+/-- The bytes `a[i], …, a[i+n-1]` (fewer at the end of the array), built from the array. -/
+def sliceList (a : ByteArray) (i : Nat) : Nat → List UInt8
+  | 0 => []
+  | n + 1 => if h : i < a.size then a[i] :: sliceList a (i + 1) n else []
+
+/-- `sliceList` is a window of the byte list. -/
+theorem sliceList_eq (a : ByteArray) :
+    ∀ (i n : Nat), sliceList a i n = ((byteList a).drop i).take n
+  | _, 0 => by simp [sliceList]
+  | i, n + 1 => by
+    unfold sliceList
+    split
+    · rename_i h
+      rw [sliceList_eq a (i + 1) n, byteList_drop a i h]
+      simp
+    · rw [List.drop_of_length_le (by simp; omega)]
+      simp
+
+/-- The length of the code at byte `i` of `a`, at least 1 (as `CMap.codes` steps). -/
+def CMap.stepAt (m : CMap) (a : ByteArray) (i : Nat) : Nat :=
+  m.codeLen (sliceList a i 4) - 1 + 1
+
+/-- **One step of `CMap.codes`** on the bytes from index `i`, read from the array. -/
+theorem CMap.codes_drop (m : CMap) (a : ByteArray) (i : Nat) (h : i < a.size) :
+    m.codes ((byteList a).drop i) =
+      sliceList a i (m.stepAt a i) :: m.codes ((byteList a).drop (i + m.stepAt a i)) := by
+  have hl := byteList_drop a i h
+  have hk : m.codeLen (sliceList a i 4) = m.codeLen (a[i] :: (byteList a).drop (i + 1)) := by
+    rw [sliceList_eq, hl, CMap.codeLen_take]
+  have hd : (byteList a).drop (i + m.stepAt a i) =
+      ((byteList a).drop (i + 1)).drop (m.stepAt a i - 1) := by
+    rw [List.drop_drop]
+    congr 1
+    simp only [CMap.stepAt]
+    omega
+  rw [hd, sliceList_eq, hl, CMap.codes]
+  simp only [CMap.stepAt, hk, Nat.add_sub_cancel, List.take_succ_cons]
+
+/-- The codes of `a` from byte `i` on, consed in reverse onto `acc` and reversed at the end. -/
+def CMap.codesGo (m : CMap) (a : ByteArray) (i : Nat) (acc : List (List UInt8)) :
+    List (List UInt8) :=
+  if _h : i < a.size then m.codesGo a (i + m.stepAt a i) (sliceList a i (m.stepAt a i) :: acc)
+  else acc.reverse
+termination_by a.size - i
+decreasing_by simp only [CMap.stepAt]; omega
+
+/-- `codesGo` is `acc.reverse` followed by the codes of the bytes from `i` on. -/
+theorem CMap.codesGo_eq (m : CMap) (a : ByteArray) (i : Nat) (acc : List (List UInt8)) :
+    m.codesGo a i acc = acc.reverse ++ m.codes ((byteList a).drop i) := by
+  fun_induction m.codesGo a i acc with
+  | case1 i acc h ih => rw [ih, m.codes_drop a i h]; simp
+  | case2 i acc _ =>
+    rw [List.drop_of_length_le (by simp; omega)]
+    simp [CMap.codes]
+
+/-- The codes of a packed shown string: `m.codes (byteList a)`. Compiled as `codesOfImpl`. -/
+def CMap.codesOf (m : CMap) (a : ByteArray) : List (List UInt8) := m.codes (byteList a)
+
+/-- `CMap.codesOf` without the byte list (`codesGo`). -/
+def CMap.codesOfImpl (m : CMap) (a : ByteArray) : List (List UInt8) := m.codesGo a 0 []
+
+/-- **The compiler runs `codesOfImpl` for `codesOf`** (task 13.69). -/
+@[csimp] theorem CMap.codesOf_eq_impl : @CMap.codesOf = @CMap.codesOfImpl := by
+  funext m a
+  simp [CMap.codesOf, CMap.codesOfImpl, CMap.codesGo_eq]
+
 /-! ## Spot checks -/
 
 section Tests
@@ -1876,6 +1997,9 @@ private def mixed : CMap := parse (b "2 begincodespacerange <00> <80> <8140> <9F
 1 beginbfchar <8141> <3042> endbfchar 1 beginbfrange <41> <42> <0061> endbfrange")
 
 #guard mixed.codes [0x41, 0x81, 0x41, 0x42] == [[0x41], [0x81, 0x41], [0x42]]
+-- 13.69: the compiled `codesOf` (array loop) agrees with `codes` on the byte list
+#guard [[0x41, 0x81, 0x41, 0x42], [0x81], [0x81, 0x41, 0x81], [], [0xA0, 0x41, 0x41]].all fun l =>
+  mixed.codesOf l.toByteArray == mixed.codes l && sample.codesOf l.toByteArray == sample.codes l
 #guard (mixed.decode [0x41, 0x81, 0x41]).map (·.2) ==
   [some "a", some (String.ofList [Char.ofNat 0x3042])]
 -- broken input: lexical garbage skipped, entries kept
