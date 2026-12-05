@@ -1823,3 +1823,14 @@ import SafePdf.Spec.WriteCap
 #print axioms SafePdf.Spec.WriteCap.writeMarks_refused
 #print axioms SafePdf.Spec.WriteCap.writeEdits_cap
 #print axioms SafePdf.Spec.WriteCap.writeEdits_refused
+-- Task 13.59: the page facts carry the /Annots count; the writer's cap arithmetic on the facts
+-- (SafePdf/Shell/Worker/Protocol.lean, SafePdf/Shell/Worker/Serve.lean)
+#print axioms SafePdf.Shell.Worker.Protocol.pageFacts_rt
+#print axioms SafePdf.Shell.Worker.Protocol.pageFacts_size
+#print axioms SafePdf.Shell.Worker.Protocol.pageFacts_valid
+#print axioms SafePdf.Shell.Worker.Protocol.pageFacts_annots_size_le
+#print axioms SafePdf.Shell.Worker.Protocol.DocFacts.othersOn_of_saved_nil
+#print axioms SafePdf.Shell.Worker.Protocol.DocFacts.othersOn_le
+#print axioms SafePdf.Shell.Worker.Serve.editCount_add
+#print axioms SafePdf.Shell.Worker.Serve.capStep_add
+#print axioms SafePdf.Shell.Worker.Serve.factsOf_annots

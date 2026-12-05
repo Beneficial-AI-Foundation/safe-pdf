@@ -176,10 +176,11 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
 * **The readers' annotation cap** (task 13.42, fuzz finding F5): an add (highlight, note,
   text box, a new drawing, an XFDF import as a whole) that would leave its page with more
   annotations than `Annot.maxAnnots` (4,096, what every reader here reads back) is refused
-  with a status-line message (`capCheck`, `Marks.Store.overCap`, `Marks.capRefusal`) and
-  changes nothing; Save would refuse it anyway. The count is what Save writes for the store
-  (`Marks.Store.slotsByPage`) plus the page's other annotations (`othersOn`: 0 until the
-  worker's facts carry a page's `/Annots` count).
+  with a status-line message (`capCheck`, `Marks.Store.capCheck`, `Marks.Store.overCap`,
+  `Marks.capRefusal`) and changes nothing; Save would refuse it anyway. The count is what Save
+  writes for the store (`Marks.Store.slotsByPage`) plus the page's other annotations
+  (`othersOn`, task 13.59: the worker facts' `/Annots` count of the page, as the writer counts
+  it, minus our saved entries and their popups on the page, `Protocol.DocFacts.othersOn`).
 * **Delete, undo and redo** (task 10.7): Delete or Backspace removes the selected mark
   (Backspace without one scrolls back, as before); Ctrl+Z / Edit → Undo and Ctrl+Shift+Z /
   Edit → Redo (Command+Z / Command+Shift+Z on macOS) step through `Marks.History`: every edit
@@ -2793,20 +2794,21 @@ comment index (`Xfdf.CommentIndex`, which agrees with `Store.commentOf`). -/
 def markFacts (s : State) : Marks.MarkFacts :=
   s.marks.markFacts (Xfdf.CommentIndex.ofStore s.marks).commentOf
 
-/-- Task 13.42: the annotations of page `p` of the open file that the store does not write
-(other programs' annotations), for the add-time cap check. The worker's open-time facts
-(`docFacts`: `Protocol.PageFacts` holds the CropBox, `/Rotate` and label) do not carry a page's
-`/Annots` count, and this process does not parse the document (reach guard, task 13.16), so
-this is 0: the check counts the store's own annotations, and a save past the cap on a page
-with other annotations is refused by `Save.build` in the worker (`Write.Annots.capText`). -/
-def othersOn (_s : State) (_p : Nat) : Nat := 0
+/-- Tasks 13.42, 13.59: the annotations of page `p` of the open file that the store does not
+write (other programs' annotations), for the add-time cap check: the worker's open-time facts
+(`docFacts`) give the page's `/Annots` count as the writer counts it (rule A16), minus the
+scanned entries of ours on that page and their popups (`Protocol.DocFacts.othersOn`); this
+process does not parse the document (reach guard, task 13.16). 0 without an open document. -/
+def othersOn (s : State) (p : Nat) : Nat :=
+  match s.doc with
+  | some d => d.facts.othersOn p
+  | none => 0
 
 /-- **The add-time cap check** (task 13.42, fuzz finding F5): `none` when the store `marks`
 (the store after adding `what` on page `p`) stays within the readers' cap `Annot.maxAnnots` on
-that page (`Marks.Store.overCap`, with `othersOn`), else the status-line refusal. -/
+that page (`Marks.Store.capCheck`: `overCap` with `othersOn`), else the status-line refusal. -/
 def capCheck (s : State) (marks : Marks.Store) (what : String) (p : Nat) : Option String :=
-  (marks.overCap (Xfdf.CommentIndex.ofStore marks).commentOf (othersOn s) [p]).map
-    fun (q, n) => Marks.capRefusal what q n
+  marks.capCheck (Xfdf.CommentIndex.ofStore marks).commentOf (othersOn s) what p
 
 /-- Whether the renderer can paint a saved free text (task 9.r5): its appearance stream uses
 the non-embedded standard-14 Helvetica (rule A13), which the renderer paints only with a
@@ -9206,6 +9208,11 @@ def smokeSaveWk (st : IO.Ref State) (dir : String) : IO Unit := do
     if busy then next 100; return
     let s ← st.get
     append s!"cap: doc {s.doc.isSome} pages {s.pageCount} previewing {s.previewing}"
+    -- Task 13.59: the add-time check counts the page's other annotations from the facts, so the
+    -- viewer refuses the add that Save refuses below (`addMark` adds without the check).
+    let probe := (s.marks.addHighlight 0 .yellow [⟨72, 600, 252, 624⟩]).bind fun (m, _) =>
+      capCheck s m "highlight" 0
+    append s!"cap-check: others {othersOn s 0} refused {probe.isSome} {probe.getD ""}"
     let some _ ← addMark | do append "error: no highlight on cap.pdf"; finish
     timedSave "refused" "cap.pdf" "cap.orig.pdf"
     -- (open-b) an open that stalls, then the next file.

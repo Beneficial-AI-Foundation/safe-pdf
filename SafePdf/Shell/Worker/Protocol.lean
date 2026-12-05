@@ -78,6 +78,18 @@ structurally bounded by the frame: malformed input gives a `DecodeError`, never 
   `responseCap`, `ids_size_le`; `default_saveUpdate_room`: the defaults leave room for 50,000
   ids) and `preview_fits`. A request above `requestCap` (a `strictCheck` of a file near
   `maxInputBytes` with a large store) is not sent (`frameRequest` gives `none`).
+* task 13.59: `PageFacts` carries the page's `/Annots` count (`annots`, as the writer's cap
+  check counts the original list, rule A16); one more `nat` of the page codec, so every
+  `docFacts` theorem above covers it; `pageFacts_rt`, `pageFacts_size`, `pageFacts_valid`,
+  `pageFacts_annots_size_le` (at most 20 bytes a page). `DocFacts.othersOn` (count minus the
+  scanned entries of ours and their popups) is what both shells' add-time cap check takes.
+  **No protocol version:** the protocol carries none — the worker executable is built with the
+  GUI from the same tree and found next to it; a frame of the earlier layout is not guaranteed
+  to be refused (its page items read one number too many), so mixed builds are unsupported.
+  Fuzz finding (the `worker` target, seed 20260101, iteration 933): a decoded `Decimal` with a
+  huge scale aborted the decoding process in the `rect` decoder's `Doc.numLe` (`10 ^ scale`,
+  "Nat.pow exponent is too big") — a worker answer could stop the GUI; `decimal` now refuses a
+  scale above `maxDecimalScale` (`guarded`, whose round trip covers every valid value).
 
 The proofs track one invariant, `At bs p e` (the bytes `e` occur in `bs` at `p`); every
 combinator (`pair`, `iso`, `sigma`, `list`, …) carries its round trip, so a message type's
@@ -235,6 +247,19 @@ def partialIso {α β : Type} (c : Codec β) (f : α → β) (g : β → Option 
   rt a bs p hv h := by
     rw [c.rt _ _ _ hv h]
     simp [hg]
+
+/-- A codec restricted to the values satisfying `p` (task 13.59): a decoded value outside is
+`badValue`, and only values satisfying `p` are valid. -/
+def guarded {α : Type} (c : Codec α) (p : α → Bool) : Codec α where
+  enc := c.enc
+  dec bs q := match c.dec bs q with
+    | .error e => .error e
+    | .ok (a, r) => if p a then .ok (a, r) else .error (.badValue q)
+  valid a := c.valid a && p a
+  rt a bs q hv h := by
+    simp only [Bool.and_eq_true] at hv
+    rw [c.rt _ _ _ hv.1 h]
+    simp [hv.2]
 
 /-- A codec through `f` with a left inverse `g` (`g ∘ f = id`). -/
 def iso {α β : Type} (c : Codec β) (f : α → β) (g : β → α) (hg : ∀ a, g (f a) = a) : Codec α :=
@@ -762,9 +787,19 @@ def box : Codec Raster.Geom.Box :=
   iso (pair rat (pair rat (pair rat rat))) (fun b => (b.llx, b.lly, b.urx, b.ury))
     (fun x => ⟨x.1, x.2.1, x.2.2.1, x.2.2.2⟩) (fun _ => rfl)
 
-/-- `Decimal` as its mantissa and scale. -/
+/-- The largest `Decimal` scale (digits after the point) the protocol carries (task 13.59, fuzz
+finding of the `worker` target): the shells compute `10 ^ scale` on decoded decimals
+(`Doc.numLe` in the `rect` decoder, `Decimal.toRat`), and the runtime aborts the process on a
+power whose exponent is above `2^24` ("Nat.pow exponent is too big"), so a worker answer with a
+scale near `2^140` stopped the GUI. 65,536 digits is far beyond any number a PDF writer emits;
+a document whose facts would carry more is answered with the `responseTooLarge` error (an
+invalid answer is never sent, `frameResponse`). -/
+def maxDecimalScale : Nat := 65536
+
+/-- `Decimal` as its mantissa and scale; a scale above `maxDecimalScale` is `badValue`. -/
 def decimal : Codec Decimal :=
-  iso (pair int nat) (fun d => (d.mantissa, d.scale)) (fun x => ⟨x.1, x.2⟩) (fun _ => rfl)
+  guarded (iso (pair int nat) (fun d => (d.mantissa, d.scale)) (fun x => ⟨x.1, x.2⟩) (fun _ => rfl))
+    (fun d => decide (d.scale ≤ maxDecimalScale))
 
 /-- An optional `Decimal` (a fit argument). -/
 abbrev ODec := Option Decimal
@@ -1296,7 +1331,8 @@ theorem enum_ne {α : Type} (toNat : α → Nat) (ofNat? : Nat → Option α) (h
 /-- **One page's facts** (task 13.13a): the effective CropBox as the shells lay it out
 (`Raster.Geom.Box.ofRect page.cropBox`, origin included: what `Api.pageInfo`, the renderer, the
 Tk layout `Viewer.viewParamsAt` and the macOS `Ffi.V2.pageGeom` use), the effective `/Rotate` in
-quarter turns and the page label (`App.Links.labels`). -/
+quarter turns, the page label (`App.Links.labels`) and, since task 13.59, the number of elements
+of the page's `/Annots` list as the writer counts it (rule A16, `Serve.annotsCount`). -/
 structure PageFacts where
   /-- The effective CropBox, page space. -/
   crop : Raster.Geom.Box
@@ -1304,16 +1340,50 @@ structure PageFacts where
   rotation : Nat
   /-- The page label as text (`App.Links.labels`). -/
   label : String
+  /-- Task 13.59: the elements of the page's `/Annots` list, all of them (not only the first
+  `Annot.maxAnnots` the readers look at), as the writer's cap check counts the original list
+  (`Core.Write.Annots.editCount` of an edit that adds and removes nothing; 0 when the page or its
+  list cannot be read, where the writer refuses on its own). -/
+  annots : Nat
   deriving DecidableEq, Repr, Inhabited
 
-/-- `PageFacts`. -/
+/-- `PageFacts` (task 13.59: the `/Annots` count is a fourth number after the label). -/
 def pageFacts : Codec PageFacts :=
-  iso (pair box (pair nat string)) (fun p => (p.crop, p.rotation, p.label))
-    (fun x => ⟨x.1, x.2.1, x.2.2⟩) (fun _ => rfl)
+  iso (pair box (pair nat (pair string nat))) (fun p => (p.crop, p.rotation, p.label, p.annots))
+    (fun x => ⟨x.1, x.2.1, x.2.2.1, x.2.2.2⟩) (fun _ => rfl)
 
 /-- Page facts encode non-empty. -/
 theorem pageFacts_ne (p : PageFacts) : 0 < (pageFacts.enc p).size :=
   iso_ne _ _ _ _ (pair_ne_left _ _ box_ne) p
+
+/-- **Round trip of one page's facts** (task 13.59): page facts with numbers in range decode
+back, `/Annots` count included, from any occurrence of their encoding. -/
+theorem pageFacts_rt (p : PageFacts) (bs : ByteArray) (q : Nat) (hv : pageFacts.valid p = true)
+    (h : At bs q (pageFacts.enc p)) :
+    pageFacts.dec bs q = .ok (p, q + (pageFacts.enc p).size) :=
+  pageFacts.rt p bs q hv h
+
+/-- The encoding of one page's facts is its four fields one after the other (task 13.59: the
+`/Annots` count adds exactly its own LEB128 number). -/
+theorem pageFacts_size (p : PageFacts) :
+    (pageFacts.enc p).size = (box.enc p.crop).size + (nat.enc p.rotation).size +
+      (string.enc p.label).size + (nat.enc p.annots).size := by
+  have h : pageFacts.enc p =
+      box.enc p.crop ++ (nat.enc p.rotation ++ (string.enc p.label ++ nat.enc p.annots)) := rfl
+  rw [h]
+  simp only [ByteArray.size_append]
+  omega
+
+/-- Page facts are valid exactly when their box, rotation, label and `/Annots` count are (task
+13.59: the count is one more number below `2^140`). -/
+theorem pageFacts_valid (p : PageFacts) :
+    pageFacts.valid p = (box.valid p.crop && nat.valid p.rotation && string.valid p.label &&
+      nat.valid p.annots) := by
+  have h : pageFacts.valid p =
+      (box.valid p.crop && (nat.valid p.rotation && (string.valid p.label &&
+        nat.valid p.annots))) := rfl
+  rw [h]
+  simp only [Bool.and_assoc]
 
 /-! ### Open settings -/
 
@@ -1911,7 +1981,7 @@ theorem savedMark_ne (e : SavedMark) : 0 < (savedMark.enc e).size :=
 /-- **The document facts** (task 13.13a): everything the shells read from the open document at
 open, in one answer. The page count is `pages.length`. -/
 structure DocFacts where
-  /-- Per page: CropBox, `/Rotate`, label. -/
+  /-- Per page: CropBox, `/Rotate`, label, `/Annots` count (task 13.59). -/
   pages : List PageFacts
   /-- The open settings. -/
   openSettings : OpenFacts
@@ -1935,6 +2005,44 @@ def docFacts : Codec DocFacts :=
     (fun f => (f.pages, f.openSettings, f.layers, f.attachments, f.protection, f.saved, f.marks))
     (fun x => ⟨x.1, x.2.1, x.2.2.1, x.2.2.2.1, x.2.2.2.2.1, x.2.2.2.2.2.1, x.2.2.2.2.2.2⟩)
     (fun _ => rfl)
+
+/-! ### Task 13.59: other programs' annotations per page
+
+The add-time cap check of both shells (`App.Marks.Store.capCheck`, rule A16) adds the store's
+annotation dictionaries on a page (`Store.slotsByPage`: every mark Save writes, saved or new) to
+the page's annotations that the store does not write. The facts give the latter as the page's
+`/Annots` count minus the scanned entries of ours on that page and their popups: an unchanged or
+superseded saved mark keeps its place in the list (`Save.edits`) and the store counts it in its
+slots, a deleted one is removed by the writer and is no longer in the store. -/
+
+/-- The `/Annots` elements of ours on page `p` that the saved-marks scan found (task 13.59):
+each scanned entry, plus its `/Popup` when it has one (rule A3 writes the popup into the same
+`/Annots`). -/
+def DocFacts.oursOn (f : DocFacts) (p : Nat) : Nat :=
+  f.saved.foldl (fun n e =>
+    if e.mark.page == p then n + 1 + (if e.popup.isSome then 1 else 0) else n) 0
+
+/-- **The annotations of page `p` that the store does not write** (task 13.59): the page's
+`/Annots` count (`PageFacts.annots`, as the writer counts its original list) minus ours
+(`oursOn`); 0 for a page the facts do not list. What the Tk viewer's `Viewer.othersOn` and the C
+API's `FfiMarks.added` pass to the cap check. -/
+def DocFacts.othersOn (f : DocFacts) (p : Nat) : Nat :=
+  match f.pages[p]? with
+  | some pg => pg.annots - f.oursOn p
+  | none => 0
+
+/-- Without saved marks of ours, every annotation of a page is another program's. -/
+theorem DocFacts.othersOn_of_saved_nil (f : DocFacts) (h : f.saved = []) (p : Nat) :
+    f.othersOn p = (f.pages[p]?.map (·.annots)).getD 0 := by
+  unfold othersOn oursOn
+  rw [h]
+  cases f.pages[p]? <;> rfl
+
+/-- Other programs' annotations never exceed the page's `/Annots` count. -/
+theorem DocFacts.othersOn_le (f : DocFacts) (p : Nat) :
+    f.othersOn p ≤ (f.pages[p]?.map (·.annots)).getD 0 := by
+  unfold othersOn
+  cases f.pages[p]? <;> simp
 
 /-! ### Task 13.13b: save, strict check and preview
 
@@ -2362,6 +2470,20 @@ theorem encNat_size_le : ∀ (k n : Nat), n < 2 ^ (7 * (k + 1)) → (encNat n).s
 theorem nat_size_le (n : Nat) (hv : nat.valid n = true) : (nat.enc n).size ≤ 20 := by
   simp only [nat] at hv ⊢
   exact encNat_size_le 19 n (of_decide_eq_true hv)
+
+/-- **Size cap of the `/Annots` count** (task 13.59): a valid page's count adds at most 20 bytes
+to its facts (`maxNatBytes`), so the 30,000-page tree's answer grows by at most 600,000 bytes,
+far below `responseCap`. -/
+theorem pageFacts_annots_size_le (p : PageFacts) (hv : pageFacts.valid p = true) :
+    (pageFacts.enc p).size ≤
+      (box.enc p.crop).size + (nat.enc p.rotation).size + (string.enc p.label).size + 20 := by
+  have hn : nat.valid p.annots = true := by
+    rw [pageFacts_valid] at hv
+    simp only [Bool.and_eq_true] at hv
+    exact hv.2
+  have := nat_size_le _ hn
+  rw [pageFacts_size]
+  omega
 
 /-- Every request cap leaves room for 64 bytes. -/
 theorem requestCap_ge (l : Limits) : 64 ≤ requestCap l := by
@@ -2835,7 +2957,7 @@ private def sampleOrder : List Doc.OptionalContent.Order :=
   [.node (some [72]) [.group (5, 0), .node none [], .node none [.group (6, 0)]], .group (5, 0)]
 
 private def sampleFacts : DocFacts :=
-  { pages := [⟨⟨0, 0, 612, 792⟩, 0, "i"⟩, ⟨⟨-10, 5 / 2, 300, 400⟩, 3, "A-2 ü"⟩]
+  { pages := [⟨⟨0, 0, 612, 792⟩, 0, "i", 4090⟩, ⟨⟨-10, 5 / 2, 300, 400⟩, 3, "A-2 ü", 0⟩]
     openSettings :=
       { layout := some .twoPageRight, mode := some .useOC,
         dest := some ⟨some [65], .ref 4 0, some 1, .xyz (some ⟨15, 1⟩) none none⟩,
@@ -2865,6 +2987,16 @@ private def sampleFacts : DocFacts :=
   some (.attachment ⟨#[0, 1, 255]⟩)
 #guard roundTrip request (requestCap {}) .docFacts == some .docFacts
 #guard roundTrip request (requestCap {}) (.attachment 1023) == some (.attachment 1023)
+-- Task 13.59: the `/Annots` count travels with each page (any count below 2^140); the others on
+-- a page are the count minus our scanned entries and their popups (page 0: one highlight with a
+-- popup), never below 0, and 0 off the document.
+#guard let f := { sampleFacts with pages := [⟨⟨0, 0, 1, 1⟩, 1, "", 2 ^ 100⟩] }
+  roundTrip response (responseCap {}) (.docFacts f) == some (.docFacts f)
+#guard sampleFacts.oursOn 0 == 2 && sampleFacts.oursOn 1 == 1 && sampleFacts.oursOn 2 == 0
+#guard sampleFacts.othersOn 0 == 4088 && sampleFacts.othersOn 1 == 0 && sampleFacts.othersOn 2 == 0
+-- A facts answer cut before the last page's count is refused.
+#guard let b := response.enc (.docFacts { sampleFacts with pages := [⟨⟨0, 0, 1, 1⟩, 1, "x", 3⟩] })
+  (decodeBody response (b.extract 0 (b.size - 1))).toOption.isNone
 -- `/Order` comes back from its flattened form (also checked by `unflatten_flatten`).
 #guard flatten (unflatten (flatten sampleOrder)) == flatten sampleOrder
 #guard flatten sampleOrder ==
@@ -2874,6 +3006,12 @@ private def sampleFacts : DocFacts :=
 #guard (unflatten [.node none 2, .group (1, 0)]).length == 0
 #guard (unflatten [.node none 0, .group (1, 0)]).length == 0
 #guard (unflatten [.group (1, 0)]).length == 0
+-- Task 13.59: a decimal scale above `maxDecimalScale` is refused before any power is computed
+-- (a rectangle's corner with scale 2^30 used to abort the process in `Doc.numLe`).
+#guard errOf (decodeBody rect ((pair (pair int nat) (pair decimal (pair decimal decimal))).enc
+  ((1, 2 ^ 30), ⟨0, 0⟩, ⟨1, 0⟩, ⟨1, 0⟩))) == some (.badValue 0)
+#guard !decimal.valid ⟨1, maxDecimalScale + 1⟩ && decimal.valid ⟨1, maxDecimalScale⟩
+#guard (decodeBody decimal (decimal.enc ⟨-7, maxDecimalScale⟩)).toOption == some ⟨-7, maxDecimalScale⟩
 -- A rectangle with its corners out of order is refused; a tag beyond the last is refused.
 #guard errOf (decodeBody rect ((pair decimal (pair decimal (pair decimal decimal))).enc
   (⟨2, 0⟩, ⟨0, 0⟩, ⟨1, 0⟩, ⟨1, 0⟩))) == some (.badValue 0)
@@ -2890,7 +3028,7 @@ private def sampleFacts : DocFacts :=
   [.docFacts sampleFacts, .attachment ⟨#[7]⟩, .attachment .empty]
 -- A facts answer above the cap is replaced by a `responseTooLarge` error.
 #guard match decodeFrame response (responseCap {}) (frameResponse { maxPageSide := 0 }
-    (.docFacts { sampleFacts with pages := List.replicate 70000 ⟨⟨0, 0, 612, 792⟩, 0, "label"⟩ })) 0 with
+    (.docFacts { sampleFacts with pages := List.replicate 70000 ⟨⟨0, 0, 612, 792⟩, 0, "label", 7⟩ })) 0 with
   | .ok (.error .responseTooLarge _) _ => true
   | _ => false
 -- Task 13.13b: save, strict check and preview.

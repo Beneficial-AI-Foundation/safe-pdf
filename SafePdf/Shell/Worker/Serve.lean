@@ -210,9 +210,66 @@ def layersOf (limits : Limits) (doc : Doc.Doc) : Option Doc.OptionalContent.Conf
   (Doc.OptionalContent.read (Content.Run.resolve (Text.docSource limits doc)) limits
     (Filter.Budget.init limits) doc.catalog).1
 
+/-! ### Task 13.59: the `/Annots` count of a page as the writer counts it -/
+
+/-- **The `/Annots` count of page `i`** (task 13.59): the number of elements of the page's
+annotation list as the writer's cap check (rule A16) counts its original list —
+`Core.Write.Annots.editCount` of an edit of page `i` that adds and removes nothing (the whole
+list, not only the first `Annot.maxAnnots`); 0 when the page or its list cannot be read (the
+writer then refuses any edit of that page on its own). -/
+def annotsCount (limits : Limits) (doc : Doc.Doc) (i : Nat) : Nat :=
+  (Write.Annots.editCount limits doc { index := i }).getD 0
+
+/-- **The writer's count of a page that only gains dictionaries** is the facts' count plus the
+added dictionaries (rule A16): `editCount` of an edit adding `add` to page `i` and removing
+nothing is the count of the empty edit plus `add.length`. -/
+theorem editCount_add (limits : Limits) (doc : Doc.Doc) (i : Nat) (add : List Dict) :
+    Write.Annots.editCount limits doc { index := i, add := add } =
+      (Write.Annots.editCount limits doc { index := i }).map (· + add.length) := by
+  unfold Write.Annots.editCount
+  simp only [Write.Incremental.refObjs, List.map_nil, List.not_mem_nil, not_false_eq_true,
+    decide_true, List.length_nil, Nat.add_zero]
+  cases doc.pages[i]? with
+  | none => rfl
+  | some p =>
+    simp only
+    generalize doc.getObjectC limits p.num p.gen = r
+    rcases r with e | b
+    · rfl
+    · cases b <;> try rfl
+      rename_i o
+      cases o <;> try rfl
+      rename_i pd
+      simp only
+      generalize Write.Incremental.annotItems doc.file limits pd = q
+      cases q <;> simp
+
+/-- **The writer refuses exactly what the facts' arithmetic refuses** (task 13.59, rule A16): on
+a page whose list the writer can read (`editCount` of the empty edit is `some n`, and then
+`annotsCount` is `n`), an edit that adds the non-empty `add` and removes nothing is refused by
+the writer's cap step (`capStep`) exactly when `Write.Annots.fitsCap n add.length` fails, with
+the page index and `n + add.length` — the same function and arguments as the shells' add-time
+check (`App.Marks.Store.overCap`) with the page's `/Annots` count from the facts. -/
+theorem capStep_add (limits : Limits) (doc : Doc.Doc) (i n : Nat) (add : List Dict)
+    (h : Write.Annots.editCount limits doc { index := i } = some n) (ha : add ≠ []) :
+    annotsCount limits doc i = n ∧
+      Write.Annots.capStep limits doc { index := i, add := add } =
+        if Write.Annots.fitsCap n add.length then none else some (i, n + add.length) := by
+  refine ⟨by simp [annotsCount, h], ?_⟩
+  have he : add.isEmpty = false := by
+    cases add with
+    | nil => exact absurd rfl ha
+    | cons _ _ => rfl
+  unfold Write.Annots.capStep
+  simp only [he, Bool.false_eq_true, ↓reduceIte]
+  rw [editCount_add, h]
+  simp only [Option.map_some, Write.Annots.fitsCap, decide_eq_true_eq]
+
 /-- **The document facts** (task 13.13a) of `doc` under `limits`, with exactly the calls the
 shells make in process today: per page `Box.ofRect page.cropBox`, `/Rotate` and
-`App.Links.labels`; `Core.Doc.OpenSettings.read`; `layersOf`; `Core.Doc.Attachments.list`;
+`App.Links.labels`, and (task 13.59) the page's `/Annots` count (`annotsCount`, through the
+document with a fresh object-stream call window, `Doc.Doc.withWindow`, as `capProblem` fetches
+the pages); `Core.Doc.OpenSettings.read`; `layersOf`; `Core.Doc.Attachments.list`;
 `App.Save.protection`; `App.Save.scan` and its marks (`App.Save.marksOf`, i.e.
 `Save.readMarks`). Each call makes its own budget, as in the shells; the request budget of
 `answerDocB` is not used (no page is decoded). Total: there is no failing case; an answer above
@@ -220,8 +277,10 @@ shells make in process today: per page `Box.ofRect page.cropBox`, `/Rotate` and
 def factsOf (limits : Limits) (doc : Doc.Doc) : Protocol.DocFacts :=
   let labels := App.Links.labels doc limits
   let es := App.Save.scan doc limits
+  let dw := doc.withWindow
   { pages := doc.pages.toList.zipIdx.map fun (p, i) =>
-      ⟨Raster.Geom.Box.ofRect p.cropBox, rotationToNat p.rotate, labels[i]?.getD ""⟩
+      ⟨Raster.Geom.Box.ofRect p.cropBox, rotationToNat p.rotate, labels[i]?.getD "",
+        annotsCount limits dw i⟩
     openSettings := .ofSettings (Doc.OpenSettings.read doc limits)
     layers := (layersOf limits doc).map .ofConfig
     attachments := Doc.Attachments.list doc limits
@@ -237,6 +296,19 @@ theorem factsOf_marks (limits : Limits) (doc : Doc.Doc) :
 theorem factsOf_pages_length (limits : Limits) (doc : Doc.Doc) :
     (factsOf limits doc).pages.length = doc.pages.size := by
   simp [factsOf]
+
+/-- **The facts' `/Annots` count of each page is the writer's** (task 13.59): page `i` of the
+facts carries `annotsCount limits doc i` (the call window changes nothing,
+`Doc.Doc.withWindow_eq`). -/
+theorem factsOf_annots (limits : Limits) (doc : Doc.Doc) (i : Nat) (pf : Protocol.PageFacts)
+    (h : (factsOf limits doc).pages[i]? = some pf) : pf.annots = annotsCount limits doc i := by
+  simp only [factsOf, Doc.Doc.withWindow_eq, List.getElem?_map, List.getElem?_zipIdx] at h
+  cases hp : doc.pages.toList[i]? with
+  | none => simp [hp] at h
+  | some p =>
+    simp only [hp, Option.map_some, Option.some.injEq, Nat.zero_add] at h
+    subst h
+    rfl
 
 /-- **The answer to `attachment i`** (task 13.13a): the decoded bytes of entry `i` of the
 attachments list (`Core.Doc.Attachments.decode`, as the shells' save and probe do), or a

@@ -69,7 +69,19 @@ executable (`.lake/build/bin/worker`, a default build target) through
   `pageFailed`. Malformed facts and attachment frames are `malformed` and the worker keeps
   serving; the client refuses a facts frame above the cap, a cut one and a corrupted one; a
   worker whose facts exceed its response cap (`maxPageSide` 0: 1 MiB; 3,000 labels of 500 bytes)
-  answers `responseTooLarge` and keeps serving.
+  answers `responseTooLarge` and keeps serving. Since task 13.59 the pages carry their
+  `/Annots` count, compared with the writer's own count (`Write.Annots.editCount` of an empty
+  edit) on every case, including a page of 4,090 other programs' annotations, a page whose
+  `/Annots` is an indirect array, the same host with marks of ours saved into it, and
+  `objstm-annots.pdf` (a page above the 4,096 cap: counted in full).
+* **Task 13.59, the cap counts other programs' annotations at add time** (`foreignCap`): on a
+  page holding 4,090 annotations of another program, the facts from the worker give 4,090
+  others; the viewers' pure add-time check (`Marks.Store.capCheck` with `DocFacts.othersOn`, what
+  `Viewer.capCheck` and `FfiMarks.added` call) accepts six highlights and refuses the seventh with
+  `Marks.capRefusal`, and `Save.build` (the writer's `capProblem`) agrees: six are saved, seven
+  refused with `capText 0 4097`. The same on a host of 4,088 others with a highlight and its
+  comment of ours already saved (four elements of ours: its popup counts, our entries are not
+  counted as others).
 * **Task 13.13b, save, strict check and preview** (`saveCheckPreview`): on golden files, write
   fixtures, the encrypted fixtures and the signed one (fixed 64-byte IV seed), a file with saved
   marks (recoloured, deleted, unchanged) and `objstm-annots.pdf` (a page over the 4,096-annotation
@@ -766,13 +778,39 @@ def withSavedMarks (bytes : ByteArray) : Option ByteArray := do
   let (out, _, _) ← (Shell.App.Save.build limits d.doc s "D:20261204120000Z" .empty).toOption
   return out
 
+/-- Task 13.59: a host of two pages: page 1 holds `n` annotations of another program (distinct
+`/Square` objects, a direct `/Annots` array), page 2 three references through an indirect
+`/Annots` array. -/
+def foreignHost (n : Nat) : ByteArray :=
+  let refs := " ".intercalate ((List.range n).map fun i => s!"{i + 7} 0 R")
+  Tests.Attachments.mkPdf
+    ([Tests.Attachments.T "<< /Type /Catalog /Pages 2 0 R >>",
+      Tests.Attachments.T "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792] >>",
+      Tests.Attachments.T s!"<< /Type /Page /Parent 2 0 R /Annots [{refs}] >>",
+      Tests.Attachments.T "<< /Type /Page /Parent 2 0 R /Annots 5 0 R >>",
+      Tests.Attachments.T "[6 0 R 6 0 R 6 0 R]",
+      Tests.Attachments.T "<< /Type /Annot /Subtype /Square /Rect [300 300 320 320] >>"] ++
+     (List.range n).map fun i =>
+       Tests.Attachments.T s!"<< /Type /Annot /Subtype /Square /Rect [{i % 500} 10 {i % 500 + 5} 15] /NM (other-{i}) >>")
+
+/-- `bytes` with a highlight and its comment of ours saved on page 1 by `Save.build` (two
+`/Annots` elements: the highlight and its popup), or `none`. -/
+def withSavedComment (bytes : ByteArray) : Option ByteArray := do
+  let d ← (Api.openBytes bytes).toOption
+  let s : Shell.App.Marks.Store := {}
+  let (s, _) ← s.addHighlight 0 .green [⟨72, 700, 200, 712⟩]
+  let (s, _) := s.addNote 0 .yellow "ours" (.quads [⟨72, 700, 200, 712⟩])
+  let (out, _, _) ← (Shell.App.Save.build Limits.default d.doc s "D:20261205120000Z" .empty).toOption
+  return out
+
 /-- The facts in process, with the shells' calls one by one (not through `Serve.factsOf`): what
 the worker's answer must equal field for field. -/
 def localFacts (limits : Limits) (doc : Doc.Doc) : Protocol.DocFacts :=
   let labels := Shell.App.Links.labels doc limits
   let es := Shell.App.Save.scan doc limits
   { pages := (List.range doc.pages.size).filterMap fun i => doc.pages[i]?.map fun p =>
-      ⟨Raster.Geom.Box.ofRect p.cropBox, rotationToNat p.rotate, labels[i]?.getD ""⟩
+      ⟨Raster.Geom.Box.ofRect p.cropBox, rotationToNat p.rotate, labels[i]?.getD "",
+        (Write.Annots.editCount limits doc { index := i }).getD 0⟩
     openSettings := .ofSettings (Doc.OpenSettings.read doc limits)
     layers := ((Doc.OptionalContent.read (Content.Run.resolve (Text.docSource limits doc)) limits
       (Filter.Budget.init limits) doc.catalog).1).map .ofConfig
@@ -792,8 +830,15 @@ def compareFacts (name : String) (limits : Limits) (d : Api.Document) (w : Proto
   let l := localFacts limits d.doc
   f := f + (← check s!"{name}: facts list {d.pageCount} pages ({w.pages.length})"
     (w.pages.length == d.pageCount))
-  f := f + (← check s!"{name}: page facts (CropBox, /Rotate, label) equal in-process"
+  f := f + (← check s!"{name}: page facts (CropBox, /Rotate, label, /Annots count) equal in-process"
     (w.pages == l.pages))
+  f := f + (← check s!"{name}: /Annots counts equal the writer's count page by page"
+    ((List.range w.pages.length).all fun i =>
+      (w.pages[i]?.map (·.annots)) ==
+        some ((Write.Annots.editCount limits d.doc { index := i }).getD 0)))
+  f := f + (← check s!"{name}: others never exceed the /Annots count"
+    ((List.range w.pages.length).all fun i =>
+      w.othersOn i ≤ (w.pages[i]?.map (·.annots)).getD 0))
   let api := (List.range (min d.pageCount 50)).all fun i =>
     match Api.pageInfo d i, d.page i, w.pages[i]? with
     | .ok pi, .ok p, some pf =>
@@ -877,7 +922,9 @@ def factsAttachments (exe : System.FilePath) : IO Nat := do
        "/PageLayout /TwoPageRight /PageMode /UseOC /OpenAction [5 0 R /XYZ 72 700 1.5] /ViewerPreferences << /HideToolbar true /Direction /R2L /NonFullScreenPageMode /UseThumbs >> /PageLabels 99")
      , ("open settings with issues, certified", Tests.OpenSettings.fixture
        "/PageLayout /Diagonal /OpenAction << /S /Launch /F (x) >> /Perms << /DocMDP << /Type /Sig /Reference [<< /TransformMethod /DocMDP /TransformParams << /P 1 >> >>] >> >> /AcroForm << /SigFlags 3 >>")
-     , ("layers fixture", Tests.OptionalContent.fixture ocProps)]
+     , ("layers fixture", Tests.OptionalContent.fixture ocProps)
+     , ("4,090 foreign annotations", foreignHost 4090)
+     , ("foreign annotations with ours saved", (withSavedComment (foreignHost 4088)).getD .empty)]
   for file in ["Tests/golden/pages/outline.pdf", "Tests/golden/pages/tree.pdf",
       "Tests/golden/text/unicode.pdf",
       "Tests/golden/text/enc-rc4-40.pdf", "Tests/golden/text/enc-aes-256.pdf",
@@ -909,8 +956,13 @@ def factsAttachments (exe : System.FilePath) : IO Nat := do
       if l.pages.any (fun p => p.crop.llx != 0) then nonEmpty := "origin" :: nonEmpty
       if l.pages.any (fun p => !p.label.isEmpty && p.label.toNat?.isNone) then
         nonEmpty := "labels" :: nonEmpty
+      if l.pages.any (·.annots > 0) then nonEmpty := "annots" :: nonEmpty
+      if l.pages.any (·.annots > Annot.maxAnnots) then nonEmpty := "annots over the cap" :: nonEmpty
+      if !l.saved.isEmpty && (List.range l.pages.length).any (fun i => l.othersOn i > 0) then
+        nonEmpty := "others beside ours" :: nonEmpty
   for k in ["layers", "attachments", "icons", "saved", "popups", "dest", "issues", "encrypted",
-      "signed", "rotation", "origin", "labels"] do
+      "signed", "rotation", "origin", "labels", "annots", "annots over the cap",
+      "others beside ours"] do
     f := f + (← check s!"some case has non-empty {k}" (nonEmpty.contains k))
   -- Attachments, byte for byte against `Attachments.decode`, and out of range.
   let tree := Tests.Attachments.treePdf
@@ -991,6 +1043,75 @@ def factsAttachments (exe : System.FilePath) : IO Nat := do
       | r => f := f + (← check s!"smaller facts ({describe r})" false)
     | r => f := f + (← check s!"reopen ({describe r})" false)
   | r => f := f + (← check s!"long-label document opens ({describe r})" false)
+  c.close
+  return f
+
+/-! ## Task 13.59: the annotation cap counts other programs' annotations at add time -/
+
+/-- The store `s` with `k` more highlights on page index 0 (as the viewers add them), each
+followed by the viewers' add-time check of the store after the add (`Marks.Store.capCheck` with
+the facts' `othersOn`, what `Viewer.capCheck` and `FfiMarks.added` call); stops at the first
+refusal. Returns the store before the refused add (or after the `k`th), how many adds were
+accepted and the refusal text. -/
+def addUntilRefused (facts : Protocol.DocFacts) (s : Shell.App.Marks.Store) (k : Nat) :
+    Shell.App.Marks.Store × Nat × Option String := Id.run do
+  let mut s := s
+  for i in [0:k] do
+    match s.addHighlight 0 .yellow [⟨20 + 45 * (i : Rat), 100, 60 + 45 * (i : Rat), 110⟩] with
+    | none => return (s, i, some "addHighlight refused")
+    | some (s', _) =>
+      match s'.capCheck (Shell.App.Xfdf.CommentIndex.ofStore s').commentOf facts.othersOn
+          "highlight" 0 with
+      | some why => return (s, i, some why)
+      | none => s := s'
+  return (s, k, none)
+
+/-- One `foreignCap` case: `bytes` opened in the worker; the facts' others on page 1 are
+`others`; starting from the store of the facts' saved marks, six highlights are accepted and the
+seventh refused (page 1 would hold 4,097); `Save.build` saves the six and refuses the seven with
+the writer's `capText`. -/
+def foreignCase (c : Client) (name : String) (bytes : ByteArray) (others : Nat) : IO Nat := do
+  let limits := Limits.default
+  let mut f := 0
+  let some d := (Api.openBytes bytes { limits }).toOption
+    | return (← check s!"{name}: opens in process" false)
+  let r0 ← c.request (.openDoc bytes true) (some 30000)
+  unless isDoc d.pageCount r0 do return (← check s!"{name}: openDoc ({describe r0})" false)
+  match ← c.request .docFacts (some 30000) with
+  | .ok (.docFacts w) =>
+    f := f + (← check s!"{name}: page 1 holds 4,090 annotations ({(w.pages[0]?.map (·.annots))})"
+      (w.pages[0]?.map (·.annots) == some 4090))
+    f := f + (← check s!"{name}: page 2's indirect /Annots counts 3"
+      (w.pages[1]?.map (·.annots) == some 3 && w.othersOn 1 == 3))
+    f := f + (← check s!"{name}: others on page 1 = {others} ({w.othersOn 0})" (w.othersOn 0 == others))
+    let base := Shell.App.Marks.Store.load w.marks
+    let (six, n, why) := addUntilRefused w base 7
+    f := f + (← check s!"{name}: six adds accepted, the seventh refused ({n}, {why})"
+      (n == 6 && why == some (Shell.App.Marks.capRefusal "highlight" 0 (Annot.maxAnnots + 1))))
+    let seven := match six.addHighlight 0 .yellow [⟨20, 200, 60, 210⟩] with
+      | some (s, _) => s
+      | none => six
+    f := f + (← check s!"{name}: Save.build saves the six"
+      (match Shell.App.Save.build limits d.doc six "D:20261205120000Z" .empty with
+       | .ok _ => true | .error _ => false))
+    match Shell.App.Save.build limits d.doc seven "D:20261205120000Z" .empty with
+    | .ok _ => f := f + (← check s!"{name}: Save.build refuses the seven" false)
+    | .error e =>
+      f := f + (← check s!"{name}: Save.build refuses the seven with capText ({e})"
+        (e == Write.Annots.capText 0 (Annot.maxAnnots + 1)))
+    return f
+  | r => return (← check s!"{name}: docFacts ({describe r})" false)
+
+/-- **Task 13.59**: the viewers' add-time cap check counts other programs' annotations from the
+worker's facts and agrees with Save (`foreignCase`) on a page of 4,090 foreign annotations, and on
+4,088 foreign ones plus a saved highlight with its comment of ours. -/
+def foreignCap (exe : System.FilePath) : IO Nat := do
+  let mut f := 0
+  let c ← spawn exe Limits.default
+  f := f + (← foreignCase c "4,090 foreign annotations" (foreignHost 4090) 4090)
+  match withSavedComment (foreignHost 4088) with
+  | none => f := f + (← check "Save.build writes a commented highlight into the host" false)
+  | some out => f := f + (← foreignCase c "4,088 foreign annotations and ours" out 4088)
   c.close
   return f
 
@@ -1274,6 +1395,7 @@ def run : IO Nat := do
   f := f + (← fences exe)
   f := f + (← partialPage exe)
   f := f + (← factsAttachments exe)
+  f := f + (← foreignCap exe)
   f := f + (← saveCheckPreview exe)
   return f
 

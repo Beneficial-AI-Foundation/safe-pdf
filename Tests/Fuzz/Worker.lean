@@ -185,7 +185,8 @@ def gRect (g : Rng) : Core.Doc.Rect × Rng :=
 def gFacts (g : Rng) (n : Nat) : DocFacts × Rng :=
   let (pages, g) := gList (fun g =>
     let (b, g) := gBoxV g; let (r, g) := g.below 4; let (l, g) := gStr g
-    ((⟨b, r, l⟩ : PageFacts), g)) g n
+    let (a, g) := gNatV g
+    ((⟨b, r, l, a⟩ : PageFacts), g)) g n
   let (layout, g) := gOpt (fun g => g.pick #[Core.Doc.OpenSettings.PageLayout.singlePage,
     .oneColumn, .twoColumnLeft, .twoColumnRight, .twoPageRight] .singlePage) g
   let (mode, g) := gOpt (fun g => g.pick #[Core.Doc.OpenSettings.PageMode.useNone, .useOutlines,

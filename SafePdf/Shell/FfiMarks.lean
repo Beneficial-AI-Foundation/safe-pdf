@@ -197,13 +197,14 @@ def edit (h : Handle) (s : Store) (merge : Bool := false) (id : Nat := 0) : Edit
 
 /-- **An add** (task 13.42): the store `s` after adding `what` on page `p` (the new mark's id
 `id`) becomes the edit only when page `p` stays within the readers' cap `Annot.maxAnnots`
-(`Marks.Store.overCap`, as the Tk viewer's `Viewer.capCheck`); else the refusal
-(`Marks.capRefusal`), which the C side returns as the error text and the app shows in its status
-line. The facts carry no count of a page's other annotations (as in the Tk viewer: 0);
-`Save.build` in the worker refuses a save past the cap on a page with others. -/
+(`Marks.Store.capCheck`, as the Tk viewer's `Viewer.capCheck`), counting the page's other
+programs' annotations from the worker's facts (task 13.59, `Protocol.DocFacts.othersOn`: the
+page's `/Annots` count as the writer counts it, minus our saved entries and their popups); else
+the refusal (`Marks.capRefusal`), which the C side returns as the error text and the app shows
+in its status line. -/
 def added (h : Handle) (s : Store) (what : String) (p id : Nat) : EditResult :=
-  match s.overCap (Xfdf.CommentIndex.ofStore s).commentOf (fun _ => 0) [p] with
-  | some (q, n) => .error (Marks.capRefusal what q n)
+  match s.capCheck (Xfdf.CommentIndex.ofStore s).commentOf h.doc.facts.othersOn what p with
+  | some why => .error why
   | none => edit h s (id := id)
 
 /-- The mark `id`, or an error. -/
@@ -674,7 +675,7 @@ def xfdfImport (h : Handle) (bytes : ByteArray) :
   | .ok rep =>
     let (store, ids, dups) := Xfdf.importItems h.store rep.items
     -- task 13.42: refused as a whole when a page it adds to would pass the readers' cap
-    match store.overCap (Xfdf.CommentIndex.ofStore store).commentOf (fun _ => 0)
+    match store.overCap (Xfdf.CommentIndex.ofStore store).commentOf h.doc.facts.othersOn
         (store.pagesOf ids) with
     | some (q, n) => .error s!"nothing imported: {Marks.capReason q n}"
     | none =>

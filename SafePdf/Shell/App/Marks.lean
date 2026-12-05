@@ -746,7 +746,17 @@ def capReason (p n : Nat) : String :=
 (`capReason`). -/
 def capRefusal (what : String) (p n : Nat) : String := s!"{what} not added: {capReason p n}"
 
-#guard capRefusal "note" 0 4097 == "note not added: page 1 would hold 4097 annotations, more \
+/-- **The add-time cap check of both shells** (tasks 13.42, 13.59): `none` when the store `s`
+(the store *after* adding `what` on page `p`) stays within the readers' cap on that page
+(`overCap` with `cm` and the page's annotations the store does not write, `others` — the worker
+facts' `DocFacts.othersOn`), else the refusal text (`capRefusal`). The Tk viewer
+(`Viewer.capCheck`) and the C API (`FfiMarks.added`) call exactly this, so tests check the
+viewers' decision through it. -/
+def Store.capCheck (s : Store) (cm : Mark → Option Mark) (others : Nat → Nat) (what : String)
+    (p : Nat) : Option String :=
+  (s.overCap cm others [p]).map fun (q, n) => capRefusal what q n
+
+#guard capRefusal "note" 0 4097 =="note not added: page 1 would hold 4097 annotations, more \
   than the 4096 a PDF reader here reads back (Save would refuse it)"
 
 /-- A store of `n` highlights on page 0 (for the guards below). -/
