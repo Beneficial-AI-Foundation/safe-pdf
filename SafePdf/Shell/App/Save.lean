@@ -362,19 +362,25 @@ def entryOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (a : PdfObject) : Opt
 /-- **Our annotations in `doc`**, page by page in `/Annots` order (see the module doc). The
 scan runs on the document with a fresh object-stream call window (`Doc.Doc.withWindow`, task
 13.53; equal to `doc`), so a container over its share of the document's cache is decoded once
-for the whole scan, not once per annotation. -/
+for the whole scan, not once per annotation. The windowed document is passed to `scanOn` as an
+argument (task 13.66, the 13.28 closure rule: a `let` captured by the per-page closure may be
+rebuilt per page). -/
 def scan (doc : Doc.Doc) (limits : Limits) : List Entry :=
-  let doc := doc.withWindow
-  (List.range doc.pages.size).flatMap fun i =>
-    match doc.pages[i]? with
-    | none => []
-    | some p =>
-      match Doc.Nav.fetchDict doc limits p.num p.gen with
+  scanOn doc.withWindow limits
+where
+  /-- The scan on the document it is given. Not inlined, so that the windowed document is made
+  once, before the call. -/
+  @[noinline] scanOn (doc : Doc.Doc) (limits : Limits) : List Entry :=
+    (List.range doc.pages.size).flatMap fun i =>
+      match doc.pages[i]? with
       | none => []
-      | some pd =>
-        match Doc.Nav.getL doc limits pd "Annots" with
-        | .array xs => (xs.take Annot.maxAnnots).filterMap (entryOf doc limits i)
-        | _ => []
+      | some p =>
+        match Doc.Nav.fetchDict doc limits p.num p.gen with
+        | none => []
+        | some pd =>
+          match Doc.Nav.getL doc limits pd "Annots" with
+          | .array xs => (xs.take Annot.maxAnnots).filterMap (entryOf doc limits i)
+          | _ => []
 
 /-- The marks of scanned entries: each highlight followed by its comment note (rule A11;
 comments without an id get fresh ids after every other id, in order). Linear (task 13.40: the

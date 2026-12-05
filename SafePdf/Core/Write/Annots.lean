@@ -918,16 +918,18 @@ theorem fitsCap_iff (existing added : Nat) :
 /-- How many annotation-list elements page edit `pe`'s page holds after the update (rule
 A16): its original list (`Incremental.annotItems` of the page dictionary, the list the writer
 extends, rule W4) without the removed references, plus the added dictionaries; `none` when the
-page or its list cannot be read (the writer then refuses on its own). The page dictionary is
-fetched through the document's cached fetch (`Doc.getObjectC`, equal to the file's,
-`Doc.getObjectC_eq`). -/
+page or its list cannot be read (the writer then refuses on its own). The page dictionary and an
+indirect `/Annots` array are fetched through the document's cached fetch (`Doc.getObjectC`,
+`Incremental.annotItemsC`, equal to the file's, `Doc.getObjectC_eq`, `annotItemsC_eq`; task
+13.66: with the file's plain fetch an indirect `/Annots` in an object stream decoded the
+container once per page, so the cap check was quadratic in the pages). -/
 def editCount (limits : Limits) (doc : Doc.Doc) (pe : Incremental.PageEdit) : Option Nat :=
   match doc.pages[pe.index]? with
   | none => none
   | some p =>
     match doc.getObjectC limits p.num p.gen with
     | .ok (.obj (.dict pd)) =>
-      match Incremental.annotItems doc.file limits pd with
+      match Incremental.annotItemsC doc limits pd with
       | .ok old =>
         some ((old.filter fun o => decide (o ∉ Incremental.refObjs pe.remove)).length +
           pe.add.length)
@@ -1154,6 +1156,203 @@ def buildEditsAt (doc : Doc.Doc) (base : Nat) (e : EditSet) :
       match allSups doc fresh (apBase + addAps.length) e.sups with
       | .error err => .error err
       | .ok sups => .ok (pes, sups, addAps ++ e.sups.map (apOf ·.mark))
+
+/-! ### The edit set grouped once (task 13.66)
+
+`editPages` and `buildEditsAt` filter `adds`, `sups` and `removes` once per changed page, and
+`supDicts` looks each superseded highlight's fresh popup up in the list of fresh popups: pages ×
+marks, reachable through an XFDF import with many marks on many pages (the save path,
+`writeEdits`). The compiled code (`buildEditsAtFast`, the `@[csimp]` lemma
+`buildEditsAt_eq_fast`) groups each list by page once (`bucketsBy`, an ordered map of reversed
+buckets, as `groupedFast`) and the fresh popups by object number, and passes the maps as
+arguments to `@[noinline]` functions, so that they are built once (13.28). -/
+
+/-- The elements of `l` by key, each key's elements in reverse order (task 13.66). -/
+def bucketsBy {α : Type} (key : α → Nat) (l : List α) : Std.TreeMap Nat (List α) compare :=
+  l.foldl (fun b a => b.insert (key a) (a :: b.getD (key a) [])) ∅
+
+/-- A bucket after a fold over `l`: the elements of `l` with that key, reversed, before the
+bucket's start. -/
+theorem foldl_bucketsBy_getD {α : Type} (key : α → Nat) (p : Nat) :
+    ∀ (l : List α) (b : Std.TreeMap Nat (List α) compare),
+      (l.foldl (fun b a => b.insert (key a) (a :: b.getD (key a) [])) b).getD p [] =
+        (l.filter (fun a => key a == p)).reverse ++ b.getD p []
+  | [], _ => rfl
+  | a :: l, b => by
+    simp only [List.foldl_cons, foldl_bucketsBy_getD key p l, List.filter_cons]
+    rw [Std.TreeMap.getD_insert]
+    by_cases hm : key a = p
+    · rw [← hm]
+      simp
+    · have hc : compare (key a) p ≠ Ordering.eq := by
+        rw [ne_eq, Nat.compare_eq_eq]
+        exact hm
+      simp [hc, hm]
+
+/-- **A bucket is the filter**: the elements with key `p`, reversed. -/
+theorem bucketsBy_getD {α : Type} (key : α → Nat) (l : List α) (p : Nat) :
+    ((bucketsBy key l).getD p []).reverse = l.filter (fun a => key a == p) := by
+  unfold bucketsBy
+  rw [foldl_bucketsBy_getD]
+  simp [Std.TreeMap.getD_emptyc]
+
+/-- The superseded marks of a page that gain a popup are the page's superseded marks that gain
+one. -/
+theorem filter_page_freshPopup (sups : List SupMark) (p : Nat) :
+    sups.filter (fun s => s.mark.page == p && s.freshPopup) =
+      (sups.filter (fun s => s.mark.page == p)).filter (·.freshPopup) := by
+  rw [List.filter_filter]
+  exact List.filter_congr fun s _ => Bool.and_comm _ _
+
+/-- `editPages` with the edit set grouped by page: `ia` the added marks, `is` the superseded
+marks, `ir` the removals, each an ordered map of reversed buckets (`bucketsBy`). -/
+def editPagesB (doc : Doc.Doc) (ia : Std.TreeMap Nat (List Mark) compare)
+    (is : Std.TreeMap Nat (List SupMark) compare)
+    (ir : Std.TreeMap Nat (List (Nat × Nat × Nat)) compare) : Nat → Nat → List Nat →
+    Except Error (Incremental.Edits × List ((Nat × Nat) × Nat))
+  | _, _, [] => .ok ([], [])
+  | num, ap, p :: rest =>
+    match pageRef doc p with
+    | .error err => .error err
+    | .ok r =>
+      let ms := (ia.getD p []).reverse
+      let sp := (is.getD p []).reverse
+      let n1 := num + slotCount ms
+      let fp := numbered n1 (sp.filter (·.freshPopup))
+      let pops := fp.map fun (s, _) => popupDictP s.mark (.ref s.ref.1 s.ref.2) r
+      let rem := ((ir.getD p []).reverse).map (fun x => (x.2.1, x.2.2)) ++
+        sp.filterMap SupMark.dropPopup
+      match editPagesB doc ia is ir (n1 + fp.length) (ap + ms.length) rest with
+      | .error err => .error err
+      | .ok (pes, fresh) =>
+        .ok (⟨p, rem, pageDicts r num ap ms ++ pops⟩ :: pes,
+          fp.map (fun (s, n) => (s.ref, n)) ++ fresh)
+
+/-- **`editPagesB` on the buckets of an edit set is `editPages`.** -/
+theorem editPagesB_eq (doc : Doc.Doc) (e : EditSet) :
+    ∀ (num ap : Nat) (ps : List Nat),
+      editPagesB doc (bucketsBy (·.page) e.adds) (bucketsBy (·.mark.page) e.sups)
+        (bucketsBy (·.1) e.removes) num ap ps = editPages doc e num ap ps
+  | _, _, [] => rfl
+  | num, ap, p :: rest => by
+    simp only [editPagesB, editPages, bucketsBy_getD, ← filter_page_freshPopup]
+    split
+    · rfl
+    · simp only [editPagesB_eq doc e _ _ rest]
+
+/-- `supDicts` with the fresh popup numbers given as a lookup function. -/
+def supDictsL (doc : Doc.Doc) (look : Nat × Nat → Option Nat) (s : SupMark) (ap : Nat) :
+    Except Error (List Incremental.Supersede) :=
+  match pageRef doc s.mark.page with
+  | .error err => .error err
+  | .ok r =>
+    let self : PdfObject := .ref s.ref.1 s.ref.2
+    match s.mark.kind with
+    | .note => .ok [(s.ref.1, s.ref.2, noteDict s.mark ap r)]
+    | .freeText => .ok [(s.ref.1, s.ref.2, freeTextDict s.mark ap r)]
+    | .ink => .ok [(s.ref.1, s.ref.2, inkDict s.mark ap r)]
+    | .highlight =>
+      let popRef : PdfObject := match s.popup with
+        | some pr => .ref pr.1 pr.2
+        | none => match look s.ref with
+          | some n => .ref n 0
+          | none => .null
+      let keep := match s.popup with
+        | some pr => if s.mark.hasPopup then [(pr.1, pr.2, popupDictP s.mark self r)] else []
+        | none => []
+      .ok ((s.ref.1, s.ref.2, highlightDictP s.mark popRef ap r) :: keep)
+
+/-- `allSups` with the fresh popup numbers given as a lookup function. -/
+def allSupsL (doc : Doc.Doc) (look : Nat × Nat → Option Nat) :
+    Nat → List SupMark → Except Error (List Incremental.Supersede)
+  | _, [] => .ok []
+  | ap, s :: ss =>
+    match supDictsL doc look s ap, allSupsL doc look (ap + 1) ss with
+    | .ok a, .ok b => .ok (a ++ b)
+    | .error err, _ => .error err
+    | _, .error err => .error err
+
+/-- `allSupsL` with the list's lookup is `allSups`. -/
+theorem allSupsL_lookup (doc : Doc.Doc) (fresh : List ((Nat × Nat) × Nat)) :
+    ∀ (ap : Nat) (ss : List SupMark),
+      allSupsL doc (fun r => fresh.lookup r) ap ss = allSups doc fresh ap ss
+  | _, [] => rfl
+  | ap, s :: ss => by
+    simp only [allSupsL, allSups, allSupsL_lookup doc fresh (ap + 1) ss]
+    rfl
+
+/-- The fresh popup number of `r` from the fresh popups bucketed by object number. -/
+def lookupB (fb : Std.TreeMap Nat (List ((Nat × Nat) × Nat)) compare) (r : Nat × Nat) :
+    Option Nat :=
+  ((fb.getD r.1 []).reverse).lookup r
+
+/-- A lookup only sees the entries with the key's object number. -/
+theorem lookup_filter_num (r : Nat × Nat) :
+    ∀ fresh : List ((Nat × Nat) × Nat),
+      (fresh.filter (fun x => x.1.1 == r.1)).lookup r = fresh.lookup r
+  | [] => rfl
+  | ((k, v) :: fresh) => by
+    by_cases hk : k.1 = r.1
+    · have hb : (k.1 == r.1) = true := by simp [hk]
+      simp only [List.filter_cons, hb, ↓reduceIte, List.lookup, lookup_filter_num r fresh]
+    · have hb : (k.1 == r.1) = false := by simp [hk]
+      have hr : (r == k) = false := by
+        obtain ⟨r1, r2⟩ := r
+        obtain ⟨k1, k2⟩ := k
+        have hne : r1 ≠ k1 := fun h => hk h.symm
+        simp [hne]
+      simp only [List.filter_cons, hb, Bool.false_eq_true, ↓reduceIte, List.lookup, hr,
+        lookup_filter_num r fresh]
+
+/-- **The bucketed lookup is the list's.** -/
+theorem lookupB_eq (fresh : List ((Nat × Nat) × Nat)) :
+    lookupB (bucketsBy (·.1.1) fresh) = fun r => fresh.lookup r := by
+  funext r
+  unfold lookupB
+  rw [bucketsBy_getD, lookup_filter_num]
+
+/-- `allSups` with the fresh popups bucketed by object number. Not inlined, so that `fb` is
+built once, before the call (13.28). -/
+@[noinline] def allSupsB (doc : Doc.Doc) (fb : Std.TreeMap Nat (List ((Nat × Nat) × Nat)) compare)
+    (ap : Nat) (ss : List SupMark) : Except Error (List Incremental.Supersede) :=
+  allSupsL doc (lookupB fb) ap ss
+
+/-- `buildEditsAt` on the edit set grouped by page (`editPagesB`), the fresh popups bucketed
+(`allSupsB`). Not inlined, so that the maps are built once, before the call (13.28). -/
+@[noinline] def buildEditsAtB (doc : Doc.Doc) (base : Nat) (e : EditSet)
+    (ia : Std.TreeMap Nat (List Mark) compare) (is : Std.TreeMap Nat (List SupMark) compare)
+    (ir : Std.TreeMap Nat (List (Nat × Nat × Nat)) compare) :
+    Except Error (Incremental.Edits × List Incremental.Supersede × List AuxStream) :=
+  let all := e.adds ++ e.sups.map (·.mark)
+  match all.findSome? Mark.invalid with
+  | some why => .error (.malformed 0 why)
+  | none =>
+    let pages := e.pages
+    let nAnn := (pages.map fun p =>
+      slotCount (ia.getD p []).reverse +
+        (((is.getD p []).reverse).filter (·.freshPopup)).length).sum
+    let apBase := base + nAnn
+    match editPagesB doc ia is ir base apBase pages with
+    | .error err => .error err
+    | .ok (pes, fresh) =>
+      let addAps := (pages.flatMap fun p => (ia.getD p []).reverse).map apOf
+      match allSupsB doc (bucketsBy (·.1.1) fresh) (apBase + addAps.length) e.sups with
+      | .error err => .error err
+      | .ok sups => .ok (pes, sups, addAps ++ e.sups.map (apOf ·.mark))
+
+/-- `buildEditsAt` as the compiled code runs it (task 13.66): `adds`, `sups` and `removes`
+grouped by page once. -/
+def buildEditsAtFast (doc : Doc.Doc) (base : Nat) (e : EditSet) :
+    Except Error (Incremental.Edits × List Incremental.Supersede × List AuxStream) :=
+  buildEditsAtB doc base e (bucketsBy (·.page) e.adds) (bucketsBy (·.mark.page) e.sups)
+    (bucketsBy (·.1) e.removes)
+
+/-- **`buildEditsAtFast` is `buildEditsAt`.** -/
+@[csimp] theorem buildEditsAt_eq_fast : @buildEditsAt = @buildEditsAtFast := by
+  funext doc base e
+  unfold buildEditsAtFast buildEditsAtB buildEditsAt allSupsB
+  simp only [bucketsBy_getD, ← filter_page_freshPopup, editPagesB_eq, lookupB_eq,
+    allSupsL_lookup]
 
 /-- **The writer's input for an edit set** (rules A1–A11): page edits, supersessions and
 appearance streams, numbered as `Incremental.writeUpdate` will number them for `doc` (from
