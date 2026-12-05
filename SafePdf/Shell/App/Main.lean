@@ -112,10 +112,9 @@ def annotsDemo (o : BibLean.Launch.Opened) (y : BibLean.Annots.Sync) (s : Marks.
     y.onMarksChanged s
   s := (s.addNote 0 .yellow "demo note" (.point ⟨pi.box.llx + 20, pi.box.ury - 20⟩)).1
   y.onMarksChanged s
-  -- Task 13.14b moves Save to the worker; until then it parses here (`Opened.forSave`).
-  match ← (match o.forSave with
-      | .ok d => Save.buildNow d.limits d.doc s
-      | .error e => pure (.error e)) with
+  -- Task 13.14b: Save through the document worker (`saveBuild`, then `strictCheck` in a fresh
+  -- worker), as the window's Save to library.
+  match ← o.saveBytes s with
   | .error e => return s!"save failed: {e}"
   | .ok (bytes, _) =>
     y.onSaved bytes

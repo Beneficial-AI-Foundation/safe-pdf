@@ -662,27 +662,32 @@ mode, an animated spinner (the placeholder is a static "Rendering…").
 * Smoke mode waits for every render (`syncWaitMs = none`, `settle` waits for all running
   renders), so its steps see the pages at once; the `async` case runs with no wait at all.
 
-## The document worker (12.2c, 12.2d, 13.14a)
+## The document worker (12.2c, 12.2d, 13.14a, 13.14b)
 
 Since task 12.2c the viewer renders pages and thumbnails, and reads the outline, in a separate
 process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confinement task
 12.2b), found next to the viewer (`.lake/build/bin/worker`; `lake build` builds it,
 `scripts/viewer-smoke.sh` builds `viewer viewer-dev worker`). The client side is
 `Worker.Session` (`SafePdf/Shell/Worker/Client.lean`). Since task 13.14a the **open** goes
-through it too: the viewer no longer parses the document to show it.
+through it too: the viewer no longer parses the document to show it; since task 13.14b
+**Save** and the **preview of edited saved marks** do too, so a release build parses nothing in
+the viewer process.
 
 * **One process per open document.** The viewer reads the file itself (capped at
   `maxInputBytes`, task 12.1: `Shell.Read.readFile`; `openBytes` takes bib-lean's bytes) and
   keeps **the bytes** (`Viewer.Opened`); the worker gets the same bytes in an `openDoc`
-  request, never a path. A new file, Close, or a preview of edited saved marks (9.5g, the
-  preview's bytes) gives the session a new document id (`State.srcSerial`): the old worker is
-  killed and the next request spawns a new one. Save keeps using the bytes the viewer read.
+  request, never a path. A new file or Close gives the session a new document id
+  (`State.srcSerial`): the old worker is killed and the next request spawns a new one; opening
+  a file while the previous open is still stalled abandons that open at once (task 13.14b:
+  `Session.ensureClient` stops waiting for the old `openDoc` when the document changes, kills
+  that worker and answers its requests `cancelled`). Save keeps using the bytes the viewer
+  read.
 * **Open (13.14a).** `openWith` sends the bytes and asks for `docFacts` (task 13.13a, priority
   0): per page the CropBox and `/Rotate` (`Opened.pages`: the layout, page sizes, thumbnails,
   `/FitWindow`), page labels, the open settings (`OpenFacts.toSettings` →
   `applyOpenSettings`), the layers configuration (`LayersFacts.toConfig` → `loadLayers`), the
   attachments list, the protection state and the saved marks (`Marks.Store.load` of the facts'
-  marks; the scan entries and protection are kept in `Opened.facts` for Save, 13.14b). The
+  marks; the protection state is kept in `Opened.facts` for Save's seed and notes). The
   event waits for the answer at most `State.openWaitMs` = 100 ms (as `showNow` waits for a
   render; smoke mode: until it is there), then returns; the `openPoll` event (`checkOpen`,
   every 15 ms while an open is awaited) fills the window when the answer arrives
@@ -787,13 +792,47 @@ through it too: the viewer no longer parses the document to show it.
   * No in-process outline after a worker failure in any build (`outline unavailable: …`).
   * Smoke mode only: `SAFEPDF_VIEWER_WORKER_EXE` names another worker executable (smoke case
     `13.14a fallback switch` points it at a missing one).
-* **Still in this process (task 13.14b):** Save (`Save.build` with its strict reopen), Save to
-  library, Save As…, and the preview of edited saved marks (`Save.preview`) work on a parse of
-  the bytes made on first use (`Viewer.localDoc`, `State.parsed`; `Api.openBytes`, the
-  worker's own call) and kept until the next open; XFDF import parses XFDF bytes only, XFDF
-  export takes the page boxes from the facts. The smoke test's in-process comparisons
-  (`measureRender`, 12.2d's same-text check) use the same parse. The macOS FFI shell
-  (`SafePdf/Shell/Ffi`) is task 13.15.
+* **Save through the worker (13.14b).** Save, Save As…, Save to library and the local copy of
+  a library's document (`Viewer.buildSave`, `writeBuilt`): this process supplies the AES IV seed
+  (`Save.seedOf`: fresh randomness when the facts say the document is encrypted) and the date
+  (its clock); the document's worker answers `saveBuild` (task 13.13b: the plan, the protection
+  policy, the writer, the C7 prefix check and its own strict reopen) with **the update only**;
+  the viewer appends it to the bytes it read (`bytes ++ update`: the original bytes are a prefix
+  by construction), writes that to the temporary file (`Save.writeAtomic`), asks a **fresh**
+  worker (`Worker.askFresh`: no document, spawned for that one request) for `strictCheck` (the
+  strict reopen and the read-back of the marks) and only then renames the temporary file over
+  the target, keeping its permissions — validated before a byte replaces the original, as
+  before. Save to library sends the checked bytes to the library instead; Save into the opened
+  file still builds first (a refusal comes before any question) and checks the file on disk
+  before and after the question. While the window waits for a worker it keeps running
+  (`awaitUi`: Tk `update` every 2 ms): renders arrive and the view can scroll and zoom, but
+  commands that open, save, close or edit are refused until the save ends (`State.busy`,
+  `busyAllowed`; a smoke step is put off). A stalled worker ends at the deadline with
+  `cannot save to NAME: the document took too long (no answer within 20 s; its worker was
+  stopped)`; a refusal shows the worker's message (e.g. a page over the 4,096-annotation cap:
+  `mark N is missing after the write`); in both cases nothing is written and no temporary file
+  is left. The reopen after Save goes through the worker (13.14a). bib-lean's `--probe
+  --annots demo` and `--self-test` save the same way (`BibLean.Launch.Opened.saveBytes`,
+  `Worker.Session.saveBytes`).
+* **Preview of edited saved marks (13.14b).** After an edit of a saved mark, `updatePreview`
+  asks the document's worker for `preview` (priority 0; a newer edit cancels an older request)
+  and waits at most `State.openWaitMs` (smoke mode: until it is there); the `openPoll` event
+  (`checkPreview`) takes a later answer. The update is appended to the bytes read and
+  `bytes ++ update` (`State.preview`) is rendered by a **second worker session**
+  (`State.previewWorker`, started on the first preview with the same configuration; its
+  document dropped when the preview ends). Text, links, attachments and Save keep coming from
+  the document's own session (`workerForText`), so a preview never restarts the document's
+  worker. A preview error leaves the pages as they are with `cannot show the change of a saved
+  mark: …` on the status line.
+* **XFDF (13.14b).** Import checks the pages against the facts' page count, export takes the
+  page boxes from the facts (13.14a); the preview after an import goes through the worker. XFDF
+  bytes themselves are parsed and written here (`Shell/App/Xfdf.lean`, under `Xfdf.Limits`;
+  13.12's exception).
+* **What still parses in this process:** only the development build's in-process fallback
+  (`State.inProcess`: `Fallback.openLocal`, `Save.buildNow`, `Save.preview` on `State.parsed`)
+  and the smoke test's comparisons (`smokeLocalDoc` for `measureRender` and 12.2d's same-text
+  check, `fileMarks`). The macOS FFI shell (`SafePdf/Shell/Ffi`) went through the worker in task
+  13.15.
 * **Measurements** (macOS, the smoke case 12.2c, medians of 3): page 1 of the two-page fixture
   at 124 % (1014×1312 px) 8.2 ms in-process, 9.1 ms through the worker; page 1 of the
   Transformer paper at 82 % (670×867 px) 64.6 ms in-process, 58.1 ms through the worker. The
@@ -806,7 +845,9 @@ through it too: the viewer no longer parses the document to show it.
   `SAFEPDF_WORKER_TEST_STALL_ON=NAMES` (comma-separated: `render`, `openDoc`, `docFacts`,
   `saveBuild`, `strictCheck`, `preview`) becomes `--test-stall-on=NAMES` and moves the stall to
   exactly those requests (`TestHooks.stalls`; smoke case `13.14a open` uses
-  `openDoc,docFacts`). The worker's own
+  `openDoc,docFacts`, `13.14b save` uses `saveBuild`, then `strictCheck` — the fresh worker of a
+  save's check takes the session's test environment too — then `openDoc,docFacts`). The
+  worker's own
   environment stays empty (Lean 4.36's `IO.Process.spawn` crashes the child when
   `inheritEnv := false` comes with a non-empty `env`, and the confined worker refuses one).
 
@@ -1031,16 +1072,17 @@ file as an **incremental update**; the original bytes stay unchanged at the star
   is enabled only while there are unsaved changes (new marks, saved marks changed or
   deleted); with none, Ctrl+S says "nothing to save". A document opened from memory without a
   library goes to Save As…; a library's document to the library (below).
-* **Overwriting, step by step** (`Viewer.overwriteInto`): (1) the bytes are built and checked
-  (`Save.build`, below) — an encrypted or repaired document is refused here, before any
-  question; (2) a read-only file or a folder we cannot write into is refused with a status
+* **Overwriting, step by step** (`Viewer.overwriteInto`): (1) the bytes are built
+  (`Save.build`, below; since 13.14b the document worker's `saveBuild`, "Save through the
+  worker" above) — an encrypted or repaired document is refused here, before any question; (2) a read-only file or a folder we cannot write into is refused with a status
   message (`Save.writeProblem`; the rename would otherwise replace a read-only file); (3) the
   file on disk must still hold exactly the bytes the document was opened from (`Save.diskState`:
   size, then a full comparison) — if another program changed, moved or deleted it, nothing is
   written and the dialog **File changed on disk** offers Save As… / Cancel; (4) the
   first-overwrite question; (5) the disk check once more, then `Save.writeAtomic` on the
   resolved path (a symbolic link stays a link to the updated file): a fresh temporary file
-  `.NAME.safepdf-N.tmp` next to it, read back and compared, given the original's permissions
+  `.NAME.safepdf-N.tmp` next to it, read back and compared, checked by a strict reopen
+  and read-back in a fresh worker (13.14b: `strictCheck`), given the original's permissions
   (Tcl `file attributes -permissions`; owner and group are those of the writing user), renamed
   over the file — a crash leaves the old or the new file, never a partial one; (6) the file is
   reopened in place on the same page, so the viewer works on the new bytes and a second Save
@@ -1118,8 +1160,10 @@ file as an **incremental update**; the original bytes stay unchanged at the star
   on them as on new marks and make the document dirty (`Store.changedSaved`,
   `Store.deletedSaved`, compared with `Store.base`, the marks as in the file). Since saved
   marks are drawn by the renderer, the pages are then rendered from a **preview**
-  (`State.view`, `Viewer.updatePreview`, `Save.preview`): the opened document with only the
-  edits of saved marks applied by the same writer in memory and reopened strictly; the next
+  (`Viewer.updatePreview`; `Save.preview`, since 13.14b made by the document worker's `preview`
+  and rendered by a second worker session, `State.preview`; `State.view` in the in-process
+  fallback): the opened document with only the edits of saved marks applied by the same writer
+  in memory and reopened strictly; the next
   Save writes from the opened document, not from the preview. A comment written into its
   highlight has no appearance of its own, so its icon is a canvas item. "Show all" off hides
   only unsaved highlights.
@@ -1567,6 +1611,21 @@ fallback switch` (`SAFEPDF_VIEWER_SMOKE_MODE=fallback`): the release `viewer` ig
 `SAFEPDF_VIEWER_WORKER=0` and refuses the open without a worker executable; `viewer-dev`
 renders in-process in both cases and says so; release opens make no parse here
 (`parsed false`).
+
+Save and the preview through the worker (13.14b) have the case `13.14b save`
+(`SAFEPDF_VIEWER_SMOKE_MODE=savewk`, `Viewer.smokeSaveWk`, deadline 4 s) on a copy of the
+two-page PDF: a highlight, then Save into the opened file with workers that sleep ten minutes
+before `saveBuild` and, separately, before the fresh worker's `strictCheck`: each ends after the
+deadline with `cannot save to doc.pdf: the document took too long …`, the 10 ms heartbeat's
+largest gap stays under 250 ms, the file is byte-identical to its original, no temporary file
+is left and the marks stay unsaved; then the save succeeds (original bytes a prefix, `qpdf
+--check` when installed) and the file is reopened; the saved highlight recoloured is previewed
+through the worker (the preview session spawns a worker, the document's session none, the page
+text still answers, the pixel under the highlight changes); a highlight on
+`Tests/adversarial/objstm-annots.pdf` (a page over the 4,096-annotation cap) is refused with the
+message and the file stays untouched; opening B while A's open is stalled opens B well within
+the deadline (Linux sandbox, 2026-12-05: both stalled saves ended after 4,013–4,014 ms with
+heartbeat gaps of 13 ms, the good save took 58 ms, B opened 35 ms after it was asked for).
 
 Selection and search (8.2c) run in a second smoke variant
 (`SAFEPDF_VIEWER_SMOKE_MODE=text`, `Viewer.smokeText`) on a generated two-page Helvetica PDF:

@@ -1,7 +1,7 @@
-import SafePdf.Api
 import SafePdf.Shell.App.BibLean.Http
 import SafePdf.Shell.App.BibLean.Text
 import SafePdf.Shell.Worker.Client
+import SafePdf.Shell.App.Save
 
 /-!
 # `viewer --biblean`: launch as bib-lean's reader (task 10.1; Plan.md §6 Phase 10)
@@ -204,12 +204,6 @@ structure Opened where
 /-- The number of pages (from the worker's facts). -/
 def Opened.pageCount (o : Opened) : Nat := o.facts.pages.length
 
-/-- **The parse of this process that Save still needs** (`Save.buildNow` in `annotsDemo` and the
-self-test; task 13.14b moves Save to the worker): `SafePdf.Api.openBytes` of the bytes, made
-only when called. -/
-def Opened.forSave (o : Opened) : Except String SafePdf.Api.Document :=
-  (SafePdf.Api.openBytes o.bytes).mapError (·.message)
-
 /-- Why a launch failed, with the contract's exit code (§5). -/
 inductive Failure where
   /-- A usage error: bad `BIBLEAN_SERVER`, `BIBLEAN_ATTACHMENT` or arguments (exit 2). -/
@@ -279,6 +273,18 @@ def workerExe : IO System.FilePath := return (← IO.appDir) / "worker"
 
 /-- The document id of the launch's worker session. -/
 def docId : Nat := 1
+
+/-- **Save through the document worker** (task 13.14b; `annotsDemo` and the self-test, as the
+window's Save to library): the IV seed from this process (`Save.seedOf`: fresh randomness when
+the facts say the document is encrypted) and its clock's date, `saveBuild` in the launch's
+worker session, `bytes ++ update`, `strictCheck` of that in a fresh worker
+(`Worker.Session.saveBytes`): the checked bytes, the marks read back and the number of marks
+written or deleted — `Save.build`'s result, without a parse in this process. -/
+def Opened.saveBytes (o : Opened) (store : Shell.App.Marks.Store) :
+    IO (Except String (ByteArray × List Shell.App.Marks.Mark × Nat)) := do
+  match ← Shell.App.Save.seedOf o.facts.protection.methods.isSome with
+  | .error e => return .error e
+  | .ok seed => o.worker.saveBytes docId o.bytes store (← Shell.App.Save.nowDate) seed
 
 /-- **Opens `bytes` in a document worker** (task 13.14a): a session of the executable `exe`
 (empty environment, the viewer's resource fences and the default limits, the 20 s deadline),

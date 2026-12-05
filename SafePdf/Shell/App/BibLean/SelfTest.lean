@@ -9,13 +9,14 @@ asks of a viewer, so the contract can be checked with `biblean open KEY --reader
 viewer --biblean --self-test'` (`scripts/biblean-contract.sh`) and with our stub server,
 without a display. Unverified shell code; it reuses the launch (`Launch.openFromBibLean`),
 the annotation conversion (`Annots`), the detection (`Text`) and the Phase 9 writer
-(`Save.build`) exactly as the window does.
+(`Save.build`, run by the document worker since task 13.14b: `Launch.Opened.saveBytes`) exactly
+as the window does.
 
 **The sequence** (`run`):
 
 1. **Launch** (`Launch.openFromBibLean`): the token from file descriptor 3, `BIBLEAN_SERVER`,
    `BIBLEAN_ATTACHMENT`, `BIBLEAN_PAGE` / `--page N`; `GET /api/attachments/{key}/file` into
-   `Api.openBytes`, `GET /api/items/{key}` (stored annotations, parent, title).
+   the document worker (`Launch.openInWorker`, task 13.14a), `GET /api/items/{key}` (stored annotations, parent, title).
 2. **Two deterministic marks on page 1** (`addSelfTestMarks`): a yellow highlight over the first
    word of page 1 (`Select.wordAt` on the page's glyph cells; on a page without text, the
    fixed box `fallbackQuad` near the CropBox's upper-left corner) and a yellow note with the
@@ -35,7 +36,8 @@ the annotation conversion (`Annots`), the detection (`Text`) and the Phase 9 wri
    (`200` expected).
 5. **`PUT /api/attachments/{key}/file`** with the re-saved file: `Save.build` (the incremental
    update of Plan S8/C7, checked by reopening it strictly and reading the marks back) of the
-   store's unsaved marks; the answer must be `200`. When every mark is already in the file the
+   store's unsaved marks — since task 13.14b the worker's `saveBuild` update appended to the
+   bytes read and checked by `strictCheck` in a fresh worker (`Launch.Opened.saveBytes`); the answer must be `200`. When every mark is already in the file the
    step is skipped (`put: skipped …`): bib-lean would only store an identical revision.
 
 **Output** (stdout; one `name: value` line per step, then the verdict line
@@ -232,10 +234,9 @@ def run (argPage : Option Nat) : IO UInt32 := do
   if s.unsaved.isEmpty then
     IO.println "put: skipped (every mark is already in the file)"
   else
-    -- Task 13.14b moves Save to the worker; until then it parses here (`Opened.forSave`).
-    match ← (match o.forSave with
-        | .ok d => Save.buildNow d.limits d.doc s
-        | .error e => pure (.error e)) with
+    -- Task 13.14b: Save through the document worker (`saveBuild`, then `strictCheck` in a
+    -- fresh worker), as the window's Save to library.
+    match ← o.saveBytes s with
     | .error e => failed "put" s!"cannot re-save: {e}"
     | .ok (bytes, got, _) =>
       if bytes.size > Annots.maxPutBytes then

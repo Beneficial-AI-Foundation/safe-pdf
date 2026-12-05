@@ -166,11 +166,20 @@ byte-equal to in-process rendering through the confined worker.
     (also during a preview) and never extracts in this process. ~~At open it also waits on the
     worker's outline for up to the 20 s deadline on the UI thread~~ — **done (13.14a)**: the
     outline is asynchronous. bib-lean's open before the window and its page text/text index
-    (`Launch`, `Sync.pageInfo`) go through a worker session too (13.14a). **Still here (task
-    13.14b):** `Save.preview` on every edit of a saved mark (a strict reparse), `Save.build`
-    with its strict reopen and read-back (145 + 87 ms on the wide catalog), on a parse of the
-    read bytes made on first use (`Viewer.localDoc`); the reopen after a save now goes through
-    the worker.
+    (`Launch`, `Sync.pageInfo`) go through a worker session too (13.14a). ~~`Save.preview` on
+    every edit of a saved mark (a strict reparse), `Save.build` with its strict reopen and
+    read-back (145 + 87 ms on the wide catalog), on a parse of the read bytes made on first use
+    (`Viewer.localDoc`)~~ — **done (task 13.14b)**: Save, Save As…, Save to library and
+    bib-lean's probe/self-test saves take the update from the document worker's `saveBuild`
+    (IV seed and date from the GUI), append it to the bytes read, write the temporary file, run
+    `strictCheck` in a fresh worker and only then rename; the window keeps running while it
+    waits (a stalled worker ends at the deadline, nothing written); the preview of edited saved
+    marks is the worker's `preview` update, rendered from `bytes ++ update` by a second worker
+    session while text and links stay with the first; `Viewer.localDoc` and
+    `Launch.Opened.forSave` are gone; opening a file while another open is stalled no longer
+    waits for the deadline (`Session.ensureClient`). A release build parses nothing in the
+    viewer process; what remains is the development build's in-process fallback (`viewer-dev`)
+    and smoke-only comparisons.
   * **macOS app** (until task 13.15): `Api.openBytes` three times per open on the main thread
     (the document, the marks model, and the worker), a fourth time per saved-mark preview; Save,
     XFDF import and export on the main thread. **Since 13.15** the app process parses nothing
@@ -211,8 +220,8 @@ byte-equal to in-process rendering through the confined worker.
   `Xfdf.Limits`); layout arithmetic on worker-supplied numbers. The release builds keep **no
   in-process fallback** (pending the human's confirmation, see the ledger's Blocked list).
   Implemented by tasks 13.13–13.16: 13.13a/b (the requests) and 13.14a (the Tk open, outline,
-  hover, bib-lean and the fallback switch) are done, as marked in the bullets above; Save and
-  the preview (13.14b), the macOS shell (13.15) and the reach guard (13.16) are not yet.
+  hover, bib-lean and the fallback switch) and 13.14b (the Tk Save and preview) are done, as
+  marked in the bullets above; the macOS shell (13.15) and the reach guard (13.16) are not yet.
 * Running the worker inside an already sandboxed app (e.g. a future App-Sandboxed macOS
   shell) may make `sandbox_init` fail; the worker then refuses to serve (task 11.x decides).
 

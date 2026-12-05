@@ -1253,12 +1253,17 @@ def freshSeed : IO ByteArray := do
     throw (IO.userError "no randomness from the operating system")
   return parts.foldl (· ++ ·) ByteArray.empty
 
-/-- The IV seed for saving `doc`: fresh randomness (`freshSeed`) when it is encrypted, empty
-otherwise (nothing uses it); an error when an encrypted document gets no randomness. -/
-def seedFor (doc : Doc.Doc) : IO (Except String ByteArray) := do
-  if doc.file.crypt.isNone then return .ok ByteArray.empty
+/-- The IV seed for saving a document that is `encrypted` or not (task 13.14b: the GUIs know
+it from the document worker's facts, without a parse): fresh randomness (`freshSeed`) when it
+is encrypted, empty otherwise (nothing uses it); an error when an encrypted document gets no
+randomness. -/
+def seedOf (encrypted : Bool) : IO (Except String ByteArray) := do
+  if !encrypted then return .ok ByteArray.empty
   try return .ok (← freshSeed)
   catch e => return .error s!"cannot save an encrypted document: {oneLine (toString e)}"
+
+/-- The IV seed for saving `doc` (`seedOf` of whether it is encrypted). -/
+def seedFor (doc : Doc.Doc) : IO (Except String ByteArray) := seedOf doc.file.crypt.isSome
 
 /-! ## The expected output size (task 12.3b) -/
 
