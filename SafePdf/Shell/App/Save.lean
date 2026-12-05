@@ -1292,12 +1292,24 @@ def outputEstimate (doc : Doc.Doc) (store : Store) : Nat :=
   let (s, _) := (s.addHighlight 0 .yellow [⟨100, 698, 166, 708⟩]).getD (s, 0)
   updateEstimate s == 65536 + 16384 + 96 * 4
 
-/-- The bytes Save would write for the store's changes (`bytes` unchanged when there are
-none), checked as described in the module doc; an error message otherwise (also the
-protection policy's refusal, task 12.4). `ivSeed` feeds the AES IVs (`seedFor`). Also returns
-the marks read back and the number of marks written or deleted. -/
-def build (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String)
-    (ivSeed : ByteArray) : Except String (ByteArray × List Mark × Nat) := do
+/-- **The check of a Save's output** `out` (task 13.13b: the tail of `build`, also the worker's
+`strictCheck`, run in a fresh worker on `bytes ++ update`): `out` must reopen through the
+strict parser, and the marks read back (`readMarks`) must pass `verify` against the store
+(`written`, `gone`: the ids the plan wrote and deleted). Returns the marks read back. -/
+def checkOutput (limits : Limits) (out : ByteArray) (store : Store) (written gone : List Nat) :
+    Except String (List Mark) := do
+  let d ← match Api.openBytes out { limits, allowRepair := false } with
+    | .ok d => pure d
+    | .error e => throw s!"the result does not reopen strictly: {e.message}"
+  let got := readMarks d.doc limits
+  match verify (pageBox d.doc) (normalize store) written got gone with
+  | some msg => throw msg
+  | none => return got
+
+/-- **`build` with its plan** (task 13.13b; the worker's `saveBuild` answers the plan's
+`written` and `gone` ids with the update): the bytes, the marks read back and the plan. -/
+def buildPlan (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String)
+    (ivSeed : ByteArray) : Except String (ByteArray × List Mark × Plan) := do
   let plan ← edits doc (scan doc limits) store date
   let orig := doc.file.bytes
   if !plan.isEmpty then
@@ -1307,13 +1319,18 @@ def build (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String)
       | .ok b => pure b
       | .error e => throw (renderError e)
   if !isPrefix orig out then throw "internal: the original bytes are not a prefix of the result"
-  let d ← match Api.openBytes out { limits, allowRepair := false } with
-    | .ok d => pure d
-    | .error e => throw s!"the result does not reopen strictly: {e.message}"
-  let got := readMarks d.doc limits
-  match verify (pageBox d.doc) (normalize store) plan.written got plan.gone with
-  | some msg => throw msg
-  | none => return (out, got, plan.written.length + plan.gone.length)
+  let got ← checkOutput limits out store plan.written plan.gone
+  return (out, got, plan)
+
+/-- The bytes Save would write for the store's changes (`bytes` unchanged when there are
+none), checked as described in the module doc; an error message otherwise (also the
+protection policy's refusal, task 12.4). `ivSeed` feeds the AES IVs (`seedFor`). Also returns
+the marks read back and the number of marks written or deleted. (`buildPlan` and
+`checkOutput`, task 13.13b.) -/
+def build (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String)
+    (ivSeed : ByteArray) : Except String (ByteArray × List Mark × Nat) := do
+  let (out, got, plan) ← buildPlan limits doc store date ivSeed
+  return (out, got, plan.written.length + plan.gone.length)
 
 /-- **`build` now**: with the current date (`nowDate`) and a fresh IV seed (`seedFor`). -/
 def buildNow (limits : Limits) (doc : Doc.Doc) (store : Store) :

@@ -1551,6 +1551,39 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Shell.Worker.Serve.factsOf_pages_length
 #print axioms SafePdf.Shell.Worker.Serve.attachmentOf_size
 
+-- Task 13.13b: worker protocol, save, strict check and preview (Shell/Worker/Protocol.lean, Serve.lean)
+#print axioms SafePdf.Shell.Worker.Protocol.saveBuild_request_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.strictCheck_request_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.preview_request_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.saveBuild_request_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.strictCheck_request_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.preview_request_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.strictCheck_request_prefix
+#print axioms SafePdf.Shell.Worker.Protocol.save_request_stream
+#print axioms SafePdf.Shell.Worker.Protocol.frameRequest_fits
+#print axioms SafePdf.Shell.Worker.Protocol.saveUpdate_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.saveUpdate_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.saveUpdate_prefix
+#print axioms SafePdf.Shell.Worker.Protocol.checked_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.checked_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.checked_prefix
+#print axioms SafePdf.Shell.Worker.Protocol.preview_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.preview_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.preview_prefix
+#print axioms SafePdf.Shell.Worker.Protocol.save_stream
+#print axioms SafePdf.Shell.Worker.Protocol.encItems_nat_size_le
+#print axioms SafePdf.Shell.Worker.Protocol.ids_size_le
+#print axioms SafePdf.Shell.Worker.Protocol.bytes_valid_of_le
+#print axioms SafePdf.Shell.Worker.Protocol.saveUpdate_fits
+#print axioms SafePdf.Shell.Worker.Protocol.default_saveUpdate_room
+#print axioms SafePdf.Shell.Worker.Protocol.preview_fits
+#print axioms SafePdf.Shell.Worker.Serve.append_extract_of_isPrefix
+#print axioms SafePdf.Shell.Worker.Serve.saveBuildOf_update
+#print axioms SafePdf.Shell.Worker.Serve.saveBuildOf_error
+#print axioms SafePdf.Shell.Worker.Serve.strictCheckOf_eq
+#print axioms SafePdf.Shell.Worker.Serve.previewOf_update
+#print axioms SafePdf.Shell.Worker.Serve.previewOf_none
+
 
 -- Task 13.36: radix fallback of the crossing sort; fills within the render work allowance.
 #print axioms SafePdf.Core.Raster.Fill.radixAct_size

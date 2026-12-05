@@ -18,8 +18,11 @@ bytes; the worker decodes the GUI's requests. Entry points:
 decodes back to the same message (`decodeBody c (c.enc m) = .ok m`; for frames and streams,
 every message of the result). A decoded frame ends inside the buffer.
 
-Inputs: encodings of random messages (every response and request constructor; strings with
-non-ASCII text, rationals, large natural numbers, nested lists, images), framed or not,
+Inputs: encodings of random messages (every response and request constructor, listed
+explicitly in `gResponse` and `gRequest`: since tasks 13.13a/13.13b also the document facts with
+every kind of fact, attachments, marks stores, Save updates with id lists, strict-check results
+and previews; strings with non-ASCII text, rationals, large natural numbers, nested lists,
+images), framed or not,
 concatenated frames, mutated, or random bytes. With `--long`, messages with `10^3 ..` list
 items or pixels up to `--long-bytes` (text with many glyphs, selection indexes, outlines, link
 lists, images, a document to open), mutated or not.
@@ -101,9 +104,153 @@ def gGlyph (g : Rng) : Glyph × Rng :=
   let (d, g) := g.below 4; let (v, g) := g.oneIn 2; let (i, g) := gNat g; let (q, g) := gNat g
   (⟨t, o, b, s, d, v, i, q⟩, g)
 
+/-! ### Tasks 13.13a and 13.13b: facts, marks and stores
+
+These messages carry many numbers; `gNat` gives one above the codec's range (`2^140`) about
+one time in six, which would make nearly every facts answer or store invalid (an input for the
+decoders' error paths, but never a decoded message for the round trip). Their numbers come from
+`gNatV`, which keeps `gNat`'s spread within the range. -/
+
+/-- A random natural number within the codec's range. -/
+def gNatV (g : Rng) : Nat × Rng := let (x, g) := gNat g; (x % 2 ^ 139, g)
+
+/-- A random rational within the codec's range. -/
+def gRatV (g : Rng) : Rat × Rng :=
+  let (n, g) := gNatV g
+  let (d, g) := g.below 1000
+  let (s, g) := g.oneIn 3
+  let q : Rat := (n : Rat) / ((d + 1 : Nat) : Rat)
+  (if s then -q else q, g)
+
+/-- A random point within the codec's range. -/
+def gPtV (g : Rng) : Pt × Rng := let (x, g) := gRatV g; let (y, g) := gRatV g; (⟨x, y⟩, g)
+
+/-- A random box within the codec's range. -/
+def gBoxV (g : Rng) : Box × Rng :=
+  let (a, g) := gRatV g; let (b, g) := gRatV g; let (c, g) := gRatV g; let (d, g) := gRatV g
+  (⟨a, b, c, d⟩, g)
+
+/-- Random raw bytes (a name or title as the core keeps it). -/
+def gRaw (g : Rng) : List UInt8 × Rng := let (s, g) := gStr g; (s.toUTF8.toList, g)
+
+/-- A random option. -/
+def gOpt {α : Type} (f : Rng → α × Rng) (g : Rng) : Option α × Rng :=
+  let (k, g) := g.oneIn 3
+  if k then (none, g) else let (x, g) := f g; (some x, g)
+
+/-- A random object reference. -/
+def gRef (g : Rng) : (Nat × Nat) × Rng := let (n, g) := gNatV g; let (k, g) := g.below 3; ((n, k), g)
+
+/-- A random list of ids. -/
+def gIds (g : Rng) (n : Nat) : List Nat × Rng := let (k, g) := g.below (n + 2); gList gNatV g k
+
+/-- A random highlight colour. -/
+def gColor (g : Rng) : Shell.App.Marks.Color × Rng :=
+  g.pick #[.yellow, .green, .blue, .pink, .red] .yellow
+
+/-- A random RGB colour (sometimes out of the byte range: the codec carries any number). -/
+def gRgb (g : Rng) : Shell.App.Marks.Rgb × Rng :=
+  let (r, g) := g.below 256; let (x, g) := g.below 256; let (b, g) := gNatV g; ((r, x, b), g)
+
+/-- A random mark (every kind and anchor) with lists of about `n` items. -/
+def gMark (g : Rng) (n : Nat) : Shell.App.Marks.Mark × Rng :=
+  let (id, g) := gNatV g; let (p, g) := gNatV g; let (c, g) := gColor g
+  let (k, g) := g.below 5
+  let (t, g) := gStr g
+  let (pt, g) := gPtV g
+  match k with
+  | 0 => let (qs, g) := gList gBoxV g (n % 7 + 1); (⟨id, p, c, .highlight qs⟩, g)
+  | 1 => let (qs, g) := gList gBoxV g (n % 3 + 1); (⟨id, p, c, .note t (.quads qs)⟩, g)
+  | 2 => (⟨id, p, c, .note t (.point pt)⟩, g)
+  | 3 => let (z, g) := gNatV g; let (rgb, g) := gRgb g; (⟨id, p, c, .freeText t pt z rgb⟩, g)
+  | _ =>
+    let (ss, g) := gList (fun g => let (k, g) := g.below (n + 2); gList gPtV g k) g (n % 4)
+    let (w, g) := gNatV g; let (o, g) := g.below 101; let (rgb, g) := gRgb g
+    (⟨id, p, c, .ink ss w o rgb⟩, g)
+
+/-- A random marks store. -/
+def gStore (g : Rng) (n : Nat) : Shell.App.Marks.Store × Rng :=
+  let (ms, g) := gList (gMark · n) g n
+  let (next, g) := gNatV g
+  let (saved, g) := gIds g n
+  let (base, g) := gList (gMark · n) g (n / 3)
+  ({ marks := ms.toArray, nextId := next, saved, base }, g)
+
+/-- A random rectangle (corners in order, as `Rect.ofCorners` makes them). -/
+def gRect (g : Rng) : Core.Doc.Rect × Rng :=
+  let (a, g) := gDec g; let (b, g) := gDec g; let (c, g) := gDec g; let (d, g) := gDec g
+  (Core.Doc.Rect.ofCorners (a.getD ⟨0, 0⟩) (b.getD ⟨1, 0⟩) (c.getD ⟨-3, 2⟩) (d.getD ⟨7, 1⟩), g)
+
+/-- Random document facts with lists of about `n` items. -/
+def gFacts (g : Rng) (n : Nat) : DocFacts × Rng :=
+  let (pages, g) := gList (fun g =>
+    let (b, g) := gBoxV g; let (r, g) := g.below 4; let (l, g) := gStr g
+    ((⟨b, r, l⟩ : PageFacts), g)) g n
+  let (layout, g) := gOpt (fun g => g.pick #[Core.Doc.OpenSettings.PageLayout.singlePage,
+    .oneColumn, .twoColumnLeft, .twoColumnRight, .twoPageRight] .singlePage) g
+  let (mode, g) := gOpt (fun g => g.pick #[Core.Doc.OpenSettings.PageMode.useNone, .useOutlines,
+    .useThumbs, .fullScreen, .useOC] .useNone) g
+  let (dest, g) := gOpt (fun g =>
+    let (nm, g) := gOpt gRaw g; let (r, g) := gRef g; let (p, g) := gOpt gNatV g
+    let (a, g) := gDec g; let (k, g) := g.oneIn 2
+    ((⟨nm, if k then .ref r.1 r.2 else .index (-(r.1 : Int)), p,
+      if k then .xyz a none a else .fit⟩ : DestFacts), g)) g
+  let (title, g) := gOpt gRaw g
+  let (b1, g) := g.oneIn 2
+  let (issues, g) := gList (fun g =>
+    let (k, g) := g.below 5; let (s, g) := gStr g; let (r, g) := gRaw g
+    ((match k with
+      | 0 => .badValue s | 1 => .actionIgnored r | 2 => .destUnresolved r
+      | 3 => .destNotInDocument | _ => .titleTooLong : Core.Doc.OpenSettings.Issue), g)) g (n % 4)
+  let openSettings : OpenFacts :=
+    { layout, mode, dest, title, issues,
+      prefs := { hideToolbar := b1, direction := if b1 then .r2l else .l2r,
+                 nonFullScreen := if b1 then .useThumbs else .useNone } }
+  let (layers, g) := gOpt (fun g =>
+    let (gs, g) := gList (fun g =>
+      let (k, g) := gRef g; let (nm, g) := gRaw g; let (v, g) := g.oneIn 2
+      ((⟨k, nm, v⟩ : GroupFacts), g)) g (n % 5)
+    let (nm, g) := gRaw g
+    let (on, g) := gList gRef g (n % 3)
+    let (off, g) := gList gRef g (n % 3)
+    let (order, g) := gList (fun g =>
+      let (k, g) := g.oneIn 2; let (r, g) := gRef g; let (l, g) := gOpt gRaw g
+      let (c, g) := g.below 4
+      ((if k then .group r else .node l c : OrderItem), g)) g (n % 6)
+    let (rb, g) := gList (fun g => gList gRef g 2) g (n % 3)
+    let (locked, g) := gList gRef g (n % 2)
+    let (bs, g) := g.pick #[Core.Doc.OptionalContent.BaseState.on, .off, .unchanged] .on
+    ((⟨gs, nm, bs, on, off, order, rb, locked⟩ : LayersFacts), g)) g
+  let (entries, g) := gList (fun g =>
+    let (nm, g) := gStr g; let (fn, g) := gStr g; let (sz, g) := gOpt gNatV g
+    let (st, g) := gOpt gRef g; let (p, g) := gOpt gNatV g; let (d, g) := gOpt gStr g
+    let (pr, g) := gOpt (fun g => g.pick #[Core.Doc.Attachments.Problem.notEmbedded, .badEF,
+      .notAStream] .badEF) g
+    (({ name := nm, fileName := fn, size := sz, stream := st, page := p, desc := d,
+        problem := pr } : Core.Doc.Attachments.Attachment), g)) g (n % 4)
+  let (icons, g) := gList (fun g =>
+    let (p, g) := gNatV g; let (r, g) := gRect g; let (e, g) := g.below 5
+    ((⟨p, r, e⟩ : Core.Doc.Attachments.Icon), g)) g (n % 3)
+  let (warn, g) := gNatV g
+  let (trunc, g) := g.oneIn 2
+  let (methods, g) := gOpt (fun g =>
+    let ms := #[Core.Crypt.Method.identity, .rc4, .aesv2, .aesv3]
+    let (a, g) := g.pick ms .rc4; let (b, g) := g.pick ms .aesv2; ((a, b), g)) g
+  let (sk, g) := g.below 3
+  let (sp, g) := gNatV g
+  let (saved, g) := gList (fun g =>
+    let (m, g) := gMark g n; let (r, g) := gOpt gRef g; let (pp, g) := gOpt gRef g
+    let (c, g) := gStr g; let (ci, g) := gOpt gNatV g; let (d, g) := gStr g
+    ((⟨m, r, pp, c, ci, d⟩ : SavedMark), g)) g (n % 5)
+  let (marks, g) := gList (gMark · n) g (n % 6)
+  ({ pages, openSettings, layers,
+     attachments := { entries, icons, warnings := warn, truncated := trunc }
+     protection := { methods, sig := match sk with | 0 => .unsigned | 1 => .signed | _ => .certified sp }
+     saved, marks }, g)
+
 /-- A random response with lists of about `n` items. -/
 def gResponse (g : Rng) (n : Nat) : Response × Rng :=
-  let (k, g) := g.below 10
+  let (k, g) := g.below 15
   match k with
   | 0 => let (p, g) := gNat g; let (a, g) := g.oneIn 2; let (b, g) := g.oneIn 2; (.docInfo p a b, g)
   | 1 =>
@@ -139,6 +286,13 @@ def gResponse (g : Rng) (n : Nat) : Response × Rng :=
     let (ds, g) := gList (fun g => g.below 4) g (n / 8 + 1)
     let (hs, g) := gList (fun g => g.oneIn 2) g n
     (.pageIndex cs ds hs, g)
+  | 10 => let (f, g) := gFacts g n; (.docFacts f, g)
+  | 11 => let (b, g) := g.bytes (n * 8); (.attachment b, g)
+  | 12 =>
+    let (u, g) := g.bytes (n * 16); let (w, g) := gIds g n; let (x, g) := gIds g n
+    (.saveUpdate u w x, g)
+  | 13 => let (ms, g) := gList (gMark · n) g n; (.checked ms, g)
+  | 14 => let (u, g) := gOpt (fun g => g.bytes (n * 16)) g; (.preview u, g)
   | _ =>
     let (xs, g) := gList (fun g =>
       let (b, g) := gBox g
@@ -158,7 +312,7 @@ def gResponse (g : Rng) (n : Nat) : Response × Rng :=
 
 /-- A random request (a document of about `n` bytes to open). -/
 def gRequest (g : Rng) (n : Nat) : Request × Rng :=
-  let (k, g) := g.below 10
+  let (k, g) := g.below 15
   let (p, g) := gNat g
   let oc : Core.Doc.OptionalContent.State := { known := [(1, 0), (2, 0)], off := [(2, 0)] }
   match k with
@@ -172,7 +326,17 @@ def gRequest (g : Rng) (n : Nat) : Request × Rng :=
   | 6 => (.links p, g)
   | 7 => (.quit, g)
   | 8 => (.pageIndex p none, g)
-  | _ => (.viewLinks p, g)
+  | 9 => (.viewLinks p, g)
+  | 10 => (.docFacts, g)
+  | 11 => let (i, g) := gNatV g; (.attachment i, g)
+  | 12 =>
+    let (s, g) := gStore g (n % 16); let (d, g) := gStr g; let (v, g) := g.bytes (n % 80)
+    (.saveBuild s d v, g)
+  | 13 =>
+    let (b, g) := g.bytes n; let (s, g) := gStore g (n % 16)
+    let (w, g) := gIds g (n % 16); let (x, g) := gIds g (n % 16)
+    (.strictCheck b s w x, g)
+  | _ => let (s, g) := gStore g (n % 16); let (d, g) := gStr g; (.preview s d, g)
 
 /-! ## Entry points -/
 
