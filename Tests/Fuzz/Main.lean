@@ -39,6 +39,11 @@ calls). A property violation (`Outcome.violation`: a round trip that does not ho
 writer's C7 checks) is a failure too. `--time-limit S` bounds the run time of each target (no
 new iteration starts after S seconds; `--time-limit-for NAME S` overrides it for one target).
 
+Memory (task 13.c3): after each target a `memory` line gives the peak resident set (Linux,
+`/proc/self/status`; the kernel's `VmHWM`, reset when the target starts). A target with a cap
+(`Target.maxRssMiB`; `worker`: 1024 MiB) is watched every 50 ms, and growing past the cap over
+the resident set at its start is a FAILURE that stops the campaign at once (exit code 3).
+
 Findings (`Tests/Fuzz/findings/README.md`): a problem a target found is not fixed by the
 fuzzing task; it is kept there and left out of the gating run by a narrow filter in its target,
 either by not generating its inputs (F2, F3: CMap inputs capped at 32 KiB) or by counting it as
@@ -216,6 +221,41 @@ def dump (cfg : Config) (t : Target) (it : Nat) (entry : String) (c : Case) : IO
   IO.FS.writeBinFile p c.input
   IO.println s!"fuzz: input written to {p}"
 
+/-! ## Memory (task 13.c3) -/
+
+/-- `VmRSS` and `VmHWM` of this process in KiB (Linux `/proc/self/status`; `none` elsewhere). -/
+def memKiB : IO (Option (Nat × Nat)) := do
+  let txt ← try IO.FS.readFile "/proc/self/status" catch _ => pure ""
+  let field (k : String) : Option Nat :=
+    match (txt.splitOn "\n").find? (·.startsWith k) with
+    | some l => ((l.drop k.length).toString.trimAscii.toString.splitOn " ").head?.bind (·.toNat?)
+    | none => none
+  return match field "VmRSS:", field "VmHWM:" with
+    | some r, some h => some (r, h)
+    | _, _ => none
+
+/-- Reset the kernel's peak resident set (`VmHWM`) to the current one (Linux: `5` into
+`/proc/self/clear_refs`); `false` when that is not possible. -/
+def resetPeak : IO Bool :=
+  try IO.FS.writeFile "/proc/self/clear_refs" "5"; return true catch _ => return false
+
+/-- Poll the resident set every 50 ms until `stop` is set, keeping the largest seen in `peak`
+(KiB). When it exceeds `startKiB + capMiB` MiB the campaign stops at once with a `FAIL memory`
+line and exit code 3: a generator or decoder that allocates without bound fails within 50 ms
+instead of being killed by the system. -/
+def watchMemory (name : String) (startKiB capMiB : Nat) (stop : IO.Ref Bool) (peak : IO.Ref Nat) :
+    IO Unit := do
+  while !(← stop.get) do
+    if let some (r, _) ← memKiB then
+      peak.modify (max · r)
+      if r > startKiB + capMiB * 1024 then
+        IO.println s!"fuzz: FAIL memory [{name}]: resident set {r / 1024} MiB, \
+          {(r - startKiB) / 1024} MiB above the {startKiB / 1024} MiB at the start, \
+          cap {capMiB} MiB; stopping"
+        (← IO.getStdout).flush
+        IO.Process.exit 3
+    IO.sleep 50
+
 /-- Run one target and print its summary: one line per entry point, then a total line with the
 input hash (same arguments → same summary lines, apart from timing-dependent slow counts; the
 slowest-call times are on separate `timing` and `calibration` lines). `abandoned0` counts the
@@ -229,6 +269,14 @@ def runTarget (cfg : Config) (t : Target) (abandoned0 : Nat) : IO Totals := do
   IO.println s!"fuzz: [{t.name}] iters={iters} seed={cfg.seed} max-len={cfg.maxLen} \
     long={cfg.long} long-bytes={cfg.longBytes} time-limit={timeLimit}s \
     budget={cfg.budgetBaseMs.getD t.baseMs}ms+{rate}us/KiB"
+  -- memory (task 13.c3): peak reset, start size, watcher for a target with a cap
+  let peakReset ← resetPeak
+  let startKiB := ((← memKiB).map (·.1)).getD 0
+  let stopWatch ← IO.mkRef false
+  let polled ← IO.mkRef startKiB
+  let watcher ← if t.maxRssMiB > 0 then
+      some <$> IO.asTask (prio := .dedicated) (watchMemory t.name startKiB t.maxRssMiB stopWatch polled)
+    else pure none
   let start ← IO.monoNanosNow
   let mut g : Rng := ⟨cfg.seed.toUInt64⟩
   let mut stats : Array Stat := t.entries.map (fun _ => {})
@@ -307,6 +355,23 @@ def runTarget (cfg : Config) (t : Target) (abandoned0 : Nat) : IO Totals := do
     s!"{t.entries[k]?.getD "?"}={(stats[k]?.getD {}).maxUsKiB}"
   IO.println s!"fuzz: [{t.name}] calibration (worst us/KiB on cases >= {calibMin} bytes): \
     {" ".intercalate rates}"
+  stopWatch.set true
+  if let some w := watcher then discard <| IO.wait w
+  let mem? ← memKiB
+  let peakKiB := max (← polled.get) (if peakReset then (mem?.map (·.2)).getD 0 else 0)
+  let growthKiB := peakKiB - startKiB
+  -- the peak varies between runs, so it is kept off the summary lines
+  if mem?.isSome then
+    IO.println s!"fuzz: [{t.name}] memory: peak resident set {peakKiB / 1024} MiB \
+      ({growthKiB / 1024} MiB above the {startKiB / 1024} MiB at the start{
+      if peakReset then "" else ", sampled"}), cap {
+      if t.maxRssMiB > 0 then s!"{t.maxRssMiB} MiB" else "none"}"
+  else
+    IO.println s!"fuzz: [{t.name}] memory: not measured (no /proc/self/status)"
+  if t.maxRssMiB > 0 && growthKiB > t.maxRssMiB * 1024 then
+    failures := failures + 1
+    IO.println s!"fuzz: FAIL memory [{t.name}]: peak {growthKiB / 1024} MiB above the start, \
+      cap {t.maxRssMiB} MiB"
   let elapsed := ((← IO.monoNanosNow) - start) / 1000000
   IO.println s!"fuzz: [{t.name}] total: iters={done} entry-points={t.entries.size} \
     slow-inputs={slowInputs} failures={failures} bytes={totalBytes} max-bytes={maxBytes} \

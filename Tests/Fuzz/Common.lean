@@ -444,5 +444,9 @@ structure Target where
   load : Config → Array (System.FilePath × ByteArray) → IO (Rng → Case × Rng)
   /-- The case of a given input (`--replay FILE`), for targets fed with plain bytes. -/
   replay : Config → ByteArray → Option Case := fun _ _ => none
+  /-- Memory cap in MiB (task 13.c3; `0`: none): the growth of the process's resident set over
+  its size when the target starts may not exceed it (checked every 50 ms while the target runs,
+  on Linux; a failure stops the campaign with exit code 3). -/
+  maxRssMiB : Nat := 0
 
 end SafePdf.Fuzz
