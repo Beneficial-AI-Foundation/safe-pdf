@@ -54,66 +54,93 @@ A deterministic set derived from the cyclic files, all length-preserving unless 
 ## Long-structure files (task 13.5; Plan.md §6 Phase 13, M13 part 1)
 
 The files of `longFiles` (written by `generate.py`, see `Tests/adversarial/README.md`) are long
-but well-formed structures: a 1,000,000-segment path (filled, and stroked: 13.46), a
+but well-formed structures: a 1,000,000-segment path (filled, and stroked: 13.46; stroked with a
+shading and a tiling pattern: 13.56; dashed within and beyond the dash budget: 13.58), a
 32,000-glyph stroked text run (13.51, 13.54), 100,000-key dictionaries (catalog and
 inline image), 2,000 stacked clips, 10,000 full-page fills, and one file per super-linear probe
 of the scaling suite (`Tests/Scaling.lean`): page-tree kids, revisions (each adding an object),
-`/Font`, `/XObject`, `/ExtGState` and `/ColorSpace` lookups, catalog `/Dests` and `/Names /Dests`
-destinations, object-stream annotations, a flat outline, distinct fonts, and unclosed brackets in
-content streams (13.29), 4,097 annotations alternating between two over-share object streams
-(13.53), and eight object streams over their window share (13.57; `objstm-overshare.pdf`, in
-`Tests/adversarial-heavy`: it decodes 1 GiB from 40 KB in the plain paths, the repair scan and
-the writer, so it is kept out of the fuzzers' seed directories). They skip the per-object entry points above and run, through the public
-API, the stages
+`/Font` (direct and indirect), `/XObject`, `/ExtGState` and `/ColorSpace` lookups, catalog
+`/Dests` and `/Names /Dests` destinations, object-stream annotations, a flat outline, distinct
+fonts, and unclosed brackets in content streams (13.29), 4,097 annotations alternating between
+two over-share object streams (13.53), eight object streams over their window share (13.57;
+`objstm-overshare.pdf`, kept in `Tests/adversarial-heavy` until 13.60 and 13.63 bounded the
+writer's and the repair scan's decodes, moved back by 13.38), and number tokens longer than the
+255-byte cap (13.61; 302 bytes in the page dictionary and in a content stream, and 4,000,002
+bytes in a content stream). They skip the per-object entry points above and run, through the
+public API, the stages
 * `open`: `Api.openBytes` (summary: pages, repaired);
 * `interpret`: every page's content through `Core.Content.runBytes` (`interpretDoc`);
 * `text`: `Api.pageText` of every page; `render`: `Api.renderPage` of every page at 72 dpi;
 * where the file is about them: `partial` (`Api.renderPagePartial`), `links` (`Api.pageLinks`),
   `outline` (`Api.outline`).
 Each stage has an expected outcome and a **time budget** (one call, all pages), multiplied by
-`SAFEPDF_TIME_SCALE`. `clip-stack.pdf`, `full-fills.pdf`, `long-path.pdf`, `long-stroke.pdf` and
-`long-stroked-text.pdf` end their render in `limitExceeded .renderWork` (13.4b, 13.46, 13.54),
-`clip-stack.pdf`, `full-fills.pdf` and `long-stroked-text.pdf` also with the partial page; everything else finishes. `SAFEPDF_ADV_LONG_REPEAT=k` times each stage `k` times and checks the minimum.
+`SAFEPDF_TIME_SCALE`. `clip-stack.pdf`, `full-fills.pdf`, `long-path.pdf`, the six
+`long-stroke*.pdf` and `long-stroked-text.pdf` end their render in `limitExceeded .renderWork`
+(13.4b, 13.46, 13.54, 13.56, 13.58), all of them but `long-path.pdf` and `long-stroke.pdf` also
+with the partial page; `long-number-box.pdf` does not open (the page object's 302-byte number is
+`badNumber`, in the strict parser and in repair); everything else finishes.
+`SAFEPDF_ADV_LONG_REPEAT=k` times each stage `k` times and checks the minimum.
 
 **Budgets** = max(2 s, 4 × the local minimum of three runs, rounded up to a second). Measured
-2026-12-04 (`SAFEPDF_ADV_LONG_REPEAT=3`, release build, 8-core arm64 sandbox with other builds
-running, load 5–8), as `stage min-ms/budget-ms`:
+2026-12-05 (13.38) as the suite runs them, one call per stage in a fresh process, minimum of
+three processes (release build, 8-core arm64 sandbox, other agents building, load 2–4), as
+`stage min-ms/budget-ms`. Fresh processes rather than `SAFEPDF_ADV_LONG_REPEAT=3`: the
+per-document caches make a repeated call much faster than the suite's single one
+(`objstm-overshare.pdf` text 1.5 s, then 2 ms; `objstm-cache.pdf` text 0.97 s, then 0.49 s;
+`objstm-redecode.pdf` text 0.67 s, then 0.35 s). The whole suite takes about 32 s here.
 
 | File | Stages |
 |---|---|
-| `long-path.pdf` | open 0.12/2000 · interpret 813.4/4000 · text 783.6/4000 · render 466.1/2000 (13.36, 2026-12-05) |
-| `long-stroke.pdf` | open 0.13/2000 · interpret 428.7/4000 · text 430.3/4000 · render 931.0/4000 (13.46, 2026-12-05; render 663.1 since 13.54) |
-| `long-stroked-text.pdf` | open 0.13/2000 · interpret 0.34/2000 · text 158.6/2000 · render 440.3/2000 · partial 441.3/2000 (13.54, 2026-12-05) |
-| `wide-dict.pdf` | open 88.2/2000 · interpret 0.05/2000 · text 17.7/2000 · render 24.6/2000 |
-| `wide-inline-dict.pdf` | open 0.13/2000 · interpret 113.4/2000 · text 112.4/2000 · render 124.7/2000 |
-| `clip-stack.pdf` | open 0.12/2000 · interpret 8.2/2000 · text 8.5/2000 · render 695.4/3000 · partial 695.5/3000 |
-| `full-fills.pdf` | open 0.13/2000 · interpret 22.7/2000 · text 23.2/2000 · render 155.4/2000 · partial 158.0/2000 |
-| `page-tree-kids.pdf` | open 91.8/2000 · interpret 2.4/2000 · text 3248.4/13000 · render 3444.1/14000 |
-| `many-revisions.pdf` | open 7.8/2000 · interpret 0.01/2000 · text 0.10/2000 · render 0.14/2000 |
-| `lookups-font.pdf` | open 14.1/2000 · interpret 55.6/2000 · text 399.5/2000 · render 672.7/3000 |
-| `lookups-font-indirect.pdf` | open 0.19/2000 · interpret 422.0/2000 · text 433.8/2000 · render 439.4/2000 |
-| `lookups-xobject.pdf` | open 13.4/2000 · interpret 178.2/2000 · text 196.3/2000 · render 226.9/2000 |
-| `lookups-extgstate.pdf` | open 15.8/2000 · interpret 109.8/2000 · text 128.4/2000 · render 175.4/2000 |
-| `lookups-colorspace.pdf` | open 34.2/2000 · interpret 120.9/2000 · text 155.6/2000 · render 212.3/2000 |
-| `distinct-fonts.pdf` | open 7.5/2000 · interpret 17.2/2000 · text 2158.9/9000 · render 4209.1/17000 |
-| `dests-names.pdf` | open 34.5/2000 · interpret 0.05/2000 · text 3861.3/16000 · render 3857.5/16000 · links 4.2/2000 |
-| `dests-name-tree.pdf` | open 1.1/2000 · interpret 0.05/2000 · text 801.7/4000 · render 818.5/4000 · links 3691.6/15000 |
-| `objstm-annots.pdf` | open 6.1/2000 · interpret 0.18/2000 · text 22.3/2000 · render 18.1/2000 · links 18.1/2000 (13.37, all members in one stream, one run) |
-| `objstm-pages.pdf` | open 18.9/2000 · interpret 0.66/2000 · text 17.6/2000 · render 78.6/2000 (13.37, one run) |
-| `objstm-cache.pdf` | open 0.38/2000 · interpret 0.25/2000 · text 488.6/4000 · render 981.3/4000 (13.43, 2026-12-05; a single run's text, which also decodes the 32 kept containers, takes 1.0 s) |
-| `objstm-redecode.pdf` | open 1.7/2000 · interpret 0.01/2000 · text 336.3/2000 · render 326.9/2000 · links 336.9/2000 (13.53, 2026-12-05, min of 3; before 13.53 inspector text 663 s, raster 647 s, pages 632 s: one decode of a 40 MiB container per annotation) |
-| `objstm-overshare.pdf` | open 1.3/2000 · interpret 0.18/2000 · text 1488.2/6000 · render 2.0/2000 · links 1.2/2000 (13.57, 2026-12-05, one run; text decodes the eight containers up to their 96 MiB cap, the later stages find the failures kept; before 13.57 inspector text 56 s, raster 30 s, pages over 180 s) |
-| `flat-outline.pdf` | open 7.7/2000 · interpret 0.07/2000 · text 2.6/2000 · render 4.9/2000 · outline 249.0/2000 |
-| `unclosed-brackets.pdf` | open 0.19/2000 · interpret 245.2/2000 · text 229.4/2000 · render 222.2/2000 |
+| `long-path.pdf` | open 0.14/2000 · interpret 475.8/2000 · text 459.0/2000 · render 499.2/2000 |
+| `long-stroke.pdf` | open 0.20/2000 · interpret 458.0/2000 · text 462.9/2000 · render 514.0/3000 |
+| `long-stroke-shading.pdf` | open 0.21/2000 · interpret 465.3/2000 · text 461.4/2000 · render 524.1/3000 · partial 524.6/3000 |
+| `long-stroke-tiling.pdf` | open 0.20/2000 · interpret 455.0/2000 · text 459.4/2000 · render 517.3/3000 · partial 518.5/3000 |
+| `long-stroke-dashed.pdf` | open 0.19/2000 · interpret 462.8/2000 · text 455.1/2000 · render 1310.3/6000 · partial 1313.3/6000 |
+| `long-stroke-dashed-solid.pdf` | open 0.18/2000 · interpret 462.1/2000 · text 451.4/2000 · render 861.2/4000 · partial 865.5/4000 |
+| `long-stroked-text.pdf` | open 0.19/2000 · interpret 0.48/2000 · text 161.0/2000 · render 465.0/2000 · partial 457.5/2000 |
+| `wide-dict.pdf` | open 87.2/2000 · interpret 2.1/2000 · text 12.6/2000 · render 5.9/2000 |
+| `wide-inline-dict.pdf` | open 0.16/2000 · interpret 106.9/2000 · text 106.7/2000 · render 117.0/2000 |
+| `clip-stack.pdf` | open 0.17/2000 · interpret 6.0/2000 · text 6.0/2000 · render 650.4/3000 · partial 658.4/3000 |
+| `full-fills.pdf` | open 0.15/2000 · interpret 15.8/2000 · text 16.1/2000 · render 152.7/2000 · partial 145.3/2000 |
+| `page-tree-kids.pdf` | open 72.7/2000 · interpret 2.9/2000 · text 73.0/2000 · render 297.2/2000 |
+| `many-revisions.pdf` | open 7.7/2000 · interpret 0.07/2000 · text 0.10/2000 · render 0.12/2000 |
+| `lookups-font.pdf` | open 13.9/2000 · interpret 44.0/2000 · text 294.1/2000 · render 451.2/2000 |
+| `lookups-font-indirect.pdf` | open 2.5/2000 · interpret 55.5/2000 · text 305.3/2000 · render 483.6/2000 |
+| `lookups-xobject.pdf` | open 14.8/2000 · interpret 136.0/2000 · text 151.7/2000 · render 173.5/2000 |
+| `lookups-extgstate.pdf` | open 16.5/2000 · interpret 74.0/2000 · text 91.8/2000 · render 126.1/2000 |
+| `lookups-colorspace.pdf` | open 34.0/2000 · interpret 82.7/2000 · text 116.0/2000 · render 153.9/2000 |
+| `distinct-fonts.pdf` | open 21.7/2000 · interpret 44.0/2000 · text 317.6/2000 · render 293.4/2000 |
+| `dests-names.pdf` | open 35.8/2000 · interpret 1.2/2000 · text 28.6/2000 · render 22.2/2000 · links 23.3/2000 |
+| `dests-name-tree.pdf` | open 2.4/2000 · interpret 0.12/2000 · text 29.9/2000 · render 23.6/2000 · links 38.2/2000 |
+| `objstm-annots.pdf` | open 5.7/2000 · interpret 0.10/2000 · text 22.7/2000 · render 18.2/2000 · links 17.1/2000 |
+| `objstm-pages.pdf` | open 20.3/2000 · interpret 0.72/2000 · text 18.1/2000 · render 73.9/2000 |
+| `objstm-cache.pdf` | open 0.41/2000 · interpret 0.28/2000 · text 974.6/4000 · render 617.3/3000 |
+| `objstm-redecode.pdf` | open 2.0/2000 · interpret 0.06/2000 · text 666.2/3000 · render 354.3/2000 · links 351.1/2000 |
+| `objstm-overshare.pdf` | open 1.3/2000 · interpret 0.17/2000 · text 1496.8/6000 · render 2.0/2000 · links 1.2/2000 |
+| `flat-outline.pdf` | open 5.2/2000 · interpret 0.30/2000 · text 1.5/2000 · render 0.16/2000 · outline 124.5/2000 |
+| `unclosed-brackets.pdf` | open 0.15/2000 · interpret 163.4/2000 · text 160.9/2000 · render 162.2/2000 |
+| `long-number-box.pdf` | open 0.02/2000 |
+| `long-number-content.pdf` | open 0.02/2000 · interpret 0.01/2000 · text 0.01/2000 · render 0.05/2000 |
+| `long-number-huge.pdf` | open 0.03/2000 · interpret 3.9/2000 · text 3.8/2000 · render 3.8/2000 |
 
-The inspector (`inspect --view V file`, wall clock with process start, min of three, same day)
-stays within the same budgets for every file and view (`summary`, `objects`, `pages`,
+13.38 restored the sizes 13.5 had cut while the paths were quadratic: `lookups-font-indirect.pdf`
+1,000 → 30,000 lookups (13.5: interpret 422 ms at 1,000), `dests-names.pdf` 1,000 → 4,096 links
+(the `Core.Annot.maxAnnots` a page is read for; text 3,861 ms at 1,000 before 13.37),
+`dests-name-tree.pdf` 1,000 → 4,096 links into 10,000 → 30,000 names (links 3,692 ms at 1,000
+into 10,000), `page-tree-kids.pdf` object streams of 100 → 1,000 members (text 3,248 ms, render
+3,444 ms with 100 before 13.37), `distinct-fonts.pdf` 10,000 → 30,000 fonts (text 2,159 ms at
+10,000 before 13.37); every budget is now at most 6 s.
+
+The inspector (`inspect --view V file`, wall clock with process start, min of three; measured by
+13.5 on 2026-12-04, before 13.33, 13.36 and 13.37, not re-measured by 13.38) stayed within the
+budgets of that time for every file and view (`summary`, `objects`, `pages`,
 `outline`, `ops`, `text`, `raster`; all exit 0). The slowest: `long-path.pdf` raster 60.0 s
 (render work limit reported; 0.5 s since 13.36), `page-tree-kids.pdf` text 3.8 s / raster 5.6 s,
 `objstm-annots.pdf` text 5.7 s / raster 5.5 s, `distinct-fonts.pdf` text 3.8 s / raster 4.7 s,
 `dests-names.pdf` text 4.3 s / raster 3.8 s; every other view of every file is under 1.4 s.
 
-**Findings** (not fixed here; the budgets document the current behaviour, which is bounded):
+**Findings** (of 13.5 and later tasks; the budgets document the current behaviour, which is
+bounded):
 * `long-path.pdf` (render), **fixed by 13.36**: one fill of n segments cost 1.05 s at
   n = 62,000, 2.48 s at 125,000, 8.2 s at 250,000 (already `renderWork`) and 63–69 s at
   1,000,000 before `limitExceeded .renderWork`. Causes: the active-edge filler fell back to
@@ -143,10 +170,11 @@ stays within the same budgets for every file and view (`summary`, `objects`, `pa
   group now cut by `Fill.fillEdgesCountedR`): 2.71 s / 527 MB → 0.25 s / 222 MB.
   `long-stroke.pdf`: 0.92 s / 750 MB → 0.70 s / 479 MB (its single 10⁶-segment subpath is
   still flattened and given its chords whole before the stroke starts).
-* Indirect `/Font` category dictionary (`/Resources << /Font 6 0 R >>`, `lookups-font-indirect.pdf`):
-  n `Tf` lookups are quadratic in `interpret`, `text` and `render` (0.50 / 2.06 / 7.7 s at
-  n = 1,000 / 2,000 / 4,000; 30,000 did not finish in 6 minutes). The direct dictionary
-  (`lookups-font.pdf`) is linear (text 0.10 / 0.22 / 0.41 s at 7,500 / 15,000 / 30,000).
+* *Fixed by 13.33.* Indirect `/Font` category dictionary (`/Resources << /Font 6 0 R >>`,
+  `lookups-font-indirect.pdf`): n `Tf` lookups were quadratic in `interpret`, `text` and `render`
+  (0.50 / 2.06 / 7.7 s at n = 1,000 / 2,000 / 4,000; 30,000 did not finish in 6 minutes). With
+  the frame's category cache 30,000 lookups take interpret 56 ms, text 305 ms, render 484 ms,
+  as the direct dictionary (`lookups-font.pdf`: 44 / 294 / 451 ms).
 * *Fixed by 13.37.* Annotations in object streams, `text` (annotations included) and `render`:
   every annotation fetch cost about the decode of its whole container (the content runner's
   `Text.docSource` fetched with the uncached `OpenDoc.getObject`). 4,000 links all in one
@@ -179,11 +207,13 @@ stays within the same budgets for every file and view (`summary`, `objects`, `pa
   (inspector 1.6 s each), then milliseconds (the failures are kept per document). The nested
   entry points of a call share one window (`Doc.withWindow` keeps an open one), so a render no
   longer opens one per `Text.docSource`.
-* `Api.pageLinks` with string-named destinations (`dests-name-tree.pdf`): one name-tree walk
-  per link; 4,096 links into trees of 7,500 / 15,000 / 30,000 names take 10 / 21 / 42 s. The
-  13.31 node cache serves `Core.Doc.Nav.pageLinks` (the scaling probe), not this path.
-* `distinct-fonts.pdf`: linear, but about 0.2 ms (text) and 0.4 ms (render) per distinct font
-  (20,000 fonts: 4.0 s and 7.8 s).
+* *No longer reproduces (13.38).* `Api.pageLinks` with string-named destinations
+  (`dests-name-tree.pdf`): 13.5 measured one name-tree walk per link, 4,096 links into trees of
+  7,500 / 15,000 / 30,000 names taking 10 / 21 / 42 s. On the 13.38 tree 4,096 links into
+  30,000 names take 38 ms.
+* *No longer reproduces (13.38).* `distinct-fonts.pdf`: 13.5 measured about 0.2 ms (text) and
+  0.4 ms (render) per distinct font (20,000 fonts: 4.0 s and 7.8 s); 30,000 fonts now take
+  text 318 ms, render 293 ms (about 0.01 ms per font).
 
 Paths are relative to the current directory: run `lake exe tests` from the repo root.
 -/
@@ -651,14 +681,38 @@ is about them. Budgets are set from local measurements (see the module doc). -/
 def longFiles : List (String × List StageRow) := [
     ("long-path.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
-       ⟨"interpret", .okEq "pages=1 forms=0 ops=1000003 items=1 warnings=0 truncated=false", 4000⟩,
-       ⟨"text", .okEq "pages=1 glyphs=0", 4000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=1000003 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
        ⟨"render", .errLimit .renderWork, 2000⟩]),
     ("long-stroke.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
-       ⟨"interpret", .okEq "pages=1 forms=0 ops=1000003 items=1 warnings=0 truncated=false", 4000⟩,
-       ⟨"text", .okEq "pages=1 glyphs=0", 4000⟩,
-       ⟨"render", .errLimit .renderWork, 4000⟩]),
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=1000003 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .errLimit .renderWork, 3000⟩]),
+    ("long-stroke-shading.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=1000004 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .errLimit .renderWork, 3000⟩,
+       ⟨"partial", .okEq "pages=1 complete=0", 3000⟩]),
+    ("long-stroke-tiling.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=1000004 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .errLimit .renderWork, 3000⟩,
+       ⟨"partial", .okEq "pages=1 complete=0", 3000⟩]),
+    ("long-stroke-dashed.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=1000004 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .errLimit .renderWork, 6000⟩,
+       ⟨"partial", .okEq "pages=1 complete=0", 6000⟩]),
+    ("long-stroke-dashed-solid.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=1000004 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .errLimit .renderWork, 4000⟩,
+       ⟨"partial", .okEq "pages=1 complete=0", 4000⟩]),
     ("long-stroked-text.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=9 items=1 warnings=0 truncated=false", 2000⟩,
@@ -690,8 +744,8 @@ def longFiles : List (String × List StageRow) := [
     ("page-tree-kids.pdf",
       [⟨"open", .okEq "pages=30000 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=30000 forms=0 ops=0 items=0 warnings=0 truncated=false", 2000⟩,
-       ⟨"text", .okEq "pages=30000 glyphs=0", 13000⟩,
-       ⟨"render", .okEq "pages=30000", 14000⟩]),
+       ⟨"text", .okEq "pages=30000 glyphs=0", 2000⟩,
+       ⟨"render", .okEq "pages=30000", 2000⟩]),
     ("many-revisions.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
@@ -701,11 +755,11 @@ def longFiles : List (String × List StageRow) := [
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=60003 items=30000 warnings=0 truncated=false", 2000⟩,
        ⟨"text", .okEq "pages=1 glyphs=30000", 2000⟩,
-       ⟨"render", .okEq "pages=1", 3000⟩]),
+       ⟨"render", .okEq "pages=1", 2000⟩]),
     ("lookups-font-indirect.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
-       ⟨"interpret", .okEq "pages=1 forms=0 ops=2003 items=1000 warnings=0 truncated=false", 2000⟩,
-       ⟨"text", .okEq "pages=1 glyphs=1000", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=60003 items=30000 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=30000", 2000⟩,
        ⟨"render", .okEq "pages=1", 2000⟩]),
     ("lookups-xobject.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
@@ -724,21 +778,21 @@ def longFiles : List (String × List StageRow) := [
        ⟨"render", .okEq "pages=1", 2000⟩]),
     ("distinct-fonts.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
-       ⟨"interpret", .okEq "pages=1 forms=0 ops=20003 items=10000 warnings=0 truncated=false", 2000⟩,
-       ⟨"text", .okEq "pages=1 glyphs=10000", 9000⟩,
-       ⟨"render", .okEq "pages=1", 17000⟩]),
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=60003 items=30000 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=30000", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩]),
     ("dests-names.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
-       ⟨"text", .okEq "pages=1 glyphs=5", 16000⟩,
-       ⟨"render", .okEq "pages=1", 16000⟩,
-       ⟨"links", .okEq "links=1000 toPage=1000", 2000⟩]),
+       ⟨"text", .okEq "pages=1 glyphs=5", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩,
+       ⟨"links", .okEq "links=4096 toPage=4096", 2000⟩]),
     ("dests-name-tree.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
-       ⟨"text", .okEq "pages=1 glyphs=5", 4000⟩,
-       ⟨"render", .okEq "pages=1", 4000⟩,
-       ⟨"links", .okEq "links=1000 toPage=1000", 15000⟩]),
+       ⟨"text", .okEq "pages=1 glyphs=5", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩,
+       ⟨"links", .okEq "links=4096 toPage=4096", 2000⟩]),
     ("objstm-annots.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
@@ -754,13 +808,19 @@ def longFiles : List (String × List StageRow) := [
       [⟨"open", .okEq "pages=64 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=64 forms=0 ops=320 items=64 warnings=0 truncated=false", 2000⟩,
        ⟨"text", .okEq "pages=64 glyphs=128", 4000⟩,
-       ⟨"render", .okEq "pages=64", 4000⟩]),
+       ⟨"render", .okEq "pages=64", 3000⟩]),
     ("objstm-redecode.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
-       ⟨"text", .okEq "pages=1 glyphs=5", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=5", 3000⟩,
        ⟨"render", .okEq "pages=1", 2000⟩,
        ⟨"links", .okEq "links=4096 toPage=4096", 2000⟩]),
+    ("objstm-overshare.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=320 items=64 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=182", 6000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩,
+       ⟨"links", .okEq "links=0 toPage=0", 2000⟩]),
     ("flat-outline.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
@@ -771,22 +831,19 @@ def longFiles : List (String × List StageRow) := [
       [⟨"open", .okEq "pages=2 repaired=false", 2000⟩,
        ⟨"interpret", .ok, 2000⟩,
        ⟨"text", .okEq "pages=2 glyphs=10", 2000⟩,
-       ⟨"render", .okEq "pages=2", 2000⟩])]
-
-/-- Directory of the heavy adversarial files (task 13.57): written by the same generator, kept
-out of `Tests/adversarial` because every file there seeds the fuzzers, whose per-call budgets
-scale with the input size, while these decode far more than their size in the plain paths
-(the strict parser's fetch, the repair scan, the writer). -/
-def heavyDir : System.FilePath := "Tests" / "adversarial-heavy"
-
-/-- **The heavy long-structure files** (task 13.57), run as the long-structure table. -/
-def heavyFiles : List (String × List StageRow) := [
-    ("objstm-overshare.pdf",
+       ⟨"render", .okEq "pages=2", 2000⟩]),
+    ("long-number-box.pdf",
+      [⟨"open", .errMsg "badNumber", 2000⟩]),
+    ("long-number-content.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
-       ⟨"interpret", .okEq "pages=1 forms=0 ops=320 items=64 warnings=0 truncated=false", 2000⟩,
-       ⟨"text", .okEq "pages=1 glyphs=182", 6000⟩,
-       ⟨"render", .okEq "pages=1", 2000⟩,
-       ⟨"links", .okEq "links=0 toPage=0", 2000⟩])]
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=6 items=0 warnings=3 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩]),
+    ("long-number-huge.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=6 items=0 warnings=3 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=0", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩])]
 
 /-- The stages of a file run in this order (`open` first: the others need the document). -/
 def stageOrder : List String :=
@@ -1193,15 +1250,8 @@ def run : IO Nat := do
       failures := failures + (← runLong name rows bytes)
       if name == "objstm-cache.pdf" then failures := failures + (← runCacheCap bytes)
       if name == "objstm-redecode.pdf" then failures := failures + (← runWindow bytes)
-    | none => failures := failures + (← runFile name bytes)
-  for (name, rows) in heavyFiles do
-    if !(← (heavyDir / name).pathExists) then
-      IO.println s!"  FAIL {name}: listed in the heavy table but missing from {heavyDir}"
-      failures := failures + 1
-    else
-      let bytes ← IO.FS.readBinFile (heavyDir / name)
-      failures := failures + (← runLong name rows bytes)
       if name == "objstm-overshare.pdf" then failures := failures + (← runOvershare bytes)
+    | none => failures := failures + (← runFile name bytes)
   -- mutations of the cyclic files
   for (name, minCycles) in [("xref-prev-cycle.pdf", 4), ("xref-prev-self.pdf", 1)] do
     if names.contains name then
