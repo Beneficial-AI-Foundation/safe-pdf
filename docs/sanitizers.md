@@ -323,3 +323,62 @@ lists, 0 interactive; `assert-rig array` and `bytes` aborted (SIGABRT) with 64/6
 the confined assertions-built worker aborted likewise. `scripts/sanitize.sh` step 2b passes, the
 instrumented `worker_sandbox.o`, `worker_sandbox_probe.o` and `tk_shim.o` reference no
 `lean_notify_assert`.
+
+## 7. A worker that misses its deadline (task 13.c7)
+
+The CI job `sanitizers` (x86_64, Ubuntu 24.04, gcc 13.3, Tk 8.6) failed three times in the
+smoke case `1n m9`, run `four`: after the XFDF import the page render got no answer within the
+worker deadline (80 s at `SAFEPDF_TIME_SCALE=4`), and the client killed the worker with
+`SIGKILL`, which leaves nothing behind. Not reproduced elsewhere: the full run on Debian
+aarch64 (gcc 14, Tk 9.0), a full run in an `ubuntu:24.04` aarch64 container (gcc 13.3, Tk
+8.6.14, `_FORTIFY_SOURCE=3`, only `fonts-urw-base35`: the CI's packages), the same limited to
+two CPUs (`docker --cpus 2`), and 12 repeated `m9` runs on the four-page fixture in that
+container, four at a time: the imported page answered in 5–6 ms every time. (In the container
+`1s opensettings` fails, before and after this change, and passes in CI: an environment
+difference of the container, not this case.)
+There is no x86_64 emulation on the development machine (no binfmt; Docker `--platform
+linux/amd64` fails with "exec format error"). So the sanitizer run now makes such a failure
+explain itself:
+
+* **Which request, and what the process was doing** (the viewer's stderr, so the smoke log and
+  `logs/viewer.log`): smoke mode (`SessionConfig.logStops`) logs every worker stopped for the
+  deadline — `safe-pdf worker client: worker PID missed the deadline: no answer within N ms to
+  WHAT; it was running (/proc: name … state …, wchan …, threads …, syscall …); stopped: …; exit
+  status …`. `WHAT` names the request (`render page 0 zoom 177/64 rotation 0`, request id,
+  document id, priority, time queued, the session's spawns/timeouts/kills), or "the openDoc (B
+  bytes) of document D in a newly spawned worker, for …" when the open of a fresh worker was
+  overdue. `/proc/PID/stat`'s name tells a confined worker (`(worker)`) from a forked child
+  that never reached `exec` (the viewer's name); `syscall` is readable only before the worker
+  confines itself (it is then non-dumpable). A worker that had already exited while its output
+  never ended would be a client-side fault, and the line says so.
+* **Where the worker was stuck** (its sanitizer log): with `SAFEPDF_WORKER_ABORT_FIRST_MS`
+  (set by `scripts/sanitize.sh`, default 10 000) the viewer's smoke mode
+  (`SessionConfig.abortFirstMs`, `Client.stopOverdue`) sends the overdue worker `SIGABRT`
+  (through `kill -ABRT`: Lean's `Child.kill` only sends `SIGKILL`), waits up to that long for
+  it to end, then `SIGKILL`s it. The worker's `SIGABRT` handler (`c/worker_sandbox.c`, installed
+  at confinement) calls the weak `safepdf_san_abort_hook`, defined only in the sanitizer
+  build's generated `san_options.c`: it writes a marker line (`SIGABRT sent by another process
+  (the client stopping an overdue request)` or `raised in this process (abort)`), the
+  interrupted program counter, symbolized, and `__sanitizer_print_stack_trace()` of the
+  **request thread** into `logs/san/worker.PID.log` (`.sym` resolves the Lean frames offline).
+  The request thread is the one that called `confine`: Lean's `main` runs on its own thread
+  (`lean_run_main` → `run_with_thread_stack`), and the kernel delivers a signal sent to the
+  process to its first thread, which only waits in `pthread_join` — the hook forwards the
+  signal there once (`tgkill`). ASan's slow unwinder crosses the signal frame. Release builds
+  link no hook: the symbol is null and the handler is unchanged.
+* `scripts/sanitize.sh` counts a log that holds only such stacks as a diagnostic ("worker
+  stacks at SIGABRT"), prints its marker lines and the frames below the hook, and keeps it; it
+  is not a sanitizer report (the step that hit the deadline fails by itself). The smoke's own
+  stall cases (12.2c, 13.14a, 13.14b) end five workers this way in every run, which exercises
+  the path: their stacks end in the stall hook's sleep (`TestHooks.beforeRequest` →
+  `lean_dbg_sleep` → `nanosleep`; checked with gcc 14 on Debian and gcc 13 in the Ubuntu
+  container), and the script fails (`stop-diagnostics`) when the smoke ran and none did.
+* When the viewer step fails, the smoke's text state files (`m9.txt` and the others, not the
+  photos) are kept in `logs/smoke/` (`SAFEPDF_SMOKE_SAVE_TXT`). `m9.txt` now also records
+  `removed-page` (how long the four deletions' previews took and what the page shows: no
+  pixels left could also mean no page) and `imported-sessions` (the import's time, whether a
+  preview is shown, each session's spawns, timeouts, kills and document).
+
+Everything lands in the uploaded artifact `sanitizers` (`${{ runner.temp }}/sanitize/logs/`,
+unchanged: `logs/san/` was always inside it, but a killed worker wrote nothing, so empty logs
+were deleted and the directory was not uploaded).
