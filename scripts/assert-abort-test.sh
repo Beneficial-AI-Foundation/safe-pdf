@@ -24,6 +24,8 @@
 #   3. control  the same probe compiled WITHOUT c/safepdf_assert.h (lean.h's assert): must read
 #               a `C` and continue past the assertion — the hazard the fix removes. If it does
 #               not (a later toolchain without the prompt), a note is printed; not a failure.
+#   1b. glue    (task 13.65) the macOS glue objects macos/safepdf_*.c (built here on Linux; also any
+#               under macos/build) do not reference lean_notify_assert either.
 # With --build-dir DIR the same checks run on another build (scripts/asserts.sh passes the
 # assertions build, where every generated C object has live asserts).
 # Steps 2-3 need Linux (GNU-style --wrap; the worker's seccomp confinement); elsewhere they are
@@ -44,7 +46,7 @@ while [ $# -gt 0 ]; do
     --build-dir) shift; bdir="${1:?--build-dir needs a directory}" ;;
     --out) shift; out="${1:?--out needs a directory}" ;;
     --cc) shift; cc="${1:?--cc needs a compiler}" ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     *) echo "usage: $0 [--no-build] [--build-dir DIR] [--out DIR] [--cc CC]" >&2; exit 2 ;;
   esac
   shift
@@ -96,6 +98,39 @@ echo "   executables: ${exes[*]}"
 echo "   $nobj objects, $nbad referencing lean_notify_assert, $nlive with live non-interactive asserts"
 if [ "$nobj" = 0 ]; then failed+=(scan-empty); fi
 if [ "$nbad" != 0 ]; then failed+=(scan); fi
+
+# ------------------------------------------------------------------------- 1b. glue objects
+# The macOS C API glue (macos/safepdf_*.c, task 13.65) is outside Lake's link lists: each file
+# includes c/safepdf_assert.h itself, before lean.h. Scan (a) the glue objects built here with
+# the system compiler against 13.11's libdispatch stand-in (Linux), (b) objects of an existing
+# macOS build (macos/build/safepdf_*.o, macos/build/sanitize/*.o) wherever present.
+glue_scan() { # glue_scan OBJECT...
+  local o
+  for o in "$@"; do
+    gobjs=$((gobjs + 1))
+    if refs_notify "$o"; then gbad=$((gbad + 1)); echo "   references lean_notify_assert: $o"; fi
+  done
+}
+gobjs=0; gbad=0
+if [ "$(uname -s)" = Linux ]; then
+  echo "== glue: macos/safepdf_*.c compiled here, scanned for lean_notify_assert"
+  mkdir -p "$out/obj/glue"
+  for m in core view marks select; do
+    if "$cc" -fPIC -O2 -Wall -Wextra -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 \
+        -Wformat -Wformat-security -I "$prefix/include" -I "$repo/macos/tests/linux" -I "$repo/macos" \
+        -c "$repo/macos/safepdf_$m.c" -o "$out/obj/glue/safepdf_$m.o" 2> "$logs/glue-$m.log"; then
+      glue_scan "$out/obj/glue/safepdf_$m.o"
+    else
+      echo "   safepdf_$m.c does not build with $cc here (see $logs/glue-$m.log)"
+      [ "$m" = select ] || failed+=("glue-build-$m")
+    fi
+  done
+fi
+for o in "$repo"/macos/build/safepdf_*.o "$repo"/macos/build/sanitize/safepdf_*.o; do
+  [ -f "$o" ] && glue_scan "$o"
+done
+echo "   $gobjs glue objects, $gbad referencing lean_notify_assert"
+if [ "$gbad" != 0 ]; then failed+=(glue-scan); fi
 
 # ----------------------------------------------------------------------------- 2./3. worker
 if [ "$(uname -s)" != Linux ]; then
