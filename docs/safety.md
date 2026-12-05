@@ -221,7 +221,8 @@ byte-equal to in-process rendering through the confined worker.
   in-process fallback** (pending the human's confirmation, see the ledger's Blocked list).
   Implemented by tasks 13.13–13.16: 13.13a/b (the requests) and 13.14a (the Tk open, outline,
   hover, bib-lean and the fallback switch) and 13.14b (the Tk Save and preview) are done, as
-  marked in the bullets above; the macOS shell (13.15) and the reach guard (13.16) are not yet.
+  marked in the bullets above, and so is the macOS shell's Lean side (13.15; moving its Swift
+  open and Save off the main thread is task 13.49); the reach guard (13.16) is not yet.
 * Running the worker inside an already sandboxed app (e.g. a future App-Sandboxed macOS
   shell) may make `sandbox_init` fail; the worker then refuses to serve (task 11.x decides).
 
