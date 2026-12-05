@@ -461,8 +461,8 @@ run_session c1g "$work/c1g.txt"
 fi
 
 # 1h / 1x / 10.8 (Tk 1h, 1x, 10.8): highlight (yellow pixels), recolour from the Highlight
-# menu, delete, undo / redo (Cmd keys), a note, marks kept across zoom, rotation and pages; the
-# tool states.
+# menu, delete, undo / redo (Cmd keys), a note (since 16.5 its editor stays open read-only after
+# the save; Escape closes it), marks kept across zoom, rotation and pages; the tool states.
 if wanted "1h marks"; then
 case_begin "1h marks/undo/tools"
 cat > "$work/c1h.txt" <<'EOF'
@@ -488,6 +488,9 @@ key cmd+shift+z
 expect marks = 0
 key cmd+z
 note a note
+expect note-open = 1
+escape
+expect note-open = 0
 expect marks = 2
 expect kinds = HN
 zoompct 150

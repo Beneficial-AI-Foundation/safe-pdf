@@ -109,3 +109,51 @@ entry is a bug in the comparator.
   check. The two gaps are recorded for follow-up (notes in `RepairAgreeExt`'s module doc).
 - Comparator handling: none.
 - Status: open
+
+### D-004: moved-note-anchors — where a moved note and a moved comment are stored
+
+- Classification: deliberate difference (our writer's use of the annotation dictionaries for
+  notes the reader can move; no comparator involved)
+- Found by: design of Phase 16 (Decisions 16.1(a), 16.2; `SafePdf/Shell/App/Save.lean`
+  `toCore`, `SafePdf/Shell/App/Marks.lean` `iconFromPopup`), 2026-12-04; checked with pdf.js
+  in task 16.6 (`scripts/viewer-corpus.sh --pdfjs`, docs/viewer-corpus.md "Session with
+  moved notes"), 2026-12-05. Acrobat and Okular not yet checked (the human's M16 check).
+- Reference tool and version: pdf.js 4.10.38 (`scripts/pdfjs-annots.mjs`); MuPDF 1.25.1
+  (`mutool`) and poppler 25.03.0 (`pdftoppm`) for the rendered icons.
+- Spec reference: ISO 32000-2:2020 §12.5.6.4 (Text annotations), §12.5.6.10 (`/QuadPoints`
+  of text markup annotations), §12.5.6.14 (Popup annotations: `/Rect` is where the popup
+  window opens), §12.5.6.2 (`/Popup` of markup annotations).
+- Observed:
+  1. *A note on text* (a selection note) is a `/Text` annotation that keeps its anchor in
+     `/QuadPoints` (rule A2 of `Core.Write.Annots`, since 9.5b; the key is not defined for
+     `/Text`, so other readers ignore it) and whose `/Rect` is its icon box. Since Phase 16
+     the reader can drag the icon away from the text: the `/Rect` then lies anywhere on the
+     page, away from the `/QuadPoints`. Other readers show the icon at the `/Rect` (pdf.js
+     4.10.38: `/Text` at the moved `/Rect`, icon pixels there in pdf.js, MuPDF and poppler)
+     and know nothing of the tie to the text; only our viewers draw the dashed leader line
+     from the icon to the first quad. Read back, the icon counts as moved when the `/Rect`'s
+     upper-left corner is not within `Save.tol` of the default place right of the first quad.
+  2. *A highlight's comment* has no icon of its own in the file (rule A3: `/Contents` and a
+     `/Popup` on the highlight, as pdf.js writes it). Its moved place is stored as the
+     **popup's `/Rect`**: a 14 × 14 box (`noteSize`), the dragged icon's box; unmoved, the
+     popup's `/Rect` is the highlight's rect, as before Phase 16. The spec makes `/Rect` the
+     place of the popup window, so other readers open the comment's popup there (pdf.js
+     lists the `/Popup` with that `/Rect`); a reader that sizes the window from `/Rect` may
+     open it 14 × 14 units small. They show the highlight itself unchanged.
+  3. *Reading foreign files* (Decisions 16.2): only a popup `/Rect` of the icon's size
+     (`noteSize` square within `placeTol`) other than the highlight's own rect counts as a
+     moved comment icon (`Marks.iconFromPopup`). Popup windows that other tools write, e.g.
+     Acrobat's 180 × 120 in the page margin (`612 595 792 715` in the Acrobat sample of
+     `Tests/xfdf`), and every file before Phase 16 (popup = highlight rect) leave the comment's
+     icon at its default place, right of the first quad; a foreign 14 × 14 popup would be
+     read as a moved icon. XFDF uses the same rules for `<text rect>` and `<popup rect>`.
+- Reading chosen and rationale: keeping the quads (instead of detaching a moved note to a
+  point) keeps a moved comment the comment of its highlight (`Store.commentOf` compares quads
+  only) and lets the shells draw the leader line; the popup is the only place the format
+  offers for where a highlight's comment is shown, and it is where pdf.js and Acrobat open it,
+  so other readers open the comment where the reader left its icon. The size rule keeps
+  other tools' popup windows from pinning comments to the page margin.
+- Comparator handling: none (no differential comparator covers annotations); the viewer
+  corpus session's `--pdfjs` check asserts the pdf.js reading above.
+- Status: accepted (Decisions 16.1(a), 16.2); the Acrobat / Okular look is the human's check
+  for M16 (`Tests/fixtures-write/annots/moved-notes.pdf`).

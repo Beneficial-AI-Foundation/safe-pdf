@@ -1059,7 +1059,13 @@ file as an **incremental update**; the original bytes stay unchanged at the star
   so the login name never ends up in the file). A highlight's comment (the note on its quads
   with a text, `Store.commentOf`, 9.8) is written **into the highlight** as pdf.js does:
   `/Contents` + a `/Popup` annotation whose `/NM` is `safepdf-mark-ID-popup-CID` (CID = the
-  comment note's id, so it comes back with the same id). Files saved by 9.5c builds, with the
+  comment note's id, so it comes back with the same id). The popup's `/Rect` is the highlight's
+  rect, or (16.2) the comment's 14 × 14 icon box once its icon was dragged away
+  (`Write.Annots.Mark.popupRect`); read back, only such an icon-sized box other than the
+  highlight's rect counts as a moved icon (`Marks.iconFromPopup`; other tools' popup windows,
+  e.g. Acrobat's 180 × 120 in the margin, leave the icon at its default place). A note on text
+  keeps its `/QuadPoints` and its `/Rect` is its icon box, wherever the icon was dragged
+  (deviation D-004 in `docs/deviations-from-spec.md`). Files saved by 9.5c builds, with the
   comment as a separate `/Text`, are still read; that `/Text` is removed and the comment moved
   into the highlight on the next save that touches the highlight or the note.
 * **Checked before anything is written**: the result must start with the original bytes, must

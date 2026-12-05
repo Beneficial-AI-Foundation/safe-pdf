@@ -111,7 +111,7 @@ last_ms policy visible-windows cursor doc-title`, `enabled:CMD`, `radio:CMD`, `l
 | 1e nav | ported | page labels in the page field and subtitle, internal link + ⌘[ ⌘], external link asked (Cancel, Copy Address; never opened), outline jump and external item, ⌃⌘S and F9 |
 | 1f menubar | ported | enabled states, Go / View commands, the wheel across page boundaries both ways (continuous scrolling emulated, see above) |
 | 1g toolbar | ported | zoom and view drop-downs, page field, sidebar toggle without an outline (thumbnails) |
-| 1h marks | ported | ⌃⌘H highlight (yellow pixels), recolour from the Highlight menu (red pixels), Delete, a note, marks kept across zoom / rotation / pages |
+| 1h marks | ported | ⌃⌘H highlight (yellow pixels), recolour from the Highlight menu (red pixels), Delete, a note (16.5: its editor read-only and still open after the save, closed by Escape), marks kept across zoom / rotation / pages |
 | 1hx cut/paste | new (11.6a) | ⌘X / ⌘V of a highlight and a note, onto another page, undo/redo, Cut/Paste disabled states |
 | 1i bubble | partly | tool-mode highlight on mouse-up and Show all (in 1h); the bubble's own buttons are skipped (views over the page; macos/selftest.sh drives them) |
 | 1j save/reopen | ported | first-overwrite question (Cancel writes nothing), Overwrite, C7 prefix, reopen keeps the zoom, marks saved, second save asks nothing, mutool sees the annotations |
@@ -149,7 +149,8 @@ skip; no network: reported as skipped, exit 0) or `--corpus DIR` (every file ver
 `corpus/manifest.json`'s SHA-256 and size first). Per file one headless session:
 `size 1600 1000`, `open`, `corpus-pass` — the Tk check's setup (1600×1000, continuous view,
 Automatic Zoom, the sidebar as the page mode says). Then the three-paper session (outline jump,
-find, double click + copy, ⌃⌘H, a note left of the highlight with `[x] {y} $z \ ü`, the first
+find, double click + copy, ⌃⌘H, a note left of the highlight with `[x] {y} $z \ ü` (16.5: its
+editor still open, read-only, after the save; Escape closes it), the first
 Save answered Save As `FILE-annotated.pdf`, ⌘W, reopen: marks saved and the highlight yellow from
 the renderer, ⌘W; the C7 prefix; qpdf when installed). The thresholds are docs/viewer-corpus.md's.
 
