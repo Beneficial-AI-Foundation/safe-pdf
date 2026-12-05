@@ -263,7 +263,7 @@ compiled with `lean.h`'s live `assert`.
 | `inspect`, `tests`, `fuzz`, `extract` | none | — |
 | assertions build (13.10) | every generated object (safe-pdf 169/172, jpeg2000 47/47) and our C, the `worker` included | the request pipe (worker) |
 | sanitizer build (13.11) | `tk_shim.o` (`worker_sandbox.o`: none at `-O1`, again by luck) | the viewer's |
-| macOS C API glue (`macos/safepdf_*.c`) | compiled without `NDEBUG`; not changed here (outside this task's files) | `/dev/null` when launched from Finder |
+| macOS C API glue (`macos/safepdf_*.c`) | compiled without `NDEBUG`; each file includes `c/safepdf_assert.h` first (task 13.65), so its asserts abort | none (was: `/dev/null` from Finder, the terminal otherwise) |
 
 **Reproducer** (`scripts/assert-abort-test.sh`, control step): the production worker linked with
 `-Wl,--wrap=safepdf_worker_confine` and `scripts/assert-abort-probe.c`, which right after the
@@ -308,9 +308,10 @@ It runs as step 2b of `scripts/sanitize.sh` (CI job `sanitizers`; plus the refer
 the instrumented objects) and as stage 1b of `scripts/asserts.sh` on the assertions build (CI
 job `asserts`), whose rig (`assert-rig array|bytes`) also runs with 64 `C` bytes on stdin and
 must abort with them unread. Not covered: a new C file that includes `lean.h` without the header
-is caught by the scan once its object is in a link list; the macOS glue (above) is outside the
-Lake link lists and keeps `lean.h`'s assert (follow-up for its owner: include the header in
-`macos/safepdf_*.c` or add it to `macos/tests/cflags.sh`).
+is caught by the scan once its object is in a link list; the macOS glue is outside the
+Lake link lists, so `assert-abort-test.sh` (step 1b) compiles the four glue files on Linux and
+scans them (and any `macos/build` objects) for `lean_notify_assert`; each includes the header
+itself (`#include "../c/safepdf_assert.h"`, independent of build flags).
 
 **Results** (Linux aarch64, 2026-12-05): release build — 257 objects in 8 link lists, 0
 referencing `lean_notify_assert`, 3 with live asserts (our C); abort: SIGABRT, 64/64 bytes

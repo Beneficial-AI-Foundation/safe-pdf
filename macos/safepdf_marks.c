@@ -21,6 +21,8 @@
 #include "safepdf_marks.h"
 #include "safepdf_core.h"
 
+/* Task 13.65: first, so that assert aborts instead of reading stdin (before lean.h). */
+#include "../c/safepdf_assert.h"
 #include <lean/lean.h>
 #include <pthread.h>
 #include <stdatomic.h>
