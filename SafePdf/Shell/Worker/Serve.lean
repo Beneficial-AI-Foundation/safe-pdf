@@ -54,6 +54,20 @@ so that the GUI can stop it (kill) at any time and, in task 12.2b, run it in a s
   a `pageFailed` error with the shells' text. The wire forms convert back
   (`entryOfSaved_savedOf`, `toProtection_protectionOf`, and the protocol's
   `OpenFacts.toSettings_ofSettings`, `LayersFacts.toConfig_ofConfig`).
+* **Save, strict check and preview** (task 13.13b). `saveBuild store date ivSeed` answers with
+  `saveBuildOf`: `App.Save.buildPlan` — the same plan, protection refusal, writer (with the
+  GUI's IV seed; an encrypted document with a seed shorter than `App.Save.seedSize` is refused,
+  `seedOk`), C7 prefix check, strict reopen and read-back as `Save.build` — answered with the
+  **update only** (`saveUpdate`, the bytes after the original ones) and the plan's written and
+  deleted ids; `saveBuildOf_update` proves `Save.build` gives `bytes ++ update`
+  (`append_extract_of_isPrefix`), `saveBuildOf_error` that a refusal carries `Save.build`'s
+  message. `strictCheck bytes store written gone` answers with `strictCheckOf` =
+  `App.Save.checkOutput` (the tail of `Save.build`: strict reopen, `verify` of the marks read
+  back), `checked marks` or the refusal; it needs no open document, so the GUI sends it to a
+  fresh worker with `bytes ++ update`. `preview store date` answers with `previewOf`:
+  `App.Save.preview`'s document as an update (`previewOf_update`) or none (`previewOf_none`).
+  Errors are `pageFailed` with the in-process message. The date comes from the GUI: the
+  worker reads no clock.
 * **One decode budget per request** (task 12.3b). `answer` makes the request's
   `Filter.Budget` once (`requestBudget`, the full `Limits.maxDecodedTotalBytes`) and threads it
   through everything the request decodes (`answerDocB`: the render, the text, the selection
@@ -250,6 +264,146 @@ theorem attachmentOf_size (limits : Limits) (doc : Doc.Doc) (i : Nat) (b : ByteA
       exact Doc.Attachments.decode_size_le doc limits _ _ hd
     · cases h
 
+
+/-! ## Task 13.13b: save, strict check and preview -/
+
+/-- **The C7 assembly**: when `pre` is a prefix of `bs` (`App.Save.isPrefix`, the check
+`Save.build` makes), `pre` followed by the rest of `bs` is `bs`. So the GUI's
+`bytes ++ update` is exactly the bytes `Save.build` checked. -/
+theorem append_extract_of_isPrefix {pre bs : ByteArray} (h : App.Save.isPrefix pre bs = true) :
+    pre ++ bs.extract pre.size bs.size = bs := by
+  simp only [App.Save.isPrefix, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  obtain ⟨h1, h2⟩ := h
+  have he : bs.extract 0 pre.size = pre := ByteArray.ext h2
+  calc pre ++ bs.extract pre.size bs.size
+      = bs.extract 0 pre.size ++ bs.extract pre.size bs.size := by rw [he]
+    _ = bs := by
+      rw [ByteArray.extract_append_extract, Nat.zero_min, Nat.max_eq_right h1]
+      exact ByteArray.extract_zero_size
+
+/-- **Is the IV seed acceptable?** (task 13.13b): an encrypted document needs at least
+`App.Save.seedSize` bytes (what `Save.seedFor` delivers from one source); the worker never
+chooses or completes a seed, and does not fall back to the empty seed's fixed IVs. -/
+def seedOk (doc : Doc.Doc) (ivSeed : ByteArray) : Bool :=
+  doc.file.crypt.isNone || decide (App.Save.seedSize ≤ ivSeed.size)
+
+/-- The refusal of a seed that is too short for an encrypted document. -/
+def seedRefusal (ivSeed : ByteArray) : String :=
+  s!"cannot save an encrypted document without at least {App.Save.seedSize} fresh random bytes \
+    for its IVs (the request carries {ivSeed.size})"
+
+/-- **The answer to `saveBuild`** (task 13.13b): `App.Save.buildPlan` (that is `Save.build`:
+plan, protection policy, writer with the GUI's IV seed, C7 prefix check, strict reopen,
+read-back) on the open document, answered with the **update only** (the bytes after the
+original ones) and the plan's written and deleted ids; a refusal is `error .pageFailed` with
+`Save.build`'s message (`saveBuildOf_error`). Before that, an encrypted document with a seed
+shorter than `App.Save.seedSize` is refused (`seedOk`). -/
+def saveBuildOf (limits : Limits) (doc : Doc.Doc) (store : App.Marks.Store) (date : String)
+    (ivSeed : ByteArray) : Response :=
+  if !seedOk doc ivSeed then .error .pageFailed (seedRefusal ivSeed)
+  else
+    match App.Save.buildPlan limits doc store date ivSeed with
+    | .error e => .error .pageFailed e
+    | .ok (out, _, plan) =>
+      if App.Save.isPrefix doc.file.bytes out then
+        .saveUpdate (out.extract doc.file.bytes.size out.size) plan.written plan.gone
+      else .error .pageFailed "internal: the original bytes are not a prefix of the result"
+
+/-- **`saveBuild` is `Save.build`** (task 13.13b): an update answer means that `Save.build`
+succeeds with exactly the original bytes followed by the update, and with the number of marks
+written or deleted that the ids count. -/
+theorem saveBuildOf_update (limits : Limits) (doc : Doc.Doc) (store : App.Marks.Store)
+    (date : String) (ivSeed u : ByteArray) (w g : List Nat)
+    (h : saveBuildOf limits doc store date ivSeed = .saveUpdate u w g) :
+    ∃ got, App.Save.build limits doc store date ivSeed =
+      .ok (doc.file.bytes ++ u, got, w.length + g.length) := by
+  unfold saveBuildOf at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · rename_i out got plan hb
+      split at h
+      · rename_i hp
+        cases h
+        refine ⟨got, ?_⟩
+        rw [append_extract_of_isPrefix hp]
+        simp [App.Save.build, hb, bind, Except.bind, pure, Except.pure]
+      · cases h
+
+/-- **A refusal is `Save.build`'s** (task 13.13b): with an acceptable seed, when `Save.build`
+refuses, `saveBuild` answers its message. -/
+theorem saveBuildOf_error (limits : Limits) (doc : Doc.Doc) (store : App.Marks.Store)
+    (date : String) (ivSeed : ByteArray) (e : String) (hs : seedOk doc ivSeed = true)
+    (h : App.Save.build limits doc store date ivSeed = .error e) :
+    saveBuildOf limits doc store date ivSeed = .error .pageFailed e := by
+  have hb : App.Save.buildPlan limits doc store date ivSeed = .error e := by
+    simp only [App.Save.build, bind, Except.bind] at h
+    split at h
+    · rename_i e' he; cases h; exact he
+    · cases h
+  simp [saveBuildOf, hs, hb]
+
+/-- **The answer to `strictCheck`** (task 13.13b): `App.Save.checkOutput` — the strict reopen
+of `bytes` and the read-back of the marks against `store`, `written` and `gone` — exactly the
+check that ends `Save.build` (`buildPlan` calls it on its output); `checked` with the marks
+read back, or `error .pageFailed` with the refusal message. Needs no open document. -/
+def strictCheckOf (limits : Limits) (bytes : ByteArray) (store : App.Marks.Store)
+    (written gone : List Nat) : Response :=
+  match App.Save.checkOutput limits bytes store written gone with
+  | .ok got => .checked got
+  | .error e => .error .pageFailed e
+
+/-- **`strictCheck` is `Save.checkOutput`** (task 13.13b), in both outcomes. -/
+theorem strictCheckOf_eq (limits : Limits) (bytes : ByteArray) (store : App.Marks.Store)
+    (written gone : List Nat) :
+    strictCheckOf limits bytes store written gone =
+      match App.Save.checkOutput limits bytes store written gone with
+      | .ok got => .checked got
+      | .error e => .error .pageFailed e := rfl
+
+/-- **The answer to `preview`** (task 13.13b): `App.Save.preview` on the open document,
+answered with the **update only** (the preview document is the original bytes followed by it,
+`previewOf_update`), `none` when no saved mark is changed or deleted, or `error .pageFailed`
+with its message. -/
+def previewOf (limits : Limits) (doc : Doc.Doc) (store : App.Marks.Store) (date : String) :
+    Response :=
+  match App.Save.preview limits doc store date with
+  | .error e => .error .pageFailed e
+  | .ok none => .preview none
+  | .ok (some d) =>
+    if App.Save.isPrefix doc.file.bytes d.file.bytes then
+      .preview (some (d.file.bytes.extract doc.file.bytes.size d.file.bytes.size))
+    else .error .pageFailed "internal: the original bytes are not a prefix of the preview"
+
+/-- **`preview` is `Save.preview`** (task 13.13b): an update answer means that `Save.preview`
+gives a document whose bytes are the original bytes followed by the update. -/
+theorem previewOf_update (limits : Limits) (doc : Doc.Doc) (store : App.Marks.Store)
+    (date : String) (u : ByteArray) (h : previewOf limits doc store date = .preview (some u)) :
+    ∃ d, App.Save.preview limits doc store date = .ok (some d) ∧ doc.file.bytes ++ u = d.file.bytes := by
+  unfold previewOf at h
+  split at h
+  · cases h
+  · cases h
+  · rename_i d hd
+    split at h
+    · rename_i hp
+      cases h
+      exact ⟨d, hd, append_extract_of_isPrefix hp⟩
+    · cases h
+
+/-- **No preview means none** (task 13.13b): `preview none` exactly when `Save.preview` has no
+changes to show. -/
+theorem previewOf_none (limits : Limits) (doc : Doc.Doc) (store : App.Marks.Store)
+    (date : String) :
+    previewOf limits doc store date = .preview none ↔
+      App.Save.preview limits doc store date = .ok none := by
+  unfold previewOf
+  split
+  · simp_all
+  · simp_all
+  · split <;> simp_all
+
 /-- **Answer one request on the open document `d`** with the request's decode budget `b`
 (pure; `subst` are the fonts): every decode of the request draws on `b`. -/
 def answerDocB (d : Api.Document) (subst : Raster.Subst.SubstFonts) (b : Filter.Budget) :
@@ -296,6 +450,9 @@ def answerDocB (d : Api.Document) (subst : Raster.Subst.SubstFonts) (b : Filter.
         { box := l.box, action := action l.action })
   | .docFacts => .docFacts (factsOf d.limits d.doc)
   | .attachment i => attachmentOf d.limits d.doc i
+  | .saveBuild s date seed => saveBuildOf d.limits d.doc s date seed
+  | .strictCheck b s w g => strictCheckOf d.limits b s w g
+  | .preview s date => previewOf d.limits d.doc s date
   | .openDoc .. | .quit => .error .malformed "unreachable"
 
 /-- Answer one request on the open document `d` (pure; `subst` are the fonts). Before task
@@ -343,6 +500,9 @@ def answerDoc (d : Api.Document) (subst : Raster.Subst.SubstFonts) : Request →
         { box := l.box, action := action l.action })
   | .docFacts => .docFacts (factsOf d.limits d.doc)
   | .attachment i => attachmentOf d.limits d.doc i
+  | .saveBuild s date seed => saveBuildOf d.limits d.doc s date seed
+  | .strictCheck b s w g => strictCheckOf d.limits b s w g
+  | .preview s date => previewOf d.limits d.doc s date
   | .openDoc .. | .quit => .error .malformed "unreachable"
 
 /-- **Threading the request's budget changes no answer**: from `requestBudget` the worker
@@ -353,7 +513,9 @@ theorem answerDocB_init (d : Api.Document) (subst : Raster.Subst.SubstFonts) (re
   cases req <;> rfl
 
 /-- Answer one request, updating the state (pure: no file, network or environment access).
-Documents open under `limits` (the startup configuration's). Task 12.3b: the request's one
+Documents open under `limits` (the startup configuration's). Task 13.13b: `strictCheck` needs
+no open document (it checks the bytes it carries under `limits`) and leaves the state as it
+is. Task 12.3b: the request's one
 decode budget (`requestBudget`) is made here and threaded through it (`answerDocB`). -/
 def answer (st : State) (req : Request) (limits : Limits := {}) : State × Response :=
   match req with
@@ -362,6 +524,7 @@ def answer (st : State) (req : Request) (limits : Limits := {}) : State × Respo
     | .error e => ({ st with doc := none }, .error .openFailed e.message)
     | .ok d => ({ st with doc := some d }, .docInfo d.pageCount d.repaired d.encrypted)
   | .quit => (st, .bye)
+  | .strictCheck b s w g => (st, strictCheckOf limits b s w g)
   | _ =>
     match st.doc with
     | none => (st, .error .noDocument "no document is open")

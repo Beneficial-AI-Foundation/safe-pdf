@@ -70,6 +70,21 @@ executable (`.lake/build/bin/worker`, a default build target) through
   serving; the client refuses a facts frame above the cap, a cut one and a corrupted one; a
   worker whose facts exceed its response cap (`maxPageSide` 0: 1 MiB; 3,000 labels of 500 bytes)
   answers `responseTooLarge` and keeps serving.
+* **Task 13.13b, save, strict check and preview** (`saveCheckPreview`): on golden files, write
+  fixtures, the encrypted fixtures and the signed one (fixed 64-byte IV seed), a file with saved
+  marks (recoloured, deleted, unchanged) and `objstm-annots.pdf` (a page over the 4,096-annotation
+  cap: refused with `Save.build`'s message), `saveBuild`'s update equals `Save.build`'s output
+  minus the original bytes, `bytes ++ update` equals that output, the ids are the plan's, a
+  refusal is `Save.build`'s message, and the answer equals `Serve.answer`'s; a fresh worker with
+  no document (`strictCheck`) checks `bytes ++ update` and gives `Save.build`'s marks read back;
+  its refusals (a file that needs repair, the original without its update, a deleted mark still
+  present, a cut file, `objstm-annots.pdf`'s unchecked output) equal `Save.checkOutput`'s. The
+  IV seed is the request's (same seed same AES update, another seed another one; an encrypted
+  file with a seed under 32 bytes is refused; an unencrypted one needs none). `preview` equals
+  `Save.preview` (`bytes ++ update`, or none). Malformed save frames are `malformed` and the
+  worker keeps serving; the client refuses an update frame above the cap, a cut or corrupted
+  one, and a strict check above `requestCap`; a header above the cap is `tooLong` and the worker
+  exits.
 -/
 
 namespace SafePdf.Tests.Worker
@@ -979,6 +994,264 @@ def factsAttachments (exe : System.FilePath) : IO Nat := do
   c.close
   return f
 
+/-! ## Task 13.13b: save, strict check and preview -/
+
+/-- The fixed IV seed of these checks (64 bytes, the size `Save.freshSeed` gives). -/
+def fixedSeed : ByteArray := ⟨((List.range 64).map fun i => (7 * i + 3).toUInt8).toArray⟩
+
+/-- The fixed date of these checks. -/
+def saveDate : String := "D:20261205120000Z"
+
+/-- New marks on page 1 after the store's own: a highlight with a comment, a note, free text
+and ink. -/
+def newMarks (s : Shell.App.Marks.Store := {}) (dy : Rat := 0) : Shell.App.Marks.Store :=
+  let (s, _) := (s.addHighlight 0 .green [⟨72, 700 - dy, 200, 712 - dy⟩]).getD (s, 0)
+  let (s, _) := s.addNote 0 .yellow "a comment, grüße" (.quads [⟨72, 700 - dy, 200, 712 - dy⟩])
+  let (s, _) := s.addNote 0 .blue "a note" (.point ⟨300, 500⟩)
+  let (s, _) := s.add 0 .yellow (.freeText "free text" ⟨100, 400⟩ 14 (255, 0, 0))
+  let (s, _) := s.add 0 .yellow (.ink [[⟨10, 10⟩, ⟨50, 80⟩, ⟨90, 20⟩]] 3 60 (0, 0, 255))
+  s
+
+/-- The saved marks of `d` with the first saved highlight recoloured and the last saved mark
+deleted (the edits a preview shows). -/
+def editedSaved (limits : Limits) (d : Api.Document) : Shell.App.Marks.Store :=
+  let ms := Shell.App.Save.readMarks d.doc limits
+  let s := Shell.App.Marks.Store.load ms
+  let s := match ms.find? (!·.isNote) with
+    | some h => s.recolor h.id .pink
+    | none => s
+  match ms.getLast? with
+  | some m => s.remove m.id
+  | none => s
+
+/-- `Save.build`'s output and plan for `store` on `d` computed in process **without** its check
+(`edits` and `writeEdits` as `Save.buildPlan` calls them): bytes `Save.build` refuses after the
+write, for `strictCheck`'s refusal cases. -/
+def unchecked (limits : Limits) (d : Api.Document) (store : Shell.App.Marks.Store) :
+    Option (ByteArray × Shell.App.Save.Plan) := do
+  let plan ← (Shell.App.Save.edits d.doc (Shell.App.Save.scan d.doc limits) store saveDate).toOption
+  let out ← (Write.Annots.writeEdits limits d.doc plan.edits fixedSeed).toOption
+  return (out, plan)
+
+/-- One save case: the worker `c` (document `bytes` open) builds the save of `store`; compared
+with the in-process `Save.build` (update = its output minus the original bytes, `bytes ++
+update` = its output, the ids = its plan's, a refusal = its message); then the checker `chk` (a
+fresh worker, no document) checks `bytes ++ update` and must agree with `Save.checkOutput`
+and give `Save.build`'s marks read back. Returns failures and whether the save succeeded. -/
+def saveCase (c chk : Client) (name : String) (bytes : ByteArray) (store : Shell.App.Marks.Store)
+    (limits : Limits := Limits.default) : IO (Nat × Bool) := do
+  let mut f := 0
+  let some d := (Api.openBytes bytes { limits }).toOption
+    | return (← check s!"{name} opens in process" false, false)
+  let r0 ← c.request (.openDoc bytes true) (some 30000)
+  unless isDoc d.pageCount r0 do return (← check s!"{name}: openDoc ({describe r0})" false, false)
+  let r ← c.request (.saveBuild store saveDate fixedSeed) (some 60000)
+  let (st, _) := Serve.answer {} (.openDoc bytes true) limits
+  f := f + (← check s!"{name}: the worker's saveBuild answer equals Serve.answer's"
+    (match r with
+     | .ok w => (Serve.answer st (.saveBuild store saveDate fixedSeed) limits).2 == w
+     | .error _ => false))
+  match Shell.App.Save.buildPlan limits d.doc store saveDate fixedSeed,
+      Shell.App.Save.build limits d.doc store saveDate fixedSeed, r with
+  | .ok (out, got, plan), .ok (out', got', n), .ok (.saveUpdate u w g) =>
+    f := f + (← check s!"{name}: buildPlan agrees with build" (out == out' && got == got'))
+    f := f + (← check s!"{name}: update = Save.build's output minus the original ({u.size} bytes)"
+      (u == out.extract bytes.size out.size))
+    f := f + (← check s!"{name}: bytes ++ update = Save.build's output ({out.size} bytes)"
+      (bytes ++ u == out))
+    f := f + (← check s!"{name}: written and deleted ids are the plan's ({w.length} + {g.length} = {n})"
+      (w == plan.written && g == plan.gone && w.length + g.length == n))
+    -- The strict check in a fresh worker on `bytes ++ update`.
+    let rc ← chk.request (.strictCheck (bytes ++ u) store w g) (some 60000)
+    match rc, Shell.App.Save.checkOutput limits (bytes ++ u) store w g with
+    | .ok (.checked ms), .ok ms' =>
+      f := f + (← check s!"{name}: strictCheck's marks = Save.checkOutput's = Save.build's ({ms.length})"
+        (ms == ms' && ms == got))
+    | rc, _ => f := f + (← check s!"{name}: strictCheck passes ({describe rc})" false)
+    return (f, true)
+  | .error e, .error e', .ok (.error .pageFailed m) =>
+    IO.println s!"  worker save: {name} refused: {m}"
+    f := f + (← check s!"{name}: refusal = Save.build's ({m})" (m == e && m == e'))
+    return (f, false)
+  | _, _, r => return (f + (← check s!"{name}: saveBuild agrees with Save.build ({describe r})" false), false)
+
+/-- One preview case: the worker's `preview` of `store` on `bytes` against `Save.preview`. -/
+def previewCase (c : Client) (name : String) (bytes : ByteArray) (store : Shell.App.Marks.Store)
+    (limits : Limits := Limits.default) : IO (Nat × Option Nat) := do
+  let some d := (Api.openBytes bytes { limits }).toOption
+    | return (← check s!"{name} opens in process" false, none)
+  let r0 ← c.request (.openDoc bytes true) (some 30000)
+  unless isDoc d.pageCount r0 do return (← check s!"{name}: openDoc ({describe r0})" false, none)
+  let r ← c.request (.preview store saveDate) (some 60000)
+  match Shell.App.Save.preview limits d.doc store saveDate, r with
+  | .ok none, .ok (.preview none) => return (0, none)
+  | .ok (some pd), .ok (.preview (some u)) =>
+    return (← check s!"{name}: bytes ++ preview update = Save.preview's bytes ({u.size} bytes)"
+      (bytes ++ u == pd.file.bytes), some u.size)
+  | .error e, .ok (.error .pageFailed m) =>
+    return (← check s!"{name}: preview refusal = Save.preview's ({m})" (m == e), none)
+  | _, r => return (← check s!"{name}: preview agrees with Save.preview ({describe r})" false, none)
+
+/-- Task 13.13b: `saveBuild`, `strictCheck` and `preview` against the in-process `Save.build`,
+`Save.checkOutput` and `Save.preview` on golden files, write fixtures, the encrypted fixtures (a
+fixed IV seed), a file with saved marks (supersessions and deletions), and the over-cap file
+`objstm-annots.pdf` (refused, and `strictCheck` refuses its unchecked output); refusal cases of
+the strict check; the seed rule; malformed and oversized frames. -/
+def saveCheckPreview (exe : System.FilePath) : IO Nat := do
+  let mut f := 0
+  let limits := Limits.default
+  let c ← spawn exe limits
+  let chk ← spawn exe limits
+  -- Before any open: the save and the preview need the document, the strict check does not.
+  f := f + (← check "saveBuild before open is noDocument"
+    (isErr .noDocument (← c.request (.saveBuild (newMarks) saveDate fixedSeed))))
+  f := f + (← check "preview before open is noDocument"
+    (isErr .noDocument (← c.request (.preview (newMarks) saveDate))))
+  let latin ← IO.FS.readBinFile "Tests/golden/text/latin.pdf"
+  let some saved := withSavedMarks latin | return (← check "Save.build writes marks into latin.pdf" false)
+  let some sd := (Api.openBytes saved).toOption | return (← check "saved file opens" false)
+  -- Save cases: new marks on files of every kind, and edits of saved marks.
+  let mut cases : List (String × ByteArray × Shell.App.Marks.Store) :=
+    [("latin.pdf with saved marks: recolour, delete, add", saved, newMarks (editedSaved limits sd) 200),
+     ("latin.pdf with saved marks: no change", saved, Shell.App.Marks.Store.load
+       (Shell.App.Save.readMarks sd.doc limits)),
+     ("latin.pdf: empty store", latin, {})]
+  for file in ["Tests/golden/text/latin.pdf", "Tests/golden/text/unicode.pdf",
+      "Tests/golden/pages/outline.pdf", "Tests/golden/pages/tree.pdf",
+      "Tests/golden/text/enc-aes-128.pdf", "Tests/golden/text/enc-rc4-40.pdf",
+      "Tests/fixtures-write/classic.pdf", "Tests/fixtures-write/xrefstream.pdf",
+      "Tests/fixtures-write/hybrid.pdf", "Tests/fixtures-write/updated.pdf",
+      "Tests/fixtures-write/annots-indirect.pdf", "Tests/fixtures-write/linearized.pdf",
+      "Tests/fixtures-write/annots/text.pdf",
+      "Tests/fixtures-write/encrypted/aes-128.pdf", "Tests/fixtures-write/encrypted/aes-256.pdf",
+      "Tests/fixtures-write/encrypted/aes-256-objstm.pdf",
+      "Tests/fixtures-write/encrypted/rc4-40.pdf", "Tests/fixtures-write/encrypted/rc4-128.pdf",
+      "Tests/adversarial/encrypted/sig-aesv2.pdf",
+      "Tests/adversarial/objstm-annots.pdf"] do
+    cases := cases ++ [(file, ← IO.FS.readBinFile file, newMarks)]
+  let mut built := 0
+  let mut refused : List String := []
+  for (name, bytes, store) in cases do
+    let (g, ok) ← saveCase c chk name bytes store
+    f := f + g
+    if ok then built := built + 1 else refused := name :: refused
+  IO.println s!"  worker save: {built} of {cases.length} cases built and checked; refused: {refused}"
+  f := f + (← check s!"every save case but objstm-annots.pdf builds ({built} of {cases.length})"
+    (built + 1 == cases.length))
+  f := f + (← check "objstm-annots.pdf (page over the 4,096-annotation cap) is refused"
+    (refused.contains "Tests/adversarial/objstm-annots.pdf"))
+  -- Same seed, same update; another seed, another ciphertext (AES); the worker never chooses it.
+  let aes ← IO.FS.readBinFile "Tests/fixtures-write/encrypted/aes-128.pdf"
+  discard <| c.request (.openDoc aes true) (some 30000)
+  let seed2 : ByteArray := ⟨(List.replicate 64 (0x5A : UInt8)).toArray⟩
+  match ← c.request (.saveBuild newMarks saveDate fixedSeed) (some 60000),
+      ← c.request (.saveBuild newMarks saveDate fixedSeed) (some 60000),
+      ← c.request (.saveBuild newMarks saveDate seed2) (some 60000) with
+  | .ok (.saveUpdate u1 _ _), .ok (.saveUpdate u1' _ _), .ok (.saveUpdate u2 _ _) =>
+    f := f + (← check "AES: the same seed gives the same update, another seed another one"
+      (u1 == u1' && u1 != u2))
+  | r, _, _ => f := f + (← check s!"AES saves with two seeds ({describe r})" false)
+  -- An encrypted document with a seed shorter than `Save.seedSize` is refused (no fixed IVs).
+  match ← c.request (.saveBuild newMarks saveDate .empty) (some 30000) with
+  | .ok (.error .pageFailed m) => f := f + (← check s!"empty seed on an encrypted file is refused ({m})"
+      (m == Serve.seedRefusal .empty))
+  | r => f := f + (← check s!"empty seed on an encrypted file ({describe r})" false)
+  match ← c.request (.saveBuild newMarks saveDate (fixedSeed.extract 0 32)) (some 60000) with
+  | .ok (.saveUpdate _ _ _) => pure ()
+  | r => f := f + (← check s!"a 32-byte seed is accepted ({describe r})" false)
+  -- An unencrypted file needs no seed.
+  discard <| c.request (.openDoc latin true) (some 30000)
+  match ← c.request (.saveBuild newMarks saveDate .empty) (some 60000) with
+  | .ok (.saveUpdate u _ _) => f := f + (← check "no seed needed for an unencrypted file" (u.size > 0))
+  | r => f := f + (← check s!"save without a seed ({describe r})" false)
+  -- Strict check refusals, each equal to `Save.checkOutput`'s message.
+  let objstm ← IO.FS.readBinFile "Tests/adversarial/objstm-annots.pdf"
+  let mut refusals : List (String × ByteArray × Shell.App.Marks.Store × List Nat × List Nat) :=
+    [("a file that needs repair", needsRepair, {}, [], []),
+     ("the original without its update", latin, newMarks, [1, 2, 3, 4, 5], []),
+     ("a deleted mark still in the file", saved, Shell.App.Marks.Store.load
+       (Shell.App.Save.readMarks sd.doc limits), [], [3]),
+     ("a cut file", saved.extract 0 (saved.size - 40), {}, [], [])]
+  if let some od := (Api.openBytes objstm).toOption then
+    if let some (out, plan) := unchecked limits od newMarks then
+      refusals := refusals ++ [("objstm-annots.pdf's written output", out, newMarks, plan.written, plan.gone)]
+    else f := f + (← check "objstm-annots.pdf: the writer writes" false)
+  else f := f + (← check "objstm-annots.pdf opens" false)
+  for (what, b, s, w, g) in refusals do
+    let r ← chk.request (.strictCheck b s w g) (some 60000)
+    match Shell.App.Save.checkOutput limits b s w g, r with
+    | .error e, .ok (.error .pageFailed m) =>
+      f := f + (← check s!"strictCheck refuses {what}: {m}" (m == e))
+    | _, r => f := f + (← check s!"strictCheck refuses {what} ({describe r})" false)
+  if let some od := (Api.openBytes objstm).toOption then
+    match Shell.App.Save.build limits od.doc newMarks saveDate fixedSeed,
+        unchecked limits od newMarks with
+    | .error e, some (out, plan) =>
+      f := f + (← check s!"objstm-annots.pdf: strictCheck's refusal is Save.build's ({e})"
+        (match Shell.App.Save.checkOutput limits out newMarks plan.written plan.gone with
+         | .error e' => e' == e
+         | .ok _ => false))
+    | _, _ => f := f + (← check "objstm-annots.pdf: Save.build refuses" false)
+  f := f + (← check "the checker opened no document and still has none"
+    (isErr .noDocument (← chk.request .info (some 5000))))
+  -- Previews against `Save.preview`.
+  let (g1, u1) ← previewCase c "saved marks recoloured and deleted" saved (editedSaved limits sd)
+  f := f + g1 + (← check "the preview of edited saved marks has an update" u1.isSome)
+  let (g2, u2) ← previewCase c "saved marks unchanged" saved
+    (Shell.App.Marks.Store.load (Shell.App.Save.readMarks sd.doc limits))
+  f := f + g2 + (← check "no preview without changes to saved marks" u2.isNone)
+  let (g3, u3) ← previewCase c "new marks only" latin newMarks
+  f := f + g3 + (← check "no preview for new marks only" u3.isNone)
+  let (g4, _) ← previewCase c "encrypted, new marks only" aes newMarks
+  f := f + g4
+  -- Malformed save, check and preview frames: refused, the worker keeps serving.
+  let payloads : List (String × ByteArray) :=
+    [("saveBuild with a mark count above the bytes left", ⟨#[13, 100]⟩),
+     ("saveBuild cut inside the seed", (Protocol.request.enc (.saveBuild {} "" ⟨#[1, 2]⟩)).extract 0 7),
+     ("strictCheck without its lists", (Protocol.request.enc (.strictCheck ⟨#[1]⟩ {} [] [])).extract 0 7),
+     ("preview with a trailing byte", (Protocol.request.enc (.preview {} "")).push 0),
+     ("a mark with colour 9", ⟨#[15, 1, 1, 0, 9]⟩), ("tag 16", ⟨#[16]⟩)]
+  for (what, p) in payloads do
+    discard <| c.sendRaw (Protocol.header p.size ++ p)
+    let r ← c.awaitResponse (some 5000)
+    f := f + (← check s!"{what} → malformed ({describe r})" (isErr .malformed r))
+  match ← c.request (.saveBuild newMarks saveDate fixedSeed) (some 60000) with
+  | .ok (.saveUpdate _ _ _) => pure ()
+  | r => f := f + (← check s!"still saving after malformed frames ({describe r})" false)
+  -- The client side: an update frame above the cap, a cut one, a corrupted one.
+  let ans : Response := .saveUpdate (ByteArray.mk (Array.replicate 1000 7)) [1, 2] [3]
+  let frame := Protocol.encodeFrame Protocol.response ans
+  f := f + (← check "an update frame above the cap is refused (tooLong)"
+    (match Protocol.decodeFrame Protocol.response 64 frame 0 with
+     | .error (.tooLong _ 64) => true | _ => false))
+  f := f + (← check "a cut update frame is incomplete"
+    (match Protocol.decodeFrame Protocol.response (Protocol.responseCap limits)
+        (frame.extract 0 (frame.size - 1)) 0 with | .incomplete => true | _ => false))
+  let body := Protocol.response.enc ans
+  f := f + (← check "an update answer with a trailing byte is refused"
+    (match Protocol.decodeBody Protocol.response (body.push 0) with | .error _ => true | .ok _ => false))
+  f := f + (← check "an update answer with a corrupted id count is refused"
+    (match Protocol.decodeBody Protocol.response (body.set! (body.size - 5) 90) with
+     | .error _ => true | .ok _ => false))
+  c.close
+  chk.close
+  -- Oversized requests: a strict check above the cap is not sent by the client; a header above
+  -- the cap is `tooLong` and the worker exits.
+  let tiny : Limits := { limits with maxInputBytes := 1000 }
+  let c ← spawn exe tiny
+  match ← c.request (.strictCheck (ByteArray.mk (Array.replicate 2000 0)) {} [] []) with
+  | .error .notEncodable => pure ()
+  | r => f := f + (← check s!"the client refuses a strict check above requestCap ({describe r})" false)
+  match ← c.request (.strictCheck needsRepair {} [] []) (some 10000) with
+  | .ok (.error .pageFailed _) => pure ()
+  | r => f := f + (← check s!"a small strict check is still answered ({describe r})" false)
+  discard <| c.sendRaw (Protocol.header (Protocol.requestCap tiny + 1))
+  let r ← c.awaitResponse (some 5000)
+  f := f + (← check s!"a save frame header above the cap → tooLong ({describe r})" (isErr .tooLong r))
+  let code ← c.waitExit
+  f := f + (← check s!"the worker exits 2 after it (got {code})" (code == some 2))
+  return f
+
 /-- Run the suite. -/
 def run : IO Nat := do
   let some exe ← workerExe
@@ -993,6 +1266,7 @@ def run : IO Nat := do
   f := f + (← fences exe)
   f := f + (← partialPage exe)
   f := f + (← factsAttachments exe)
+  f := f + (← saveCheckPreview exe)
   return f
 
 end SafePdf.Tests.Worker
