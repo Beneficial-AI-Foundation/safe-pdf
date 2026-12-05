@@ -91,6 +91,7 @@ import SafePdf.Spec.RepairAgreeExt
 import SafePdf.Spec.RepairAgreeComp
 import SafePdf.Spec.RepairAgreeEncComp
 import SafePdf.Spec.FixedFast
+import SafePdf.Spec.ContentTokenize
 import SafePdf.Core.Annot
 import SafePdf.Core.Raster.Glyph
 import SafePdf.Core.Text
