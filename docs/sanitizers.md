@@ -23,7 +23,9 @@ the normal build (the `.rsp` link lists Lake leaves in `.lake/build/bin`) throug
 clang has none). The unmodified test scripts then run in a shadow tree (`DIR/tree`: symlinks
 to the sources, the sanitized executables in `.lake/build/bin`). Steps: canary (§2), a
 report from inside the confined worker (§3), `scripts/worker-confinement-test.sh`, every
-suite of `lake exe tests` (`--tests`), `scripts/viewer-smoke.sh`, the glue tests. On macOS
+suite of `lake exe tests` (`--tests`), `scripts/viewer-smoke.sh`, the glue tests (with
+`SAFEPDF_TIME_SCALE=4` unless set: the instrumented binaries are slower, so the time bounds and
+worker deadlines are multiplied; task 13.c5). On macOS
 the scripts source `macos/tests/cflags.sh` and write to `macos/build/*-sanitize` (and
 `macos/build/sanitize`), never over the normal objects.
 

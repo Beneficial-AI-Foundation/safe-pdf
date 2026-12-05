@@ -8831,6 +8831,12 @@ def measureRender (st : IO.Ref State) (p : Nat) : IO String := do
   return s!"page {p + 1} {sl.place.w}x{sl.place.h} px: in-process {formatMs (median here)} ms, \
     worker {formatMs (median viaWorker)} ms (medians of {here.length} and {viaWorker.length})"
 
+/-- Smoke runs only (task 13.c5): `SAFEPDF_TIME_SCALE`, a whole number ≥ 1 (default 1;
+`scripts/sanitize.sh` sets it for the slower sanitizer build), which multiplies the step
+bounds of the worker smoke cases and the m9 wait for the imported highlight. -/
+def smokeTimeScale : IO Nat := do
+  return max 1 (((← IO.getEnv "SAFEPDF_TIME_SCALE").bind String.toNat?).getD 1)
+
 /-- What page `p` shows: `image WxH`, `error: …` or `none`. -/
 def photoKind (s : State) (p : Nat) : String :=
   match s.photos.find? (·.1 == p) with
@@ -8878,7 +8884,8 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
   let status : IO String := run [".status", "cget", "-text"]
   let phase ← Shim.eval "expr {[info exists ::safepdf::wkPhase] ? $::safepdf::wkPhase : {}}"
   let setPhase (p : String) : IO Unit := discard <| run ["set", "::safepdf::wkPhase", p]
-  let waiting : Bool := (!s.jobs.isEmpty || s.opening.isSome) && s.smokeStep < 200
+  let scale ← smokeTimeScale
+  let waiting : Bool := (!s.jobs.isEmpty || s.opening.isSome) && s.smokeStep < 200 * scale
   match phase with
   | "" =>
     append s!"open: page {s.page + 1} {photoKind s s.page} worker-renders {s.workerRenders} \
@@ -8997,8 +9004,9 @@ def smokeOpen (st : IO.Ref State) (dir : String) : IO Unit := do
   let phase ← Shim.eval "expr {[info exists ::safepdf::opPhase] ? $::safepdf::opPhase : {}}"
   let setPhase (p : String) : IO Unit := discard <| run ["set", "::safepdf::opPhase", p]
   -- An open (or its outline, or its first renders) still running: look again later.
+  let scale ← smokeTimeScale
   let busy : Bool := (s.opening.isSome || s.outlineTask.isSome || !s.jobs.isEmpty) &&
-    s.smokeStep < 400
+    s.smokeStep < 400 * scale
   -- Opens `name` from the output directory without waiting, the heartbeat reset.
   let startOpen (name : String) (p : String) : IO Unit := do
     hbReset
@@ -9145,8 +9153,9 @@ def smokeSaveWk (st : IO.Ref State) (dir : String) : IO Unit := do
     append s!"{tag}: ok {ok} elapsed-ms {el} max-gap-ms {← hbMax} \
       same-file {← same name orig} tmp-files {← tmps} dirty {(← st.get).marks.dirty} {← stats ses}"
     append s!"{tag}-status: {← status}"
+  let scale ← smokeTimeScale
   let busy : Bool := ((← st.get).opening.isSome || (← st.get).outlineTask.isSome) &&
-    s.smokeStep < 400
+    s.smokeStep < 400 * scale
   match phase with
   | "" =>
     append s!"open: doc {s.doc.isSome} pages {s.pageCount} {photoKind s s.page} {← stats ses}"
@@ -10243,7 +10252,24 @@ def smokeM9 (st : IO.Ref State) (dir : String) : IO Unit := do
   settle st
   out := out.push s!"import: {← k.status}"
   out := out.push s!"marks-imported: {← m9Marks st}"
-  out := out.push s!"imported-hl: {← m9Pixels st ((← st.get).marks.marks.toList.filter (!·.isNote))}"
+  -- Task 13.c5: the imported highlight is sampled once the page shows it, waited for by
+  -- condition (each round settles the renders again and lets Tk run), at most 10 s × the
+  -- time scale; the wait and what the page shows are reported.
+  let hlOf (r : String) : Nat :=
+    ((r.splitOn " ").findSome? (fun t => (t.dropPrefix? "hl=").bind (·.toString.toNat?))).getD 0
+  let importedMarks := (← st.get).marks.marks.toList.filter (!·.isNote)
+  let imported : IO String := m9Pixels st importedMarks
+  let w0 ← IO.monoMsNow
+  let wEnd := w0 + 10000 * (← smokeTimeScale)
+  let mut hl ← imported
+  while hlOf hl < 5 && (← IO.monoMsNow) < wEnd do
+    IO.sleep 50
+    discard <| run ["update"]
+    settle st
+    hl ← imported
+  out := out.push s!"imported-hl: {hl}"
+  out := out.push s!"imported-wait: {(← IO.monoMsNow) - w0} ms; page {photoKind (← st.get) (← st.get).page}; \
+    status {← k.status}"
   out := out.push s!"imported-canvas: {← tagCount "note"} {← tagCount "ft"} {← tagCount "ink"}"
   IO.FS.writeFile (file "m9.txt") ("\n".intercalate out.toList ++ "\n")
   discard <| run ["destroy", "."]
