@@ -89,6 +89,131 @@ structure Fixed where
 (`Int` `/` is `Int.ediv`, i.e. floor for `d > 0`). -/
 def roundDiv (p d : Int) : Int := (p + d / 2) / d
 
+/-! ## 64-bit kernels for fixed-point products (task 13.19)
+
+A compiled `Int` is unboxed only while `|v| ≤ 2³¹ − 1`; a product of two `Fixed.raw` values
+(each the value × 10⁶) is above that for ordinary coordinates, so `Fixed.mul`,
+`Matrix.apply` and `Matrix.mul` allocated, multiplied, divided and freed GMP numbers on every
+call. When every operand is itself unboxed (`fits31`), `rd2W` computes the same rounded result
+in `Int64` (`rd2W_toInt`: no step wraps), and `Fixed.ofW` turns it back into a `Fixed`. The
+fast definitions `Fixed.mulW`, `Matrix.applyW`, `Matrix.mulW` take that path under the guard
+and fall back to the exact definition otherwise; `@[csimp]` lemmas (`Fixed.mul_eq_mulW`,
+`Matrix.apply_eq_applyW`, `Matrix.mul_eq_mulW`) make the compiler use them, so every
+theorem about the exact definitions is unchanged. Operands outside the guard are heap
+numbers already (their conversion to `Int64` costs as much as the exact path). -/
+
+/-- `|v| ≤ 2³¹ − 1`: `v` is an unboxed `Int` in compiled code, and products of two such
+values fit comfortably in 64 bits. -/
+@[inline] def fits31 (v : Int) : Bool := -2147483647 ≤ v && v ≤ 2147483647
+
+/-- `⌊s / d⌋` for `d > 0` in 64 bits (`Int64` `/` and `%` truncate toward zero;
+`fdivW_toInt`). -/
+@[inline] def fdivW (s d : Int64) : Int64 :=
+  let q := s / d
+  if s % d < 0 then q - 1 else q
+
+/-- `roundDiv (x₁·y₁ + x₂·y₂ + e·10⁶) 10⁶` in 64 bits, exact when all five operands satisfy
+`fits31` (`rd2W_toInt`): `e` is added after the division, so the sum stays below `2⁶³`. -/
+@[inline] def rd2W (x1 y1 x2 y2 e : Int64) : Int64 :=
+  fdivW (x1 * y1 + x2 * y2 + 500000) 1000000 + e
+
+/-- `Int.bmod` by `2⁶⁴` is the identity on the `Int64` range. -/
+theorem bmod64 {v : Int} (h1 : -2 ^ 63 ≤ v) (h2 : v < 2 ^ 63) : v.bmod (2 ^ 64) = v :=
+  Int.bmod_eq_of_le (by omega) (by omega)
+
+/-- `fits31` as a bound on the absolute value. -/
+theorem fits31_iff {v : Int} : fits31 v = true ↔ v.natAbs ≤ 2147483647 := by
+  simp only [fits31, Bool.and_eq_true, decide_eq_true_eq]; omega
+
+/-- Conversion to `Int64` is exact on the `Int64` range. -/
+theorem toInt64_toInt {v : Int} (h1 : -2 ^ 63 ≤ v) (h2 : v < 2 ^ 63) : v.toInt64.toInt = v := by
+  show (Int64.ofInt v).toInt = v
+  rw [Int64.toInt_ofInt]; exact bmod64 h1 h2
+
+/-- `fdivW` is floor division (`Int.ediv` for a positive divisor). -/
+theorem fdivW_toInt (s d : Int64) (hd : 0 < d.toInt) (hs : -2 ^ 63 < s.toInt) :
+    (fdivW s d).toInt = s.toInt / d.toInt := by
+  have hsl := Int64.toInt_lt s
+  have htq : (s / d).toInt = s.toInt.tdiv d.toInt := by
+    rw [Int64.toInt_div]
+    have := Int.natAbs_tdiv_le_natAbs s.toInt d.toInt
+    exact bmod64 (by omega) (by omega)
+  have htr : (s % d).toInt = s.toInt.tmod d.toInt := Int64.toInt_mod s d
+  have hq := Int.natAbs_tdiv_le_natAbs s.toInt d.toInt
+  have hdm := Int.mul_tdiv_add_tmod s.toInt d.toInt
+  have hr1 := Int.tmod_lt_of_pos s.toInt hd
+  have hr2 := Int.lt_tmod_of_pos s.toInt hd
+  generalize s.toInt.tdiv d.toInt = q at *
+  generalize s.toInt.tmod d.toInt = r at *
+  unfold fdivW
+  simp only [Int64.lt_iff_toInt_lt, htr, Int64.toInt_zero]
+  split
+  · next hr =>
+    rw [Int64.toInt_sub, htq, Int64.toInt_one, bmod64 (by omega) (by omega)]
+    refine ((Int.ediv_emod_unique (r := r + d.toInt) hd).mpr ⟨?_, by omega, by omega⟩).1.symm
+    rw [Int.mul_sub, Int.mul_one]; omega
+  · next hr =>
+    rw [htq]
+    exact ((Int.ediv_emod_unique (r := r) hd).mpr ⟨by omega, by omega, by omega⟩).1.symm
+
+/-- A product of two `fits31` values is below `2⁶²`. -/
+theorem mul_bound31 {a b : Int} (ha : a.natAbs ≤ 2147483647) (hb : b.natAbs ≤ 2147483647) :
+    (a * b).natAbs ≤ 4611686014132420609 := by
+  rw [Int.natAbs_mul]; exact Nat.mul_le_mul ha hb
+
+/-- The arithmetic of `rd2W`: rounding the sum with `e·10⁶` included is rounding it without
+and adding `e`. -/
+theorem rd2_arith (P e : Int) :
+    (P + 500000) / 1000000 + e = roundDiv (P + e * fixedScale) fixedScale := by
+  unfold roundDiv fixedScale; omega
+
+/-- **`rd2W` is exact**: for `fits31` operands it computes
+`roundDiv (x₁·y₁ + x₂·y₂ + e·10⁶) 10⁶`. (Proof note: `omega` is only called with plain `Int`
+facts in context; a hypothesis such as `(500000 : Int64).toInt = 500000` in its context made
+the kernel check take 20 s.) -/
+theorem rd2W_toInt (x1 y1 x2 y2 e : Int) (h1 : fits31 x1 = true) (h2 : fits31 y1 = true)
+    (h3 : fits31 x2 = true) (h4 : fits31 y2 = true) (h5 : fits31 e = true) :
+    (rd2W x1.toInt64 y1.toInt64 x2.toInt64 y2.toInt64 e.toInt64).toInt =
+      roundDiv (x1 * y1 + x2 * y2 + e * fixedScale) fixedScale := by
+  rw [fits31_iff] at h1 h2 h3 h4 h5
+  have m1 := mul_bound31 h1 h2
+  have m2 := mul_bound31 h3 h4
+  have c1 := toInt64_toInt (v := x1) (by omega) (by omega)
+  have c2 := toInt64_toInt (v := y1) (by omega) (by omega)
+  have c3 := toInt64_toInt (v := x2) (by omega) (by omega)
+  have c4 := toInt64_toInt (v := y2) (by omega) (by omega)
+  have c5 := toInt64_toInt (v := e) (by omega) (by omega)
+  have p1 : (x1.toInt64 * y1.toInt64).toInt = x1 * y1 := by
+    rw [Int64.toInt_mul, c1, c2]; exact bmod64 (by omega) (by omega)
+  have p2 : (x2.toInt64 * y2.toInt64).toInt = x2 * y2 := by
+    rw [Int64.toInt_mul, c3, c4]; exact bmod64 (by omega) (by omega)
+  have b1 : -2 ^ 63 ≤ x1 * y1 + x2 * y2 ∧ x1 * y1 + x2 * y2 < 2 ^ 63 := by omega
+  have b2 : -2 ^ 63 < x1 * y1 + x2 * y2 + 500000 ∧ x1 * y1 + x2 * y2 + 500000 < 2 ^ 63 := by
+    omega
+  have b3 : -2 ^ 63 ≤ (x1 * y1 + x2 * y2 + 500000) / 1000000 + e ∧
+      (x1 * y1 + x2 * y2 + 500000) / 1000000 + e < 2 ^ 63 := by omega
+  have q1 : (x1.toInt64 * y1.toInt64 + x2.toInt64 * y2.toInt64).toInt = x1 * y1 + x2 * y2 := by
+    rw [Int64.toInt_add, p1, p2]; exact bmod64 b1.1 b1.2
+  have hs : (x1.toInt64 * y1.toInt64 + x2.toInt64 * y2.toInt64 + 500000).toInt =
+      x1 * y1 + x2 * y2 + 500000 := by
+    rw [Int64.toInt_add, q1, show (500000 : Int64).toInt = 500000 by decide]
+    exact bmod64 (by omega) b2.2
+  have hD : (1000000 : Int64).toInt = 1000000 := by decide
+  have hf := fdivW_toInt (x1.toInt64 * y1.toInt64 + x2.toInt64 * y2.toInt64 + 500000) 1000000
+    (by rw [hD]; decide) (by rw [hs]; exact b2.1)
+  rw [hs, hD] at hf
+  unfold rd2W
+  rw [Int64.toInt_add, hf, c5, bmod64 b3.1 b3.2, rd2_arith]
+
+/-- `rd2W` with a zero third term (`0 : Int64` is `(0 : Int).toInt64`). -/
+theorem rd2W_toInt0 (x1 y1 x2 y2 : Int) (h1 : fits31 x1 = true) (h2 : fits31 y1 = true)
+    (h3 : fits31 x2 = true) (h4 : fits31 y2 = true) :
+    (rd2W x1.toInt64 y1.toInt64 x2.toInt64 y2.toInt64 0).toInt =
+      roundDiv (x1 * y1 + x2 * y2) fixedScale := by
+  have h := rd2W_toInt x1 y1 x2 y2 0 h1 h2 h3 h4 (by decide)
+  rw [Int.zero_mul, Int.add_zero] at h
+  exact h
+
 namespace Fixed
 
 /-- Two `Fixed` values are equal when their raw values are. -/
@@ -111,6 +236,23 @@ theorem clamp_raw_of_le {r : Int} (h1 : -fixedMaxRaw ≤ r) (h2 : r ≤ fixedMax
   · split
     · omega
     · rfl
+
+/-- An unboxed raw value (`fits31`) is in the `Fixed` range. -/
+theorem clamp_raw_of_fits {r : Int} (h : fits31 r = true) : -fixedMaxRaw ≤ r ∧ r ≤ fixedMaxRaw := by
+  have := fits31_iff.mp h; unfold fixedMaxRaw; omega
+
+/-- `clamp` without comparing against the heap number `fixedMaxRaw` when `r` is unboxed
+(`fits31`, then `r` is in range) (`clamp_eq_clampW`, task 13.19). -/
+def clampW (r : Int) : Fixed :=
+  if h : fits31 r then ⟨r, (clamp_raw_of_fits h).1, (clamp_raw_of_fits h).2⟩ else clamp r
+
+/-- **The compiler runs `clamp` as `clampW`**: they are equal. -/
+@[csimp] theorem clamp_eq_clampW : @clamp = @clampW := by
+  funext r
+  unfold clampW
+  split
+  · next h => exact Fixed.ext (clamp_raw_of_le (clamp_raw_of_fits h).1 (clamp_raw_of_fits h).2)
+  · rfl
 
 /-- `clamp` of a `Fixed`'s own raw value gives it back. -/
 theorem clamp_raw (x : Fixed) : clamp x.raw = x :=
@@ -152,6 +294,35 @@ def ofDecimal (d : Decimal) : Fixed :=
   if d.scale ≤ 6 then clamp (d.mantissa * ((10 ^ (6 - d.scale) : Nat) : Int))
   else clamp (roundDiv d.mantissa ((10 ^ (d.scale - 6) : Nat) : Int))
 
+/-- `10 ^ k` as an `Int`, from a table for `k ≤ 6` (`Nat ^` with a run-time exponent calls
+`lean_nat_pow`, which goes through GMP; `pow10I_eq`). -/
+def pow10I : Nat → Int
+  | 0 => 1
+  | 1 => 10
+  | 2 => 100
+  | 3 => 1000
+  | 4 => 10000
+  | 5 => 100000
+  | 6 => 1000000
+  | k => ((10 ^ k : Nat) : Int)
+
+/-- `pow10I` is the power of ten. -/
+theorem pow10I_eq (k : Nat) : pow10I k = ((10 ^ k : Nat) : Int) := by
+  unfold pow10I; split <;> rfl
+
+/-- `ofDecimal` with the power of ten from `pow10I` for scales `≤ 6`
+(`ofDecimal_eq_ofDecimalW`, task 13.19). -/
+def ofDecimalW (d : Decimal) : Fixed :=
+  if d.scale ≤ 6 then clamp (d.mantissa * pow10I (6 - d.scale)) else ofDecimal d
+
+/-- **The compiler runs `ofDecimal` as `ofDecimalW`**: they are equal. -/
+@[csimp] theorem ofDecimal_eq_ofDecimalW : @ofDecimal = @ofDecimalW := by
+  funext d
+  unfold ofDecimalW
+  split
+  · next h => unfold ofDecimal; simp only [h, ↓reduceIte, pow10I_eq]
+  · rfl
+
 /-- The exact decimal value (canonical form). -/
 def toDecimal (x : Fixed) : Decimal := Decimal.normalize ⟨x.raw, 6⟩
 
@@ -167,12 +338,146 @@ def sub (x y : Fixed) : Fixed := clamp (x.raw - y.raw)
 /-- Multiplication, rounded half up and saturating. -/
 def mul (x y : Fixed) : Fixed := ofScaled2 (x.raw * y.raw)
 
+/-- A 64-bit raw value, saturating: `clamp r.toInt` (`ofW_eq`) with the comparisons done in
+64 bits (`clamp` compares against the heap number `fixedMaxRaw`). -/
+def ofW (r : Int64) : Fixed :=
+  if h1 : r < -1000000000000000000 then ⟨-fixedMaxRaw, by unfold fixedMaxRaw; omega, by
+    unfold fixedMaxRaw; omega⟩
+  else if h2 : 1000000000000000000 < r then ⟨fixedMaxRaw, by unfold fixedMaxRaw; omega, by omega⟩
+  else
+    have e1 : (-1000000000000000000 : Int64).toInt = -1000000000000000000 := by decide
+    have e2 : (1000000000000000000 : Int64).toInt = 1000000000000000000 := by decide
+    have l1 := mt Int64.lt_iff_toInt_lt.mpr h1
+    have l2 := mt Int64.lt_iff_toInt_lt.mpr h2
+    ⟨r.toInt, by rw [e1] at l1; unfold fixedMaxRaw; omega,
+      by rw [e2] at l2; unfold fixedMaxRaw; omega⟩
+
+/-- `ofW` is `clamp` of the value. -/
+theorem ofW_eq (r : Int64) : ofW r = clamp r.toInt := by
+  have e1 : (-1000000000000000000 : Int64).toInt = -1000000000000000000 := by decide
+  have e2 : (1000000000000000000 : Int64).toInt = 1000000000000000000 := by decide
+  apply Fixed.ext
+  unfold ofW clamp
+  by_cases h1 : r < -1000000000000000000
+  · have l1 := Int64.lt_iff_toInt_lt.mp h1
+    rw [e1] at l1
+    have : r.toInt < -fixedMaxRaw := by unfold fixedMaxRaw; omega
+    simp only [h1, this, ↓reduceDIte]
+  · have l1 := mt Int64.lt_iff_toInt_lt.mpr h1
+    rw [e1] at l1
+    have n1 : ¬ r.toInt < -fixedMaxRaw := by unfold fixedMaxRaw; omega
+    by_cases h2 : 1000000000000000000 < r
+    · have l2 := Int64.lt_iff_toInt_lt.mp h2
+      rw [e2] at l2
+      have : fixedMaxRaw < r.toInt := by unfold fixedMaxRaw; omega
+      simp only [h1, n1, h2, this, ↓reduceDIte]
+    · have l2 := mt Int64.lt_iff_toInt_lt.mpr h2
+      rw [e2] at l2
+      have n2 : ¬ fixedMaxRaw < r.toInt := by unfold fixedMaxRaw; omega
+      simp only [h1, n1, h2, n2, ↓reduceDIte]
+
+/-- `ofW ∘ rd2W` is `ofScaled2` of the exact sum (`rd2W_toInt`). -/
+theorem ofW_rd2W (x1 y1 x2 y2 e : Int) (h1 : fits31 x1 = true) (h2 : fits31 y1 = true)
+    (h3 : fits31 x2 = true) (h4 : fits31 y2 = true) (h5 : fits31 e = true) :
+    ofW (rd2W x1.toInt64 y1.toInt64 x2.toInt64 y2.toInt64 e.toInt64) =
+      ofScaled2 (x1 * y1 + x2 * y2 + e * fixedScale) := by
+  rw [ofW_eq, rd2W_toInt x1 y1 x2 y2 e h1 h2 h3 h4 h5]; rfl
+
+/-- `ofW ∘ rd2W` with a zero third term. -/
+theorem ofW_rd2W0 (x1 y1 x2 y2 : Int) (h1 : fits31 x1 = true) (h2 : fits31 y1 = true)
+    (h3 : fits31 x2 = true) (h4 : fits31 y2 = true) :
+    ofW (rd2W x1.toInt64 y1.toInt64 x2.toInt64 y2.toInt64 0) = ofScaled2 (x1 * y1 + x2 * y2) := by
+  rw [ofW_eq, rd2W_toInt0 x1 y1 x2 y2 h1 h2 h3 h4]; rfl
+
+/-- `mul` in 64-bit arithmetic when both raw values are unboxed (`fits31`), else `mul`
+(`mul_eq_mulW`). -/
+def mulW (x y : Fixed) : Fixed :=
+  if fits31 x.raw && fits31 y.raw then ofW (rd2W x.raw.toInt64 y.raw.toInt64 0 0 0)
+  else mul x y
+
+/-- **The compiler runs `mul` as `mulW`**: they are equal. -/
+@[csimp] theorem mul_eq_mulW : @mul = @mulW := by
+  funext x y
+  unfold mulW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true] at h
+    have := ofW_rd2W0 x.raw y.raw 0 0 h.1 h.2 (by decide) (by decide)
+    rw [Int.mul_zero, Int.add_zero] at this
+    exact (this.trans rfl).symm
+  · rfl
+
 /-- Division, rounded half up and saturating; division by zero yields `zero` (the
 interpreter treats such operands as malformed before reaching here). -/
 def div (x y : Fixed) : Fixed :=
   if y.raw = 0 then zero
   else if 0 < y.raw then clamp (roundDiv (x.raw * fixedScale) y.raw)
   else clamp (roundDiv (-(x.raw * fixedScale)) (-y.raw))
+
+/-- `roundDiv p d` in 64 bits for `|p| ≤ 2⁶⁰` and `0 < d ≤ 2⁶⁰` (`Int64` `/` truncates, which
+is floor division for the non-negative `d`). -/
+theorem rdivW_toInt (P D : Int64) (hp : P.toInt.natAbs ≤ 2 ^ 60) (hd : 0 < D.toInt)
+    (hd2 : D.toInt ≤ 2 ^ 60) : (fdivW (P + D / 2) D).toInt = roundDiv P.toInt D.toInt := by
+  have h2 : (D / 2).toInt = D.toInt / 2 := by
+    rw [Int64.toInt_div, show (2 : Int64).toInt = 2 by decide,
+      Int.tdiv_eq_ediv_of_nonneg (Int.le_of_lt hd)]
+    exact bmod64 (by omega) (by omega)
+  have b : -2 ^ 63 < P.toInt + D.toInt / 2 ∧ P.toInt + D.toInt / 2 < 2 ^ 63 := by omega
+  have hs : (P + D / 2).toInt = P.toInt + D.toInt / 2 := by
+    rw [Int64.toInt_add, h2]; exact bmod64 (Int.le_of_lt b.1) b.2
+  rw [fdivW_toInt _ _ hd (by rw [hs]; exact b.1), hs]; rfl
+
+/-- `div` in 64-bit arithmetic when both raw values are unboxed (`fits31`) and the divisor is
+non-zero, else `div` (`div_eq_divW`, task 13.19). -/
+def divW (x y : Fixed) : Fixed :=
+  if fits31 x.raw && fits31 y.raw && y.raw != 0 then
+    let P := x.raw.toInt64 * 1000000
+    let D := y.raw.toInt64
+    if 0 < D then ofW (fdivW (P + D / 2) D) else ofW (fdivW (-P + -D / 2) (-D))
+  else div x y
+
+/-- **The compiler runs `div` as `divW`**: they are equal. -/
+@[csimp] theorem div_eq_divW : @div = @divW := by
+  funext x y
+  unfold divW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at h
+    obtain ⟨⟨hx, hy⟩, h0⟩ := h
+    have bx := fits31_iff.mp hx
+    have by' := fits31_iff.mp hy
+    have cx := toInt64_toInt (v := x.raw) (by omega) (by omega)
+    have cy := toInt64_toInt (v := y.raw) (by omega) (by omega)
+    have bP : -2 ^ 63 ≤ x.raw * 1000000 ∧ x.raw * 1000000 < 2 ^ 63 := by omega
+    have hP : (x.raw.toInt64 * 1000000).toInt = x.raw * 1000000 := by
+      rw [Int64.toInt_mul, cx, show (1000000 : Int64).toInt = 1000000 by decide]
+      exact bmod64 bP.1 bP.2
+    have z : (0 : Int64).toInt = 0 := rfl
+    simp only
+    split
+    · next hpos =>
+      have hpos' : 0 < y.raw := by
+        have := Int64.lt_iff_toInt_lt.mp hpos; rw [z, cy] at this; exact this
+      have r := rdivW_toInt (x.raw.toInt64 * 1000000) y.raw.toInt64 (by rw [hP]; omega)
+        (by rw [cy]; exact hpos') (by rw [cy]; omega)
+      rw [ofW_eq, r, hP, cy]
+      unfold div
+      simp only [h0, hpos', ↓reduceIte]; rfl
+    · next hneg =>
+      have hneg' : ¬ 0 < y.raw := by
+        intro hc; apply hneg; rw [Int64.lt_iff_toInt_lt, z, cy]; exact hc
+      have bn : -2 ^ 63 ≤ -(x.raw * 1000000) ∧ -(x.raw * 1000000) < 2 ^ 63 := by omega
+      have bd : -2 ^ 63 ≤ -y.raw ∧ -y.raw < 2 ^ 63 := by omega
+      have hnP : (-(x.raw.toInt64 * 1000000)).toInt = -(x.raw * 1000000) := by
+        rw [Int64.toInt_neg, hP]; exact bmod64 bn.1 bn.2
+      have hnD : (-y.raw.toInt64).toInt = -y.raw := by
+        rw [Int64.toInt_neg, cy]; exact bmod64 bd.1 bd.2
+      have r := rdivW_toInt (-(x.raw.toInt64 * 1000000)) (-y.raw.toInt64) (by rw [hnP]; omega)
+        (by rw [hnD]; omega) (by rw [hnD]; omega)
+      rw [ofW_eq, r, hnP, hnD]
+      unfold div
+      simp only [h0, hneg', ↓reduceIte]; rfl
+  · rfl
 
 instance : Add Fixed := ⟨add⟩
 instance : Sub Fixed := ⟨sub⟩
@@ -264,6 +569,64 @@ def scale (sx sy : Fixed) : Matrix := ⟨sx, Fixed.zero, Fixed.zero, sy, Fixed.z
 def apply (m : Matrix) (p : Point) : Point where
   x := Fixed.ofScaled2 (p.x.raw * m.a.raw + p.y.raw * m.c.raw + m.e.raw * fixedScale)
   y := Fixed.ofScaled2 (p.x.raw * m.b.raw + p.y.raw * m.d.raw + m.f.raw * fixedScale)
+
+/-- `apply` in 64-bit arithmetic when the point's and the matrix's raw values are unboxed
+(`fits31`), else `apply` (`apply_eq_applyW`). -/
+def applyW (m : Matrix) (p : Point) : Point :=
+  if fits31 p.x.raw && fits31 p.y.raw && fits31 m.a.raw && fits31 m.b.raw && fits31 m.c.raw &&
+      fits31 m.d.raw && fits31 m.e.raw && fits31 m.f.raw then
+    let X := p.x.raw.toInt64
+    let Y := p.y.raw.toInt64
+    ⟨Fixed.ofW (rd2W X m.a.raw.toInt64 Y m.c.raw.toInt64 m.e.raw.toInt64),
+      Fixed.ofW (rd2W X m.b.raw.toInt64 Y m.d.raw.toInt64 m.f.raw.toInt64)⟩
+  else apply m p
+
+/-- **The compiler runs `apply` as `applyW`**: they are equal. -/
+@[csimp] theorem apply_eq_applyW : @apply = @applyW := by
+  funext m p
+  unfold applyW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨⟨⟨⟨⟨⟨⟨hx, hy⟩, ha⟩, hb⟩, hc⟩, hd⟩, he⟩, hf⟩ := h
+    show (⟨_, _⟩ : Point) = ⟨_, _⟩
+    rw [Fixed.ofW_rd2W _ _ _ _ _ hx ha hy hc he, Fixed.ofW_rd2W _ _ _ _ _ hx hb hy hd hf]
+  · rfl
+
+/-- `mul` in 64-bit arithmetic when all twelve raw entries are unboxed (`fits31`), else `mul`
+(`mul_eq_mulW`). -/
+def mulW (m n : Matrix) : Matrix :=
+  if fits31 m.a.raw && fits31 m.b.raw && fits31 m.c.raw && fits31 m.d.raw && fits31 m.e.raw &&
+      fits31 m.f.raw && fits31 n.a.raw && fits31 n.b.raw && fits31 n.c.raw && fits31 n.d.raw &&
+      fits31 n.e.raw && fits31 n.f.raw then
+    let ma := m.a.raw.toInt64
+    let mb := m.b.raw.toInt64
+    let mc := m.c.raw.toInt64
+    let md := m.d.raw.toInt64
+    let me := m.e.raw.toInt64
+    let mf := m.f.raw.toInt64
+    let na := n.a.raw.toInt64
+    let nb := n.b.raw.toInt64
+    let nc := n.c.raw.toInt64
+    let nd := n.d.raw.toInt64
+    ⟨Fixed.ofW (rd2W ma na mb nc 0), Fixed.ofW (rd2W ma nb mb nd 0),
+      Fixed.ofW (rd2W mc na md nc 0), Fixed.ofW (rd2W mc nb md nd 0),
+      Fixed.ofW (rd2W me na mf nc n.e.raw.toInt64), Fixed.ofW (rd2W me nb mf nd n.f.raw.toInt64)⟩
+  else mul m n
+
+/-- **The compiler runs `mul` as `mulW`**: they are equal. -/
+@[csimp] theorem mul_eq_mulW : @mul = @mulW := by
+  funext m n
+  unfold mulW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨ha, hb⟩, hc⟩, hd⟩, he⟩, hf⟩, ha'⟩, hb'⟩, hc'⟩, hd'⟩, he'⟩, hf'⟩ := h
+    show (⟨_, _, _, _, _, _⟩ : Matrix) = ⟨_, _, _, _, _, _⟩
+    rw [Fixed.ofW_rd2W0 _ _ _ _ ha ha' hb hc', Fixed.ofW_rd2W0 _ _ _ _ ha hb' hb hd',
+      Fixed.ofW_rd2W0 _ _ _ _ hc ha' hd hc', Fixed.ofW_rd2W0 _ _ _ _ hc hb' hd hd',
+      Fixed.ofW_rd2W _ _ _ _ _ he ha' hf hc' he', Fixed.ofW_rd2W _ _ _ _ _ he hb' hf hd' hf']
+  · rfl
 
 /-- `I × m = m`. -/
 theorem identity_mul (m : Matrix) : mul identity m = m := by

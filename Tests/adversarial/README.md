@@ -34,3 +34,48 @@ Property names are from Plan.md §3 (S2 totality, S3 bounded resources); measure
 | `objstm-nested.pdf` | No xref data; container 4 lists classic container 6, an object-stream dictionary 5 that exists only inside 4, and a string holding the text of a third container 7 | R6: a classic hit beats a compressed entry; only classic containers are read (no container chain); a jumped-over container hides headers inside it | Opens repaired; 6 in use with its member 3 = `compressed 6 0`; 5 = `compressed 4 1`; 7 not found |
 | `objstm-huge-n.pdf` | No xref data; `/N 8388607` (= `maxObjects`) with a 2-pair header, and `/N 99999999` | S3: `/N ≤ maxObjects` (`limitExceeded`), header parse bounded by the decoded data, not by `/N` | Opens repaired; neither container adds members, in bounded time |
 | `deep-nesting.pdf` | Object 6 is an array nested 100,000 deep, referenced from the catalog (`/Deep 6 0 R`), about 200 KB | S3: stack/nesting depth limit (`Error.limitExceeded`); S1/S2: no native stack overflow | Rejected with Error (`limitExceeded`), in bounded time and memory |
+
+## Long-structure files (task 13.5; sizes restored and files added by 13.38)
+
+Long but **well-formed** structures (Plan.md §6 Phase 13, M13 part 1): each must open and then
+finish, or end in a documented `limitExceeded`, within the per-stage time budgets of
+`Tests/Adversarial.lean` (`longFiles`: stages open, interpret, text, render, plus partial render,
+links or outline where relevant; the measurements and the findings are in that file's doc
+comment). They are compressed with the generator's own deterministic DEFLATE encoder
+(`zdeflate`, independent of the zlib version) and mostly packed in object streams with a
+compressed cross-reference stream. `--check` also verifies every type-2 entry against its
+object stream's header and the SHA-256 table `MANIFEST` in `generate.py`.
+
+| File | Structure | Probe / task | Expected outcome |
+|---|---|---|---|
+| `long-path.pdf` | One fill of a path of 1,000,000 `l` segments (Flate, 71 KB) | 13.1 | Opens, interprets, extracts; render ends in `limitExceeded .renderWork` |
+| `long-stroke.pdf` | The long-path zig-zag stroked once (Flate, 71 KB) | 13.46 | Opens, interprets, extracts; render ends in `limitExceeded .renderWork` |
+| `long-stroke-shading.pdf` | The zig-zag stroked with an axial shading pattern (`/Pattern CS /P0 SCN`) | 13.56 | As `long-stroke.pdf`; the partial render returns the page marked incomplete |
+| `long-stroke-tiling.pdf` | The zig-zag stroked with a coloured tiling pattern | 13.56 | As `long-stroke-shading.pdf` |
+| `long-stroke-dashed.pdf` | The zig-zag stroked with `[2000 1000] 0 d`: dash estimate 92,224, within `Limits.maxDashSteps` (100,000), so the dash walk runs (about 46,000 dashes) | 13.58 | As `long-stroke-shading.pdf` |
+| `long-stroke-dashed-solid.pdf` | The zig-zag stroked with `[3 2] 0 d`: the estimate is far above the dash budget, so it is stroked solid | 13.58 | As `long-stroke-shading.pdf` |
+| `long-stroked-text.pdf` | One `1 Tr` text run of 32,000 glyphs `A` of the embedded `Tests/fonts/tiny.ttf`, 700 pt, all on one spot (Flate, 1.2 KB) | 13.51, 13.54 | Opens, interprets, extracts 32,000 glyphs; render ends in `limitExceeded .renderWork` (the stroke outline is built against the allowance and stops early); the partial render returns the page marked incomplete |
+| `wide-dict.pdf` | Catalog with 100,000 distinct keys, in an object stream | 13.2 | Opens and renders |
+| `wide-inline-dict.pdf` | Inline image whose dictionary has 100,000 distinct keys | 13.2 | Opens and renders |
+| `clip-stack.pdf` | 2,000 nested clips (quadrilaterals) under one `q`, then a full-page fill | 13.4b, 13.4c | Render ends in `limitExceeded .renderWork`; the partial render returns the page marked incomplete |
+| `full-fills.pdf` | 10,000 full-page fills | 13.4b | As `clip-stack.pdf` |
+| `page-tree-kids.pdf` | Root `/Pages` with 30,000 kids, in object streams of 1,000 (100 until 13.38) | `page-tree-kids`, 13.22, 13.37 | Opens with 30,000 pages; every page extracts and renders |
+| `objstm-pages.pdf` | 7,500 pages, catalog and page tree in one object stream | 13.37 | Opens with 7,500 pages; every page extracts and renders, the container decoded once |
+| `many-revisions.pdf` | 4,000 incremental updates (limit 4,096), each rewriting object 6 and adding a new object | `revisions`, `revisions-new-objects`, 13.23, 13.30 | Opens strictly (4,001 sections) |
+| `lookups-font.pdf` | 30,000 `Tf` into a 30,000-entry `/Font` dictionary | `font-lookups`, 13.24 | Finishes |
+| `lookups-font-indirect.pdf` | The same with an indirect `/Font` dictionary (1,000 entries until 13.38, while it was quadratic) | 13.31 (indirect categories), 13.33 | Finishes |
+| `lookups-xobject.pdf` | 30,000 `Do` into a 30,000-entry `/XObject` dictionary | `xobject-lookups`, 13.24 | Finishes, 30,000 forms expanded |
+| `lookups-extgstate.pdf` | 30,000 `gs` into a 30,000-entry `/ExtGState` dictionary | `extgstate-lookups`, 13.24 | Finishes |
+| `lookups-colorspace.pdf` | 30,000 `cs` into a 30,000-entry `/ColorSpace` dictionary (CalGray) | `colorspace-lookups`, 13.24 | Finishes |
+| `distinct-fonts.pdf` | 30,000 distinct font objects, each selected once (10,000 until 13.38) | `distinct-fonts`, 13.31 | Finishes |
+| `dests-names.pdf` | 4,096 links (`Core.Annot.maxAnnots`; 1,000 until 13.38) to names in a 30,000-entry catalog `/Dests` | `dests-names`, 13.24 | Finishes; every link resolves to page 1 |
+| `dests-name-tree.pdf` | 4,096 links to strings in a flat 30,000-entry `/Names /Dests` tree (1,000 links, 10,000 entries until 13.38) | `dests-name-tree`, 13.31 | Finishes; every link resolves to page 1 |
+| `objstm-annots.pdf` | 5,000 link annotations, catalog, page tree, page and font in one object stream | `objstm-fetch`, 13.25, 13.37 | Finishes; 4,096 links read (`Core.Annot.maxAnnots`); each container decoded once |
+| `objstm-cache.pdf` | 64 pages, each page's font dictionary alone in an object stream padded to 1,000,000 (odd pages) or 3 MiB (even pages) decoded bytes: 132 MB decoded from 149 KB | 13.43 | Finishes; the document's container cache keeps the 32 small containers (each within its 1 MiB share of `Limits.maxCachedObjStmBytes`, 64 MiB) and not the 32 large ones, so it holds 32 MB, not 132 MB; a call keeps a large one in its window (13.53) for its own fetches only |
+| `objstm-redecode.pdf` | 4,097 link annotations (one more than `Core.Annot.maxAnnots`) alternating between two object streams of 40 MiB decoded each (153 KB file); catalog, pages, page, content and font are plain objects | 13.53 | Finishes; neither container fits its 32 MiB share of the document's cache, and each call (text, render, links) decodes each container once into its call window instead of once per annotation (4,096 × 40 MiB before); 4,096 links read |
+| `objstm-overshare.pdf` (in `Tests/adversarial-heavy` until 13.38: every file here seeds the fuzzers, whose per-call budgets scale with the input size, and the repair scan and the writer's plain fetch decoded 1 GiB from its 40 KB until 13.63 and 13.60 bounded them; as a seed it still costs the `filters` and `fonts` fuzz targets about 18 s and 23 s, their stream harvest fetching its 16 members through the plain fetch, 130 MiB decoded per member) | Eight object streams of 130 MiB decoded each (1,040 MiB, over the 1 GiB `Limits.maxDecodedTotalBytes`), each encoded twice with `/FlateDecode` (40 KB file); container k holds font k and link annotation k; the page uses 64 font names (font k mod 8) and lists 4,097 annotation references (annotation i mod 8); catalog, pages, page and content are plain objects | 13.57 | Finishes; each container is over its 128 MiB share of a call window, so before 13.57 it was decoded again at every fetch (inspector text 56 s, raster 30 s, pages over 180 s); the viewer paths now decode a container under its share (96 MiB cap, `Core.Doc.shareLimits`), so each of the eight is decoded once per document and its members are `limitExceeded` (fonts fall back, no links); text, render and links about 1.6 s per process |
+| `flat-outline.pdf` | Outline of 30,000 sibling items, in object streams | `outline-items`, 13.26 | Finishes, 30,000 items |
+| `unclosed-brackets.pdf` | Two pages: 1,000,000 unclosed `[`, and 1,000,000 unclosed `<<` | 13.29 | Finishes (with warnings) |
+| `long-number-box.pdf` | The page's last `/CropBox` entry is a number token `0.777…7` of 302 bytes (over the 255-byte `maxNumberLen`); classic objects and xref | 13.61 | Rejected with `badNumber` (the page object does not parse, strictly or in repair), in bounded time |
+| `long-number-content.pdf` | The same token as the first operand of an `m` in the content stream | 13.61 | Opens; the content lexer refuses the token (`badNumber`; 3 warnings) and the path is not drawn; text and render finish |
+| `long-number-huge.pdf` | The same with a 4,000,002-byte token (4 MB file, uncompressed, so the bytes lexed are the bytes on disk) | 13.61 | As `long-number-content.pdf`; the lexer stops after 255 bytes of the run instead of building it (before 13.61 a 100,000-digit number took 3.6 s) |

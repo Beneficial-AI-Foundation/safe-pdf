@@ -57,7 +57,7 @@ if [ "$mode" = biblean ]; then
   case "$bin" in /*) ;; *) bin="$PWD/$bin" ;; esac
   [ -x "$bin" ] || { echo "biblean-contract: biblean binary not found: $bin" >&2; exit 1; }
 fi
-if [ "$build" = 1 ]; then (cd "$repo" && lake build viewer) || exit 1; fi
+if [ "$build" = 1 ]; then (cd "$repo" && lake build viewer worker) || exit 1; fi
 viewer="$repo/.lake/build/bin/viewer"
 [ -x "$viewer" ] || { echo "biblean-contract: $viewer not built" >&2; exit 1; }
 

@@ -6,8 +6,9 @@
 // `Save.preview`: the document with only those changes applied, built in memory by the same
 // writer as Save and reopened strictly, so a recoloured or deleted saved mark shows at once
 // (new marks are drawn by the viewer itself). It sends those bytes to its document worker.
-// Here the same bytes come from `safepdf_marks_preview` (the exported `Save.preview`), built on
-// a background queue from a snapshot of the store, and are opened with `safepdf_doc_open_bytes`
+// Here the same bytes come from `safepdf_marks_preview` (task 13.15: the document's worker builds
+// the update, `Save.preview`; no parse in this process), asked on a background queue from a
+// snapshot of the store, and are opened with `safepdf_doc_open_bytes`
 // as a second document over its own confined worker: the page canvas sends its renders there
 // (`PageCanvasView.setRenderSource`); layout, text and links stay with the opened document, as
 // in Tk. A newer edit supersedes a preview still being built; an error leaves the pages as they

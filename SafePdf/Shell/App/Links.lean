@@ -7,10 +7,11 @@ import SafePdf.Core.Raster.Geom
 # Viewer navigation: outline, links, page labels, history (task 8.2d; Plan.md §6 Phase 8, §10 `SafePdf/Shell/`)
 
 The pure, Tk-free part of the viewer's navigation (unverified shell code, but total and checked
-by `#guard`s and two small theorems). Everything comes from the verified navigation layer
+by `#guard`s and a few small theorems). Everything comes from the verified navigation layer
 `Core.Doc.Nav` (task 4.2): the outline (`Nav.outline`, a flat preorder list with depths and
-cycle cuts), link annotations (`Nav.targetOf` on each `/Link`), named destinations (resolved by
-`Nav.resolveDest`) and page labels (`Nav.labelTable`).
+cycle cuts), link annotations (`Nav.targetOfC` on each `/Link`, one name-tree node cache per
+page, equal to `Nav.targetOf`: `linkOfC_eq`), named destinations (resolved by
+`Nav.resolveDest`) and page labels (`Nav.labelTable` and its index `Nav.LabelIdx`).
 
 * **Text strings** (`textString`, §7.9.2.2): UTF-16BE with a `FE FF` mark (`CMap.utf16`), UTF-8
   with an `EF BB BF` mark, else PDFDocEncoding (`Font.pdfDocEncoding` + the Adobe Glyph List);
@@ -206,8 +207,42 @@ def linkOf (doc : Doc) (limits : Limits) (a : PdfObject) : Option Link :=
     else Option.none
   | _ => Option.none
 
+/-- `linkOf` through the name-tree node cache `c` (`Nav.targetOfC`; `linkOfC_eq`). -/
+def linkOfC (doc : Doc) (limits : Limits) (c : Doc.Nav.DestsCache doc limits) (a : PdfObject) :
+    Option Link × Doc.Nav.DestsCache doc limits :=
+  match Doc.Nav.res doc limits a with
+  | .dict ad =>
+    if Doc.Nav.isLink doc limits ad then
+      match Doc.rectOf (Doc.Nav.getL doc limits ad "Rect") with
+      | some r =>
+        match Doc.Nav.targetOfC doc limits c ad with
+        | (t, c) => (some ⟨Box.ofRect r, actionOf t⟩, c)
+      | Option.none => (Option.none, c)
+    else (Option.none, c)
+  | _ => (Option.none, c)
+
+/-- `linkOfC` is `linkOf`, for every cache. -/
+theorem linkOfC_eq (doc : Doc) (limits : Limits) (c : Doc.Nav.DestsCache doc limits)
+    (a : PdfObject) : (linkOfC doc limits c a).1 = linkOf doc limits a := by
+  unfold linkOfC linkOf
+  cases Doc.Nav.res doc limits a with
+  | dict ad =>
+    simp only []
+    split
+    · cases Doc.rectOf (Doc.Nav.getL doc limits ad "Rect") with
+      | some r =>
+        have h := Doc.Nav.targetOfC_eq doc limits c ad
+        rcases hc : Doc.Nav.targetOfC doc limits c ad with ⟨t, c'⟩
+        rw [hc] at h
+        simp only [] at h
+        simp only [Option.map_some, h]
+      | none => rfl
+    · rfl
+  | _ => rfl
+
 /-- **The links of page `i`** (rule N7: the page's own `/Annots`, each resolved one level), in
-`/Annots` order; empty for an index out of range. -/
+`/Annots` order; empty for an index out of range. The links share one name-tree node cache
+(task 13.33; `linkOfC_eq`: each is `linkOf`). -/
 def pageLinks (doc : Doc) (limits : Limits) (i : Nat) : Array Link :=
   match doc.pages[i]? with
   | Option.none => #[]
@@ -216,7 +251,7 @@ def pageLinks (doc : Doc) (limits : Limits) (i : Nat) : Array Link :=
     | Option.none => #[]
     | some pd =>
       match Doc.Nav.getL doc limits pd "Annots" with
-      | .array xs => (xs.filterMap (linkOf doc limits)).toArray
+      | .array xs => (Doc.Nav.filterMapSt (linkOfC doc limits) xs Doc.Nav.NameCache.empty []).toArray
       | _ => #[]
 
 /-- Whether page point `p` lies in box `b` (edges included). -/
@@ -294,10 +329,11 @@ def parents (es : List Entry) : List (Option Nat) :=
 
 /-! ## Page labels -/
 
-/-- The labels of all pages as display text (`Nav.labelTable`, one tree walk). -/
+/-- The labels of all pages as display text (`Nav.labelTable`, one tree walk; the range of
+every page from one sweep, `Nav.LabelIdx`, task 13.33). -/
 def labels (doc : Doc) (limits : Limits) : Array String :=
-  let t := Doc.Nav.labelTable doc limits
-  (Array.range doc.pages.size).map fun i => textString (t.label i)
+  let ix := Doc.Nav.LabelIdx.of (Doc.Nav.labelTable doc limits) doc.pages.size
+  (Array.range doc.pages.size).map fun i => textString (ix.label i)
 
 /-- The page as shown in the title and status line: `page L (k/n)`, or `page k/n` when the
 label is the page number `k`. -/

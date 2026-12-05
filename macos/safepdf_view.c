@@ -13,6 +13,8 @@
  */
 #include "safepdf_view.h"
 
+/* Task 13.65: first, so that assert aborts instead of reading stdin (before lean.h). */
+#include "../c/safepdf_assert.h"
 #include <lean/lean.h>
 #include <stdlib.h>
 #include <string.h>

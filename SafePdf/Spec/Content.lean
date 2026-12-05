@@ -465,7 +465,7 @@ inductive SimpleStep (cfg : Config) : Core → Op → Core → List DisplayItem 
   | TStar {c : Core} {o : List PdfObject} {off : Nat} {dat : ByteArray} :
       SimpleStep cfg c ⟨o, [84, 42], off, dat⟩ (nextLine c) []
   /-- `(s) Tj`: show a string (a font must be set). -/
-  | Tj {c : Core} {o : List PdfObject} {off : Nat} {dat : ByteArray} {s : List UInt8}
+  | Tj {c : Core} {o : List PdfObject} {off : Nat} {dat : ByteArray} {s : ByteArray}
       {f : FontRef} (h : Interp.lastString? o = some s) (hf : c.gs.text.font = some f) :
       SimpleStep cfg c ⟨o, [84, 106], off, dat⟩ (afterShow cfg c f [.str s])
         [.glyphRun (runOf c f [.str s]) c.gs.clip]
@@ -475,25 +475,25 @@ inductive SimpleStep (cfg : Config) : Core → Op → Core → List DisplayItem 
       SimpleStep cfg c ⟨o, [84, 74], off, dat⟩ (afterShow cfg c f (xs.filterMap Interp.textPart?))
         [.glyphRun (runOf c f (xs.filterMap Interp.textPart?)) c.gs.clip]
   /-- `(s) '`: `T*` then `(s) Tj`. -/
-  | quote {c : Core} {o : List PdfObject} {off : Nat} {dat : ByteArray} {s : List UInt8}
+  | quote {c : Core} {o : List PdfObject} {off : Nat} {dat : ByteArray} {s : ByteArray}
       {f : FontRef} (h : Interp.lastString? o = some s) (hf : c.gs.text.font = some f) :
       SimpleStep cfg c ⟨o, [39], off, dat⟩ (afterShow cfg (nextLine c) f [.str s])
         [.glyphRun (runOf (nextLine c) f [.str s]) c.gs.clip]
   /-- `aw ac (s) "`: `aw Tw ac Tc (s) '`. -/
   | dquote {c : Core} {o : List PdfObject} {off : Nat} {dat : ByteArray} {aw ac : PdfObject}
-      {s : List UInt8} {w cs : Fixed} {f : FontRef}
+      {s : ByteArray} {w cs : Fixed} {f : FontRef}
       (h : Interp.lastN 3 o = some [aw, ac, .string s]) (hw : Interp.num? aw = some w)
       (hc : Interp.num? ac = some cs) (hf : c.gs.text.font = some f) :
       SimpleStep cfg c ⟨o, [34], off, dat⟩
         (afterShow cfg (nextLine (withSpacing c w cs)) f [.str s])
         [.glyphRun (runOf (nextLine (withSpacing c w cs)) f [.str s]) c.gs.clip]
   /-- `(s) '` without a font: the `T*` part only (showing is skipped). -/
-  | quoteNoFont {c : Core} {o : List PdfObject} {off : Nat} {dat : ByteArray} {s : List UInt8}
+  | quoteNoFont {c : Core} {o : List PdfObject} {off : Nat} {dat : ByteArray} {s : ByteArray}
       (h : Interp.lastString? o = some s) (hf : c.gs.text.font = none) :
       SimpleStep cfg c ⟨o, [39], off, dat⟩ (nextLine c) []
   /-- `aw ac (s) "` without a font: the `Tw`, `Tc` and `T*` parts only. -/
   | dquoteNoFont {c : Core} {o : List PdfObject} {off : Nat} {dat : ByteArray}
-      {aw ac : PdfObject} {s : List UInt8} {w cs : Fixed}
+      {aw ac : PdfObject} {s : ByteArray} {w cs : Fixed}
       (h : Interp.lastN 3 o = some [aw, ac, .string s]) (hw : Interp.num? aw = some w)
       (hc : Interp.num? ac = some cs) (hf : c.gs.text.font = none) :
       SimpleStep cfg c ⟨o, [34], off, dat⟩ (nextLine (withSpacing c w cs)) []

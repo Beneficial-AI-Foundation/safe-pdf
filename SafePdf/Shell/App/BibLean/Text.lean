@@ -1,4 +1,4 @@
-import SafePdf.Api
+import SafePdf.Shell.Worker.Client
 
 /-!
 # `viewer --biblean`: full text and identifier detection (task 10.3; Plan.md §6 Phase 10)
@@ -12,7 +12,10 @@ offers two optional routes a viewer may call:
   in page order joined by a form feed `\f` (U+000C), at most `maxFulltextPages` pages,
   content type `text/plain; charset=utf-8`. Here each page's text is our core extraction
   (`SafePdf.Api.pageTextCore` with the default options: annotation appearances included,
-  one fresh budget per page) — the same text as `SAFEPDF_PAGE=N inspect --view text`. A
+  one fresh budget per page) — the same text as `SAFEPDF_PAGE=N inspect --view text`. Since
+  task 13.14a the document worker extracts it (`text i true`, `pageTextOf`: the worker's
+  `Serve.pageTextB` from a fresh budget is `Api.pageTextCore`, `Serve.pageTextB_init`), so this
+  process never parses the PDF. A
   page whose extraction fails contributes an empty text, so page `i` of the body is always
   page `i` of the PDF; form feeds inside a page's text are dropped for the same reason.
   The body is cut **between pages** before it would exceed `maxFulltextBytes`.
@@ -88,13 +91,15 @@ def fulltextBody (pages : Array String) (maxPages : Nat := maxFulltextPages)
 #guard (fulltextBody #["abc", "de", "f"] 2).2 = 2
 #guard (fulltextBody #["abcdefg"] 5000 6).2 = 0
 
-/-- The text of page `i` (zero-based) of `d` by the core extraction (`Api.pageTextCore`,
-default options: annotation appearances included, a fresh budget); `""` when the page's
-extraction fails. -/
-def pageTextOf (d : SafePdf.Api.Document) (i : Nat) : String :=
-  match SafePdf.Api.pageTextCore d i with
-  | .ok pt => pt.text
-  | .error _ => ""
+/-- The text of page `i` (zero-based) of document `doc` of the worker session `w` (task
+13.14a): the worker's `text i true` — the core extraction `Api.pageTextCore` with the default
+options (annotation appearances included, a fresh budget; `Serve.pageTextB_init`); `""` when
+the page's extraction fails or the worker gives no text (the deadline bounds the wait). -/
+def pageTextOf (w : Shell.Worker.Session) (doc : Nat) (i : Nat) : IO String := do
+  let (_, t) ← w.submit doc (.text i true) 0
+  match ← IO.wait t with
+  | .response (.text s _) _ => return s
+  | _ => return ""
 
 /-! ## Identifier scanners -/
 

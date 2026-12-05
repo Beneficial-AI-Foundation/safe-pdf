@@ -41,6 +41,7 @@ import SafePdf.Core.Xref.ObjStm
 import SafePdf.Spec.Unambiguous
 import SafePdf.Spec.PrefixStable
 import SafePdf.Core.Open
+import SafePdf.Core.DictIndex
 import SafePdf.Core.Doc
 import SafePdf.Core.Doc.Nav
 import SafePdf.Core.Doc.OpenSettings
@@ -89,6 +90,9 @@ import SafePdf.Spec.RasterError2
 import SafePdf.Spec.RepairAgreeExt
 import SafePdf.Spec.RepairAgreeComp
 import SafePdf.Spec.RepairAgreeEncComp
+import SafePdf.Spec.FixedFast
+import SafePdf.Spec.ContentTokenize
+import SafePdf.Spec.WriteCap
 import SafePdf.Core.Annot
 import SafePdf.Core.Raster.Glyph
 import SafePdf.Core.Text

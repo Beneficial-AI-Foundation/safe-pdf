@@ -71,8 +71,8 @@ structure Config where
   limits : Limits := {}
   /-- Horizontal displacement, in text space, of showing a string with the given text state
   (font metrics, `Tc`, `Tw`, `Tz`; ISO 32000-2 §9.4.4). Phase 6 supplies real widths; the
-  default stub returns 0. -/
-  advance : TextState → List UInt8 → Fixed := fun _ _ => Fixed.zero
+  default stub returns 0. The string is the packed operand (task 13.67c). -/
+  advance : TextState → ByteArray → Fixed := fun _ _ => Fixed.zero
 
 instance : Inhabited Config := ⟨{}⟩
 
@@ -211,8 +211,8 @@ def lastName? (o : List PdfObject) : Option Name :=
   | some (.name n) => some n
   | _ => none
 
-/-- The last operand, if a string. -/
-def lastString? (o : List PdfObject) : Option (List UInt8) :=
+/-- The last operand, if a string (its packed payload, task 13.67c). -/
+def lastString? (o : List PdfObject) : Option ByteArray :=
   match o.getLast? with
   | some (.string s) => some s
   | _ => none
@@ -400,8 +400,9 @@ def textPart? : PdfObject → Option TextPart
 /-! ## Marked content (§14.6, task 6.8d) -/
 
 /-- The `/ActualText` string of a `BDC` property list given inline (`/Tag << … >> BDC`; the
-runner replaces a `/Properties` resource name by its dictionary before `exec`, `Run.bdcOp`). -/
-def actualTextOf (o : List PdfObject) : Option (List UInt8) :=
+runner replaces a `/Properties` resource name by its dictionary before `exec`, `Run.bdcOp`).
+The packed payload itself (task 13.69: no byte list). -/
+def actualTextOf (o : List PdfObject) : Option ByteArray :=
   match lastN 2 o with
   | some [.name _, .dict d] =>
     match d.lookup (Name.ofString "ActualText") with
@@ -411,7 +412,7 @@ def actualTextOf (o : List PdfObject) : Option (List UInt8) :=
 
 /-- Open a marked-content sequence (`BMC`, `BDC`) whose `/ActualText` is `atx`: tracked below
 `lim` open sequences (emitting `actualTextBegin` for `/ActualText`), else only counted. -/
-def openMark (lim : Nat) (c : Core) (atx : Option (List UInt8)) : Out :=
+def openMark (lim : Nat) (c : Core) (atx : Option ByteArray) : Out :=
   if c.marks.length < lim then
     ({ c with marks := atx.isSome :: c.marks }, atx.map .actualTextBegin, 0, 0)
   else ok { c with markOver := c.markOver + 1 }
@@ -937,9 +938,9 @@ private def txt : String :=
   "BT /F1 12 Tf 72 700 Td (Hi) Tj [(A) -250 (B)] TJ (C) Tj 0 -14 TD (D) ' ET"
 #guard kinds txt == ["glyphRun", "glyphRun", "glyphRun", "glyphRun"]
 #guard ((item txt 0).bind runOf).map (·.tm) == some (Matrix.translate (fi 72) (fi 700))
-#guard ((item txt 0).bind runOf).map (·.parts) == some [.str [72, 105]]
+#guard ((item txt 0).bind runOf).map (·.parts) == some [.str [72, 105].toByteArray]
 #guard ((item txt 1).bind runOf).map (·.parts) ==
-  some [.str [65], .adjust (fi (-250)), .str [66]]
+  some [.str [65].toByteArray, .adjust (fi (-250)), .str [66].toByteArray]
 -- the TJ adjustment -250 at 12pt moves Tm by 3
 #guard ((item txt 2).bind runOf).map (·.tm) == some (Matrix.translate (fi 75) (fi 700))
 -- TD sets the leading to 14 and ' moves another line down
@@ -989,7 +990,7 @@ private def txt : String :=
 #guard kinds "/P BMC /Span <</ActualText (x)>> BDC /Q BMC EMC EMC EMC" ==
   ["actualTextBegin", "actualTextEnd"]
 #guard (match item "/Span <</ActualText <feff002e>>> BDC EMC" 0 with
-  | some (.actualTextBegin t) => t == [0xfe, 0xff, 0, 46]
+  | some (.actualTextBegin t) => byteList t == [0xfe, 0xff, 0, 46]
   | _ => false)
 #guard kinds "/Span /MC0 BDC EMC /Span <</ActualText 3>> BDC EMC" == []
 #guard (run "EMC /Span <</ActualText (x)>> BDC").warnings == 0

@@ -169,7 +169,7 @@ def getName (d : Dict) (k : String) : Option Name :=
 /-- String entry. -/
 def getStr (d : Dict) (k : String) : Option ByteArray :=
   match Dict.get? d (Name.ofString k) with
-  | some (.string s) => some (bytesOf s)
+  | some (.string s) => some s
   | _ => none
 
 /-- Boolean entry. -/
@@ -383,7 +383,7 @@ def permsOk (h : Handler) (key : ByteArray) : Option Bool :=
 /-- The first string of a trailer's `/ID` array (empty if absent). -/
 def id0Of (trailer : Dict) : ByteArray :=
   match Dict.get? trailer (Name.ofString "ID") with
-  | some (.array (.string s :: _)) => bytesOf s
+  | some (.array (.string s :: _)) => s
   | _ => ByteArray.empty
 
 /-! ## Decryption state and per-object keys -/
@@ -456,7 +456,7 @@ def keepEntry (sig : Bool) (k : Name) : Bool := sig && k == Name.ofString "Conte
 
 mutual
 /-- Decrypt every string of an object with `f` (recursively). -/
-def decryptObj (f : List UInt8 → Except Error (List UInt8)) : PdfObject → Except Error PdfObject
+def decryptObj (f : ByteArray → Except Error ByteArray) : PdfObject → Except Error PdfObject
   | .null => .ok .null
   | .bool b => .ok (.bool b)
   | .int i => .ok (.int i)
@@ -477,7 +477,7 @@ def decryptObj (f : List UInt8 → Except Error (List UInt8)) : PdfObject → Ex
     | .error e => .error e
 
 /-- `decryptObj` over a list. -/
-def decryptList (f : List UInt8 → Except Error (List UInt8)) :
+def decryptList (f : ByteArray → Except Error ByteArray) :
     List PdfObject → Except Error (List PdfObject)
   | [] => .ok []
   | x :: xs =>
@@ -490,7 +490,7 @@ def decryptList (f : List UInt8 → Except Error (List UInt8)) :
 
 /-- `decryptObj` over the values of a dictionary (keys unchanged); with `sig` (a signature
 dictionary) the `/Contents` value is kept as is (`keepEntry`, rule C7''). -/
-def decryptDict (f : List UInt8 → Except Error (List UInt8)) (sig : Bool) :
+def decryptDict (f : ByteArray → Except Error ByteArray) (sig : Bool) :
     List (Name × PdfObject) → Except Error (List (Name × PdfObject))
   | [] => .ok []
   | (k, v) :: rest =>
@@ -504,7 +504,7 @@ end
 
 mutual
 /-- **Depth preserved**: decryption changes only string bytes. -/
-theorem decryptObj_depth (f : List UInt8 → Except Error (List UInt8)) :
+theorem decryptObj_depth (f : ByteArray → Except Error ByteArray) :
     (o : PdfObject) → ∀ {o' : PdfObject}, decryptObj f o = .ok o' → o'.depth = o.depth
   | .null, _, h => by unfold decryptObj at h; cases h; rfl
   | .bool _, _, h => by unfold decryptObj at h; cases h; rfl
@@ -535,7 +535,7 @@ theorem decryptObj_depth (f : List UInt8 → Except Error (List UInt8)) :
     · cases h
 
 /-- Depth preserved over a list. -/
-theorem decryptList_depth (f : List UInt8 → Except Error (List UInt8)) :
+theorem decryptList_depth (f : ByteArray → Except Error ByteArray) :
     (xs : List PdfObject) → ∀ {ys : List PdfObject}, decryptList f xs = .ok ys →
       PdfObject.depthList ys = PdfObject.depthList xs
   | [], _, h => by unfold decryptList at h; cases h; rfl
@@ -552,7 +552,7 @@ theorem decryptList_depth (f : List UInt8 → Except Error (List UInt8)) :
         rw [decryptObj_depth f x hy, decryptList_depth f xs hys]
 
 /-- Depth preserved over dictionary values. -/
-theorem decryptDict_depth (f : List UInt8 → Except Error (List UInt8)) (sig : Bool) :
+theorem decryptDict_depth (f : ByteArray → Except Error ByteArray) (sig : Bool) :
     (d : List (Name × PdfObject)) → ∀ {d' : List (Name × PdfObject)},
       decryptDict f sig d = .ok d' → PdfObject.depthDict d' = PdfObject.depthDict d
   | [], _, h => by unfold decryptDict at h; cases h; rfl
@@ -574,10 +574,10 @@ theorem decryptDict_depth (f : List UInt8 → Except Error (List UInt8)) (sig : 
 end
 
 /-- The string decryptor of object `num gen`: `/StrF` with the object's key. -/
-def stringFn (st : State) (num gen : Nat) : List UInt8 → Except Error (List UInt8) :=
+def stringFn (st : State) (num gen : Nat) : ByteArray → Except Error ByteArray :=
   let m := st.handler.strF
   let key := objectKey m st.fileKey num gen
-  fun s => (decryptBytes m key (bytesOf s)).map ByteArray.toList
+  fun s => decryptBytes m key s
 
 /-- Whether a dictionary has `/Type /n`. -/
 def hasType (d : Dict) (n : String) : Bool :=
