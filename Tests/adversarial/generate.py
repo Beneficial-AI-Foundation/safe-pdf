@@ -650,6 +650,68 @@ def long_stroke(n=LONG_STROKE_SEGMENTS):
     content = (b"0 0 1 RG\n6 6 m\n" + period * (n // LONG_PATH_PERIOD) + b"S\n")
     return page_doc(content, resources="<< >>", hints=(len(period),))
 
+
+def zigzag(n=LONG_STROKE_SEGMENTS):
+    """The zig-zag of `long_path` as one stroked subpath of n `l` segments, and its period."""
+    period = b"".join(b"%d %d l\n" % (6 + (j * 37) % 600, 6 + (j * 53) % 780)
+                      for j in range(LONG_PATH_PERIOD))
+    return b"6 6 m\n" + period * (n // LONG_PATH_PERIOD) + b"S\n", period
+
+
+SHADING_PATTERN = ("<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB "
+                   "/Coords [0 0 612 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] "
+                   "/C1 [0 0 1] /N 1 >> >> >>")
+
+
+def pattern_stroke(tiling):
+    # The long-stroke zig-zag stroked with a pattern colour `/Pattern CS /P0 SCN` (13.56: the
+    # pattern stroker streams the outline as the solid one): a shading pattern (axial, packed
+    # in the object stream) or a coloured tiling pattern (a plain stream object 6).
+    path, period = zigzag()
+    content = b"/Pattern CS /P0 SCN\n" + path
+    packed = [(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+              (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+              (3, "<< /Type /Page /Parent 2 0 R /MediaBox %s /Contents 4 0 R "
+                  "/Resources << /Pattern << /P0 6 0 R >> >> >>" % LETTER)]
+    plain = [(4, zstream(4, "", content, (len(period),)))]
+    if tiling:
+        plain.append((6, stream_obj(6, "/PatternType 1 /PaintType 1 /TilingType 1 "
+                                       "/BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+                                    b"1 0 0 rg 0 0 5 5 re f\n")))
+    else:
+        packed.append((6, SHADING_PATTERN))
+    return xs_doc(plain, packed)
+
+
+def long_stroke_shading():
+    return pattern_stroke(False)
+
+
+def long_stroke_tiling():
+    return pattern_stroke(True)
+
+
+def dashed_stroke(dash):
+    # The long-stroke zig-zag stroked with the dash pattern `dash` (13.58: dashed strokes are
+    # streamed; `Limits.maxDashSteps` = 100,000 bounds the dash walk, above it the path is
+    # stroked solid).
+    path, period = zigzag()
+    return page_doc(b"0 0 1 RG\n" + dash + b" 0 d\n" + path, resources="<< >>",
+                    hints=(len(period),))
+
+
+def long_stroke_dashed():
+    # `[2000 1000] 0 d`: the subpath is about 1.38e8 units long, so its dash estimate
+    # (2 * (floor(len / 3000) + 2) + 2 = 92,224) is within the 100,000 dash steps and the walk
+    # runs (about 46,000 dashes of ~14 segments each).
+    return dashed_stroke(b"[2000 1000]")
+
+
+def long_stroke_dashed_solid():
+    # `[3 2] 0 d`: the estimate is far above the dash budget, so the path is stroked solid
+    # after the estimate pass.
+    return dashed_stroke(b"[3 2]")
+
 LONG_TEXT_GLYPHS = 32_000
 
 
@@ -715,14 +777,14 @@ PAGE_KIDS = 30_000
 
 
 def page_tree_kids():
-    # A root /Pages node with 30,000 kids, all pages packed in object streams of 100 members
-    # (13.22; the size qpdf uses: every page fetch decodes its whole container, see
-    # Tests/Adversarial.lean).
+    # A root /Pages node with 30,000 kids, all pages packed in object streams of 1,000 members
+    # (13.22; 13.5 used streams of 100, the size qpdf uses, while every page fetch on the text
+    # and render paths decoded its whole container: fixed by 13.37, restored by 13.38).
     kids = " ".join("%d 0 R" % (3 + i) for i in range(PAGE_KIDS))
     packed = [(1, "<< /Type /Catalog /Pages 2 0 R >>"),
               (2, "<< /Type /Pages /MediaBox [0 0 10 10] /Count %d /Kids [%s] >>" % (PAGE_KIDS, kids))]
     packed += [(3 + i, "<< /Type /Page /Parent 2 0 R >>") for i in range(PAGE_KIDS)]
-    return xs_doc([], packed, chunk=100)
+    return xs_doc([], packed)
 
 
 OBJSTM_PAGES = 7500
@@ -788,13 +850,13 @@ def lookups_font(n=None, indirect=False):
     return page_doc(b"BT 0 400 Td " + body + b"ET\n", resources="<< /Font %s >>" % fonts)
 
 
-FONT_INDIRECT_LOOKUPS = 1000
+FONT_INDIRECT_LOOKUPS = LOOKUPS
 
 
 def lookups_font_indirect():
-    # As lookups-font.pdf with an indirect /Font dictionary, at 1,000 lookups: this case is
-    # still quadratic (task 13.5 finding; see Tests/Adversarial.lean), so the file is small
-    # enough to finish in the suite.
+    # As lookups-font.pdf with an indirect /Font dictionary (13.31's indirect categories). 13.5
+    # cut it to 1,000 lookups while it was quadratic (30,000 ran over 6 minutes); linear since
+    # 13.33's per-frame category cache, restored to 30,000 by 13.38.
     return lookups_font(FONT_INDIRECT_LOOKUPS, indirect=True)
 
 
@@ -828,11 +890,12 @@ def lookups_colorspace():
     return page_doc(body, resources=res)
 
 
-DISTINCT_FONTS = 10_000
+DISTINCT_FONTS = 30_000
 
 
 def distinct_fonts():
-    # 10,000 distinct font objects (all Helvetica), each selected once (13.31: the font table).
+    # 30,000 distinct font objects (all Helvetica), each selected once (13.31: the font table;
+    # 10,000 in 13.5, restored by 13.38).
     body = "".join("/R%d 10 Tf (a) Tj " % i for i in range(DISTINCT_FONTS)).encode()
     res = "<< /Font << %s>> >>" % "".join("/R%d %d 0 R " % (i, 6 + i) for i in range(DISTINCT_FONTS))
     return page_doc(b"BT 0 400 Td " + body + b"ET\n", resources=res,
@@ -840,9 +903,9 @@ def distinct_fonts():
 
 
 DEST_NAMES = 30_000
-DEST_LINKS = 1000
-TREE_NAMES = 10_000
-TREE_LINKS = 1000
+DEST_LINKS = 4096     # the annotations a page is read for (Core.Annot.maxAnnots); 1,000 in 13.5
+TREE_NAMES = 30_000   # 10,000 in 13.5
+TREE_LINKS = 4096     # 1,000 in 13.5
 OBJSTM_LINKS = 5000   # above the 4,096 annotations a page is read for (Core.Annot.maxAnnots)
 
 
@@ -855,7 +918,7 @@ def links(n, dest):
 
 
 def dests_names():
-    # 1,000 links to named destinations in a 30,000-entry catalog /Dests dictionary (13.24).
+    # 4,096 links to named destinations in a 30,000-entry catalog /Dests dictionary (13.24).
     objs, annots = links(DEST_LINKS, lambda i: "/N%d" % (i * (DEST_NAMES // DEST_LINKS)))
     dests = "/Dests << %s>>" % "".join("/N%d [3 0 R /Fit] " % i
                                        for i in range(DEST_NAMES))
@@ -863,9 +926,8 @@ def dests_names():
 
 
 def dests_name_tree():
-    # 1,000 links to string-named destinations in a flat 10,000-entry /Names /Dests name
-    # tree (13.31: one tree walk per lookup before; still one per link in Api.pageLinks, see
-    # Tests/Adversarial.lean).
+    # 4,096 links to string-named destinations in a flat 30,000-entry /Names /Dests name
+    # tree (13.31: one tree walk per lookup before).
     n0 = 6 + TREE_LINKS
     objs, annots = links(TREE_LINKS, lambda i: "(N%06d)" % (i * (TREE_NAMES // TREE_LINKS)))
     tree = "<< /Names [%s] >>" % " ".join("(N%06d) [3 0 R /Fit]" % i
@@ -972,13 +1034,6 @@ def objstm_redecode():
     return p.finish(x)
 
 
-# Files that decode far more than their size in the plain paths (the strict parser's fetch,
-# the repair scan, the writer), so they are kept out of the fuzzers' seed directories (every
-# file under Tests/adversarial except bombs/ seeds the parser, repair, writer, content, filters
-# and fonts targets, whose time budgets scale with the input size): written to
-# Tests/adversarial-heavy, read by the adversarial suite from there.
-HEAVY = "../adversarial-heavy/"
-
 OVERSHARE_CONTAINERS = 8
 OVERSHARE_SIZE = 130 << 20
 OVERSHARE_FONTS = 64
@@ -1062,6 +1117,41 @@ def objstm_overshare():
     return p.finish(x)
 
 
+LONG_NUMBER_DIGITS = 300          # a token of 302 bytes, over the 255-byte cap
+LONG_NUMBER_HUGE_DIGITS = 4_000_000
+
+
+def long_number(n, kind):
+    # One number token `0.777...7` of n fraction digits (13.61: number tokens are at most
+    # `maxNumberLen` = 255 bytes; before, the lexer built the mantissa digit by digit, quadratic
+    # in n): `box`, the last /CropBox entry of the only page (the object parser); `content`, the
+    # first operand of an `m` in the page's content stream (the content lexer). Classic objects
+    # and xref table, so the bytes on disk are the bytes lexed.
+    num = b"0." + b"7" * n
+    content = (b"q 1 0 0 1 0 0 cm " + (num if kind == "content" else b"10")
+               + b" 10 m 100 100 l S Q\n")
+    p = Pdf()
+    p.add(1, plain_obj(1, "<< /Type /Catalog /Pages 2 0 R >>"))
+    p.add(2, plain_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"))
+    p.add(3, plain_obj(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /CropBox [0 0 612 "
+                          + (num if kind == "box" else b"792") + b"] /Contents 4 0 R >>"))
+    p.add(4, stream_obj(4, "", content))
+    x, _ = p.xref_table(5)
+    return p.finish(x)
+
+
+def long_number_box():
+    return long_number(LONG_NUMBER_DIGITS, "box")
+
+
+def long_number_content():
+    return long_number(LONG_NUMBER_DIGITS, "content")
+
+
+def long_number_huge():
+    return long_number(LONG_NUMBER_HUGE_DIGITS, "content")
+
+
 OUTLINE_ITEMS = 30_000
 
 
@@ -1123,6 +1213,10 @@ FILES = {
 LONG_FILES = {
     "long-path.pdf": long_path,
     "long-stroke.pdf": long_stroke,
+    "long-stroke-shading.pdf": long_stroke_shading,
+    "long-stroke-tiling.pdf": long_stroke_tiling,
+    "long-stroke-dashed.pdf": long_stroke_dashed,
+    "long-stroke-dashed-solid.pdf": long_stroke_dashed_solid,
     "long-stroked-text.pdf": long_stroked_text,
     "wide-dict.pdf": wide_dict,
     "wide-inline-dict.pdf": wide_inline_dict,
@@ -1142,9 +1236,12 @@ LONG_FILES = {
     "objstm-annots.pdf": objstm_annots,
     "objstm-cache.pdf": objstm_cache,
     "objstm-redecode.pdf": objstm_redecode,
-    HEAVY + "objstm-overshare.pdf": objstm_overshare,
+    "objstm-overshare.pdf": objstm_overshare,
     "flat-outline.pdf": flat_outline,
     "unclosed-brackets.pdf": unclosed_brackets,
+    "long-number-box.pdf": long_number_box,
+    "long-number-content.pdf": long_number_content,
+    "long-number-huge.pdf": long_number_huge,
 }
 FILES.update(LONG_FILES)
 
@@ -1152,22 +1249,28 @@ FILES.update(LONG_FILES)
 # compares each file with the generator output and with this table; after a deliberate change,
 # regenerate and paste the table the generator prints.
 MANIFEST = """
-b6e80ab4b1b9b5042c5b60f0eddd6ed364d3bfd26dcc11ccc48651b0f68ddd44  39756  ../adversarial-heavy/objstm-overshare.pdf
 778468f298d016180793a9c35f5e4a388a574187d067cd13bb9d7a9d9e5cce0c  28391  clip-stack.pdf
 8c23d3dfbf834ad6114209146baaf3177d245235eb1b37ccfb99aa57176f76f7  200443  deep-nesting.pdf
-623376f79b7a5c6abb2d45d4e37d0d4bbe0cf13558363f17c9ab4de4959bbe74  39536  dests-name-tree.pdf
-d57c494822779623c931a08743218e0c2ccac367c34fc7eb0b4a798dfa43de1f  97800  dests-names.pdf
-a562aca96060b35ffb3053adcf93bdd347b4f5745b910c40f6c16e5ffb514026  143912  distinct-fonts.pdf
+794bf8fc58c5b1e3a003167305a853a13d75e4f5f74c4608c813ae0de72ece6b  135852  dests-name-tree.pdf
+f916fef48ad6f0bd7473d8f025d3774c915eb6eb4c74437009317add22cce8d1  142395  dests-names.pdf
+266b24619ba01840c1606002dfbbce2d64c9f3bf1affd8837f916d3bc8b5f08d  440810  distinct-fonts.pdf
 ef5f4cace487b6400ff6dc27be6c3dc5d0407c2cab9345925543fe2012f892c6  426538  flat-outline.pdf
 e7c184941a0dd9325b50c3a7a6c306ed75ad916ce73df6ed28855dcbf68d08ec  1614  full-fills.pdf
 7afdbcaaa51d3a803ef7cb7b6e1ed64bd67a2da001b7fc14cca2b1b191589320  550  length-mutual.pdf
 842b85a6b99e09eb976766fb1858841e1eb4eb2d89d1dc7488d00e09029a9465  590  length-self-ref.pdf
+bb6c2fccf3e0da67bb478bf3212d5c35ed812bc620789025e94b8c58491b3923  783  long-number-box.pdf
+c6f2a20b6fa71e601c3b0702322a7f010106d71054a1dcddae22faf0def6d578  785  long-number-content.pdf
+39dff7b16a06d2e6684246712d2c43341e7b0f247b630d7d58e22a3159b57c29  4000493  long-number-huge.pdf
 68cf4debd248b76b3123a9b1a24615b540764aed779c7b390833332c1a077a6d  71284  long-path.pdf
+2555c09270ef7ef559bdf79fc5e5deedbd8dbcc6bcf3375ff7c58bb9c3415622  71298  long-stroke-dashed-solid.pdf
+d37d8bfd3fc6426548e3a2f438c372ffb69081c0cc424ce10d032f03e5bc1eed  71302  long-stroke-dashed.pdf
+9b399ef6dcccd714fb13dd9c15843cc4f8d826cecda2c26d5bd8d1aee21d4d6c  71377  long-stroke-shading.pdf
+35817bdfe528bf16cc1e64c193aa467e57c6500fed2e3464f8571cef0d095112  71463  long-stroke-tiling.pdf
 8a1830b0c01a285c9def4c1a458ee1925ee813b218c1ee70eac82667a70e225c  71284  long-stroke.pdf
 648567032b65cd62420d16206417aa1808ea3a95ac4160d6cca9b286ed623f2d  1232  long-stroked-text.pdf
 46012538664dbe371e0e2cd637a5f4374361b8634c8832741230854d57a691cf  155221  lookups-colorspace.pdf
 6c459ce94ae7997f7a512b889dea8119789b00f2548c56714b2f617b692b659b  160130  lookups-extgstate.pdf
-f71d9a0a8c4f924fd16c31a8378ac80e2bbb60ce7af33a42a6000a726a7e8294  4830  lookups-font-indirect.pdf
+7a0c9f39af671babf24276ed31b19ac2d298bb2a118b6abea9910dc1ad459c64  156757  lookups-font-indirect.pdf
 01526796bee98a2a07149e508e707a9956dd29e67769134a3408b6d6ff036bd0  156762  lookups-font.pdf
 523ee84c2b47660fc35e78de8fb1f7015050bb2cb05b41076cf542a371d9847b  149026  lookups-xobject.pdf
 18ed504b49dc7a8fb8b09ed223e4a05f3b2971b828eb9e91ca6d8d0401653633  590380  many-revisions.pdf
@@ -1178,10 +1281,11 @@ f71d9a0a8c4f924fd16c31a8378ac80e2bbb60ce7af33a42a6000a726a7e8294  4830  lookups-
 71dfbad2cc405915967dfd64b25c7ff512a10cbeb81865f50adeb255f9fd608f  369  objstm-huge-n.pdf
 ea84aea344b6d346689ca3c216df24ae9ce99c5758be800964ebb38b99e204c9  276  objstm-n-overflow.pdf
 d3c8f9ffc428f7a205fdb080c67645f15dad5832d7bf8a1ef65a4f5a45d54c7a  527  objstm-nested.pdf
+b6e80ab4b1b9b5042c5b60f0eddd6ed364d3bfd26dcc11ccc48651b0f68ddd44  39756  objstm-overshare.pdf
 db63fb1905e2170f4ff65fec7b8c0514031507f36cc87090edd53309ac5d22c6  75510  objstm-pages.pdf
 6c990982dc46a5a6f3fefc6d79912dffb6f98470ca481066463d5dba11914cc9  153354  objstm-redecode.pdf
 91dcdb06dec2ad7dd9841f2b59ddb33902f483fcbe89b63b253dcc7f3b3a41ea  378  objstm-self-container.pdf
-a8837412f0c666c13e097870289dd192be0c3a0499dfb6897cbf3bf4927b0d29  327120  page-tree-kids.pdf
+276a8e2e1b8f8c2c396c8091e7b5ac2b1ba06ad2d47871f68608019dda72af96  295086  page-tree-kids.pdf
 b02a01238508b0ca2d7277a31c4c2477704e8862c0da649773f4284c5659fb4c  593  pages-kids-cycle.pdf
 70a82f1b796763ab8012693101aa73a776416107f1ac85f31db6732b1f7f85d1  5616  unclosed-brackets.pdf
 badcbbe21bbbf974e4ede990919b0a609b7e46d14a2085c0ac40d9b336e8a465  235141  wide-dict.pdf
