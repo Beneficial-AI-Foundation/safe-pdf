@@ -2047,3 +2047,8 @@ import SafePdf.Spec.WriteCap
 #print axioms SafePdf.Core.Filter.Flate.adlerU_block
 #print axioms SafePdf.Core.Filter.Flate.adlerBlocks_eq
 #print axioms SafePdf.Core.Filter.Flate.adler32_eq_fast
+
+-- Task 14.3: RSA modular exponentiation (SafePdf/Core/Crypt/Rsa.lean)
+#print axioms SafePdf.Core.Crypt.Rsa.powModGo_eq
+#print axioms SafePdf.Core.Crypt.Rsa.powMod_eq
+#print axioms SafePdf.Core.Crypt.Rsa.powMod_lt
