@@ -360,8 +360,9 @@ container (`CSlot`) while it reads that container's members: one decode per cont
 and at most one decode held beyond the document's cache and window. The slot decodes with the
 container stage itself (`Doc.containerOf`), not through the document's slots: finding a
 container over its share in the document's slot and then in the window's costs a decode each
-before the fetch decodes it a third time (`Doc.Doc.containerDec`), 24 decodes for the 8
-containers of `objstm-overshare.pdf`; with the container stage the pass makes 8 (5 s). -/
+before the fetch decodes it a third time (`Doc.Doc.containerDec`; since task 13.66 the window
+is skipped for a container whose cost hint is over the window share, so twice), 24 decodes for
+the 8 containers of `objstm-overshare.pdf`; with the container stage the pass makes 8 (5 s). -/
 
 /-- The document's cached container decoder is the container stage (`Doc.containerOf`), for
 every container and offset. -/
@@ -377,7 +378,7 @@ theorem containerDec_eq (doc : Doc.Doc) (limits : Limits) (c off : Nat) :
       subst hlim
       obtain ⟨s, hs⟩ := doc.objs.h c t ht
       rw [hs]
-      exact Doc.slotDec_admitSlot s _ _ (doc.objs.winDec_eq c)
+      exact Doc.slotDec_admitSlot s _ _ (doc.objs.overDec_eq c)
     · rfl
 
 /-- The decode of one container held by the `firstNew` pass (task 13.60): its number and its

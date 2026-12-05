@@ -1966,3 +1966,12 @@ import SafePdf.Spec.WriteCap
 #print axioms SafePdf.Spec.LexEquiv.regularFor_spec
 #print axioms SafePdf.Spec.PrefixStable.nameRun_stop
 #print axioms SafePdf.Spec.PrefixStable.regularFor_false_ext
+#print axioms SafePdf.Core.Write.Annots.foldl_bucketsBy_getD
+#print axioms SafePdf.Core.Write.Annots.bucketsBy_getD
+#print axioms SafePdf.Core.Write.Annots.filter_page_freshPopup
+#print axioms SafePdf.Core.Write.Annots.editPagesB_eq
+#print axioms SafePdf.Core.Write.Annots.allSupsL_lookup
+#print axioms SafePdf.Core.Write.Annots.lookup_filter_num
+#print axioms SafePdf.Core.Write.Annots.lookupB_eq
+#print axioms SafePdf.Core.Write.Annots.buildEditsAt_eq_fast
+#print axioms SafePdf.Core.Doc.ObjStmIdx.overDec_eq

@@ -241,7 +241,7 @@ theorem editCount_add (limits : Limits) (doc : Doc.Doc) (i : Nat) (add : List Di
       cases o <;> try rfl
       rename_i pd
       simp only
-      generalize Write.Incremental.annotItems doc.file limits pd = q
+      generalize Write.Incremental.annotItemsC doc limits pd = q
       cases q <;> simp
 
 /-- **The writer refuses exactly what the facts' arithmetic refuses** (task 13.59, rule A16): on

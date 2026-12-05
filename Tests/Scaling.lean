@@ -1154,11 +1154,50 @@ def longTokensP : Probe where
           t.length == 3 && t[1]? == some (.keyword tail.toUTF8.toList),
         ds.size + errs + r.ops.size + t.length)
 
+/-! ## Probe added by 13.66
+
+**Save with one mark on each of `n` pages.** The save path's edit build (`Annots.buildEditsAt`,
+`editPages`) filtered the added marks, the superseded marks and the removals once per changed
+page (pages × marks, reachable through an XFDF import with many marks), and the cap check's
+`editCount` read an indirect `/Annots` array through the file's plain fetch, which decoded the
+page's object stream once per page. `Save.build` with one highlight on each of 4,000 pages held,
+with their empty `/Annots` arrays, in one object stream: 14.3 s before, 0.46 s after. The probe:
+`n` pages and their indirect `/Annots` arrays in one object stream (catalog plain, object 1;
+page tree object 3; pages `4 … n + 3`; arrays `n + 4 … 2n + 3`), a store with one highlight on
+each page, `Save.build`. -/
+
+/-- `n` pages and their indirect, empty `/Annots` arrays in one object stream. -/
+def objStmAnnotsDoc (n : Nat) : ByteArray :=
+  mkPdfXS #["<< /Type /Catalog /Pages 3 0 R >>".toUTF8]
+    (#[s!"<< /Type /Pages /MediaBox [0 0 200 200] /Count {n} /Kids [{gen n fun i => s!"{i + 4} 0 R "}] >>".toUTF8] ++
+      ((Array.range n).map fun i => s!"<< /Type /Page /Parent 3 0 R /Annots {n + 4 + i} 0 R >>".toUTF8) ++
+      ((Array.range n).map fun _ => "[]".toUTF8))
+
+open SafePdf.Shell.App in
+/-- A store with one highlight on each of the pages `0 … n - 1`. -/
+def pageStoreOf (n : Nat) : Marks.Store := Id.run do
+  let mut s : Marks.Store := {}
+  for i in [0:n] do
+    s := (s.add i .yellow (.highlight [⟨10, 10, 20, 20⟩])).1
+  return s
+
+open SafePdf.Shell.App in
+/-- The probe of task 13.66: `Save.build` with one highlight on each of `n` pages whose
+dictionaries and `/Annots` arrays are in one object stream. -/
+def saveMarksPagesP : Probe :=
+  onDoc "save-marks-pages" "Save.build" 256 65536 objStmAnnotsDoc fun n d =>
+    if d.doc.pages.size == n then
+      match Save.build d.limits d.doc (pageStoreOf n) "D:20260101000000Z" ByteArray.empty with
+      | .ok (out, got, k) => (got.length == n && k == n && out.size > d.doc.file.bytes.size, out.size)
+      | .error _ => (false, 0)
+    else (false, 0)
+
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
     cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP,
-    longNumberP] ++ probes1358 ++ [writeMarksObjStmP, longTokensP]
+    longNumberP] ++ probes1358 ++ [writeMarksObjStmP, longTokensP] ++ [saveMarksPagesP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

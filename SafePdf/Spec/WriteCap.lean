@@ -68,7 +68,7 @@ theorem planned_page_cap {limits : Limits} {doc : Doc.Doc} {edits : Edits}
     simp only
     rw [Doc.Doc.getObjectC_eq, hnum, hgen, hok.dict]
     simp only
-    rw [hok.old]
+    rw [Write.Incremental.annotItemsC_eq, hok.old]
     simp only [PagePlan.kept, hr, ha, List.length_map]
   have hadd : pe.add.isEmpty = false := by
     rw [ha]
