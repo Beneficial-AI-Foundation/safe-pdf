@@ -127,6 +127,12 @@
 #      after the deadline with "cannot open: the document took too long" while the window
 #      stays responsive, the next file opens, the wide-dictionary and long-path files open;
 #      the fallback switch (SAFEPDF_VIEWER_SMOKE_MODE=fallback): release `viewer` vs `viewer-dev`.
+#   13.14b. Save and the preview through the worker (SAFEPDF_VIEWER_SMOKE_MODE=savewk): a save
+#      stalled in `saveBuild` and one stalled in the fresh worker's `strictCheck` end after the
+#      deadline with a message while the window stays responsive and the file stays untouched;
+#      a successful save; the preview of a recoloured saved mark by a second worker session; a
+#      refused save (a page over the 4,096-annotation cap) leaves the file untouched; opening B
+#      while A's open is stalled opens B at once.
 # Uses $DISPLAY when an X server answers there, else `xvfb-run -a`; on macOS the viewer runs
 # natively on Tk Aqua (task 10.11, docs/viewer.md "Smoke test on macOS"). Ends with a summary of
 # the cases passed / skipped / failed. Exit 0 on success.
@@ -3058,6 +3064,94 @@ for p in ["stall", "next", "wide", "long"]: print("open: %s: %s" % (p, v.get(p))
 for e in errs: print("FAIL: open: " + e, file=sys.stderr)
 sys.exit(1 if errs else 0)
 ' "$work/out-open/open.txt" || fail=1
+fi
+
+case_begin "13.14b save"
+# 13.14b. Save and the preview through the document worker (SAFEPDF_VIEWER_SMOKE_MODE=savewk,
+#     `Viewer.smokeSaveWk`, deadline SAFEPDF_WORKER_DEADLINE_MS=4000) on a copy of the two-page
+#     PDF: a highlight, then Save with workers that sleep ten minutes before `saveBuild`
+#     (stall-build) and, separately, before the fresh worker's `strictCheck` (stall-check): each
+#     ends after the deadline with "the document took too long" on the status line, the 10 ms
+#     heartbeat's largest gap stays under 250 ms, the file is byte-identical to its original, no
+#     temporary file is left, the marks stay unsaved; then the save succeeds (the original bytes a
+#     prefix of the result) and the file is reopened; the saved highlight recoloured is previewed
+#     by the worker (`preview`: `bytes ++ update` rendered by a second session; the page text
+#     still from the document's session, which starts no new worker; the pixel colour changes);
+#     a page over the 4,096-annotation cap (Tests/adversarial/objstm-annots.pdf) refuses the save
+#     with a message and leaves the file untouched; opening B while A's open is stalled opens B
+#     in well under the deadline (`Worker.Session.ensureClient` abandons A's open).
+mkdir -p "$work/out-savewk"
+cp "$work/two.pdf" "$work/out-savewk/doc.pdf"
+cp "$work/two.pdf" "$work/out-savewk/doc.orig.pdf"
+cp "$repo/Tests/adversarial/objstm-annots.pdf" "$work/out-savewk/cap.pdf"
+cp "$repo/Tests/adversarial/objstm-annots.pdf" "$work/out-savewk/cap.orig.pdf"
+cp "$work/two.pdf" "$work/out-savewk/a.pdf"
+cp "$work/nav.pdf" "$work/out-savewk/b.pdf"
+if [ ! -x "$repo/.lake/build/bin/worker" ]; then
+  echo "FAIL: savewk: no worker executable" >&2; fail=1
+else
+  SAFEPDF_VIEWER_SMOKE_MODE=savewk SAFEPDF_WORKER_DEADLINE_MS=4000 viewer_timeout=120 \
+    run_viewer "$work/out-savewk" "$work/out-savewk/doc.pdf" || { echo "FAIL: savewk run failed" >&2; fail=1; }
+  cat "$work/out-savewk/savewk.txt" 2>/dev/null || true
+  python3 -I -c '
+import re, sys
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: savewk: no savewk.txt", file=sys.stderr); sys.exit(1)
+v = dict(l.split(": ", 1) for l in lines if ": " in l)
+errs = []
+def need(cond, msg):
+    if not cond: errs.append(msg)
+def num(k, rx):
+    m = re.search(rx, v.get(k, ""))
+    return int(m.group(1)) if m else -1
+if "error" in v: errs.append("smoke step failed: %s" % v["error"])
+need(re.match(r"doc true pages 2 image ", v.get("open", "")), "open: %r" % v.get("open"))
+for k in ["stall-build", "stall-check"]:
+    need("ok false" in v.get(k, ""), "%s: the save succeeded: %r" % (k, v.get(k)))
+    need(4000 <= num(k, r"elapsed-ms (\d+)") < 30000, "%s: elapsed: %r" % (k, v.get(k)))
+    need(0 <= num(k, r"max-gap-ms (\d+)") < 250, "%s: the heartbeat stalled: %r" % (k, v.get(k)))
+    need("same-file true" in v.get(k, ""), "%s: the file changed: %r" % (k, v.get(k)))
+    need("tmp-files 0" in v.get(k, ""), "%s: a temporary file was left: %r" % (k, v.get(k)))
+    need("dirty true" in v.get(k, ""), "%s: the marks were marked saved: %r" % (k, v.get(k)))
+    need(v.get(k + "-status", "").startswith("cannot save to doc.pdf: the document took too long"),
+         "%s status: %r" % (k, v.get(k + "-status")))
+need(num("stall-build", r"timeouts (\d+)") >= 1, "stall-build: no timeout counted: %r" % v.get("stall-build"))
+need("ok true" in v.get("saved", "") and "same-file false" in v.get("saved", ""), "saved: %r" % v.get("saved"))
+need(v.get("saved-status", "").startswith("saved 1 new, changed or deleted mark(s)"), "saved status: %r" % v.get("saved-status"))
+need(re.match(r"doc true marks 1 saved 1 dirty false", v.get("reopened", "")), "reopened: %r" % v.get("reopened"))
+pv = v.get("preview", "")
+need("changed true previewing true prefix true" in pv, "preview: %r" % pv)
+need(num("preview", r"preview-spawns (\d+)") >= 1, "preview: no second session: %r" % pv)
+m = re.search(r"main-spawns (\d+) (\d+)", pv)
+need(m is not None and m.group(1) == m.group(2), "preview: the document session started a worker: %r" % pv)
+need("text ok" in pv, "preview: page text: %r" % pv)
+px = re.match(r"before (.+) after (.+)$", v.get("preview-px", ""))
+need(px is not None and px.group(1) != px.group(2) and "<" not in px.group(0),
+     "preview: the pixel did not change: %r" % v.get("preview-px"))
+need(re.match(r"doc true pages [1-9]", v.get("cap", "")), "cap: %r" % v.get("cap"))
+need("ok false" in v.get("refused", "") and "same-file true" in v.get("refused", "")
+     and "tmp-files 0" in v.get("refused", ""), "refused: %r" % v.get("refused"))
+need(v.get("refused-status", "").startswith("cannot save to cap.pdf: ") and "took too long" not in v.get("refused-status", ""),
+     "refused status: %r" % v.get("refused-status"))
+need("opening true" in v.get("open-a", ""), "open-a: not stalled: %r" % v.get("open-a"))
+need(re.match(r"doc true pages [1-9]", v.get("open-b", "")), "open-b: %r" % v.get("open-b"))
+need(0 <= num("open-b", r"elapsed-ms (\d+)") < 2000, "open-b: B waited for A: %r" % v.get("open-b"))
+need("cannot open" not in v.get("open-b-status", ""), "open-b status: %r" % v.get("open-b-status"))
+need("done" in lines, "the run did not finish")
+for k in ["stall-build", "stall-check", "saved", "preview", "preview-px", "refused-status", "open-b"]:
+    print("savewk: %s: %s" % (k, v.get(k)))
+for e in errs: print("FAIL: savewk: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work/out-savewk/savewk.txt" || fail=1
+  # The saved file: the original bytes a prefix (C7); qpdf --check when installed.
+  cmp_prefix "$work/out-savewk/doc.orig.pdf" "$work/out-savewk/doc.pdf" \
+    || { echo "FAIL: savewk: the original bytes are not a prefix of the saved file" >&2; fail=1; }
+  if command -v qpdf >/dev/null 2>&1; then
+    qpdf --check "$work/out-savewk/doc.pdf" >/dev/null 2>&1 \
+      || { echo "FAIL: savewk: qpdf --check on the saved file" >&2; fail=1; }
+  fi
+  cmp -s "$work/out-savewk/cap.orig.pdf" "$work/out-savewk/cap.pdf" \
+    || { echo "FAIL: savewk: the refused file changed" >&2; fail=1; }
 fi
 
 case_end

@@ -20,6 +20,9 @@ start the `worker` executable (`SafePdf.Shell.Worker.Main`), exchange frames wit
   must spawn a new one.
 * **Kill** (`kill`): `SIGTERM` and reap. Waiting on the reading task after a kill keeps the
   rule that no dedicated task outlives the call (the Lean runtime joins them at exit).
+* **Save** (task 13.14b, `Session.saveBuild`, `Session.strictCheck`, `Session.saveBytes`):
+  `saveBuild` in the document's worker answers the update, the caller appends it to the bytes
+  it read, and a fresh worker (`askFresh`, no document) runs `strictCheck` on the result.
 -/
 
 namespace SafePdf.Shell.Worker
@@ -206,7 +209,9 @@ for the render threads of task 8.8 and never waits on the worker's pipes. A **di
   document is killed first. After a kill or a crash the next request spawns a fresh one and
   sends the bytes again.
 * **Deadline.** A request (or the `openDoc` of a spawn) not answered within
-  `SessionConfig.deadlineMs` kills the worker and gets `failed .timeout`.
+  `SessionConfig.deadlineMs` kills the worker and gets `failed .timeout`. The `openDoc` of a
+  spawn is abandoned at once when the document changes (task 13.14b): its worker is killed and
+  the request answered `cancelled`, so the next document does not wait for a stalled open.
 * **Cancellation and preemption by kill.** The renderer is pure and cannot be interrupted, but
   the worker can be killed: a request in flight whose document changed (or the session closed)
   is killed at once; after `preemptMs`, one the GUI cancelled is killed (`cancelled`), and so is
@@ -352,7 +357,10 @@ def Session.dropClient (s : Session) : IO Unit := do
   s.client.set none
 
 /-- The worker for document `d`: the running one when it serves `d` and is alive, else a new
-one (spawned with `env`, opened with `d`'s bytes within the deadline). -/
+one (spawned with `env`, opened with `d`'s bytes within the deadline). Task 13.14b: the wait
+for the `openDoc` answer ends as soon as `d` is no longer the session's document (another
+`setDoc`, or `shutdown`): the half-opened worker is killed at once (`exited "superseded"`), so
+opening another file while an open is stalled no longer waits up to the deadline. -/
 def Session.ensureClient (s : Session) (d : Nat × ByteArray × Bool) :
     IO (Except ClientError Client) := do
   if let some (c, id) ← s.client.get then
@@ -367,7 +375,33 @@ def Session.ensureClient (s : Session) (d : Nat × ByteArray × Bool) :
   | .error m => return .error (.exited m)
   | .ok c =>
     s.state.modify fun st => { st with spawns := st.spawns + 1 }
-    match ← c.request (.openDoc d.2.1 d.2.2) (some s.cfg.deadlineMs) with
+    let some f := Protocol.frameRequest c.limits (.openDoc d.2.1 d.2.2)
+      | discard c.kill; return .error .notEncodable
+    if let .error e ← c.sendRaw f then
+      discard c.kill
+      return .error e
+    let task ← IO.asTask c.readResponse .dedicated
+    let start ← IO.monoMsNow
+    let mut stop : Option ClientError := none
+    repeat
+      if ← IO.hasFinished task then break
+      if (← IO.monoMsNow) - start ≥ s.cfg.deadlineMs then
+        stop := some .timeout
+        break
+      let st ← s.state.get
+      if st.closed || st.doc.map (·.1) != some d.1 then
+        stop := some (.exited "superseded")
+        break
+      IO.sleep 1
+    if let some e := stop then
+      discard c.kill
+      discard <| IO.wait task
+      if let .timeout := e then s.state.modify fun st => { st with timeouts := st.timeouts + 1 }
+      return .error e
+    let reply ← match ← IO.wait task with
+      | .ok r => pure r
+      | .error e => pure (.error (.exited (toString e)))
+    match reply with
     | .ok (.docInfo ..) =>
       s.client.set (some (c, d.1))
       return .ok c
@@ -379,13 +413,16 @@ def Session.ensureClient (s : Session) (d : Nat × ByteArray × Bool) :
       return .error (.exited "the document worker answered the open with another message")
     | .error e =>
       discard c.kill
-      if let .timeout := e then s.state.modify fun st => { st with timeouts := st.timeouts + 1 }
       return .error e
 
 /-- Answers `q` for document `d` (see the section doc: deadline, cancellation, preemption). -/
 def Session.serve (s : Session) (q : Queued) (d : Nat × ByteArray × Bool) : IO Unit := do
   match ← s.ensureClient d with
-  | .error e => q.promise.resolve (.failed e)
+  | .error e =>
+    -- Task 13.14b: an open abandoned for another document answers nothing.
+    let st ← s.state.get
+    if st.closed || st.doc.map (·.1) != some q.doc then q.promise.resolve .cancelled
+    else q.promise.resolve (.failed e)
   | .ok c =>
     match Protocol.frameRequest c.limits q.req with
     | none => q.promise.resolve (.failed .notEncodable)
@@ -508,5 +545,115 @@ def Session.shutdown (s : Session) (waitMs : Nat := 2000) : IO Unit := do
   if let some t ← s.task.get then
     let deadline := (← IO.monoMsNow) + waitMs
     while !(← IO.hasFinished t) && (← IO.monoMsNow) < deadline do IO.sleep 2
+
+/-! ## Save through the workers (task 13.14b)
+
+The GUI's Save (the Tk viewer, bib-lean's probe and self-test; the macOS shell has its own copy
+in `Shell.FfiMarks`): `saveBuild` in the **document's** worker answers the update only; the GUI
+appends it to the bytes it read (`bytes ++ update`: the C7 prefix by construction); a **fresh**
+worker, spawned for that one request with no document, runs `strictCheck` on the result. The
+caller chooses how a reply is waited for (`await`: the Tk viewer keeps its window running). -/
+
+/-- The text of an error `e` of the client. -/
+def ClientError.text : ClientError → String
+  | .notEncodable => "the request does not fit the protocol"
+  | .timeout => "no answer in time"
+  | .exited d => d
+  | .tooLong n => s!"its answer of {n} bytes is above the cap"
+  | .badFrame _ => "its answer does not decode"
+
+/-- **The text of a reply that is not the expected answer** (deadline `deadlineMs`): the
+worker's own message for an error answer (`Save.build`'s refusal), the deadline, a stopped
+worker, a cancellation. -/
+def Reply.text (deadlineMs : Nat) : Reply → String
+  | .cancelled => "the request was cancelled (the document was closed)"
+  | .failed .timeout =>
+    let d := if deadlineMs % 1000 == 0 then s!"{deadlineMs / 1000} s" else s!"{deadlineMs} ms"
+    s!"the document took too long (no answer within {d}; its worker was stopped)"
+  | .failed e => s!"the document worker stopped: {e.text}"
+  | .response (.error _ msg) _ => msg
+  | .response _ _ => "the document worker answered with another message"
+
+#guard Reply.text 4000 (.failed .timeout) ==
+  "the document took too long (no answer within 4 s; its worker was stopped)"
+#guard Reply.text 700 (.response (.error .pageFailed "no") 0) == "no"
+
+/-- **Asks a fresh worker** `req` (task 13.14b; no document: the `strictCheck` of a Save's
+output): spawned with `cfg`'s executable, limits and font search and the test settings `env`,
+killed after `cfg.deadlineMs`, closed afterwards. Blocks the calling thread. -/
+def askFresh (cfg : SessionConfig) (env : Array (String × Option String))
+    (req : Protocol.Request) : IO Reply := do
+  let c ← try
+      let c ← spawn cfg.exe cfg.limits env cfg.start
+      pure (Except.ok c)
+    catch e => pure (Except.error s!"cannot start the document worker: {e}")
+  match c with
+  | .error m => return .failed (.exited m)
+  | .ok c =>
+    let t0 ← IO.monoNanosNow
+    match ← c.request req (some cfg.deadlineMs) with
+    | .ok r =>
+      let ns := (← IO.monoNanosNow) - t0
+      c.close
+      return .response r ns
+    | .error e =>
+      discard c.kill
+      return .failed e
+
+/-- `askFresh` with the session's configuration and test settings, on a dedicated thread: the
+task of the reply (never blocks). -/
+def Session.freshTask (s : Session) (req : Protocol.Request) : IO (Task Reply) := do
+  let env ← s.env.get
+  let t ← IO.asTask (askFresh s.cfg env req) .dedicated
+  return t.map (sync := true) fun
+    | .ok r => r
+    | .error e => .failed (.exited s!"client error: {e}")
+
+/-- What `saveBuild` answered (task 13.14b): the update to append to the document's bytes and
+the ids the plan wrote and deleted (their count is the marks written or deleted). -/
+structure SaveUpdate where
+  /-- The bytes after the original ones (empty: nothing to write). -/
+  update : ByteArray
+  /-- The ids the plan wrote. -/
+  written : List Nat
+  /-- The saved ids the plan deleted. -/
+  gone : List Nat
+
+/-- **Step 1 of a Save** (task 13.14b): `saveBuild store date ivSeed` to the session's worker
+for document `doc` (priority 0), its reply waited for with `await`; the update, or the refusal
+or failure as text (`Reply.text`). -/
+def Session.saveBuild (s : Session) (doc : Nat) (store : App.Marks.Store) (date : String)
+    (ivSeed : ByteArray) (await : Task Reply → IO Reply := fun t => IO.wait t) :
+    IO (Except String SaveUpdate) := do
+  let (_, t) ← s.submit doc (.saveBuild store date ivSeed) 0
+  match ← await t with
+  | .response (.saveUpdate update written gone) _ => return .ok { update, written, gone }
+  | r => return .error (r.text s.cfg.deadlineMs)
+
+/-- **Step 2 of a Save** (task 13.14b): `strictCheck out store written gone` in a fresh worker
+(`freshTask`), waited for with `await`: the marks read back from `out`, or the refusal or
+failure as text. -/
+def Session.strictCheck (s : Session) (out : ByteArray) (store : App.Marks.Store)
+    (written gone : List Nat) (await : Task Reply → IO Reply := fun t => IO.wait t) :
+    IO (Except String (List App.Marks.Mark)) := do
+  let t ← s.freshTask (.strictCheck out store written gone)
+  match ← await t with
+  | .response (.checked got) _ => return .ok got
+  | r => return .error (r.text s.cfg.deadlineMs)
+
+/-- **A whole Save in memory** (task 13.14b; bib-lean's probe and self-test): `saveBuild` for
+document `doc`, `bytes ++ update`, `strictCheck` of it in a fresh worker: the checked bytes, the
+marks read back and the number of marks written or deleted — `Save.build`'s result, made by the
+workers. -/
+def Session.saveBytes (s : Session) (doc : Nat) (bytes : ByteArray) (store : App.Marks.Store)
+    (date : String) (ivSeed : ByteArray) :
+    IO (Except String (ByteArray × List App.Marks.Mark × Nat)) := do
+  match ← s.saveBuild doc store date ivSeed with
+  | .error e => return .error e
+  | .ok u =>
+    let out := bytes ++ u.update
+    match ← s.strictCheck out store u.written u.gone with
+    | .error e => return .error e
+    | .ok got => return .ok (out, got, u.written.length + u.gone.length)
 
 end SafePdf.Shell.Worker

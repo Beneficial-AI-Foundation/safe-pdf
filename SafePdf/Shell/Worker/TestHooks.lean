@@ -13,7 +13,9 @@ Plan.md §6 Phase 12, "Restricted, stoppable document worker". Test-only behavio
   the flag `--test-stall-on=NAMES` (comma-separated request names: `render`, `openDoc`,
   `docFacts`, `saveBuild`, `strictCheck`, `preview`; the client's test environment entry
   `SAFEPDF_WORKER_TEST_STALL_ON`) moves the stall to exactly the named requests (smoke case
-  `13.14a open`: `openDoc,docFacts`; the macOS stall tests); without it, `render` only. The
+  `13.14a open`: `openDoc,docFacts`; smoke case `13.14b save`: `saveBuild`, then
+  `strictCheck` in the fresh worker of a save's check, then `openDoc,docFacts`; the macOS stall
+  tests); without it, `render` only. The
   worker's `main` takes the flag off its arguments before `Protocol.StartConfig.ofArgs` and
   keeps the names in `stallOnRef`. A flag, not an environment
   variable: the worker refuses a non-empty environment (task 12.2b). The flag can only slow the
