@@ -7,6 +7,7 @@ import SafePdf.Core.Text
 import SafePdf.Core.Annot
 import SafePdf.Core.Raster.Geom
 import SafePdf.Core.Raster.Glyph
+import SafePdf.Core.Sig.Verify
 import SafePdf.Shell.Read
 
 /-!
@@ -29,6 +30,7 @@ it inherits. `docs/api.md` is the user guide (Lake `require`, examples, stabilit
 | `optionalContent`, `ocState` | `Core.Doc.OptionalContent.read`, `stateOf` | total, bounded (`Limits.maxOCGroups`, `maxOCDepth`); no `/OCProperties` → nothing hidden (`isVisible_inactive`, `Run.runOps_oc_visible`) |
 | `outline`, `pageLinks`, `pageAnnotations` | `Core.Doc.Nav.outline`, `Nav.targetOfC` (= `Nav.targetOf`), `/Annots` | cycle-safe walks (`outline_bounded`); `outline_eq`, `pageAnnotations_eq` |
 | `toScreen`, `toPage` | `Core.Raster.Geom.toScreenView`/`toPageView` | C2 round trips (`toPage_toScreen`, `toScreen_toPage`) |
+| `verifySignatures` | `Core.Sig.Verify.verifySignatures` (task 14.8) | pure, anchors and time as data (S4); valid ⇒ every check passed (`Sig.Verify.summary_valid`, `verifySignatures_valid`); revocation never checked |
 
 Every per-page call runs with a **fresh** decoded-bytes budget (`Filter.Budget.init`, as the
 viewer and the inspector's views do), so pages are independent and a call's cost is bounded
@@ -1008,6 +1010,59 @@ def pageLinks (d : Document) (i : Nat) : Except Error (List Link) := do
   let as ← pageAnnotations d i
   return (as.filter (·.subtype == "Link")).map fun a => ⟨a.rect, a.target⟩
 
+/-! ## Signatures (task 14.8) -/
+
+/-- A point in time (whole seconds since the Unix epoch, `Core.Sig.X509.Time.ofUnix`); the caller's clock
+reading for `verifySignatures`. -/
+abbrev Time := Core.Sig.X509.Time
+
+/-- The verdict for one signature field (`Core.Sig.Verify.SigVerdict`): ByteRange, coverage
+(revisions 0..i of n, the changes after signing), container, digest, signature, key match,
+chain (status, reason, path), revocation (always not checked), the claimed signing time,
+weak-algorithm warnings; `summary`/`headline`/`notes` give the honest statuses of
+`docs/signatures.md`. -/
+abbrev SigVerdict := Core.Sig.Verify.SigVerdict
+
+/-- **Verifies the signatures of a PDF** (`Core.Sig.Verify.verifySignatures`), purely:
+`anchors` are the trust-anchor certificates as DER (the shells read them from the user's
+anchor directory or the platform export, `docs/signatures.md` §Trust model), `now` is the
+time to judge certificate validity at. The file must open on the strict path (a repaired file
+has no trustworthy revision structure), else `Error.pdf`; then one verdict per signature
+field. Bounded by `limits` (field walk, DER sizes, chain length). A valid summary implies the
+ByteRange, coverage, digest, signature, key match and a trusted chain all hold
+(`verifySignatures_valid`). -/
+def verifySignatures (bytes : ByteArray) (anchors : List ByteArray) (now : Time)
+    (limits : Limits := {}) : Except Error (List SigVerdict) :=
+  (Core.Sig.Verify.verifySignatures limits bytes anchors now).mapError .pdf
+
+/-- The field name of a verdict, decoded as a PDF text string. -/
+def SigVerdict.fieldText (v : SigVerdict) : Option String := v.fieldName.map textStringOf
+
+/-- **A valid verdict, through the API**: every check passed, the coverage is that of the
+structural check `Core.Sig.Coverage.verifyCoverage` of the same bytes (theorems (1) and (2):
+`Spec.SigCoverage.verifyCoverage_sound`), and the chain is a trusted
+`Core.Sig.X509.buildChain` over the given anchors at `now` (`buildChain_trusted`). -/
+theorem verifySignatures_valid {bytes : ByteArray} {anchors : List ByteArray} {now : Time}
+    {limits : Limits} {vs : List SigVerdict} {v : SigVerdict}
+    (h : verifySignatures bytes anchors now limits = .ok vs) (hv : v ∈ vs)
+    (hval : v.summary.isValid = true) :
+    v.byteRange.isOk = true ∧ v.cms = .ok ∧ v.digest.isOk = true ∧ v.signature = .ok ∧
+      Core.Sig.Verify.essOk v.ess = true ∧ v.keyMatch = .same ∧
+      (∃ reps r cov, Core.Sig.Coverage.verifyCoverage limits bytes = .ok reps ∧ r ∈ reps ∧
+        r.result = .ok cov ∧ v.coverage = .ok cov.covered cov.sections cov.changes) ∧
+      ∃ bag signer,
+        v.chain = some (Core.Sig.X509.buildChain limits
+          (Core.Sig.X509.parseAll limits anchors) bag now signer) ∧
+        (Core.Sig.X509.buildChain limits (Core.Sig.X509.parseAll limits anchors) bag now
+          signer).status = .trusted := by
+  unfold verifySignatures at h
+  cases hc : Core.Sig.Verify.verifySignatures limits bytes anchors now with
+  | error e => rw [hc] at h; cases h
+  | ok vs' =>
+    rw [hc] at h
+    cases h
+    exact Core.Sig.Verify.verifySignatures_valid hc hv hval
+
 /-! ## Checks over a tiny embedded PDF -/
 
 /-- A PDF whose objects `1 …` are the given bodies, with a correct xref table. -/
@@ -1149,5 +1204,13 @@ private def tinyDoc (_ : Unit) : Except Error Document := openBytes (tiny ())
     { allowRepair := false } with
   | .ok d, .error (.repairRefused _) => d.repaired
   | _, _ => false
+
+-- no signature fields: no verdicts; a file that does not open strictly: an error
+#guard match verifySignatures (tiny ()) [] (Core.Sig.X509.Time.ofUnix 0) with
+  | .ok [] => true
+  | _ => false
+#guard match verifySignatures "not a pdf".toUTF8 [] (Core.Sig.X509.Time.ofUnix 0) with
+  | .error (.pdf _) => true
+  | _ => false
 
 end SafePdf.Api
