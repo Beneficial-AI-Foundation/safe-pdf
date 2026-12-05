@@ -2065,8 +2065,13 @@ open SafePdf.Core.Filter (Budget)
 cache (`Doc.getObjectC`, equal to it by `Doc.getObjectC_eq`; task 13.37: an object-stream
 member no longer inflates its whole container on every fetch), and stream decoding under the
 document budget (`decodeBodyB`, rules D1–D2, as `Doc.decodeStreamOf` without a second fetch;
-an image codec is an error, rule D3). Shared with the inspector's `svg`/`ops` views. -/
+an image codec is an error, rule D3). Shared with the inspector's `svg`/`ops` views. Each
+source carries its own call window (`Doc.withWindow`, task 13.53; the windowed document is
+`doc`, `Doc.withWindow_eq`): a container over its share of the document's cache is decoded once
+for all fetches through this source, not once per fetch, when it fits its share of the call's
+decode budget. -/
 def docSource (limits : Limits) (doc : Doc) : Source Budget :=
+  let doc := doc.withWindow
   ⟨fun b n g => (doc.getObjectC limits n g, b),
    fun b n st =>
      let r := decodeBodyB doc.file limits b (offsetOf doc.file n) (.stream st)

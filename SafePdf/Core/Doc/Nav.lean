@@ -19,6 +19,9 @@ counted in a `warnings` field (where the result has one), never an `Error`.
   stream counts as `null` (`res`, `getL`).
   Fetches go through `Doc.getObjectC` (task 13.25), which is `OpenDoc.getObject` (`Doc.getObjectC_eq`)
   with each object-stream container decoded once per document instead of once per member.
+  `pageLinks` and `outline` run on the document with a fresh call window (`Doc.withWindow`,
+  task 13.53; `pageLinksW_withWindow`, `outline_eq_outlineW`), so a container over its share of
+  the document's cache is decoded once per call, not once per member.
 * N2. **Trees** (name trees, number trees; `treeWalk`). A worklist in preorder: the root (a
   reference, or a direct dictionary processed before the loop) and then `/Kids` entries, which
   must be indirect references (§7.9.6). Popping a reference whose object number was already
@@ -1284,9 +1287,8 @@ def rootSeen (root : List Nat) : VSet ([] ++ root) :=
     rw [foldl_insert_contains]
     simp⟩
 
-/-- **The document outline** (rule N6); empty if there is none. The items' targets share one
-name-tree node cache (`outlineLoopC`, equal to `outlineLoop` by `outlineLoopC_eq`). -/
-def outline (doc : Doc) (limits : Limits) : Outline doc.pages.size :=
+/-- `outline` on a document as given (without a fresh call window). -/
+def outlineW (doc : Doc) (limits : Limits) : Outline doc.pages.size :=
   match raw doc.catalog "Outlines" with
   | none => ⟨[], 0, []⟩
   | some o =>
@@ -1300,6 +1302,24 @@ def outline (doc : Doc) (limits : Limits) : Outline doc.pages.size :=
       | none => ⟨[], 0, []⟩
     | .null => ⟨[], 0, []⟩
     | _ => ⟨[], 1, []⟩
+
+/-- `outlineW` on the windowed document is `outlineW` on the document. -/
+theorem outlineW_withWindow (doc : Doc) (limits : Limits) :
+    outlineW doc.withWindow limits = outlineW doc limits := by
+  cases doc
+  simp only [Doc.withWindow]
+  rw [ObjStmIdx.withWindow_eq]
+
+/-- **The document outline** (rule N6); empty if there is none. The items' targets share one
+name-tree node cache (`outlineLoopC`, equal to `outlineLoop` by `outlineLoopC_eq`). The call
+runs on the document with a fresh call window (`Doc.withWindow`, task 13.53). -/
+def outline (doc : Doc) (limits : Limits) : Outline doc.pages.size :=
+  outlineW doc.withWindow limits
+
+/-- `outline` is `outlineW` on the document itself. -/
+theorem outline_eq_outlineW (doc : Doc) (limits : Limits) :
+    outline doc limits = outlineW doc limits :=
+  outlineW_withWindow doc limits
 
 /-! ## Links (rule N7) -/
 
@@ -1390,10 +1410,8 @@ theorem linksAux_eq (doc : Doc) (limits : Limits) :
       simp only []
       rw [linksAux_eq doc limits rest c' acc, List.filterMap_cons, ← h]
 
-/-- **The links of page `i`** (rule N7), in `/Annots` order: `filterMap linkOf` of the
-page's `/Annots` (`pageLinks_eq`), with one name-tree node cache for all its links (task 13.31:
-`n` links to string-named destinations of a flat tree were quadratic). -/
-def pageLinks (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
+/-- `pageLinks` on a document as given (without a fresh call window). -/
+def pageLinksW (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
     List (LinkAnnot doc.pages.size) :=
   let p := doc.pages[i]
   match fetchDict doc limits p.num p.gen with
@@ -1402,6 +1420,21 @@ def pageLinks (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
     match getL doc limits pd "Annots" with
     | .array xs => linksAux doc limits xs NameCache.empty []
     | _ => []
+
+/-- `pageLinksW` on the windowed document is `pageLinksW` on the document. -/
+theorem pageLinksW_withWindow (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
+    pageLinksW doc.withWindow limits i = pageLinksW doc limits i := by
+  cases doc
+  simp only [Doc.withWindow]
+  rw [ObjStmIdx.withWindow_eq]
+
+/-- **The links of page `i`** (rule N7), in `/Annots` order: `filterMap linkOf` of the
+page's `/Annots` (`pageLinks_eq`), with one name-tree node cache for all its links (task 13.31:
+`n` links to string-named destinations of a flat tree were quadratic). The call runs on the
+document with a fresh call window (`Doc.withWindow`, task 13.53). -/
+def pageLinks (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
+    List (LinkAnnot doc.pages.size) :=
+  pageLinksW doc.withWindow limits i
 
 /-- **`pageLinks` is the specification** (`linkOf` on each `/Annots` element). -/
 theorem pageLinks_eq (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
@@ -1413,6 +1446,8 @@ theorem pageLinks_eq (doc : Doc) (limits : Limits) (i : Fin doc.pages.size) :
           | .array xs => xs.filterMap (linkOf doc limits)
           | _ => []) := by
   unfold pageLinks
+  rw [pageLinksW_withWindow]
+  unfold pageLinksW
   simp only []
   cases fetchDict doc limits doc.pages[i].num doc.pages[i].gen with
   | none => rfl
@@ -2011,7 +2046,8 @@ theorem outline_inv (doc : Doc) (limits : Limits) :
     (outline doc limits).visited.Nodup ∧
     (outline doc limits).visited.length ≤ doc.file.objectCount ∧
     (outline doc limits).items.length ≤ (outline doc limits).visited.length := by
-  unfold outline
+  rw [outline_eq_outlineW]
+  unfold outlineW
   split
   · simp
   · split
@@ -2059,7 +2095,8 @@ theorem outlineLoop_target (doc : Doc) (limits : Limits) (root : List Nat) :
 /-- **Every outline item carries the target of its node** (what `Api.outline` reads). -/
 theorem outline_target (doc : Doc) (limits : Limits) :
     ∀ it ∈ (outline doc limits).items, ItemOk doc limits it := by
-  unfold outline
+  rw [outline_eq_outlineW]
+  unfold outlineW
   split
   · simp
   · split

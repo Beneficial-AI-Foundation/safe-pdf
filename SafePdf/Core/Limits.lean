@@ -13,7 +13,10 @@ structure Limits where
   maxInputBytes : Nat := 1 <<< 30
   /-- Maximum decompressed bytes per stream. -/
   maxDecodedStreamBytes : Nat := 256 <<< 20
-  /-- Maximum total decompressed bytes per document. -/
+  /-- Maximum total decompressed bytes per document (the decoded-bytes budget a call starts
+  from, `Filter.Budget.init`). Also the most a call's object-stream window may hold (task 13.53,
+  `Core.Doc.ObjStmWin`): each of the `N` containers of a document gets `1/N` of it for the
+  duration of one call (`Core.Doc.Doc.withWindow`). -/
   maxDecodedTotalBytes : Nat := 1 <<< 30
   /-- Maximum image area in pixels. -/
   maxImagePixels : Nat := 1 <<< 28
@@ -161,9 +164,9 @@ structure Limits where
   used by navigation, text and rendering). A container is charged its decoded bytes plus 128
   bytes per header entry for its constant-time index (`Core.Doc.objStmCost`). Each of the `N`
   containers of a document gets an equal share of `maxCachedObjStmBytes / N`; a decode over its
-  share is not kept, and every fetch from that container decodes it again (the uncached fetch,
-  with the same result), so the cache holds at most this many bytes
-  (`Core.Doc.Doc.objs_held_le`). A pure memory knob: it never changes a result, so no
+  share is not kept, so the cache holds at most this many bytes (`Core.Doc.Doc.objs_held_le`);
+  such a container is decoded again once per call into the call's window (task 13.53, if it
+  fits its share of `maxDecodedTotalBytes`, else at every fetch; same result either way). A pure memory knob: it never changes a result, so no
   `LimitKind` corresponds to it. Default 64 MiB: every corpus container is kept; the most any
   corpus file needs under the equal share is 1,827,600 bytes (48 containers, the largest charged
   38,075 bytes; 280,198 decoded bytes, 837,766 charged, in all), a 36-fold margin. -/

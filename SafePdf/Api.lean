@@ -760,14 +760,21 @@ theorem annotOfC_eq (d : Document) (c : Doc.Nav.DestsCache d.doc d.limits)
     | none => rfl
   | _ => rfl
 
-/-- **The annotations of page `i`** in `/Annots` order (at most `maxAnnots`): subtype,
-rectangle, contents, author, flags, quad points, object reference and link target. Lenient
-(rule N1): an entry that is not a dictionary with a valid `/Rect` is skipped. Fetches are
-bounded by `Limits`; nothing is followed or executed. For drawing them use `renderPage`
-(appearance streams). The targets of all annotations of the page share one name-tree node
-cache (task 13.33: `n` links to string-named destinations of a flat tree of `n` entries were
-quadratic); `pageAnnotations_eq`: the result is `filterMap annotOf`. -/
-def pageAnnotations (d : Document) (i : Nat) : Except Error (List Annotation) := do
+/-- The document with a fresh object-stream window for one call (task 13.53,
+`Core.Doc.Doc.withWindow`): within the call, a container over its share of the document's
+cache is decoded once, not once per fetch. Equal to `d` (`Document.withWindow_eq`). -/
+def Document.withWindow (d : Document) : Document :=
+  ⟨d.limits, d.parsed, d.doc.withWindow, d.labels, by rw [Doc.Doc.withWindow_eq]; exact d.hlabels⟩
+
+/-- **A call window changes nothing** (task 13.53). -/
+theorem Document.withWindow_eq (d : Document) : d.withWindow = d := by
+  cases d
+  simp only [Document.withWindow]
+  congr 1
+  exact Doc.Doc.withWindow_eq _
+
+/-- `pageAnnotations` on a document as given (without a fresh call window). -/
+def pageAnnotationsW (d : Document) (i : Nat) : Except Error (List Annotation) := do
   let p ← d.page i
   match Doc.Nav.fetchDict d.doc d.limits p.num p.gen with
   | none => return []
@@ -775,6 +782,18 @@ def pageAnnotations (d : Document) (i : Nat) : Except Error (List Annotation) :=
     match Doc.Nav.getL d.doc d.limits pd "Annots" with
     | .array xs => return Doc.Nav.filterMapSt (annotOfC d) (xs.take maxAnnots) Doc.Nav.NameCache.empty []
     | _ => return []
+
+/-- **The annotations of page `i`** in `/Annots` order (at most `maxAnnots`): subtype,
+rectangle, contents, author, flags, quad points, object reference and link target. Lenient
+(rule N1): an entry that is not a dictionary with a valid `/Rect` is skipped. Fetches are
+bounded by `Limits`; nothing is followed or executed. For drawing them use `renderPage`
+(appearance streams). The targets of all annotations of the page share one name-tree node
+cache (task 13.33: `n` links to string-named destinations of a flat tree of `n` entries were
+quadratic); `pageAnnotations_eq`: the result is `filterMap annotOf`. The call runs on the
+document with a fresh object-stream window (`Document.withWindow`, task 13.53: annotations in
+containers over their share of the document's cache decoded their container once per fetch). -/
+def pageAnnotations (d : Document) (i : Nat) : Except Error (List Annotation) :=
+  pageAnnotationsW d.withWindow i
 
 /-- **`pageAnnotations` is `annotOf` on each `/Annots` element** (the definition before task
 13.33). -/
@@ -788,6 +807,8 @@ theorem pageAnnotations_eq (d : Document) (i : Nat) :
         | .array xs => return (xs.take maxAnnots).filterMap (annotOf d)
         | _ => return []) := by
   unfold pageAnnotations
+  rw [Document.withWindow_eq]
+  unfold pageAnnotationsW
   simp only [Doc.Nav.filterMapSt_eq (annotOfC d) (annotOf d) (annotOfC_eq d), List.reverse_nil,
     List.nil_append]
 

@@ -354,8 +354,12 @@ def entryOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (a : PdfObject) : Opt
   return { mark := m, ref, popup, comment := textOf (Doc.Nav.getL doc limits ad "Contents"),
            commentId := commentIdOf m.id popNm, created }
 
-/-- **Our annotations in `doc`**, page by page in `/Annots` order (see the module doc). -/
+/-- **Our annotations in `doc`**, page by page in `/Annots` order (see the module doc). The
+scan runs on the document with a fresh object-stream call window (`Doc.Doc.withWindow`, task
+13.53; equal to `doc`), so a container over its share of the document's cache is decoded once
+for the whole scan, not once per annotation. -/
 def scan (doc : Doc.Doc) (limits : Limits) : List Entry :=
+  let doc := doc.withWindow
   (List.range doc.pages.size).flatMap fun i =>
     match doc.pages[i]? with
     | none => []
