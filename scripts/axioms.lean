@@ -1648,3 +1648,11 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Raster.Clip.fillCountedR_eq
 #print axioms SafePdf.Core.Raster.Clip.level_cost_leR
 #print axioms SafePdf.Core.Raster.Clip.fillCountedR_eq_of_pathCost
+-- Phase 13, task 13.46: stroke outline fill charged to the render work allowance (SafePdf/Core/Raster/Clip.lean)
+#print axioms SafePdf.Core.Raster.Clip.defaultStroke_size_le
+#print axioms SafePdf.Core.Raster.Clip.strokeFill_steps_le
+#print axioms SafePdf.Core.Raster.Clip.strokeFill_room_eq
+#print axioms SafePdf.Core.Raster.Clip.strokeFill_default_eq
+#print axioms SafePdf.Core.Raster.Clip.strokeMask_steps_le
+#print axioms SafePdf.Core.Raster.Clip.strokeMask_room_eq
+#print axioms SafePdf.Core.Raster.Clip.renderItem_steps_le

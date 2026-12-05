@@ -75,11 +75,13 @@ CMYK → RGB conversion), §11.3.7.2 (constant alpha `CA`/`ca`).
   error).
   Only `fillPath` and `strokePath` items paint here; `clip` items are informational (every
   item carries its clip); glyph runs, images and shadings are 7.3's.
-* **Strokes are a parameter** (`StrokeFn`, given the render `Config`): the default
-  `defaultStroke` is 7.2b's stroker; `hairlineStroke` is a simpler placeholder that draws
-  every segment (curves as their chord) as a 1-pixel-wide band. Whatever the stroker
-  returns, compositing only visits the part of its mask inside the item's window, so the
-  compositing work stays bounded.
+* **Strokes are a parameter** (`StrokeFn`, given the render `Config`): the stroker returns the
+  outline polygon edges of the stroke; the default `defaultStroke` is 7.2b's stroker;
+  `hairlineStroke` is a simpler placeholder that draws every segment (curves as their chord) as
+  a 1-pixel-wide band. The outline is filled here (`strokeFill`, task 13.46) with the nonzero
+  rule over the item's window, counted and checked against the render work allowance like a
+  path fill; an outline with more edges than the 7.2b bound allows (`strokeEdgeCap`; never
+  for `defaultStroke`) paints nothing, so the work stays bounded whatever the stroker returns.
 
 ## What is proven
 
@@ -96,23 +98,29 @@ CMYK → RGB conversion), §11.3.7.2 (constant alpha `CA`/`ca`).
   `Σ itemCost` over the items, where
   `pathCost = H · (S · (segCap · #segments + 1) + W + 1) + W·H` (`segCap` from
   `Limits.curveSegCap`)
-  bounds flattening + scanline + compositing of one path on a `W × H` page). The stroker's own
-  work is 7.2b's theorem; here a stroke counts only its compositing (`≤ W · H`). The derived
-  `DecidableEq` key comparison of the cache and the crossing sort of 7.2a are not counted.
+  bounds flattening + scanline + compositing of one path on a `W × H` page). A stroke counts
+  the scanline fill of its outline and its compositing (task 13.46, `strokeCost =
+  H · (S · strokeEdgeCap + W + 1) + W·H`, `strokeEdgeCap` the 7.2b bound on the outline's edges
+  `3 · polyCap · (max 2 segCap · n + maxDashSteps + n + 1)`); the construction of the outline
+  itself is 7.2b's theorem and not counted. The derived `DecidableEq` key comparison of the
+  cache and the crossing sort of 7.2a are not counted.
 * **Render work allowance** (task 13.4b, `Limits.renderStepFactor`/`renderStepFloor`): the
   page's counted steps are limited to `RState.limit`; `clipMaskC` is given the remaining `room`
   and stops building a clip whose work exceeds it (empty mask: nothing is painted through it),
   `renderItemL` skips the remaining items once `steps > limit`. `clipMaskC_steps_le_room`,
   `renderItem_steps_le_room`, `renderItemsCountedAt_steps_le_limit`: the counted work is at most
-  the allowance plus **one inner unit** (one clip level or one fill's `pathCost`), not one
-  item's; `clipMaskC_room_eq`, `renderItemsCountedAt_eq_of_le`: when the work stays within the
+  the allowance plus **one inner unit** (one clip level, one fill's `pathCost` or one stroke's
+  `strokeCost`), not one item's; `clipMaskC_room_eq`, `renderItemsCountedAt_eq_of_le`: when the work stays within the
   allowance the render is the unbounded one (same pixels, same steps).
   Each fill (an item's own path and every clip level) is also given what is left of the
   allowance (task 13.36, `fillCountedR`, `Fill.fillEdgesCountedR`): a fill whose counted work
   alone exceeds it is not rasterized (all-zero mask, the same count), so one huge path no longer
   runs its whole rasterization before the page notices it is over; the counted steps, the bounds
   above and the within-allowance equalities are unchanged (`fillCountedR_steps_le`,
-  `fillCountedR_eq`, `level_cost_leR`, `fillCountedR_eq_of_pathCost`).
+  `fillCountedR_eq`, `level_cost_leR`, `fillCountedR_eq_of_pathCost`). The outline of a stroke
+  gets the same treatment (task 13.46, `strokeFill`, `strokeMask`: `strokeFill_steps_le`,
+  `strokeFill_room_eq`, `strokeFill_default_eq` — with enough room the default stroker's mask
+  is `Stroke.strokePath`'s, as before).
 -/
 
 namespace SafePdf.Core.Raster.Clip
@@ -1002,13 +1010,16 @@ theorem composite_size (b : ByteArray) (W : Nat) (fm : Mask) (cm : Option Mask) 
 /-! ## 6. Strokes (parameter) -/
 
 /-- A stroker: raster configuration (caps), page → device matrix, device window, page-space
-path, stroke style ↦ coverage mask (expected inside the window; compositing ignores anything
-outside it). Task 7.2b. The mask must depend on the style's `line` and `ctm` only (not on its
-colour, alpha, blend mode or soft mask): `renderItem` reuses the last mask (`RState.smemo`). -/
-abbrev StrokeFn := Config → Aff → IRect → Path → StrokeStyle → Mask
+path, stroke style ↦ the **outline polygon edges** of the stroke in device subpixel units, to be
+filled with the nonzero rule (task 7.2b; since task 13.46 the stroker returns the outline and the
+caller fills it, `strokeFill`, so the fill is counted and checked against the render work
+allowance like a path fill). The edges must depend on the style's `line` and `ctm` only (not on
+its colour, alpha, blend mode or soft mask): `renderItem` reuses the last mask
+(`RState.smemo`). -/
+abbrev StrokeFn := Config → Aff → IRect → Path → StrokeStyle → Array Edge
 
 /-- A stroker that paints nothing. -/
-def noStroke : StrokeFn := fun _ _ _ _ _ => {}
+def noStroke : StrokeFn := fun _ _ _ _ _ => #[]
 
 /-- A 1-pixel band around the device segment `a → b` (sorted so all bands have the same
 orientation, hence never cancel under nonzero). -/
@@ -1034,16 +1045,109 @@ def hairlineEdges (p : DPath) : Array Edge :=
 
 /-- **Placeholder stroker** until 7.2b: every segment as a 1-pixel-wide band (width, caps,
 joins and dashes ignored). -/
-def hairlineStroke : StrokeFn := fun cfg m win p _ =>
-  fillEdges (hairlineEdges (ofContentPath m p cfg)) .nonzero win cfg
+def hairlineStroke : StrokeFn := fun cfg m _ p _ => hairlineEdges (ofContentPath m p cfg)
 
-/-- The stroker `renderPaths` uses by default: 7.2b's `Stroke.strokePath`, with the render
-configuration (so its caps come from the same `Limits`). -/
-def defaultStroke : StrokeFn := fun cfg m win p s => Stroke.strokePath m p s win cfg
+/-- The stroker `renderPaths` uses by default: 7.2b's `Stroke.strokeEdges`, with the render
+configuration (so its caps come from the same `Limits`). Filled by `strokeFill`, its mask is
+`Stroke.strokePath`'s (`strokeFill_default_eq`). -/
+def defaultStroke : StrokeFn := fun cfg m _ p s => Stroke.strokeEdges m p s cfg
 
-/-- `defaultStroke` with the page's precomputed stroke geometries (task 7.9,
+/-- `defaultStroke` with the page's precomputed stroke geometries (task 7.9: the edges of
 `Stroke.strokePathT`; same masks). -/
-def tableStroke (t : Stroke.GeoTable) : StrokeFn := fun cfg m win p s => Stroke.strokePathT t m p s win cfg
+def tableStroke (t : Stroke.GeoTable) : StrokeFn := fun cfg m _ p s =>
+  Stroke.strokeDPath cfg (t.geo m s cfg) s.line (ofContentPath m p cfg)
+
+/-! ### Filling a stroke outline (task 13.46)
+
+Before task 13.46 the stroker returned the coverage mask and `renderItem` charged a stroke only
+its compositing: the scanline fill of its outline was not counted, so the render work
+allowance could not stop a long stroke (a stroked zig-zag of 10⁶ segments ran 65 s at 72 dpi
+and the page reported success). Now the outline is filled here by `Fill.fillEdgesCountedR`
+with what is left of the allowance, exactly as a path fill (`fillCountedR`, task 13.36): the
+fill's counted steps are charged, and an outline whose fill alone exceeds the remaining room
+is not rasterized (all-zero mask, the same count). The bound of a stroke's fill uses the
+stroker's edge bound (`Stroke.strokeEdges_size_le`): `strokeEdgeCap`. An outline with more
+edges than that (never for `defaultStroke`, `defaultStroke_size_le`) paints nothing and counts
+nothing, so the bound holds for every `StrokeFn`. -/
+
+/-- Most outline edges a stroke of `p` may have: `Stroke.strokeEdges_size_le`'s bound
+`3 · polyCap · (max 2 segCap · n + maxDashSteps + n + 1)` for a path of `n` segments. -/
+def strokeEdgeCap (cfg : Config) (p : Path) : Nat :=
+  3 * cfg.polyCap * (max 2 cfg.segCap * p.segs.size + cfg.maxDashSteps + p.segs.size + 1)
+
+/-- The default stroker's outline is within `strokeEdgeCap`. -/
+theorem defaultStroke_size_le (cfg : Config) (m : Aff) (win : IRect) (p : Path)
+    (s : StrokeStyle) : (defaultStroke cfg m win p s).size ≤ strokeEdgeCap cfg p :=
+  Stroke.strokeEdges_size_le m p s cfg
+
+/-- **Fill a stroke outline** `es` (of the path `p`) over the window `win` within the work
+allowance `room`: `Fill.fillEdgesCountedR room es .nonzero win`, with its counted steps; an
+outline of more than `strokeEdgeCap cfg p` edges paints nothing and counts 0. -/
+def strokeFill (cfg : Config) (room : Nat) (p : Path) (es : Array Edge) (win : IRect) :
+    Mask × Nat :=
+  if es.size ≤ strokeEdgeCap cfg p then fillEdgesCountedR room es .nonzero win cfg else ({}, 0)
+
+/-- **Work bound of a stroke's fill**: at most `h · (S · strokeEdgeCap + w + 1)` for the window's
+height `h` and width `w`, whatever the stroker and the room. -/
+theorem strokeFill_steps_le (cfg : Config) (room : Nat) (p : Path) (es : Array Edge)
+    (win : IRect) :
+    (strokeFill cfg room p es win).2 ≤
+      win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) := by
+  unfold strokeFill
+  split
+  · rename_i hs
+    have h1 := fillEdgesCountedR_steps_le room es .nonzero win cfg
+    have hr := fillEdgesCountedR_rect room es .nonzero win cfg
+    have h2 := fillEdgesCounted_w_le es .nonzero win cfg
+    have h3 := fillEdgesCounted_h_le es .nonzero win cfg
+    rw [← hr.1] at h2
+    rw [← hr.2] at h3
+    refine Nat.le_trans h1 (Nat.mul_le_mul h3 ?_)
+    have := Nat.mul_le_mul_left cfg.samples hs
+    omega
+  · exact Nat.zero_le _
+
+/-- With `room` covering the bound of `strokeFill_steps_le`, `strokeFill` does not depend on
+`room` (it is the plain fill `Fill.fillEdgesCounted`, or the empty mask over the cap). -/
+theorem strokeFill_room_eq (cfg : Config) (r1 r2 : Nat) (p : Path) (es : Array Edge)
+    (win : IRect)
+    (h1 : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ r1)
+    (h2 : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ r2) :
+    strokeFill cfg r1 p es win = strokeFill cfg r2 p es win := by
+  unfold strokeFill
+  split
+  · rename_i hs
+    have hw := fillEdgesCounted_w_le es .nonzero win cfg
+    have hh := fillEdgesCounted_h_le es .nonzero win cfg
+    have hb : (fillEdgesCounted es .nonzero win cfg).1.h *
+        (cfg.samples * es.size + (fillEdgesCounted es .nonzero win cfg).1.w + 1) ≤
+        win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) := by
+      refine Nat.mul_le_mul hh ?_
+      have := Nat.mul_le_mul_left cfg.samples hs
+      omega
+    rw [fillEdgesCountedR_eq r1 es .nonzero win cfg (Nat.le_trans hb h1),
+      fillEdgesCountedR_eq r2 es .nonzero win cfg (Nat.le_trans hb h2)]
+  · rfl
+
+/-- **Same mask as before task 13.46**: the default stroker's outline filled with enough room
+is `Stroke.strokePath`'s coverage mask. -/
+theorem strokeFill_default_eq (cfg : Config) (room : Nat) (m : Aff) (win : IRect) (p : Path)
+    (s : StrokeStyle)
+    (h : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ room) :
+    (strokeFill cfg room p (defaultStroke cfg m win p s) win).1 = Stroke.strokePath m p s win cfg := by
+  have hs := defaultStroke_size_le cfg m win p s
+  have hw := fillEdgesCounted_w_le (defaultStroke cfg m win p s) .nonzero win cfg
+  have hh := fillEdgesCounted_h_le (defaultStroke cfg m win p s) .nonzero win cfg
+  have hb : (fillEdgesCounted (defaultStroke cfg m win p s) .nonzero win cfg).1.h *
+      (cfg.samples * (defaultStroke cfg m win p s).size +
+        (fillEdgesCounted (defaultStroke cfg m win p s) .nonzero win cfg).1.w + 1) ≤ room := by
+    refine Nat.le_trans (Nat.mul_le_mul hh ?_) h
+    have := Nat.mul_le_mul_left cfg.samples hs
+    omega
+  unfold strokeFill
+  simp only [hs, ↓reduceIte]
+  rw [fillEdgesCountedR_eq room _ .nonzero win cfg hb]
+  rfl
 
 /-! ## 7. Rendering path items -/
 
@@ -1094,7 +1198,44 @@ def paintMask (W H : Nat) (st : RState) (cm : Option Mask) (fm : Mask) (color : 
   let nb := composite st.buf W fm cm r (deviceRGB color) (compByte alpha)
   { st with buf := nb, cache := cc, steps := st.steps + s + r.width * r.height, smemo := none }
 
-/-- Render one display item (fills and strokes; everything else is skipped). -/
+/-- The coverage mask of a stroke and the counted steps of its fill (task 13.46): the last
+stroke's mask when the memo `memo` (`RState.smemo`) holds the same key (nothing is filled: 0
+steps), else the stroker's outline filled by `strokeFill` within `room`. -/
+def strokeMask (cfg : Config) (m : Aff) (stroke : StrokeFn)
+    (memo : Option ((Aff × IRect × Path × Content.LineStyle × Content.Matrix) × Mask))
+    (room : Nat) (win : IRect) (p : Path) (style : StrokeStyle) : Mask × Nat :=
+  match memo with
+  | some (k, mk) =>
+    if k = (m, win, p, style.line, style.ctm) then (mk, 0)
+    else strokeFill cfg room p (stroke cfg m win p style) win
+  | none => strokeFill cfg room p (stroke cfg m win p style) win
+
+/-- The counted steps of a stroke's mask are within `strokeFill_steps_le`'s bound. -/
+theorem strokeMask_steps_le (cfg : Config) (m : Aff) (stroke : StrokeFn)
+    (memo : Option ((Aff × IRect × Path × Content.LineStyle × Content.Matrix) × Mask))
+    (room : Nat) (win : IRect) (p : Path) (style : StrokeStyle) :
+    (strokeMask cfg m stroke memo room win p style).2 ≤
+      win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) := by
+  unfold strokeMask
+  split
+  · split
+    · exact Nat.zero_le _
+    · exact strokeFill_steps_le ..
+  · exact strokeFill_steps_le ..
+
+/-- With both rooms covering the bound, a stroke's mask does not depend on the room. -/
+theorem strokeMask_room_eq (cfg : Config) (m : Aff) (stroke : StrokeFn)
+    (memo : Option ((Aff × IRect × Path × Content.LineStyle × Content.Matrix) × Mask))
+    (r1 r2 : Nat) (win : IRect) (p : Path) (style : StrokeStyle)
+    (h1 : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ r1)
+    (h2 : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ r2) :
+    strokeMask cfg m stroke memo r1 win p style = strokeMask cfg m stroke memo r2 win p style := by
+  unfold strokeMask
+  rw [strokeFill_room_eq cfg r1 r2 p (stroke cfg m win p style) win h1 h2]
+
+/-- Render one display item (fills and strokes; everything else is skipped). A stroke's outline
+is filled within what is left of the allowance and its fill steps are charged (task 13.46,
+`strokeMask`). -/
 def renderItem (cfg : Config) (m : Aff) (W H : Nat) (stroke : StrokeFn) (st : RState) :
     DisplayItem → RState
   | .fillPath p rule style clip =>
@@ -1104,11 +1245,9 @@ def renderItem (cfg : Config) (m : Aff) (W H : Nat) (stroke : StrokeFn) (st : RS
   | .strokePath p style clip =>
     let c := clipMaskC cfg m W H st.room st.cache clip
     let win := itemWindow W H c.1
-    let key := (m, win, p, style.line, style.ctm)
-    let fm := match st.smemo with
-      | some (k, mk) => if k = key then mk else stroke cfg m win p style
-      | none => stroke cfg m win p style
-    { paintMask W H st c.1 fm style.color style.alpha c.2.1 c.2.2 with smemo := some (key, fm) }
+    let f := strokeMask cfg m stroke st.smemo (st.room - c.2.2) win p style
+    { paintMask W H st c.1 f.1 style.color style.alpha c.2.1 (c.2.2 + f.2) with
+        smemo := some ((m, win, p, style.line, style.ctm), f.1) }
   | _ => st
 
 /-! ### Item bounds (task 7.2g)
@@ -1326,11 +1465,18 @@ theorem renderItems_size (cfg : Config) (m : Aff) (W H : Nat) (items : DisplayLi
   rw [← Array.foldl_toList, foldl_renderItemL_size]
   exact whiteBuf_size W H
 
-/-- Cost bound of one item on a `W × H` page: its clip, its path (fills), and the compositing
-(`≤ W · H`) of a stroke (the stroker's own work is 7.2b's bound). -/
+/-- Cost bound of a stroke on a `W × H` page (task 13.46): the fill of an outline of at most
+`strokeEdgeCap` edges over the page (`strokeFill_steps_le`) plus one pass over `W · H` pixels
+(the compositing). -/
+def strokeCost (cfg : Config) (W H : Nat) (p : Path) : Nat :=
+  H * (cfg.samples * strokeEdgeCap cfg p + W + 1) + W * H
+
+/-- Cost bound of one item on a `W × H` page: its clip, its path (fills) or its outline's fill
+and compositing (strokes, `strokeCost`, task 13.46; the stroker's own construction of the
+outline is 7.2b's bound and not counted). -/
 def itemCost (cfg : Config) (W H : Nat) : DisplayItem → Nat
   | .fillPath p _ _ clip => clipCost cfg W H clip + pathCost cfg W H p
-  | .strokePath _ _ clip => clipCost cfg W H clip + W * H
+  | .strokePath p _ clip => clipCost cfg W H clip + strokeCost cfg W H p
   | _ => 0
 
 /-- The compositing rectangle of an item is inside the page. -/
@@ -1370,14 +1516,25 @@ theorem renderItem_steps_le (cfg : Config) (m : Aff) (W H : Nat) (stroke : Strok
       Nat.mul_le_mul hh (by omega)
     omega
   | strokePath p style clip =>
-    simp only [renderItem, paintMask, itemCost]
+    simp only [renderItem, paintMask, itemCost, strokeCost]
     have h0 := clipMaskC_steps_le cfg m W H st.room st.cache clip
-    generalize (match st.smemo with
-      | some (k, mk) =>
-        if k = (m, itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1, p, style.line, style.ctm)
-        then mk else stroke cfg m (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1) p style
-      | none => stroke cfg m (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1) p style) = fm
-    have ha := paint_area_le W H fm (clipMaskC cfg m W H st.room st.cache clip).1
+    have h1 := strokeMask_steps_le cfg m stroke st.smemo
+      (st.room - (clipMaskC cfg m W H st.room st.cache clip).2.2)
+      (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1) p style
+    have hw := clipWindow_width_le W H (clipMaskC cfg m W H st.room st.cache clip).1
+    have hh := clipWindow_height_le W H (clipMaskC cfg m W H st.room st.cache clip).1
+    have ha := paint_area_le W H
+      (strokeMask cfg m stroke st.smemo (st.room - (clipMaskC cfg m W H st.room st.cache clip).2.2)
+        (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1) p style).1
+      (clipMaskC cfg m W H st.room st.cache clip).1
+    simp only [itemWindow] at h1 ha ⊢
+    generalize (clipMaskC cfg m W H st.room st.cache clip) = c at *
+    generalize (strokeMask cfg m stroke st.smemo (st.room - c.2.2) (clipWindow W H c.1) p style) = f at *
+    generalize (clipWindow W H c.1).width = cw at *
+    generalize (clipWindow W H c.1).height = ch at *
+    have e1 : ch * (cfg.samples * strokeEdgeCap cfg p + cw + 1) ≤
+        H * (cfg.samples * strokeEdgeCap cfg p + W + 1) :=
+      Nat.mul_le_mul hh (by omega)
     omega
   | _ => simp [renderItem, itemCost]
 
@@ -1427,15 +1584,15 @@ theorem renderItemsCounted_steps_le (cfg : Config) (m : Aff) (W H : Nat) (items 
 
 **One inner unit.** `ItemUnit cfg W H U it` says every inner unit of `it` costs at most `U`: one
 clip level (`pathCost` of a clip path), the item's own path (a fill: `pathCost`, i.e. the fill's
-bound `h · (S · E + w + 1)` plus the compositing) or its compositing (a stroke: `W · H`; the
-stroker's own work is 7.2b's bound). `renderItemsCountedAt_steps_le_limit`: the counted work of a
+bound `h · (S · E + w + 1)` plus the compositing) or its outline's fill and compositing (a
+stroke: `strokeCost`, task 13.46; the construction of the outline is 7.2b's bound). `renderItemsCountedAt_steps_le_limit`: the counted work of a
 render with allowance `L` is at most `L + U`; `renderItemsCountedAt_eq_of_le`: when `Σ itemCost`
 is within the allowance the render is the unbounded one, whatever the allowance. -/
 
 /-- Every inner unit of the item costs at most `U` (see above). -/
 def ItemUnit (cfg : Config) (W H U : Nat) : DisplayItem → Prop
   | .fillPath p _ _ clip => pathCost cfg W H p ≤ U ∧ ∀ cp ∈ clip, pathCost cfg W H cp.path ≤ U
-  | .strokePath _ _ clip => W * H ≤ U ∧ ∀ cp ∈ clip, pathCost cfg W H cp.path ≤ U
+  | .strokePath p _ clip => strokeCost cfg W H p ≤ U ∧ ∀ cp ∈ clip, pathCost cfg W H cp.path ≤ U
   | _ => True
 
 /-- **The allowance bound for one item**: the work is at most `room` plus one inner unit. The
@@ -1481,24 +1638,35 @@ theorem renderItem_steps_le_room (cfg : Config) (m : Aff) (W H U : Nat) (stroke 
     obtain ⟨hp, hc⟩ := hU
     simp only [renderItem, paintMask]
     have h0 := clipMaskC_steps_le_room cfg m W H st.room U st.cache clip hc
+    have h1 := strokeMask_steps_le cfg m stroke st.smemo
+      (st.room - (clipMaskC cfg m W H st.room st.cache clip).2.2)
+      (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1) p style
+    have ha := paint_area_le W H
+      (strokeMask cfg m stroke st.smemo (st.room - (clipMaskC cfg m W H st.room st.cache clip).2.2)
+        (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1) p style).1
+      (clipMaskC cfg m W H st.room st.cache clip).1
     have hcut := clipMaskC_empty_of_over cfg m W H st.room st.cache clip
-    generalize (match st.smemo with
-      | some (k, mk) =>
-        if k = (m, itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1, p, style.line, style.ctm)
-        then mk else stroke cfg m (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1) p style
-      | none => stroke cfg m (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1) p style) = fm
-    have ha := paint_area_le W H fm (clipMaskC cfg m W H st.room st.cache clip).1
-    have hr := IRect.inter_width_le_right fm.rect
-      (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1)
+    have hw := clipWindow_width_le W H (clipMaskC cfg m W H st.room st.cache clip).1
+    have hh := clipWindow_height_le W H (clipMaskC cfg m W H st.room st.cache clip).1
+    simp only [itemWindow] at h1 ha ⊢
     generalize (clipMaskC cfg m W H st.room st.cache clip) = c at *
+    generalize (strokeMask cfg m stroke st.smemo (st.room - c.2.2) (clipWindow W H c.1) p style) = f at *
     by_cases hov : st.room < c.2.2
     · have he := hcut hov
-      have hw0 : (itemWindow W H c.1).width = 0 := by
-        simp only [itemWindow]; rw [he]; exact emptyMask_window_width W H
-      have hw' : (fm.rect.inter (itemWindow W H c.1)).width = 0 := by omega
+      have hh0 : (clipWindow W H c.1).height = 0 := by rw [he]; exact emptyMask_window_height W H
+      have hw0 : (clipWindow W H c.1).width = 0 := by rw [he]; exact emptyMask_window_width W H
+      have hr := IRect.inter_width_le_right f.1.rect (clipWindow W H c.1)
+      have hw' : (f.1.rect.inter (clipWindow W H c.1)).width = 0 := by omega
+      rw [hh0, Nat.zero_mul] at h1
       rw [hw', Nat.zero_mul]
       omega
-    · omega
+    · generalize (clipWindow W H c.1).width = cw at *
+      generalize (clipWindow W H c.1).height = ch at *
+      have e1 : ch * (cfg.samples * strokeEdgeCap cfg p + cw + 1) ≤
+          H * (cfg.samples * strokeEdgeCap cfg p + W + 1) :=
+        Nat.mul_le_mul hh (by omega)
+      simp only [strokeCost] at hp
+      omega
   | _ => simp only [renderItem]; omega
 
 /-- `paintMask` keeps the render work allowance (it only updates `buf`, `cache`, `steps` and
@@ -1564,7 +1732,7 @@ theorem foldl_renderItemL_steps_le_limit (cfg : Config) (m : Aff) (W H U : Nat)
 
 /-- **The render work allowance (task 13.4b).** A render of path items with allowance `L` counts
 at most `L + U` steps, `U` bounding one inner unit of every item (`ItemUnit`: a clip level, a
-fill's `pathCost`, a stroke's compositing): the work is at most the allowance plus one inner
+fill's `pathCost`, a stroke's `strokeCost`): the work is at most the allowance plus one inner
 unit, not one item's. -/
 theorem renderItemsCountedAt_steps_le_limit (L : Nat) (cfg : Config) (m : Aff) (W H U : Nat)
     (items : DisplayList) (stroke : StrokeFn)
@@ -1593,11 +1761,20 @@ theorem renderItem_with_limit (cfg : Config) (m : Aff) (W H : Nat) (stroke : Str
     rw [fillCountedR_eq_of_pathCost cfg m W H (L2 - st.steps - c.2.2) p rule c.1 (by omega),
       fillCountedR_eq_of_pathCost cfg m W H (st.limit - st.steps - c.2.2) p rule c.1 (by omega)]
   | strokePath p style clip =>
-    simp only [itemCost] at h1 h2
+    simp only [itemCost, strokeCost] at h1 h2
     have := clipMaskC_room_eq cfg m W H (st.limit - st.steps) (L2 - st.steps) st.cache clip
       (by omega) (by omega)
-    simp only [renderItem, paintMask, RState.room, this]
-    rfl
+    have hc := clipMaskC_steps_le cfg m W H (L2 - st.steps) st.cache clip
+    simp only [renderItem, paintMask, RState.room, this, itemWindow]
+    generalize clipMaskC cfg m W H (L2 - st.steps) st.cache clip = c at *
+    have hw := clipWindow_width_le W H c.1
+    have hh := clipWindow_height_le W H c.1
+    have e1 : (clipWindow W H c.1).height *
+        (cfg.samples * strokeEdgeCap cfg p + (clipWindow W H c.1).width + 1) ≤
+        H * (cfg.samples * strokeEdgeCap cfg p + W + 1) :=
+      Nat.mul_le_mul hh (by omega)
+    rw [strokeMask_room_eq cfg m stroke st.smemo (L2 - st.steps - c.2.2)
+      (st.limit - st.steps - c.2.2) (clipWindow W H c.1) p style (by omega) (by omega)]
   | _ => simp [renderItem]
 
 /-- Folding `renderItemL` from states that differ only in the allowance, both covering the
@@ -1721,6 +1898,23 @@ private def px (img : Image) (x y : Nat) : Nat × Nat × Nat :=
       == 0 &&
     (renderItems (Config.ofLimits { clipCacheSize := 0 }) idm 8 8 #[it, it, it]).data ==
       (renderItems {} idm 8 8 #[it, it, it]).data
+-- Task 13.46: a stroke charges its outline's fill (more than the compositing of the page),
+-- paints `Stroke.strokePath`'s mask when the allowance covers it, and with an allowance below
+-- its fill is not rasterized (white page) but counted the same.
+#guard
+  let p := polyP [(2, 3), (37, 8), (4, 20), (36, 36), (3, 37)]
+  let st : StrokeStyle := { color := gray 0, alpha := Comp.one, line := { width := Content.Fixed.ofInt 2 },
+                            ctm := Content.Matrix.identity }
+  let it := DisplayItem.strokePath p st []
+  let full := renderItemsCountedAt noLimit {} idm 40 40 #[it]
+  let fit := renderItemsCountedAt full.steps {} idm 40 40 #[it]
+  let cut := renderItemsCountedAt 100 {} idm 40 40 #[it]
+  let win : IRect := ⟨0, 0, 40, 40⟩
+  full.steps > 40 * 40 && fit.buf == full.buf && fit.steps == full.steps &&
+    full.buf != whiteBuf 40 40 && cut.buf == whiteBuf 40 40 && cut.steps == full.steps &&
+    (strokeFill {} noLimit p (defaultStroke {} idm win p st) win).1.data ==
+      (Stroke.strokePath idm p st win {}).data &&
+    (strokeFill {} 0 p (defaultStroke {} idm win p st) win).1.data.toList.all (· == 0)
 -- The page side cap crops: a 30 × 10 box at zoom 1 with `maxPageSide := 8` is 8 × 8.
 #guard pageSize 8 1 .r0 ⟨0, 0, 30, 10⟩ == (8, 8) && pageSize 16384 1 .r0 ⟨0, 0, 30, 10⟩ == (30, 10)
 

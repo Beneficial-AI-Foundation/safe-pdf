@@ -52,6 +52,9 @@ structure WAcc where
   pixels : Nat := 0
   /-- Items replayed approximately (patterns, type 3). -/
   approx : Nat := 0
+  /-- The renderer's last-stroke memo (`RState.smemo`): a stroke with the same key reuses the
+  mask and charges no fill (task 13.46). Kept or cleared by every item as by the renderer. -/
+  smemo : Option ((Geom.Aff × Fill.IRect × Path × LineStyle × Matrix) × Mask) := none
 
 /-- `clipMaskC` with the pixel total of the masks it builds: `(mask, cache, steps, pixels)`. -/
 def clipMaskP (cfg : Fill.Config) (m : Geom.Aff) (W H : Nat) (cc : ClipCache) :
@@ -73,10 +76,11 @@ is charged what the real item painter charges. -/
 def replayItem (cfg : Fill.Config) (m : Geom.Aff) (W H : Nat) (stroke : StrokeFn) (pf : PageFonts)
     (a : WAcc) (it : DisplayItem) : WAcc :=
   let other := fun (a : WAcc) =>
-    let st : TState := { rs := { buf := ByteArray.empty, cache := a.cc } , cache := a.oc, t3 := a.t3 }
+    let st : TState := { rs := { buf := ByteArray.empty, cache := a.cc, smemo := a.smemo },
+                         cache := a.oc, t3 := a.t3 }
     let st' := renderItemG cfg m W H stroke pf st it
     { a with cc := st'.rs.cache, oc := st'.cache, t3 := st'.t3, steps := a.steps + st'.rs.steps,
-             pixels := a.pixels + st'.rs.steps }
+             pixels := a.pixels + st'.rs.steps, smemo := st'.rs.smemo }
   match it with
   | .fillPath p rule style clip =>
     if (pf.tilings.tileOf style.color style.pattern).isSome ||
@@ -87,7 +91,7 @@ def replayItem (cfg : Fill.Config) (m : Geom.Aff) (W H : Nat) (stroke : StrokeFn
       let f := fillCounted cfg m p rule (itemWindow W H c.1)
       let r := f.1.rect.inter (itemWindow W H c.1)
       { a with cc := c.2.1, steps := a.steps + c.2.2.1 + f.2 + r.width * r.height,
-               pixels := a.pixels + c.2.2.2 + f.1.area + r.width * r.height }
+               pixels := a.pixels + c.2.2.2 + f.1.area + r.width * r.height, smemo := none }
   | .strokePath p style clip =>
     if (pf.tilings.tileOf style.color style.pattern).isSome ||
         (pf.shadings.patternOf style.color style.pattern).isSome then
@@ -95,10 +99,12 @@ def replayItem (cfg : Fill.Config) (m : Geom.Aff) (W H : Nat) (stroke : StrokeFn
     else
       let c := clipMaskP cfg m W H a.cc clip.length clip
       let win := itemWindow W H c.1
-      let fm := stroke cfg m win p style
-      let r := fm.rect.inter win
-      { a with cc := c.2.1, steps := a.steps + c.2.2.1 + r.width * r.height,
-               pixels := a.pixels + c.2.2.2 + fm.area + r.width * r.height }
+      -- task 13.46: the outline's fill is charged (no allowance here: the whole count)
+      let f := strokeMask cfg m stroke a.smemo noLimit win p style
+      let r := f.1.rect.inter win
+      { a with cc := c.2.1, steps := a.steps + c.2.2.1 + f.2 + r.width * r.height,
+               pixels := a.pixels + c.2.2.2 + f.1.area + r.width * r.height,
+               smemo := some ((m, win, p, style.line, style.ctm), f.1) }
   | .glyphRun r clip =>
     if !r.renderMode.paints then a else
     if ((pf.sources.get r.font).bind (·.t3)).isSome then { other a with approx := a.approx + 1 }
@@ -113,8 +119,11 @@ def replayItem (cfg : Fill.Config) (m : Geom.Aff) (W H : Nat) (stroke : StrokeFn
         let isPat := (runPattern pf.shadings r col).isSome || (runTiling pf.tilings r col).isSome
         if isPat then (acc.1 + w, acc.2.1 + mk.area, true) else
         (acc.1 + w + comp, acc.2.1 + mk.area + comp, true)) (c.2.2.1, c.2.2.2, false)
+      -- `paintMask` and `paintPattern` clear the stroke memo, a tiling paint keeps it
+      let memo := if ms.any (fun (_, col, _, _) => (runTiling pf.tilings r col).isNone) then none
+        else a.smemo
       { a with cc := c.2.1, oc := oc, steps := a.steps + steps, pixels := a.pixels + pixels,
-               approx := a.approx + (if ms.any (fun (_, col, _, _) =>
+               smemo := memo, approx := a.approx + (if ms.any (fun (_, col, _, _) =>
                  (runPattern pf.shadings r col).isSome || (runTiling pf.tilings r col).isSome)
                  then 1 else 0) }
   | _ => other a
