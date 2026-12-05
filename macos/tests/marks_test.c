@@ -55,6 +55,16 @@ static void write_all(const char *path, const uint8_t *p, size_t n) {
 
 static const char *nz(const char *s) { return s ? s : "(null)"; }
 
+/* Whether the n bytes at p contain the string sub. safepdf_marks_bytes is length-delimited,
+ * not NUL-terminated: strstr on it reads past the block (task 13.11, ASan with
+ * strict_string_checks). */
+static int bytes_contain(const uint8_t *p, size_t n, const char *sub) {
+    size_t k = strlen(sub);
+    for (size_t i = 0; p && k <= n && i <= n - k; i++)
+        if (memcmp(p + i, sub, k) == 0) return 1;
+    return 0;
+}
+
 static size_t count_all(safepdf_marks *m) {
     safepdf_mark_list l;
     char *err = NULL;
@@ -398,7 +408,7 @@ int main(int argc, char **argv) {
     free(err); err = NULL;
     CHECK(safepdf_marks_xfdf_export(m, "paper.pdf", fixed_date, 0, &x, &err) == 0,
           "export: %s", nz(err));
-    CHECK(x.size > 0 && strstr((const char *)x.data, "<highlight") != NULL, "export has a highlight");
+    CHECK(x.size > 0 && bytes_contain(x.data, x.size, "<highlight"), "export has a highlight");
     snprintf(path, sizeof path, "%s/export.xfdf", argv[4]);
     write_all(path, x.data, x.size);
     safepdf_marks *mx = safepdf_marks_create(plain, plen, &err);

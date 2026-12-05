@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Task 11.3a5: every C API v2 check in one go, headless (no window, no AppKit).
 #   macos/tests/run_all.sh
+#   SAFEPDF_SANITIZE=1 macos/tests/run_all.sh   (task 13.11: every C program and the glue built
+#     with ASan + UBSan into separate directories, macos/tests/cflags.sh, docs/sanitizers.md;
+#     the suites inherit the variable)
 # (a) compiles all_headers.c (all four headers) with -Wall -Wextra -Werror,
 # (b) runs run.sh, run_view.sh, run_marks.sh and run_select.sh in turn,
 # (c) lists the global symbols the four safepdf_*.o objects define (nm -g -U) and fails on a
@@ -11,7 +14,9 @@ set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 macos="$(dirname "$here")"
 repo="$(dirname "$macos")"
-out="$macos/build/all-headers"
+# shellcheck source=cflags.sh
+. "$here/cflags.sh"
+out="$macos/build/all-headers$san_tag"
 failed=()
 
 if [ "$(uname)" != Darwin ]; then
@@ -22,7 +27,7 @@ mkdir -p "$out"
 prefix="$(cd "$repo" && lean --print-prefix)"
 
 # (a) the combined header test
-if clang -O2 -Wall -Wextra -Werror -I "$prefix/include" -I "$macos" \
+if clang -O2 -Wall -Wextra -Werror ${harden[@]+"${harden[@]}"} ${san[@]+"${san[@]}"} -I "$prefix/include" -I "$macos" \
      -c "$here/all_headers.c" -o "$out/all_headers.o"; then
   echo "run_all.sh: all_headers.c compiled"
 else
@@ -40,11 +45,13 @@ for s in run.sh run_view.sh run_marks.sh run_select.sh; do
 done
 
 # (c) duplicate global symbols across the four objects (the ones the suites above built)
+core_obj="$macos/build/safepdf_core.o"
+[ -z "$san_tag" ] || core_obj="$macos/build/sanitize/safepdf_core.o"
 objs=(
-  "$macos/build/safepdf_core.o"
-  "$macos/build/tests/safepdf_view.o"
-  "$macos/build/marks-test/safepdf_marks.o"
-  "$macos/build/select-test/safepdf_select.o"
+  "$core_obj"
+  "$macos/build/tests$san_tag/safepdf_view.o"
+  "$macos/build/marks-test$san_tag/safepdf_marks.o"
+  "$macos/build/select-test$san_tag/safepdf_select.o"
 )
 syms="$out/symbols.txt"
 : > "$syms"
@@ -69,7 +76,7 @@ else
 fi
 
 if [ "${#failed[@]}" = 0 ]; then
-  echo "run_all.sh: ok (all_headers, run.sh, run_view.sh, run_marks.sh, run_select.sh, symbols)"
+  echo "run_all.sh: ok (all_headers, run.sh, run_view.sh, run_marks.sh, run_select.sh, symbols)${san_tag:+ [sanitizers]}"
 else
   echo "run_all.sh: FAILED: ${failed[*]}"
   exit 1
