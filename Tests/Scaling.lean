@@ -786,9 +786,48 @@ def unterminatedP : Probe where
       (t1 == 2 * n + 3 && t2 == 2 && r.ops.size == 0 && r.warnings == n && d == 0,
         t1 + t2 + r.warnings + d + 1)
 
+/-! ## Probes added by 13.48 -/
+
+/-- The first probe of task 13.48: one `bfchar` block mapping the same code `n` times (the last
+copy to a different text), parsed (`CMap.parse`, whose `Array.qsort` table build was quadratic
+in equal keys) and the code decoded. The last copy must win, in a one-entry table. -/
+def cmapDuplicatesP : Probe where
+  name := "cmap-duplicates"
+  entry := "CMap.parse + CMap.decode"
+  n0 := 1000
+  maxN := 65536
+  setup n :=
+    let body := s!"{n} beginbfchar\n" ++ gen (n - 1) (fun _ => "<0041> <0042>\n") ++
+      "<0041> <0043>\nendbfchar\n"
+    prep body.toUTF8 fun bytes =>
+      let m := Font.CMap.parse bytes
+      let d := m.decode [0, 0x41]
+      (d == [([0, 0x41], some "C")] && m.table.size == 1 && m.chars.length == n && !m.truncated,
+        m.chars.length + m.table.size)
+
+/-- The second probe of task 13.48 (found by 13.47, the fuzz recipe `sections`): `n` identical
+one-entry `bfchar` sections after a ToUnicode preamble, parsed and the whole input decoded with
+the result, as the `fonts`/`cmap` fuzz entry point does. -/
+def cmapSectionsP : Probe where
+  name := "cmap-sections"
+  entry := "CMap.parse + CMap.decode"
+  n0 := 1000
+  maxN := 65536
+  setup n :=
+    let pre := "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+      /CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+    let post := "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    let bytes := (pre ++ gen n (fun _ => "1 beginbfchar <01> <41> endbfchar\n") ++ post).toUTF8
+    prep bytes fun bytes =>
+      let m := Font.CMap.parse bytes
+      let d := m.decode bytes.toList
+      (m.lookup [1] == some "A" && m.table.size == 1 && m.chars.length == n && !m.truncated &&
+        d.length * 2 ≥ bytes.size, d.length + m.chars.length)
+
 /-- Every probe. -/
 def probes : List Probe :=
-  baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP]
+  baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
+    cmapDuplicatesP, cmapSectionsP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

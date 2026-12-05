@@ -1,3 +1,4 @@
+import Std.Data.TreeMap
 import SafePdf.Core.Lex
 import SafePdf.Core.Font.Encoding
 
@@ -53,8 +54,20 @@ codespace range of length `n` that matches the next `n` bytes wins; if none matc
 shortest codespace length is taken (a partial match); without any codespace, the length of the
 first `bfchar`/`bfrange` source, else 1. Each code has 1–4 bytes, never runs past the input,
 and the codes concatenate back to the input (`codes_flatten`). `CMap.lookup` looks a code up
-in the `bfchar` table (sorted once, binary search), then in the ranges: the first range in file
+in the `bfchar` table (built once, binary search), then in the ranges: the first range in file
 order that maps the code wins, overlapping or not.
+
+## Duplicate codes (task 13.48)
+
+When the `bfchar` entries map one code more than once, the **last entry in file order wins**
+(Decisions, task 13.48). `buildTable` inserts the entries in file order into a `Std.TreeMap`
+(a later insert of a key overwrites) and lists it, one entry per code sorted by key:
+`O(n log n)`, also when all entries share one code (the `Array.qsort` before was quadratic
+there, and the duplicate it kept depended on the sort). `binSearch_buildTable` proves the table's
+binary search equal to the plain rule `lastChar` (`chars.reverse.find?`), so
+`CMap.lookupSpec` = last `bfchar`, else the first range, holds for every parsed CMap
+(`parse_lookup_spec`). A `bfchar` answers before any `bfrange`, wherever the two stand in the
+file (unchanged).
 
 ## Linear parsing and indexed lookups (task 13.39)
 
@@ -85,7 +98,9 @@ read) and `parse_entries_le_max`, `codes_flatten` and `decode_flatten` (decoding
 input exactly), `codes_ne_nil` (every code is non-empty). `parse` is total by construction
 (a fold over a finite token list). Task 13.39: `parseTokens_eq`, `parse_indexed`,
 `RangeIndex.find_build`, `STree.build_query`, `lookup_isSome_iff`, `CsIndex.has_build` and the
-equalities above. Task 13.47: `tokenizeAuxT_eq`, `tokenize_eq_aux`.
+equalities above. Task 13.47: `tokenizeAuxT_eq`, `tokenize_eq_aux`. Task 13.48:
+`binSearch_buildTable`, `CMap.lookupList_eq_spec`, `CMap.lookup_eq_spec`, `parse_lookup_spec`,
+`keyOf_inj`, `binSearch_some`, `binSearch_isSome`.
 -/
 
 namespace SafePdf.Core.Font.CMap
@@ -295,7 +310,8 @@ structure CMap where
   usecmap : Option String := none
   /-- Whether entries were dropped at `maxEntries`. -/
   truncated : Bool := false
-  /-- `chars` as `(keyOf src, text)`, sorted by key (built by `parse`). -/
+  /-- `chars` as `(keyOf src, text)`, the last entry per code, sorted by key (built by
+  `parse`, `buildTable`). -/
   table : Array (Nat × String) := #[]
   /-- The ordered index of `ranges` (built by `parse`). -/
   rindex : RangeIndex := {}
@@ -461,9 +477,14 @@ def addEntry (m : CMap) : Option Entry → CMap
 def step (st : PState) (t : Token) : PState :=
   ⟨{ (scan st.s t).1 with prev := some t }, addEntry st.cmap (scan st.s t).2⟩
 
-/-- Sort the `bfchar` entries into the lookup table. -/
+/-- The `bfchar` lookup table: one entry `(keyOf src, text)` per distinct source code, the
+**last** entry of that code in file order (Decisions, task 13.48), sorted by key. Built by
+inserting the entries in file order into an ordered map, where a later insert of a key
+overwrites the earlier one: `O(n log n)` for `n` entries, also when they all share one code
+(the `Array.qsort` used before was quadratic there, and which duplicate it kept depended on the
+sort). `binSearch_buildTable` proves a lookup equal to `lastChar`. -/
 def buildTable (chars : List (List UInt8 × String)) : Array (Nat × String) :=
-  (chars.map fun (c, s) => (keyOf c, s)).toArray.qsort (fun a b => a.1 < b.1)
+  (chars.foldl (fun t e => t.insert (keyOf e.1) e.2) (∅ : Std.TreeMap Nat String compare)).toArray
 
 /-- **Specification** of `parseTokens` (the definition before task 13.39): the fold of `step`,
 whose `addEntry` appends each entry at the end of its list and counts the lists against the cap,
@@ -1373,6 +1394,260 @@ theorem CMap.lookup_eq_list (m : CMap) (h : m.rindex = RangeIndex.build m.ranges
   unfold CMap.lookup CMap.lookupList
   rw [h, RangeIndex.find_build]
 
+/-! ### The `bfchar` table: the last entry per code wins (task 13.48) -/
+
+/-- **Specification** of a `bfchar` lookup (Decisions, task 13.48): when a code is mapped more
+than once, the last entry in file order wins. -/
+def lastChar (chars : List (List UInt8 × String)) (c : List UInt8) : Option String :=
+  (chars.reverse.find? (·.1 == c)).map (·.2)
+
+/-- **Specification** of `CMap.lookup`: the last `bfchar` entry of the code, else the first
+`bfrange` in file order that maps it (`lookup_eq_spec`, `parse_lookup_spec`). -/
+def CMap.lookupSpec (m : CMap) (c : List UInt8) : Option String :=
+  (lastChar m.chars c).or (m.ranges.findSome? (·.lookup c))
+
+/-- The last entry of a key in a list, as found by the table (keys instead of codes). -/
+def lastKey (chars : List (List UInt8 × String)) (k : Nat) : Option String :=
+  (chars.reverse.find? (fun e => keyOf e.1 == k)).map (·.2)
+
+/-- The key fold never decreases its accumulator. -/
+theorem foldl_key_ge (bs : List UInt8) :
+    ∀ a : Nat, a ≤ bs.foldl (fun a b => a * 256 + b.toNat) a := by
+  induction bs with
+  | nil => intro a; simp
+  | cons x xs ih =>
+    intro a
+    simp only [List.foldl_cons]
+    exact Nat.le_trans (by omega) (ih _)
+
+/-- Every key is positive. -/
+theorem keyOf_pos (bs : List UInt8) : 1 ≤ keyOf bs := foldl_key_ge bs 1
+
+/-- The key of a code with one more byte. -/
+theorem keyOf_append (bs : List UInt8) (b : UInt8) :
+    keyOf (bs ++ [b]) = keyOf bs * 256 + b.toNat := by
+  simp [keyOf, List.foldl_append]
+
+/-- `keyOf` is injective (bounded by total length, for the induction). -/
+theorem keyOf_inj_aux : ∀ (n : Nat) (a b : List UInt8), a.length + b.length ≤ n →
+    keyOf a = keyOf b → a = b := by
+  intro n
+  induction n with
+  | zero => intro a b h _; cases a <;> cases b <;> simp_all
+  | succ n ih =>
+    intro a b hl h
+    have h0 : keyOf [] = 1 := rfl
+    rcases List.eq_nil_or_concat a with ha | ⟨a', x, ha⟩ <;>
+      rcases List.eq_nil_or_concat b with hb | ⟨b', y, hb⟩ <;>
+      try simp only [List.concat_eq_append] at *
+    · rw [ha, hb]
+    · subst ha hb
+      rw [keyOf_append] at h
+      have := keyOf_pos b'
+      omega
+    · subst ha hb
+      rw [keyOf_append] at h
+      have := keyOf_pos a'
+      omega
+    · subst ha hb
+      rw [keyOf_append, keyOf_append] at h
+      have hx := x.toNat_lt
+      have hy := y.toNat_lt
+      have h1 : keyOf a' = keyOf b' := by omega
+      have h2 : x.toNat = y.toNat := by omega
+      have : a' = b' := ih a' b' (by simp at hl; omega) h1
+      rw [this, UInt8.toNat_inj.mp h2]
+
+/-- **`keyOf` is injective**: distinct codes (of any lengths) have distinct keys. -/
+theorem keyOf_inj {a b : List UInt8} (h : keyOf a = keyOf b) : a = b :=
+  keyOf_inj_aux _ a b (Nat.le_refl _) h
+
+/-- What `Array.binSearchAux` finds (by key) is an element with the key sought. -/
+theorem binSearchAux_sound {β : Type} (as : Array (Nat × β)) (k : Nat × β) (a : Nat × β) :
+    ∀ (n : Nat) (lo : Fin (as.size + 1)) (hi : Fin as.size) (h : lo.1 ≤ hi.1), hi.1 - lo.1 < n →
+      Array.binSearchAux (fun a b => decide (a.1 < b.1)) id as k lo hi h = some a →
+      a ∈ as ∧ a.1 = k.1 := by
+  intro n
+  induction n with
+  | zero => intros; omega
+  | succ n ih =>
+    intro lo hi h hn hr
+    unfold Array.binSearchAux at hr
+    simp only at hr
+    split at hr
+    · split at hr
+      · exact ih _ _ _ (by simp; omega) hr
+      · simp at hr
+    · split at hr
+      · split at hr
+        · simp at hr
+        · exact ih _ _ _ (by simp; omega) hr
+      · simp only [id, Option.some.injEq] at hr
+        subst hr
+        refine ⟨Array.getElem_mem _, ?_⟩
+        simp_all only [decide_eq_true_eq]
+        omega
+
+/-- `Array.binSearchAux` (by key) on an array sorted by key finds something when an element
+with the key sought lies between `lo` and `hi`. -/
+theorem binSearchAux_complete {β : Type} (as : Array (Nat × β)) (k : Nat × β)
+    (hm : ∀ (i j : Nat) (hi : i < as.size) (hj : j < as.size), i ≤ j → as[i].1 ≤ as[j].1)
+    (i : Nat) (hi : i < as.size) (hk : as[i].1 = k.1) :
+    ∀ (n : Nat) (lo : Fin (as.size + 1)) (hi' : Fin as.size) (h : lo.1 ≤ hi'.1),
+      hi'.1 - lo.1 < n → lo.1 ≤ i → i ≤ hi'.1 →
+      (Array.binSearchAux (fun a b => decide (a.1 < b.1)) id as k lo hi' h).isSome := by
+  intro n
+  induction n with
+  | zero => intros; omega
+  | succ n ih =>
+    intro lo hi' h hn hlo hhi
+    unfold Array.binSearchAux
+    simp only
+    have hmid : (lo.1 + hi'.1) / 2 < as.size := by omega
+    split
+    · rename_i hlt
+      simp only [decide_eq_true_eq] at hlt
+      have him : (lo.1 + hi'.1) / 2 < i := by
+        refine Nat.lt_of_not_le fun hle => ?_
+        have := hm i _ hi hmid hle
+        omega
+      split
+      · exact ih _ _ _ (by simp; omega) (by simp; omega) hhi
+      · omega
+    · split
+      · rename_i hgt
+        simp only [decide_eq_true_eq] at hgt
+        have him : i < (lo.1 + hi'.1) / 2 := by
+          refine Nat.lt_of_not_le fun hle => ?_
+          have := hm _ i hmid hi hle
+          omega
+        split
+        · omega
+        · exact ih _ _ _ (by simp; omega) hlo (by simp; omega)
+      · simp
+
+/-- What `Array.binSearch` finds (by key) is an element with the key sought. -/
+theorem binSearch_some {β : Type} (as : Array (Nat × β)) (k : Nat × β) (a : Nat × β)
+    (h : as.binSearch k (fun a b => decide (a.1 < b.1)) = some a) : a ∈ as ∧ a.1 = k.1 := by
+  unfold Array.binSearch at h
+  simp only [ite_self] at h
+  split at h
+  · split at h
+    · exact binSearchAux_sound as k a _ _ _ _ (Nat.lt_succ_self _) h
+    · simp at h
+  · simp at h
+
+/-- `Array.binSearch` (by key) on an array sorted by key finds something when the array holds
+an element with the key sought. -/
+theorem binSearch_isSome {β : Type} (as : Array (Nat × β)) (k : Nat × β)
+    (hs : as.toList.Pairwise (fun a b => a.1 ≤ b.1)) (a : Nat × β) (ha : a ∈ as)
+    (hk : a.1 = k.1) : (as.binSearch k (fun a b => decide (a.1 < b.1))).isSome := by
+  obtain ⟨i, hi, rfl⟩ := Array.getElem_of_mem ha
+  have hm : ∀ (i j : Nat) (hi : i < as.size) (hj : j < as.size), i ≤ j → as[i].1 ≤ as[j].1 := by
+    intro i j hi hj hij
+    rcases Nat.lt_or_eq_of_le hij with hlt | rfl
+    · have := List.pairwise_iff_getElem.mp hs i j (by simpa using hi) (by simpa using hj) hlt
+      simpa using this
+    · exact Nat.le_refl _
+  unfold Array.binSearch
+  simp only [ite_self]
+  split
+  · split
+    · exact binSearchAux_complete as k hm i hi hk _ _ _ _ (Nat.lt_succ_self _) (Nat.zero_le _)
+        (by simp only; omega)
+    · omega
+  · omega
+
+/-- Inserting the entries in order into an ordered map: a key maps to its last entry, else to
+what the map held. -/
+theorem getElem?_foldl_insert (k : Nat) :
+    ∀ (chars : List (List UInt8 × String)) (t : Std.TreeMap Nat String compare),
+      (chars.foldl (fun t e => t.insert (keyOf e.1) e.2) t)[k]? = (lastKey chars k).or t[k]? := by
+  intro chars
+  induction chars with
+  | nil => intro t; simp [lastKey]
+  | cons x xs ih =>
+    intro t
+    rw [List.foldl_cons, ih, Std.TreeMap.getElem?_insert]
+    simp only [lastKey, List.reverse_cons, List.find?_append, List.find?_singleton]
+    by_cases hx : keyOf x.1 = k
+    · simp only [hx, Std.compare_self, ↓reduceIte, beq_self_eq_true]
+      cases xs.reverse.find? (fun e => keyOf e.1 == k) <;> simp
+    · have : ¬ compare (keyOf x.1) k = .eq := by
+        rw [Nat.compare_eq_eq]; exact hx
+      simp only [this, ↓reduceIte, beq_iff_eq, hx]
+      cases xs.reverse.find? (fun e => keyOf e.1 == k) <;> simp
+
+/-- The members of the table: each key with the text of its last entry. -/
+theorem mem_buildTable (chars : List (List UInt8 × String)) (k : Nat) (v : String) :
+    (k, v) ∈ buildTable chars ↔ lastKey chars k = some v := by
+  unfold buildTable
+  rw [Std.TreeMap.mem_toArray_iff_getElem?_eq_some, getElem?_foldl_insert]
+  simp
+
+/-- The table is sorted by key (strictly: one entry per key). -/
+theorem buildTable_sorted (chars : List (List UInt8 × String)) :
+    (buildTable chars).toList.Pairwise (fun a b => a.1 < b.1) := by
+  unfold buildTable
+  rw [Std.TreeMap.toList_toArray]
+  exact (Std.TreeMap.ordered_keys_toList).imp fun h => by
+    rw [Nat.compare_eq_lt] at h; exact h
+
+/-- Looking up a code's key is looking up the code (`keyOf_inj`). -/
+theorem lastKey_keyOf (chars : List (List UInt8 × String)) (c : List UInt8) :
+    lastKey chars (keyOf c) = lastChar chars c := by
+  have hk : ∀ e : List UInt8 × String, (keyOf e.1 == keyOf c) = (e.1 == c) := fun e => by
+    rw [Bool.eq_iff_iff]
+    simp only [beq_iff_eq]
+    exact ⟨keyOf_inj, fun h => h ▸ rfl⟩
+  simp only [lastKey, lastChar, hk]
+
+/-- **The table lookup is "the last entry wins"**: the binary search of `lookup`/`lookupList`
+in `buildTable chars` finds exactly the text of the last entry of the code in file order. -/
+theorem binSearch_buildTable (chars : List (List UInt8 × String)) (c : List UInt8) :
+    ((buildTable chars).binSearch (keyOf c, "") (fun a b => decide (a.1 < b.1))).map (·.2) =
+      lastChar chars c := by
+  rw [← lastKey_keyOf]
+  cases hs : lastKey chars (keyOf c) with
+  | none =>
+    cases hb : (buildTable chars).binSearch (keyOf c, "") (fun a b => decide (a.1 < b.1)) with
+    | none => rfl
+    | some a =>
+      obtain ⟨ha, hk⟩ := binSearch_some _ _ _ hb
+      have : (a.1, a.2) ∈ buildTable chars := ha
+      rw [mem_buildTable, hk] at this
+      simp [hs] at this
+  | some v =>
+    have hm : (keyOf c, v) ∈ buildTable chars := (mem_buildTable _ _ _).mpr hs
+    have hsort := (buildTable_sorted chars).imp fun h => Nat.le_of_lt h
+    have hi := binSearch_isSome _ (keyOf c, "") hsort _ hm rfl
+    cases hb : (buildTable chars).binSearch (keyOf c, "") (fun a b => decide (a.1 < b.1)) with
+    | none => rw [hb] at hi; simp at hi
+    | some a =>
+      obtain ⟨ha, hk⟩ := binSearch_some _ _ _ hb
+      have : (a.1, a.2) ∈ buildTable chars := ha
+      rw [mem_buildTable, hk, hs] at this
+      simp at this
+      simp [this]
+
+/-- **`lookupList` is "the last `bfchar` wins, then the first range"** for a CMap whose table is
+built from its `bfchar` entries (every parsed CMap, `parse_table`). -/
+theorem CMap.lookupList_eq_spec (m : CMap) (h : m.table = buildTable m.chars) (c : List UInt8) :
+    m.lookupList c = m.lookupSpec c := by
+  have hb := binSearch_buildTable m.chars c
+  rw [← h] at hb
+  unfold CMap.lookupList CMap.lookupSpec
+  simp only
+  cases hs : m.table.binSearch (keyOf c, "") (fun a b => decide (a.1 < b.1)) with
+  | none => rw [hs] at hb; simp only [Option.map_none] at hb; rw [← hb]; rfl
+  | some a => rw [hs] at hb; simp only [Option.map_some] at hb; rw [← hb]; rfl
+
+/-- **`lookup` is "the last `bfchar` wins, then the first range"** for an indexed CMap whose
+table is built from its `bfchar` entries. -/
+theorem CMap.lookup_eq_spec (m : CMap) (h : m.Indexed) (ht : m.table = buildTable m.chars)
+    (c : List UInt8) : m.lookup c = m.lookupSpec c := by
+  rw [m.lookup_eq_list h.1, m.lookupList_eq_spec ht]
+
 /-! ### The codespace index -/
 
 /-- The members of `dedupCR`: those of the accumulator and of the list. -/
@@ -1483,6 +1758,16 @@ theorem parse_lookup (bytes : ByteArray) (c : List UInt8) :
     (parse bytes).lookup c = (parse bytes).lookupList c :=
   (parse bytes).lookup_eq_list (parse_indexed bytes).1 c
 
+/-- Every parsed CMap's `bfchar` table is built from its `bfchar` entries. -/
+theorem parse_table (bytes : ByteArray) : (parse bytes).table = buildTable (parse bytes).chars :=
+  rfl
+
+/-- **Parsed CMaps look up as "the last `bfchar` wins, then the first range"** (Decisions,
+task 13.48). -/
+theorem parse_lookup_spec (bytes : ByteArray) (c : List UInt8) :
+    (parse bytes).lookup c = (parse bytes).lookupSpec c :=
+  (parse bytes).lookup_eq_spec (parse_indexed bytes) (parse_table bytes) c
+
 /-- **Parsed CMaps split codes as the list definition.** -/
 theorem parse_codeLen (bytes : ByteArray) (bs : List UInt8) :
     (parse bytes).codeLen bs = (parse bytes).codeLenList bs :=
@@ -1575,6 +1860,22 @@ private def csRep : CMap := parse (b "4 begincodespacerange <00> <80> <8140> <9F
 #guard (List.range 0x400).all fun i =>
   let c := [UInt8.ofNat (i / 4), UInt8.ofNat (i * 37)]
   csRep.codeLen c == csRep.codeLenList c && mixed.codeLen c == mixed.codeLenList c
+
+-- 13.48: a code mapped more than once: the last entry in file order wins (within a block, across
+-- blocks, codes of different lengths kept apart); a `bfchar` still answers before a `bfrange`
+private def dup : CMap := parse (b "3 beginbfchar <0041> <0061> <0042> <0062> <0041> <0063>
+endbfchar 1 beginbfchar <0042> <0064> endbfchar 2 beginbfchar <41> <0078> <0041> <0065>
+endbfchar 1 beginbfrange <0040> <0050> <0030> endbfrange")
+#guard dup.table.size == 3
+#guard dup.lookup [0, 0x41] == some "e" && dup.lookup [0, 0x42] == some "d"
+#guard dup.lookup [0x41] == some "x" && dup.lookup [0, 0x43] == some "3"
+#guard [[0, 0x41], [0, 0x42], [0x41], [0, 0x43], [0, 0x51], [1]].all fun c =>
+  dup.lookup c == dup.lookupSpec c && dup.lookupList c == dup.lookupSpec c
+-- many copies of one code: one table entry, the last text
+#guard
+  let m := parse (b (String.join ((List.range 3000).map fun i =>
+    s!"1 beginbfchar <01> <00{if i == 2999 then "42" else "41"}> endbfchar\n")))
+  m.table.size == 1 && m.lookup [1] == some "B" && m.chars.length == 3000
 
 end Tests
 
