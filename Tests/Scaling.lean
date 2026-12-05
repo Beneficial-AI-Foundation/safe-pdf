@@ -4,6 +4,7 @@ import SafePdf.Shell.App.Xfdf
 import SafePdf.Shell.App.Save
 import SafePdf.Shell.App.Select
 import SafePdf.Shell.Worker.Protocol
+import SafePdf.Shell.Views.Objects
 
 /-!
 # Scaling suite (task 13.3; Plan.md §6 Phase 13, §7)
@@ -759,8 +760,35 @@ def cmapEntriesP : Probe where
       let mapped := d.foldl (fun k (_, t) => if t.isSome then k + 1 else k) 0
       (d.length == n && mapped == n && !m.truncated, mapped + m.ranges.length + 1)
 
+/-! ## Probe added by 13.47 -/
+
+/-- The probe of task 13.47 (fuzz finding F6): `n` unterminated literal strings `(` through every
+lexer caller that resumes after a lexer error. Each one used to be scanned to the end of the
+input: `CMap.tokenize` (resumes one byte later; the F6 shape ` stream(UNI_PA` and `n` nested `(`
+closed by one `)`), `Content.Ops.tokenize` (a failed inline image dictionary resumes after `EI`:
+a key, and an array value, that start an unterminated string) and the `objects` view's header
+scan (`Objects.discover`, which skips one byte). -/
+def unterminatedP : Probe where
+  name := "unterminated-literals"
+  entry := "CMap.tokenize, Ops.tokenize, Objects.discover"
+  n0 := 1000
+  maxN := 1000000
+  setup n :=
+    let f6 := ("begincmap 1 beginbfchar" ++ gen n fun _ => " stream(UNI_PA").toUTF8
+    let nested := ("begincmap " ++ gen n (fun _ => "(") ++ ")").toUTF8
+    let bi := (gen n fun i => if i % 2 == 0 then "BI ( EI\n" else "BI /K [ ( EI\n").toUTF8
+    let opens := (gen n fun _ => "(").toUTF8
+    prep (f6, nested, bi, opens) fun (f6, nested, bi, opens) =>
+      let t1 := (Font.CMap.tokenize f6).length
+      let t2 := (Font.CMap.tokenize nested).length
+      let r := Content.Ops.tokenize {} bi
+      let d := (Shell.Views.Objects.discover {} opens).size
+      (t1 == 2 * n + 3 && t2 == 2 && r.ops.size == 0 && r.warnings == n && d == 0,
+        t1 + t2 + r.warnings + d + 1)
+
 /-- Every probe. -/
-def probes : List Probe := baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP]
+def probes : List Probe :=
+  baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

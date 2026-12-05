@@ -1648,3 +1648,25 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Raster.Clip.fillCountedR_eq
 #print axioms SafePdf.Core.Raster.Clip.level_cost_leR
 #print axioms SafePdf.Core.Raster.Clip.fillCountedR_eq_of_pathCost
+
+-- Task 13.47: literal-end table (SafePdf/Core/Lex.lean) and the lexer callers that resume
+-- after an error (CMap.tokenize, the object parser with the table, inline image dictionaries)
+#print axioms SafePdf.Core.Lex.litStr_map_snd
+#print axioms SafePdf.Core.Lex.litEnd_add
+#print axioms SafePdf.Core.Lex.litEntry_eq
+#print axioms SafePdf.Core.Lex.litBuild_inv
+#print axioms SafePdf.Core.Lex.LitTable.look_eq
+#print axioms SafePdf.Core.Lex.nextT_eq
+#print axioms SafePdf.Core.Lex.nextA_eq
+#print axioms SafePdf.Core.Font.CMap.tokenizeAuxT_eq
+#print axioms SafePdf.Core.Font.CMap.tokenize_eq_aux
+#print axioms SafePdf.Core.ObjParse.parseIntTailT_eq
+#print axioms SafePdf.Core.ObjParse.parseObjTokT_eq
+#print axioms SafePdf.Core.ObjParse.parseArrayT_eq
+#print axioms SafePdf.Core.ObjParse.parseDictT_eq
+#print axioms SafePdf.Core.Content.Ops.inlineDictT_eq
+#print axioms SafePdf.Core.Content.Ops.inlineImageT_eq
+#print axioms SafePdf.Core.Content.Ops.stepTokT_eq
+#print axioms SafePdf.Core.Content.Ops.stepKT_eq
+#print axioms SafePdf.Core.Content.Ops.runKT_eq
+#print axioms SafePdf.Core.Content.Ops.run_eq_runK

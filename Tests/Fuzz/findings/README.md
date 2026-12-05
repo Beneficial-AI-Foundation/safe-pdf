@@ -272,7 +272,10 @@ over-budget sizes are the same recipe with more entries (tables below).
   would leave a page with more than `Annot.maxAnnots` annotation references, so writer and
   readers share one cap.
 
-## F6 — `CMap.tokenize` is quadratic in the number of unterminated literal strings
+## F6 — `CMap.tokenize` was quadratic in the number of unterminated literal strings (fixed, task 13.47)
+
+**Status: fixed** by task 13.47 (below, after the original report); the filter is gone.
+
 
 * Target and entry point: `fonts` / `cmap` (`Tests/Fuzz/Fonts.lean`, `runCMap`). Found by task
   13.39's bounded long run once the CMap caps of F2/F3 were lifted (the 32 KiB cap had hidden
@@ -296,3 +299,20 @@ over-budget sizes are the same recipe with more entries (tables below).
 * Filter (lifted by `--findings`): a CMap input of more than 32 KiB with more than 64 `(` that
   have no later `)` (`Fonts.unmatchedOpen`, escapes ignored) is cut to its first 32 KiB and
   counted as known (`Fonts.f6Unmatched`, `Fonts.f6Bytes`).
+* **Fix (task 13.47).** The end of the literal string whose body starts at position `x`
+  (`Lex.litEnd bytes x 1`) depends on `x` alone, and `Lex.litEnd_add` gives it from the
+  positions after `x` (a nested `(` closes first, then the scan goes on from there), so one
+  backward pass fills a table of them (`Lex.LitTable.build`, `litEntry_eq`, `litBuild_inv`).
+  `Lex.nextT` answers a `(` whose string a 32-step probe does not close from that table and
+  reports an unterminated one at once; `nextT_eq` proves it equal to `Lex.next`. Callers switch
+  to it (`Lex.nextA`) after their first unterminated string, so input without one never builds
+  the table (one machine word per input byte). Affected callers, each with its equality theorem:
+  `CMap.tokenize` (`tokenizeAuxT_eq`, `tokenize_eq_aux`); the content tokenizer, whose failed
+  inline image dictionaries resume after `EI` (`BI ( EI` repeated was quadratic too:
+  `inlineDictT_eq` with `ObjParse.parseObjTokT_eq`, `runKT_eq`, `run_eq_runK`); the unverified
+  `objects` view's header scan, which skips one byte after a lexer error. Not affected:
+  `lexAll` and the object parser stop at the first error; the content tokenizer ends the stream at
+  a top-level unterminated string; the repair scan's failed attempts are capped by
+  `Limits.maxRepairFailures`. Compiled timings (`CMap.tokenize`, F6 shape, 2,000 / 4,000 / 8,000
+  / 16,000 / 64,000 copies): before 118 / 466 / 1,870 / 7,535 ms / not run; after 0 / 1 / 2 / 5 /
+  19 ms. Scaling probe `unterminated-literals` (`Tests/Scaling.lean`).

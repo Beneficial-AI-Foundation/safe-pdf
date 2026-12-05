@@ -46,6 +46,14 @@ is any `Token.keyword` other than `true`, `false`, `null`.
   parse is resumed instead of restarted (`operand`, see the section doc before `Parent`). The
   agreement with `runRef` is checked by samples below and a differential fuzz run (13.29), not
   proven.
+* **Unterminated strings in inline image dictionaries** (task 13.47). A failed inline image
+  dictionary resumes after the next `EI`, so a dictionary that fails on an unterminated `(` used
+  to scan to the end of the stream once per `BI` (`BI ( EI` repeated: quadratic). `run` is
+  `runKT`, which reads inline image dictionaries with `inlineDictT` (`Lex.nextT` and
+  `ObjParse.parseObjTokT`: an unterminated `(` is answered from a literal-end table built at
+  most once per stream). Proven equal: `runKT_eq` (`run_eq_runK`), from `inlineDictT_eq`,
+  `inlineImageT_eq`, `stepTokT_eq`, `stepKT_eq`. Elsewhere an unterminated string already ends
+  the stream (above), so the other lexer calls are unchanged.
 -/
 
 namespace SafePdf.Core.Content
@@ -663,11 +671,196 @@ def runK (limits : Limits) (bytes : ByteArray) (pos : Nat) (stk : List PdfObject
   else ⟨ops, warn + (if stk.isEmpty then 0 else 1), false⟩
 termination_by bytes.size - pos
 
+/-! ### Inline image dictionaries with the literal-end table (task 13.47)
+
+A failed inline image dictionary resumes after the next `EI`; a dictionary that fails on an
+unterminated `(` (a key, a value, or inside an array or dictionary value) has scanned to the end
+of the input, so `n` of them (`BI ( EI` repeated) cost `n` times the stream. `inlineDictT` reads
+the same tokens with `Lex.nextT` and `ObjParse.parseObjTokT`, which answer an unterminated `(`
+from a table of literal-string ends built once per stream (`Lex.LitTable.lazy`, shared by every
+step of `runKT`, used after the first step with a warning). `inlineDictT_eq` … `runKT_eq`: each is equal to the function it replaces, so
+`run` (now `runKT`) is still `runK` and every bound below still holds. -/
+
+/-- `inlineDict` with `Lex.nextT` and `ObjParse.parseObjTokT`. The guard
+`pos < r ∧ r ≤ bytes.size` (instead of `pos < r`) always agrees with `inlineDict`'s
+(`ObjParse.parseObjTok_pos`); it carries the termination argument, so no lexer equation is
+matched on. -/
+def inlineDictT (fuel : Nat) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat)
+    (acc : Dict) (seen : ObjParse.KeySet) : Option (Dict × Nat) :=
+  match Lex.nextT bytes tb pos with
+  | .ok (some (.keyword kw, q)) => if kw = kwID then some (acc.reverse, q) else none
+  | .ok (some (.name k, q)) =>
+    if seen.contains k.bytes then none
+    else
+      match Lex.nextT bytes tb q with
+      | .ok (some (t2, q2)) =>
+        match ObjParse.parseObjTokT fuel bytes tb q t2 q2 with
+        | .ok (v, r) =>
+          if _hr : pos < r ∧ r ≤ bytes.size then
+            inlineDictT fuel bytes tb r ((k, v) :: acc) (seen.insert k.bytes)
+          else none
+        | .error _ => none
+      | _ => none
+  | _ => none
+termination_by bytes.size - pos
+decreasing_by omega
+
+/-- **`inlineDictT` is `inlineDict`**, whatever the table. -/
+theorem inlineDictT_eq (fuel : Nat) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) (acc : Dict) (seen : ObjParse.KeySet) :
+    inlineDictT fuel bytes tb pos acc seen = inlineDict fuel bytes pos acc seen := by
+  induction h : bytes.size - pos using Nat.strongRecOn generalizing pos acc seen with
+  | _ m ih =>
+    symm
+    rw [inlineDict]
+    split
+    · rename_i kw q heq
+      rw [inlineDictT]
+      conv => rhs; rw [Lex.nextT_eq, heq]
+    · rename_i k q heq
+      rw [inlineDictT]
+      conv => rhs; rw [Lex.nextT_eq, heq]
+      dsimp only
+      split
+      · rfl
+      · rw [Lex.nextT_eq]
+        split
+        · rename_i t2 q2 heq2
+          have hp2 := Lex.next_pos bytes q t2 q2 heq2
+          rw [ObjParse.parseObjTokT_eq]
+          split
+          · rename_i v r hv
+            have hr := ObjParse.parseObjTok_pos fuel bytes q t2 q2 v r hp2.2 hv
+            split
+            · rename_i hpr
+              rw [dite_eq_left ⟨hpr, hr.2⟩]
+              exact (ih (bytes.size - r) (by omega) r _ _ rfl).symm
+            · rename_i hn
+              rw [dite_eq_right (fun hh => hn hh.1)]
+          · rfl
+        · rfl
+    · rename_i hk hn
+      rw [inlineDictT, Lex.nextT_eq]
+      split
+      · rename_i heq; exact absurd heq (hk _ _)
+      · rename_i heq; exact absurd heq (hn _ _)
+      · rfl
+
+/-- `inlineImage` with `inlineDictT` once `armed` (`inlineDict` before). -/
+def inlineImageT (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (armed : Bool) (pos q : Nat) (stk : List PdfObject) : StepOut :=
+  let off := ObjParse.tokStart bytes pos
+  let w0 := if stk.isEmpty then 0 else 1
+  match (if armed then inlineDictT limits.maxObjectDepth bytes tb q [] ∅
+      else inlineDict limits.maxObjectDepth bytes q [] ∅) with
+  | some (d0, r) =>
+    let d := expandInline d0
+    let start := match bytes[r]? with
+      | some b => if Lex.isWhite b then r + 1 else r
+      | none => r
+    match imageEnd bytes d start with
+    | some (dataEnd, after) =>
+      ⟨after, [], some ⟨[.dict d], kwBI, off, bytes.extract start dataEnd⟩, w0⟩
+    | none =>
+      ⟨bytes.size, [], some ⟨[.dict d], kwBI, off, bytes.extract start bytes.size⟩, w0 + 1⟩
+  | none =>
+    match findEI bytes q with
+    | some i => ⟨i + 2, [], none, w0 + 1⟩
+    | none => ⟨bytes.size, [], none, w0 + 1⟩
+
+/-- `inlineImageT` is `inlineImage`. -/
+theorem inlineImageT_eq (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (armed : Bool) (pos q : Nat) (stk : List PdfObject) :
+    inlineImageT limits bytes tb armed pos q stk = inlineImage limits bytes pos q stk := by
+  simp only [inlineImageT, inlineImage, inlineDictT_eq, ite_self]
+
+/-- `stepTok` with `inlineImageT` for the keyword `BI`. -/
+def stepTokT (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (armed : Bool) (pos : Nat) (stk : List PdfObject) (t : Token) (q : Nat) : StepOut :=
+  if t = .keyword kwBI then inlineImageT limits bytes tb armed pos q stk
+  else stepTok limits bytes pos stk t q
+
+/-- `stepTokT` is `stepTok`. -/
+theorem stepTokT_eq (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (armed : Bool) (pos : Nat) (stk : List PdfObject) (t : Token) (q : Nat) :
+    stepTokT limits bytes tb armed pos stk t q = stepTok limits bytes pos stk t q := by
+  unfold stepTokT
+  split
+  · rename_i ht
+    subst ht
+    rw [inlineImageT_eq]
+    simp [stepTok, ObjParse.keywordObj, kwBI, ObjParse.kwTrue, ObjParse.kwFalse,
+      ObjParse.kwNull]
+  · rfl
+
+/-- `stepK` with `stepTokT`. -/
+def stepKT (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (armed : Bool) (pos : Nat) (stk : List PdfObject) (k : Option Cont) :
+    Option (StepOut × Option Cont) :=
+  match Lex.next bytes pos with
+  | .error e => some (lexErrStep bytes pos e, k)
+  | .ok none => none
+  | .ok (some (t, q)) =>
+    match t with
+    | .arrayOpen | .dictOpen =>
+      match operand limits bytes pos t q (t == .dictOpen) k with
+      | (.ok (o, r), k') => some (⟨r, o :: stk, none, 0⟩, k')
+      | (.error e, k') => some (⟨resumeAfter q e, [], none, 1⟩, k')
+    | _ => some (stepTokT limits bytes tb armed pos stk t q, k)
+
+/-- `stepKT` is `stepK`. -/
+theorem stepKT_eq (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (armed : Bool) (pos : Nat) (stk : List PdfObject) (k : Option Cont) :
+    stepKT limits bytes tb armed pos stk k = stepK limits bytes pos stk k := by
+  simp only [stepKT, stepK, stepTokT_eq]
+
+/-- `runK` with `stepKT`: the loop `run` runs. It arms the table (`armed`) after the first step
+with a warning (a failed inline image dictionary is one), so a stream without one never builds
+it. -/
+def runKT (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (armed : Bool)
+    (pos : Nat) (stk : List PdfObject) (ops : Array Op) (warn : Nat) (k : Option Cont) :
+    TokResult :=
+  if hp : pos < bytes.size then
+    match stepKT limits bytes tb armed pos stk k with
+    | none => ⟨ops, warn + (if stk.isEmpty then 0 else 1), false⟩
+    | some (s, k') =>
+      if s.emit.isSome && limits.maxOpsPerPage ≤ ops.size then ⟨ops, warn + 1, true⟩
+      else
+        have := lt_jumpPos bytes.size pos s.next
+        have := jumpPos_le s.next hp
+        runKT limits bytes tb (armed || s.warn != 0) (jumpPos bytes.size pos s.next) s.stack
+          (pushOpt ops s.emit) (warn + s.warn) k'
+  else ⟨ops, warn + (if stk.isEmpty then 0 else 1), false⟩
+termination_by bytes.size - pos
+
+/-- **`runKT` is `runK`**, whatever the table. -/
+theorem runKT_eq (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (armed : Bool) (pos : Nat) (stk : List PdfObject) (ops : Array Op) (warn : Nat)
+    (k : Option Cont) :
+    runKT limits bytes tb armed pos stk ops warn k = runK limits bytes pos stk ops warn k := by
+  fun_induction runK limits bytes pos stk ops warn k generalizing armed with
+  | case1 pos stk ops warn k hp hs =>
+    rw [runKT, dite_eq_left hp, stepKT_eq, hs]
+  | case2 pos stk ops warn k hp s k' hs hc =>
+    rw [runKT, dite_eq_left hp, stepKT_eq, hs]
+    simp only [hc, ite_true]
+  | case3 pos stk ops warn k hp s k' hs hc _ _ ih =>
+    rw [runKT, dite_eq_left hp, stepKT_eq, hs]
+    simp only [hc, Bool.false_eq_true, ite_false]
+    exact ih _
+  | case4 pos stk ops warn k hp =>
+    rw [runKT, dite_eq_right hp]
+
 /-- The tokenizer loop from `pos` with pending operands `stk`, output `ops` and warning count
 `warn` (no continuation yet). -/
 def run (limits : Limits) (bytes : ByteArray) (pos : Nat) (stk : List PdfObject)
     (ops : Array Op) (warn : Nat) : TokResult :=
-  runK limits bytes pos stk ops warn none
+  runKT limits bytes (Lex.LitTable.lazy bytes) false pos stk ops warn none
+
+/-- `run` is `runK` without a continuation (task 13.47: `runKT_eq`). -/
+theorem run_eq_runK (limits : Limits) (bytes : ByteArray) (pos : Nat) (stk : List PdfObject)
+    (ops : Array Op) (warn : Nat) : run limits bytes pos stk ops warn = runK limits bytes pos stk ops warn none :=
+  runKT_eq limits bytes _ false pos stk ops warn none
 
 /-- **Entry point.** Tokenize a whole content stream. Total; never fails. -/
 def tokenize (limits : Limits) (bytes : ByteArray) : TokResult := run limits bytes 0 [] #[] 0
@@ -690,7 +883,7 @@ theorem runK_ops_le (limits : Limits) (bytes : ByteArray) (pos : Nat) (stk : Lis
 theorem run_ops_le (limits : Limits) (bytes : ByteArray) (pos : Nat) (stk : List PdfObject)
     (ops : Array Op) (warn : Nat) :
     (run limits bytes pos stk ops warn).ops.size ≤ ops.size + (bytes.size - pos) :=
-  runK_ops_le limits bytes pos stk ops warn none
+  run_eq_runK limits bytes pos stk ops warn ▸ runK_ops_le limits bytes pos stk ops warn none
 
 /-- The loop never pushes past `Limits.maxOpsPerPage` (`runK`). -/
 theorem runK_ops_le_max (limits : Limits) (bytes : ByteArray) (pos : Nat)
@@ -713,7 +906,7 @@ theorem runK_ops_le_max (limits : Limits) (bytes : ByteArray) (pos : Nat)
 theorem run_ops_le_max (limits : Limits) (bytes : ByteArray) (pos : Nat)
     (stk : List PdfObject) (ops : Array Op) (warn : Nat) (h : ops.size ≤ limits.maxOpsPerPage) :
     (run limits bytes pos stk ops warn).ops.size ≤ limits.maxOpsPerPage :=
-  runK_ops_le_max limits bytes pos stk ops warn none h
+  run_eq_runK limits bytes pos stk ops warn ▸ runK_ops_le_max limits bytes pos stk ops warn none h
 
 /-- **Bound.** A content stream of `n` bytes yields at most `n` operators. -/
 theorem tokenize_ops_le (limits : Limits) (bytes : ByteArray) :
@@ -804,6 +997,13 @@ private def deepSamples : List String :=
    "[ 1 [ 2 [ 3 [ 4 [ 5 [ 6 ] ] ] ] ] ] Tj [ [ [ BI /W 1 ID a EI [ [ ",
    "<< /k [ << /k [ << /k [ << /k 1 >> ] >> ] >> ] /k 2 >> gs <<"]
 
+-- task 13.47: inline image dictionaries with unterminated (and nested) literal strings
+private def litSamples : List String :=
+  ["BI ( EI\nBI ( EI\n Q", "BI /K ( EI\nBI /K [ ( EI\nBI /K << /a ( >> EI Q",
+   "BI /W 1 /H 1 /CS [/I /RGB 0 (abc)] /BPC 8 ID x EI Q ((x) (", "BI /K ((a) EI Q (",
+   "BI /K (a\\) EI\n(b) Tj BI /K ( EI Q"]
+#guard litSamples.all (agree {})
+#guard names "BI ( EI\nBI /K [ ( EI\n2 w" == ["w"]
 #guard [1, 2, 3, 4].all fun d => deepSamples.all (agree { maxObjectDepth := d })
 #guard [1, 2, 3].all fun d =>
   deepSamples.all (agree { maxObjectDepth := d, maxOpsPerPage := 2 })

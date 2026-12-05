@@ -16,7 +16,12 @@ The PDF lexer `Core.Lex.next` fits the CMap syntax (hex strings, names, numbers,
 `<< >>`, keywords). It is run leniently (`tokenize`): a lexical error skips one byte past the
 offending token's start and lexing continues, so a broken CMap never fails, it only loses the
 damaged entries. At most `maxTokens` tokens are read (2²⁰; the input is already bounded by
-`Limits.maxDecodedStreamBytes`), so the work is linear in `min(size, maxTokens)`.
+`Limits.maxDecodedStreamBytes`), so the work is linear in `min(size, maxTokens)`. Since a
+lexical error resumes one byte later, every unterminated literal string `(` used to be scanned to
+the end of the input (fuzz finding F6, quadratic); `tokenize` runs `tokenizeAuxT`, which lexes
+with `Lex.nextA` (after the first unterminated string, `Lex.nextT`: an unterminated `(` is
+answered from a literal-end table built once, task 13.47), and `tokenizeAuxT_eq` proves it equal
+to the reference loop `tokenizeAux`.
 
 ## Operators
 
@@ -80,7 +85,7 @@ read) and `parse_entries_le_max`, `codes_flatten` and `decode_flatten` (decoding
 input exactly), `codes_ne_nil` (every code is non-empty). `parse` is total by construction
 (a fold over a finite token list). Task 13.39: `parseTokens_eq`, `parse_indexed`,
 `RangeIndex.find_build`, `STree.build_query`, `lookup_isSome_iff`, `CsIndex.has_build` and the
-equalities above.
+equalities above. Task 13.47: `tokenizeAuxT_eq`, `tokenize_eq_aux`.
 -/
 
 namespace SafePdf.Core.Font.CMap
@@ -96,7 +101,9 @@ def maxTokens : Nat := 1 <<< 20
 def maxEntries : Nat := 1 <<< 17
 
 /-- Lenient lexing with fuel: at most `fuel` tokens; a lexical error skips past the offending
-byte. -/
+byte. **Reference** loop (`Lex.next`): each unterminated `(` is scanned to the end of the input,
+so `n` of them cost `n` times the input (fuzz finding F6); `tokenizeAuxT` is the loop `tokenize`
+runs (`tokenizeAuxT_eq`). -/
 def tokenizeAux (bytes : ByteArray) : Nat → Nat → List Token → List Token
   | 0, _, acc => acc.reverse
   | fuel + 1, pos, acc =>
@@ -107,8 +114,43 @@ def tokenizeAux (bytes : ByteArray) : Nat → Nat → List Token → List Token
       if bytes.size ≤ pos then acc.reverse
       else tokenizeAux bytes fuel (max (pos + 1) (e.offset + 1)) acc
 
+/-- `tokenizeAux` with the literal-end table `tb` (task 13.47): lexes with `Lex.nextA`, armed by
+the first unterminated literal string, so every later unterminated `(` is answered from the
+table instead of being scanned again. -/
+def tokenizeAuxT (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (armed : Bool) :
+    Nat → Nat → List Token → List Token
+  | 0, _, acc => acc.reverse
+  | fuel + 1, pos, acc =>
+    match Lex.nextA bytes tb armed pos with
+    | .ok none => acc.reverse
+    | .ok (some (t, pos')) => tokenizeAuxT bytes tb armed fuel pos' (t :: acc)
+    | .error e =>
+      if bytes.size ≤ pos then acc.reverse
+      else
+        tokenizeAuxT bytes tb (armed || e.kind == .unterminatedString) fuel
+          (max (pos + 1) (e.offset + 1)) acc
+
+/-- `tokenizeAuxT` is the reference loop `tokenizeAux`, whatever the table and arming. -/
+theorem tokenizeAuxT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) :
+    ∀ (armed : Bool) (fuel pos : Nat) (acc : List Token),
+      tokenizeAuxT bytes tb armed fuel pos acc = tokenizeAux bytes fuel pos acc
+  | _, 0, _, _ => rfl
+  | armed, fuel + 1, pos, acc => by
+    rw [tokenizeAuxT, tokenizeAux, Lex.nextA_eq]
+    split
+    · rfl
+    · exact tokenizeAuxT_eq bytes tb _ fuel _ _
+    · split
+      · rfl
+      · exact tokenizeAuxT_eq bytes tb _ fuel _ _
+
 /-- The tokens of a CMap program (at most `maxTokens`), errors skipped. -/
-def tokenize (bytes : ByteArray) : List Token := tokenizeAux bytes maxTokens 0 []
+def tokenize (bytes : ByteArray) : List Token :=
+  tokenizeAuxT bytes (Lex.LitTable.lazy bytes) false maxTokens 0 []
+
+/-- `tokenize` is the reference loop from the start. -/
+theorem tokenize_eq_aux (bytes : ByteArray) : tokenize bytes = tokenizeAux bytes maxTokens 0 [] :=
+  tokenizeAuxT_eq bytes _ false maxTokens 0 []
 
 /-- `tokenizeAux` adds at most `fuel` tokens. -/
 theorem tokenizeAux_length_le (bytes : ByteArray) :
@@ -131,7 +173,7 @@ theorem tokenizeAux_length_le (bytes : ByteArray) :
 /-- At most `maxTokens` tokens are produced. -/
 theorem tokenize_length_le (bytes : ByteArray) : (tokenize bytes).length ≤ maxTokens := by
   have := tokenizeAux_length_le bytes maxTokens 0 []
-  simpa [tokenize] using this
+  simpa [tokenize_eq_aux] using this
 
 /-! ## Unicode destinations -/
 
