@@ -25,7 +25,16 @@ and previews; strings with non-ASCII text, rationals, large natural numbers, nes
 images), framed or not,
 concatenated frames, mutated, or random bytes. With `--long`, messages with `10^3 ..` list
 items or pixels up to `--long-bytes` (text with many glyphs, selection indexes, outlines, link
-lists, images, a document to open), mutated or not.
+lists, images, a document to open), mutated or not. Nested lists share that budget (`gMarks`:
+`count` marks with lists of about `n / count` items), so a message holds `O(n)` items, never
+`n^2` (task 13.c3: the `checked` response once drew `n` marks of about `n` points each, and the
+fuzz process grew past 13 GB while generating it).
+
+**Memory**: `maxRssMiB := 1024` — the fuzzer fails the run (exit 3) when the process grows more
+than 1 GiB while this target runs (`Tests/Fuzz/Main.lean`, `watchMemory`); the long profile peaks
+at about 220 MiB (task 13.c3). The decoders never allocate by a decoded length before checking it:
+a frame header is checked against the cap before its payload is read (`Wire.readFrame`, in chunks
+of at most 1 MiB), and `Codec.bytes`/`Codec.list` check a count against the bytes left first.
 -/
 
 namespace SafePdf.Fuzz.Worker
@@ -152,7 +161,8 @@ def gColor (g : Rng) : Shell.App.Marks.Color × Rng :=
 def gRgb (g : Rng) : Shell.App.Marks.Rgb × Rng :=
   let (r, g) := g.below 256; let (x, g) := g.below 256; let (b, g) := gNatV g; ((r, x, b), g)
 
-/-- A random mark (every kind and anchor) with lists of about `n` items. -/
+/-- A random mark (every kind and anchor) with lists of about `n` items (an ink mark: up to three
+strokes of up to `n + 1` points, so at most `3 * (n + 1)` points in all). -/
 def gMark (g : Rng) (n : Nat) : Shell.App.Marks.Mark × Rng :=
   let (id, g) := gNatV g; let (p, g) := gNatV g; let (c, g) := gColor g
   let (k, g) := g.below 5
@@ -168,12 +178,35 @@ def gMark (g : Rng) (n : Nat) : Shell.App.Marks.Mark × Rng :=
     let (w, g) := gNatV g; let (o, g) := g.below 101; let (rgb, g) := gRgb g
     (⟨id, p, c, .ink ss w o rgb⟩, g)
 
+/-- `count` random marks sharing a budget of about `n` items (task 13.c3): each mark gets lists of
+about `n / count` items, so the marks hold at most `3 * (n + count)` points in all. Before 13.c3
+the `checked` response drew `n` marks with lists of about `n` items each — quadratic in `n`: with
+`--long` (`n` up to `--long-bytes / 40`, about 10^5) one message wanted about 10^10 points and the
+fuzz process grew past 13 GB while still generating it (the decoders never ran). -/
+def gMarks (g : Rng) (n count : Nat) : List Shell.App.Marks.Mark × Rng :=
+  gList (gMark · (n / max 1 count)) g count
+
+/-- The list items of a mark: ink points, highlight or note quads, 1 for the others. -/
+def markItems (m : Shell.App.Marks.Mark) : Nat :=
+  match m.kind with
+  | .ink ss .. => ss.foldl (· + ·.length) 0
+  | .highlight qs => qs.length
+  | .note _ (.quads qs) => qs.length
+  | _ => 1
+
+-- Task 13.c3: marks drawn with `gMarks` stay within their shared budget (an ink mark at most
+-- `3 * (b + 1)` points for a budget `b`, any other at most 7 quads), many small or a few large.
+#guard [(2003, 2003), (2003, 3), (2003, 1), (7, 50)].all fun (n, c) =>
+  (List.range 6).all fun s =>
+    let (ms, _) := gMarks ⟨s.toUInt64 * 7919 + 1⟩ n c
+    ms.length == c && ms.foldl (· + markItems ·) 0 ≤ 3 * n + 7 * c
+
 /-- A random marks store. -/
 def gStore (g : Rng) (n : Nat) : Shell.App.Marks.Store × Rng :=
-  let (ms, g) := gList (gMark · n) g n
+  let (ms, g) := gMarks g n n
   let (next, g) := gNatV g
   let (saved, g) := gIds g n
-  let (base, g) := gList (gMark · n) g (n / 3)
+  let (base, g) := gMarks g n (n / 3)
   ({ marks := ms.toArray, nextId := next, saved, base }, g)
 
 /-- A random rectangle (corners in order, as `Rect.ofCorners` makes them). -/
@@ -240,10 +273,10 @@ def gFacts (g : Rng) (n : Nat) : DocFacts × Rng :=
   let (sk, g) := g.below 3
   let (sp, g) := gNatV g
   let (saved, g) := gList (fun g =>
-    let (m, g) := gMark g n; let (r, g) := gOpt gRef g; let (pp, g) := gOpt gRef g
+    let (m, g) := gMark g (n / 16); let (r, g) := gOpt gRef g; let (pp, g) := gOpt gRef g
     let (c, g) := gStr g; let (ci, g) := gOpt gNatV g; let (d, g) := gStr g
     ((⟨m, r, pp, c, ci, d⟩ : SavedMark), g)) g (n % 5)
-  let (marks, g) := gList (gMark · n) g (n % 6)
+  let (marks, g) := gMarks g (n / 2) (n % 6)
   ({ pages, openSettings, layers,
      attachments := { entries, icons, warnings := warn, truncated := trunc }
      protection := { methods, sig := match sk with | 0 => .unsigned | 1 => .signed | _ => .certified sp }
@@ -292,7 +325,11 @@ def gResponse (g : Rng) (n : Nat) : Response × Rng :=
   | 12 =>
     let (u, g) := g.bytes (n * 16); let (w, g) := gIds g n; let (x, g) := gIds g n
     (.saveUpdate u w x, g)
-  | 13 => let (ms, g) := gList (gMark · n) g n; (.checked ms, g)
+  | 13 =>
+    -- many small marks or a few large ones, about `n` items in all (task 13.c3)
+    let (few, g) := g.oneIn 2
+    let (ms, g) := gMarks g n (if few then n % 4 + 1 else n)
+    (.checked ms, g)
   | 14 => let (u, g) := gOpt (fun g => g.bytes (n * 16)) g; (.preview u, g)
   | _ =>
     let (xs, g) := gList (fun g =>
@@ -406,6 +443,7 @@ def target : Target where
   budgetUs := budgetUs
   recipeNames := #[]
   seedDirs := []
+  maxRssMiB := 1024
   load cfg _ := do
     IO.println s!"fuzz: [worker] generated messages (no seed files)"
     return genCase cfg
