@@ -241,6 +241,23 @@ if [ "$platform" = aqua ] && [ "${SAFEPDF_SMOKE_FOREGROUND:-}" != 1 ]; then
 fi
 export SAFEPDF_SMOKE_BG
 
+# Time scale (task 13.c5): SAFEPDF_TIME_SCALE (a whole number, default 1) multiplies the worker
+# deadlines of the runs (SAFEPDF_WORKER_DEADLINE_MS: 4 s in 12.2c, 13.14a, 13.14b; 20 s, the
+# viewer's own default, in the others), the elapsed-time bounds derived from them and
+# run_viewer's timeouts. scripts/sanitize.sh sets it for its ASan/UBSan build, whose worker and
+# viewer run several times slower. With 1 (the release smoke) every value is the one written.
+tscale="${SAFEPDF_TIME_SCALE:-1}"
+case "$tscale" in
+  ''|*[!0-9]*|0) echo "viewer-smoke: SAFEPDF_TIME_SCALE must be a whole number >= 1, not '$tscale'" >&2; exit 2 ;;
+esac
+export SAFEPDF_TIME_SCALE="$tscale"
+if [ "$tscale" != 1 ]; then
+  export SAFEPDF_WORKER_DEADLINE_MS=$((20000 * tscale))
+  echo "viewer-smoke: time scale $tscale (worker deadlines, elapsed bounds and run timeouts multiplied)"
+fi
+# ts MS: MS times the scale.
+ts() { echo $(($1 * tscale)); }
+
 work="$(mktemp -d)"
 tcl_log="$work/tcl-errors.log"
 if [ -n "${SAFEPDF_SMOKE_KEEP:-}" ]; then
@@ -249,7 +266,8 @@ else
   trap 'rm -rf "$work"' EXIT
 fi
 
-# run_viewer DIR FILE: smoke-mode run with a 60 s timeout (`viewer_timeout=S` before the call: S s). Files open in vertical scrolling
+# run_viewer DIR FILE: smoke-mode run with a 60 s timeout (`viewer_timeout=S` before the call: S s;
+# both times the time scale). Files open in vertical scrolling
 # since 9.r1; the cases written for the single-page view keep it through SAFEPDF_VIEWER_VIEW
 # (set it empty for the real default, as case 1o does).
 run_viewer() {
@@ -257,7 +275,7 @@ run_viewer() {
   local o e rc=0
   o="$(mktemp)"; e="$(mktemp)"
   SAFEPDF_VIEWER_VIEW="${SAFEPDF_VIEWER_VIEW-single}" SAFEPDF_VIEWER_SMOKE="$1" \
-    timeout "${viewer_timeout:-60}" "${wrap[@]}" "$viewer" "$2" >"$o" 2>"$e" || rc=$?
+    timeout "$(ts "${viewer_timeout:-60}")" "${wrap[@]}" "$viewer" "$2" >"$o" 2>"$e" || rc=$?
   cat "$o"; cat "$e" >&2
   grep -h 'Tcl error' "$o" "$e" >> "$tcl_log" || true
   rm -f "$o" "$e"
@@ -2966,11 +2984,12 @@ else cp "$work/nav.pdf" "$work/out-worker/next.pdf"; fi
 if [ ! -x "$repo/.lake/build/bin/worker" ]; then
   echo "FAIL: worker: no worker executable" >&2; fail=1
 else
-  SAFEPDF_VIEWER_SMOKE_MODE=worker SAFEPDF_WORKER_DEADLINE_MS=4000 \
+  SAFEPDF_VIEWER_SMOKE_MODE=worker SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" \
     run_viewer "$work/out-worker" "$work/two.pdf" || { echo "FAIL: worker run failed" >&2; fail=1; }
   cat "$work/out-worker/worker.txt" 2>/dev/null || true
   python3 -I -c '
-import re, sys
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
 try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
 except OSError: print("FAIL: worker: no worker.txt", file=sys.stderr); sys.exit(1)
 v = dict(l.split(": ", 1) for l in lines if ": " in l)
@@ -2997,7 +3016,7 @@ need(0 <= num("noblock", r"max-gap-ms (\d+)") < 250, "no-block: the heartbeat st
 need(0 <= num("b-event-ms", r"(\d+)") < 250, "the zoom event blocked (b): %r" % v.get("b-event-ms"))
 need("error: rendering stopped: the document took too long" in v.get("stalled", ""), "stalled page: %r" % v.get("stalled"))
 need(num("stalled", r"timeouts (\d+)") >= 1, "no timeout counted: %r" % v.get("stalled"))
-need(4000 <= num("stalled", r"elapsed-ms (\d+)") < 30000, "stalled: elapsed: %r" % v.get("stalled"))
+need(4000 * S <= num("stalled", r"elapsed-ms (\d+)") < 30000 * S, "stalled: elapsed: %r" % v.get("stalled"))
 need(0 <= num("stalled", r"max-gap-ms (\d+)") < 250, "stalled: the heartbeat stalled: %r" % v.get("stalled"))
 need("cannot render: rendering stopped: the document took too long" in v.get("stalled-status", ""), "status: %r" % v.get("stalled-status"))
 need(v.get("respawn", "").startswith("image ") and num("respawn", r"spawns (\d+)") > num("stalled", r"spawns (\d+)"),
@@ -3030,11 +3049,12 @@ cp "$repo/Tests/adversarial/long-path.pdf" "$work/out-open/long.pdf"
 if [ ! -x "$repo/.lake/build/bin/worker" ]; then
   echo "FAIL: open: no worker executable" >&2; fail=1
 else
-  SAFEPDF_VIEWER_SMOKE_MODE=open SAFEPDF_WORKER_DEADLINE_MS=4000 viewer_timeout=120 \
+  SAFEPDF_VIEWER_SMOKE_MODE=open SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" viewer_timeout=120 \
     run_viewer "$work/out-open" "$work/two.pdf" || { echo "FAIL: open run failed" >&2; fail=1; }
   cat "$work/out-open/open.txt" 2>/dev/null || true
   python3 -I -c '
-import re, sys
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
 try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
 except OSError: print("FAIL: open: no open.txt", file=sys.stderr); sys.exit(1)
 v = dict(l.split(": ", 1) for l in lines if ": " in l)
@@ -3050,7 +3070,7 @@ for p in ["stall", "next", "wide", "long"]:
     need(0 <= num(p + "-event-ms", r"(\d+)") < 250, "%s: the open event blocked: %r" % (p, v.get(p + "-event-ms")))
     need(0 <= num(p, r"max-gap-ms (\d+)") < 250, "%s: the heartbeat stalled: %r" % (p, v.get(p)))
 need(v.get("stall", "").startswith("doc false pages 0"), "stall: a document opened: %r" % v.get("stall"))
-need(4000 <= num("stall", r"elapsed-ms (\d+)") < 30000, "stall: elapsed: %r" % v.get("stall"))
+need(4000 * S <= num("stall", r"elapsed-ms (\d+)") < 30000 * S, "stall: elapsed: %r" % v.get("stall"))
 need(num("stall", r"timeouts (\d+)") >= 1, "stall: no timeout counted: %r" % v.get("stall"))
 need("cannot open: the document took too long" in v.get("stall-status", ""), "stall status: %r" % v.get("stall-status"))
 need(re.match(r"doc true pages [1-9]\d* image \d+x\d+ outline [1-9]", v.get("next", "")), "next file: %r" % v.get("next"))
@@ -3090,11 +3110,12 @@ cp "$work/nav.pdf" "$work/out-savewk/b.pdf"
 if [ ! -x "$repo/.lake/build/bin/worker" ]; then
   echo "FAIL: savewk: no worker executable" >&2; fail=1
 else
-  SAFEPDF_VIEWER_SMOKE_MODE=savewk SAFEPDF_WORKER_DEADLINE_MS=4000 viewer_timeout=120 \
+  SAFEPDF_VIEWER_SMOKE_MODE=savewk SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" viewer_timeout=120 \
     run_viewer "$work/out-savewk" "$work/out-savewk/doc.pdf" || { echo "FAIL: savewk run failed" >&2; fail=1; }
   cat "$work/out-savewk/savewk.txt" 2>/dev/null || true
   python3 -I -c '
-import re, sys
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
 try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
 except OSError: print("FAIL: savewk: no savewk.txt", file=sys.stderr); sys.exit(1)
 v = dict(l.split(": ", 1) for l in lines if ": " in l)
@@ -3108,7 +3129,7 @@ if "error" in v: errs.append("smoke step failed: %s" % v["error"])
 need(re.match(r"doc true pages 2 image ", v.get("open", "")), "open: %r" % v.get("open"))
 for k in ["stall-build", "stall-check"]:
     need("ok false" in v.get(k, ""), "%s: the save succeeded: %r" % (k, v.get(k)))
-    need(4000 <= num(k, r"elapsed-ms (\d+)") < 30000, "%s: elapsed: %r" % (k, v.get(k)))
+    need(4000 * S <= num(k, r"elapsed-ms (\d+)") < 30000 * S, "%s: elapsed: %r" % (k, v.get(k)))
     need(0 <= num(k, r"max-gap-ms (\d+)") < 250, "%s: the heartbeat stalled: %r" % (k, v.get(k)))
     need("same-file true" in v.get(k, ""), "%s: the file changed: %r" % (k, v.get(k)))
     need("tmp-files 0" in v.get(k, ""), "%s: a temporary file was left: %r" % (k, v.get(k)))
@@ -3135,7 +3156,7 @@ need(v.get("refused-status", "").startswith("cannot save to cap.pdf: ") and "too
      "refused status: %r" % v.get("refused-status"))
 need("opening true" in v.get("open-a", ""), "open-a: not stalled: %r" % v.get("open-a"))
 need(re.match(r"doc true pages [1-9]", v.get("open-b", "")), "open-b: %r" % v.get("open-b"))
-need(0 <= num("open-b", r"elapsed-ms (\d+)") < 2000, "open-b: B waited for A: %r" % v.get("open-b"))
+need(0 <= num("open-b", r"elapsed-ms (\d+)") < 2000 * S, "open-b: B waited for A: %r" % v.get("open-b"))
 need("cannot open" not in v.get("open-b-status", ""), "open-b status: %r" % v.get("open-b-status"))
 need("done" in lines, "the run did not finish")
 for k in ["stall-build", "stall-check", "saved", "preview", "preview-px", "refused-status", "open-b"]:

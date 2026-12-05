@@ -390,7 +390,12 @@ no_prompt() {
 }
 step no-prompt no_prompt
 
-# Steps 3-5 in the shadow tree.
+# Steps 3-5 in the shadow tree. The instrumented worker and viewer run several times slower
+# (and a CI runner may be loaded): SAFEPDF_TIME_SCALE (default 4 here; the release runs use 1)
+# multiplies the suites' wall-clock bounds and the viewer smoke's worker deadlines, elapsed
+# bounds, step bounds and run timeouts (task 13.c5; scripts/viewer-smoke.sh says which).
+export SAFEPDF_TIME_SCALE="${SAFEPDF_TIME_SCALE:-4}"
+echo "== time scale $SAFEPDF_TIME_SCALE (SAFEPDF_TIME_SCALE)"
 step confinement "$out/tree/scripts/worker-confinement-test.sh" --no-build
 if [ "$tests" = 1 ]; then
   step tests env -C "$out/tree" "$bin/tests"
