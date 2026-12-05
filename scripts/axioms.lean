@@ -1514,3 +1514,20 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Spec.FixedFast.toSub_fast
 #print axioms SafePdf.Spec.FixedFast.bezAt_fast
 #print axioms SafePdf.Spec.FixedFast.apply_guard_of_small
+
+-- Task 13.36: radix fallback of the crossing sort; fills within the render work allowance.
+#print axioms SafePdf.Core.Raster.Fill.radixAct_size
+#print axioms SafePdf.Core.Raster.Fill.fastSteps_le
+#print axioms SafePdf.Core.Raster.Fill.fillRowsR_spec
+#print axioms SafePdf.Core.Raster.Fill.fillRowsR_eq
+#print axioms SafePdf.Core.Raster.Fill.fillEdgesCountedR_rect
+#print axioms SafePdf.Core.Raster.Fill.fillEdgesCountedR_size
+#print axioms SafePdf.Core.Raster.Fill.fillEdgesCountedR_steps_le
+#print axioms SafePdf.Core.Raster.Fill.fillEdgesCountedR_eq
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_rect
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_steps_le
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_w_le
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_h_le
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_eq
+#print axioms SafePdf.Core.Raster.Clip.level_cost_leR
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_eq_of_pathCost

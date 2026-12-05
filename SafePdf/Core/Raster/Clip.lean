@@ -107,6 +107,12 @@ CMYK → RGB conversion), §11.3.7.2 (constant alpha `CA`/`ca`).
   the allowance plus **one inner unit** (one clip level or one fill's `pathCost`), not one
   item's; `clipMaskC_room_eq`, `renderItemsCountedAt_eq_of_le`: when the work stays within the
   allowance the render is the unbounded one (same pixels, same steps).
+  Each fill (an item's own path and every clip level) is also given what is left of the
+  allowance (task 13.36, `fillCountedR`, `Fill.fillEdgesCountedR`): a fill whose counted work
+  alone exceeds it is not rasterized (all-zero mask, the same count), so one huge path no longer
+  runs its whole rasterization before the page notices it is over; the counted steps, the bounds
+  above and the within-allowance equalities are unchanged (`fillCountedR_steps_le`,
+  `fillCountedR_eq`, `level_cost_leR`, `fillCountedR_eq_of_pathCost`).
 -/
 
 namespace SafePdf.Core.Raster.Clip
@@ -340,6 +346,64 @@ theorem fillCounted_h_le (cfg : Config) (m : Aff) (p : Path) (rule : FillRule) (
     (fillCounted cfg m p rule win).1.h ≤ win.height :=
   fillEdgesCounted_h_le _ _ _ _
 
+/-- `fillCounted` within the work allowance `room` (task 13.36, `Fill.fillEdgesCountedR`): a
+fill whose counted work exceeds `room` is not rasterized (all-zero mask, the same count). -/
+def fillCountedR (cfg : Config) (m : Aff) (room : Nat) (p : Path) (rule : FillRule)
+    (win : IRect) : Mask × Nat :=
+  fillEdgesCountedR room (flatten cfg win (ofContentPath m p cfg)) rule win cfg
+
+/-- `fillCountedR` covers the same rectangle as `fillCounted`. -/
+theorem fillCountedR_rect (cfg : Config) (m : Aff) (room : Nat) (p : Path) (rule : FillRule)
+    (win : IRect) :
+    (fillCountedR cfg m room p rule win).1.w = (fillCounted cfg m p rule win).1.w ∧
+      (fillCountedR cfg m room p rule win).1.h = (fillCounted cfg m p rule win).1.h :=
+  fillEdgesCountedR_rect _ _ _ _ _
+
+/-- Work bound of one path fill within an allowance: `fillCounted_steps_le`'s. -/
+theorem fillCountedR_steps_le (cfg : Config) (m : Aff) (room : Nat) (p : Path)
+    (rule : FillRule) (win : IRect) :
+    (fillCountedR cfg m room p rule win).2 ≤
+      win.height * (cfg.samples * (cfg.segCap * p.segs.size + 1) + win.width + 1) := by
+  simp only [fillCountedR]
+  have h1 := fillEdgesCountedR_steps_le room (flatten cfg win (ofContentPath m p cfg)) rule win cfg
+  have hr := fillEdgesCountedR_rect room (flatten cfg win (ofContentPath m p cfg)) rule win cfg
+  have h2 := fillEdgesCounted_w_le (flatten cfg win (ofContentPath m p cfg)) rule win cfg
+  have h3 := fillEdgesCounted_h_le (flatten cfg win (ofContentPath m p cfg)) rule win cfg
+  rw [← hr.1] at h2
+  rw [← hr.2] at h3
+  have h4 := flatten_size_le cfg win (ofContentPath m p cfg)
+  have h5 : (ofContentPath m p cfg).size = p.segs.size := by simp [ofContentPath]
+  rw [h5] at h4
+  refine Nat.le_trans h1 (Nat.mul_le_mul h3 ?_)
+  have := Nat.mul_le_mul_left cfg.samples h4
+  omega
+
+/-- The fill mask within an allowance is no wider than the window. -/
+theorem fillCountedR_w_le (cfg : Config) (m : Aff) (room : Nat) (p : Path) (rule : FillRule)
+    (win : IRect) : (fillCountedR cfg m room p rule win).1.w ≤ win.width := by
+  rw [(fillCountedR_rect cfg m room p rule win).1]; exact fillCounted_w_le _ _ _ _ _
+
+/-- The fill mask within an allowance is no taller than the window. -/
+theorem fillCountedR_h_le (cfg : Config) (m : Aff) (room : Nat) (p : Path) (rule : FillRule)
+    (win : IRect) : (fillCountedR cfg m room p rule win).1.h ≤ win.height := by
+  rw [(fillCountedR_rect cfg m room p rule win).2]; exact fillCounted_h_le _ _ _ _ _
+
+/-- With `room` covering the fill's bound, `fillCountedR` is `fillCounted`. -/
+theorem fillCountedR_eq (cfg : Config) (m : Aff) (room : Nat) (p : Path) (rule : FillRule)
+    (win : IRect)
+    (h : win.height * (cfg.samples * (cfg.segCap * p.segs.size + 1) + win.width + 1) ≤ room) :
+    fillCountedR cfg m room p rule win = fillCounted cfg m p rule win := by
+  simp only [fillCountedR, fillCounted]
+  apply fillEdgesCountedR_eq
+  have h2 := fillEdgesCounted_w_le (flatten cfg win (ofContentPath m p cfg)) rule win cfg
+  have h3 := fillEdgesCounted_h_le (flatten cfg win (ofContentPath m p cfg)) rule win cfg
+  have h4 := flatten_size_le cfg win (ofContentPath m p cfg)
+  have h5 : (ofContentPath m p cfg).size = p.segs.size := by simp [ofContentPath]
+  rw [h5] at h4
+  refine Nat.le_trans (Nat.mul_le_mul h3 ?_) h
+  have := Nat.mul_le_mul_left cfg.samples h4
+  omega
+
 /-! ## 4. Clip masks with a bounded cache -/
 
 /-- Structural equality of two clip lists, with a pointer-equality shortcut at every cell
@@ -510,7 +574,7 @@ def clipMaskK (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) :
       let r1 := clipMaskK cfg m W H room (d - 1) cc rest
       if room < r1.2.2 then (some emptyMask, r1.2.1, r1.2.2) else
       let win := clipWindow W H r1.1
-      let f := fillCounted cfg m cp.path cp.rule win
+      let f := fillCountedR cfg m (room - r1.2.2) cp.path cp.rule win
       let res := combine f.1 r1.1
       let tot := r1.2.2 + f.2 + res.area
       if room < tot then (some emptyMask, r1.2.1, tot) else
@@ -543,6 +607,44 @@ theorem level_cost_le (cfg : Config) (m : Aff) (W H : Nat) (p : Path) (rule : Fi
   have e2 : f.1.w * f.1.h ≤ W * H := Nat.mul_le_mul (by omega) (by omega)
   omega
 
+/-- One clip level within an allowance (`fillCountedR`, task 13.36) costs at most `pathCost`. -/
+theorem level_cost_leR (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) (p : Path)
+    (rule : FillRule) (t : Option Mask) :
+    (fillCountedR cfg m room p rule (clipWindow W H t)).2 +
+      (combine (fillCountedR cfg m room p rule (clipWindow W H t)).1 t).area ≤
+        pathCost cfg W H p := by
+  simp only [pathCost]
+  have h1 := fillCountedR_steps_le cfg m room p rule (clipWindow W H t)
+  have hw := clipWindow_width_le W H t
+  have hh := clipWindow_height_le W H t
+  have h2 := combine_area_le (fillCountedR cfg m room p rule (clipWindow W H t)).1 t
+  have h3 := fillCountedR_w_le cfg m room p rule (clipWindow W H t)
+  have h4 := fillCountedR_h_le cfg m room p rule (clipWindow W H t)
+  generalize (fillCountedR cfg m room p rule (clipWindow W H t)) = f at *
+  generalize hcw : (clipWindow W H t).width = cw at *
+  generalize hch : (clipWindow W H t).height = ch at *
+  have e1 : ch * (cfg.samples * (cfg.segCap * p.segs.size + 1) + cw + 1) ≤
+      H * (cfg.samples * (cfg.segCap * p.segs.size + 1) + W + 1) :=
+    Nat.mul_le_mul hh (by omega)
+  have e2 : f.1.w * f.1.h ≤ W * H := Nat.mul_le_mul (by omega) (by omega)
+  omega
+
+/-- A fill through a clip window whose `pathCost` is within `room` is not cut:
+`fillCountedR` is `fillCounted` there (task 13.36). -/
+theorem fillCountedR_eq_of_pathCost (cfg : Config) (m : Aff) (W H : Nat) (room : Nat)
+    (p : Path) (rule : FillRule) (t : Option Mask) (h : pathCost cfg W H p ≤ room) :
+    fillCountedR cfg m room p rule (clipWindow W H t) = fillCounted cfg m p rule (clipWindow W H t) := by
+  apply fillCountedR_eq
+  have hw := clipWindow_width_le W H t
+  have hh := clipWindow_height_le W H t
+  simp only [pathCost] at h
+  generalize (clipWindow W H t).width = cw at *
+  generalize (clipWindow W H t).height = ch at *
+  have e1 : ch * (cfg.samples * (cfg.segCap * p.segs.size + 1) + cw + 1) ≤
+      H * (cfg.samples * (cfg.segCap * p.segs.size + 1) + W + 1) :=
+    Nat.mul_le_mul hh (by omega)
+  omega
+
 /-- **S3 for clips.** Computing a clip list's mask costs at most `clipCost` (cache hits cost
 nothing), whatever the allowance `room` and the length filter `d`. -/
 theorem clipMaskK_steps_le (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) (c : Clip) :
@@ -556,7 +658,8 @@ theorem clipMaskK_steps_le (cfg : Config) (m : Aff) (W H : Nat) (room : Nat) (c 
     · exact Nat.zero_le _
     · simp only [clipCost]
       have h0 := ih (d - 1) cc
-      have h1 := level_cost_le cfg m W H cp.path cp.rule (clipMaskK cfg m W H room (d - 1) cc rest).1
+      have h1 := level_cost_leR cfg m W H (room - (clipMaskK cfg m W H room (d - 1) cc rest).2.2)
+        cp.path cp.rule (clipMaskK cfg m W H room (d - 1) cc rest).1
       generalize (clipMaskK cfg m W H room (d - 1) cc rest) = r1 at *
       split
       · simp only; omega
@@ -586,7 +689,8 @@ theorem clipMaskK_steps_le_room (cfg : Config) (m : Aff) (W H : Nat) (room U : N
     simp only [clipMaskK]
     split
     · exact Nat.zero_le _
-    · have h1 := level_cost_le cfg m W H cp.path cp.rule (clipMaskK cfg m W H room (d - 1) cc rest).1
+    · have h1 := level_cost_leR cfg m W H (room - (clipMaskK cfg m W H room (d - 1) cc rest).2.2)
+        cp.path cp.rule (clipMaskK cfg m W H room (d - 1) cc rest).1
       generalize (clipMaskK cfg m W H room (d - 1) cc rest) = r1 at *
       split
       · simp only; omega
@@ -616,8 +720,10 @@ theorem clipMaskK_empty_of_over (cfg : Config) (m : Aff) (W H : Nat) (room : Nat
       by_cases h1 : room < r1.2.2
       · simp only [h1, ite_true]
       · simp only [h1, ite_false] at h ⊢
-        by_cases h2 : room < r1.2.2 + (fillCounted cfg m cp.path cp.rule (clipWindow W H r1.1)).2 +
-            (combine (fillCounted cfg m cp.path cp.rule (clipWindow W H r1.1)).1 r1.1).area
+        by_cases h2 : room < r1.2.2 +
+            (fillCountedR cfg m (room - r1.2.2) cp.path cp.rule (clipWindow W H r1.1)).2 +
+            (combine (fillCountedR cfg m (room - r1.2.2) cp.path cp.rule
+              (clipWindow W H r1.1)).1 r1.1).area
         · simp only [h2, ite_true]
         · (simp only [h2, ite_false] at h) <;> omega
     · simp [clipMaskK, hf] at h
@@ -649,6 +755,8 @@ theorem clipMaskK_room_eq (cfg : Config) (m : Aff) (W H : Nat) (room1 room2 : Na
       have c1 : ¬ room1 < r1.2.2 := by omega
       have c2 : ¬ room2 < r1.2.2 := by omega
       simp only [c1, c2, ite_false]
+      rw [fillCountedR_eq_of_pathCost cfg m W H (room1 - r1.2.2) cp.path cp.rule r1.1 (by omega),
+        fillCountedR_eq_of_pathCost cfg m W H (room2 - r1.2.2) cp.path cp.rule r1.1 (by omega)]
       split <;> split <;> first | rfl | omega
     · simp [clipMaskK, hf]
 
@@ -991,7 +1099,7 @@ def renderItem (cfg : Config) (m : Aff) (W H : Nat) (stroke : StrokeFn) (st : RS
     DisplayItem → RState
   | .fillPath p rule style clip =>
     let c := clipMaskC cfg m W H st.room st.cache clip
-    let f := fillCounted cfg m p rule (itemWindow W H c.1)
+    let f := fillCountedR cfg m (st.room - c.2.2) p rule (itemWindow W H c.1)
     paintMask W H st c.1 f.1 style.color style.alpha c.2.1 (c.2.2 + f.2)
   | .strokePath p style clip =>
     let c := clipMaskC cfg m W H st.room st.cache clip
@@ -1244,16 +1352,17 @@ theorem renderItem_steps_le (cfg : Config) (m : Aff) (W H : Nat) (stroke : Strok
   | fillPath p rule style clip =>
     simp only [renderItem, paintMask, itemCost, pathCost]
     have h0 := clipMaskC_steps_le cfg m W H st.room st.cache clip
-    have h1 := fillCounted_steps_le cfg m p rule
-      (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1)
+    have h1 := fillCountedR_steps_le cfg m (st.room - (clipMaskC cfg m W H st.room st.cache clip).2.2)
+      p rule (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1)
     have hw := clipWindow_width_le W H (clipMaskC cfg m W H st.room st.cache clip).1
     have hh := clipWindow_height_le W H (clipMaskC cfg m W H st.room st.cache clip).1
     have ha := paint_area_le W H
-      (fillCounted cfg m p rule (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1)).1
+      (fillCountedR cfg m (st.room - (clipMaskC cfg m W H st.room st.cache clip).2.2) p rule
+        (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1)).1
       (clipMaskC cfg m W H st.room st.cache clip).1
     simp only [itemWindow] at h1 ha ⊢
     generalize (clipMaskC cfg m W H st.room st.cache clip) = c at *
-    generalize (fillCounted cfg m p rule (clipWindow W H c.1)) = f at *
+    generalize (fillCountedR cfg m (st.room - c.2.2) p rule (clipWindow W H c.1)) = f at *
     generalize (clipWindow W H c.1).width = cw at *
     generalize (clipWindow W H c.1).height = ch at *
     have e1 : ch * (cfg.samples * (cfg.segCap * p.segs.size + 1) + cw + 1) ≤
@@ -1340,17 +1449,18 @@ theorem renderItem_steps_le_room (cfg : Config) (m : Aff) (W H U : Nat) (stroke 
     obtain ⟨hp, hc⟩ := hU
     simp only [renderItem, paintMask]
     have h0 := clipMaskC_steps_le_room cfg m W H st.room U st.cache clip hc
-    have h1 := fillCounted_steps_le cfg m p rule
-      (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1)
+    have h1 := fillCountedR_steps_le cfg m (st.room - (clipMaskC cfg m W H st.room st.cache clip).2.2)
+      p rule (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1)
     have ha := paint_area_le W H
-      (fillCounted cfg m p rule (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1)).1
+      (fillCountedR cfg m (st.room - (clipMaskC cfg m W H st.room st.cache clip).2.2) p rule
+        (itemWindow W H (clipMaskC cfg m W H st.room st.cache clip).1)).1
       (clipMaskC cfg m W H st.room st.cache clip).1
     have hcut := clipMaskC_empty_of_over cfg m W H st.room st.cache clip
     have hw := clipWindow_width_le W H (clipMaskC cfg m W H st.room st.cache clip).1
     have hh := clipWindow_height_le W H (clipMaskC cfg m W H st.room st.cache clip).1
     simp only [itemWindow] at h1 ha ⊢
     generalize (clipMaskC cfg m W H st.room st.cache clip) = c at *
-    generalize (fillCounted cfg m p rule (clipWindow W H c.1)) = f at *
+    generalize (fillCountedR cfg m (st.room - c.2.2) p rule (clipWindow W H c.1)) = f at *
     by_cases hov : st.room < c.2.2
     · have he := hcut hov
       have hh0 : (clipWindow W H c.1).height = 0 := by rw [he]; exact emptyMask_window_height W H
@@ -1477,8 +1587,11 @@ theorem renderItem_with_limit (cfg : Config) (m : Aff) (W H : Nat) (stroke : Str
     simp only [itemCost] at h1 h2
     have := clipMaskC_room_eq cfg m W H (st.limit - st.steps) (L2 - st.steps) st.cache clip
       (by omega) (by omega)
-    simp only [renderItem, paintMask, RState.room, this]
-    done
+    have hc := clipMaskC_steps_le cfg m W H (L2 - st.steps) st.cache clip
+    simp only [renderItem, paintMask, RState.room, this, itemWindow]
+    generalize clipMaskC cfg m W H (L2 - st.steps) st.cache clip = c at *
+    rw [fillCountedR_eq_of_pathCost cfg m W H (L2 - st.steps - c.2.2) p rule c.1 (by omega),
+      fillCountedR_eq_of_pathCost cfg m W H (st.limit - st.steps - c.2.2) p rule c.1 (by omega)]
   | strokePath p style clip =>
     simp only [itemCost] at h1 h2
     have := clipMaskC_room_eq cfg m W H (st.limit - st.steps) (L2 - st.steps) st.cache clip
