@@ -7,7 +7,8 @@
 // undoRedo, escape, drawMarks, drawBubble; docs/viewer.md 9.4, 9.5g, 9.8, 9.9, 10.6, 10.7,
 // 10.17). Every rule is a call into the exported Lean code (safepdf_marks.h: the store, its
 // history, noteAnchor, note_close, hit_at, the tool state steps, the bubble's kind, layout and
-// place, Escape's order); Swift converts coordinates, keeps the transient UI state and draws.
+// place, Escape's order; task 16.5: note moves, the note editor's mode machine Shell.App.Note,
+// the note icon's geometry); Swift converts coordinates, keeps the transient UI state and draws.
 //
 // Saved marks are painted by the renderer. While saved marks are edited or deleted, the pages
 // are rendered from the preview (task 11.3e2, MarksPreview: Save.preview, as the Tk viewer's
@@ -53,12 +54,18 @@ struct MarkClip {
     private(set) var inkSession: UInt64?
     /// A free text or drawing being moved: its id, page, where the drag started and is now.
     private var moveFrom: (id: UInt64, page: Int, p0: CGPoint, last: CGPoint)?
+    /// A note's icon being pressed or dragged (task 16.5): its id, page, the page point and view
+    /// point of the press, the page point now, and whether the pointer left the click slop.
+    private var noteDrag: (id: UInt64, page: Int, p0: CGPoint, v0: CGPoint, last: CGPoint, moved: Bool)?
     /// The open free-text box.
     private(set) var ftEdit: FreeTextEdit?
-    /// The note whose editor is open.
+    /// The note whose editor is open (the note editor's mode's note, Shell.App.Note).
     private(set) var noteOpen: UInt64?
+    /// Whether the effects of a note-editor step are being carried out (a delete among them
+    /// sends no `changed` event of its own).
+    private var noteStepping = false
     /// Where the current press goes.
-    private enum Route { case none, text, ink, move, consumed }
+    private enum Route { case none, text, ink, move, note, consumed }
     private var route = Route.none
     private var press: (page: Int, x: Double, y: Double, view: CGPoint, moved: Bool)?
     /// Whether a slider drag of a pop-over is going on (its steps are one undo step).
@@ -110,13 +117,10 @@ struct MarkClip {
         freeText.onCommit = { [weak self] in _ = self?.commitFreeText() }
         bubble.onButton = { [weak self] b, arg in self?.bubbleButton(b, arg) }
         picker.onButton = { [weak self] b, arg in self?.bubbleButton(b, arg) }
-        noteEditor.onSave = { [weak self] text in self?.noteSave(text) }
-        noteEditor.onClose = { [weak self] shown in self?.noteCloseWithoutSave(shown) }
-        noteEditor.onDelete = { [weak self] in
-            guard let self, let id = self.noteOpen else { return }
-            self.noteEditor.close()
-            self.noteOpen = nil
-            self.deleteMark(id)
+        noteEditor.onEvent = { [weak self] event, text in self?.noteEvent(event, text: text) }
+        noteEditor.keepsOpen = { [weak self] ev in
+            guard let self, let c = self.canvas, let w = c.window, ev.window === w else { return false }
+            return self.keepsNote(at: c.convert(ev.locationInWindow, from: nil))
         }
         preview.onSource = { [weak pv] s in pv?.canvas.setRenderSource(s) }
         preview.onStatus = { [weak self] s in self?.status(s) }
@@ -142,6 +146,7 @@ struct MarkClip {
         inkStroke = nil
         inkSession = nil
         moveFrom = nil
+        noteDrag = nil
         press = nil
         route = .none
         model = nil
@@ -461,13 +466,12 @@ struct MarkClip {
         }
     }
 
-    /// Opens the editor of note `id` next to its icon (headless: the state only).
+    /// Opens the editor of note `id` next to its icon (headless: the state only): the note
+    /// editor's open event (Shell.App.Note: a note with a text read-only, a new one in edit;
+    /// another note's open editor is first closed as by a click away).
     func openNote(_ id: UInt64) {
         guard let mk = model?.find(id), mk.isNote else { return }
-        noteOpen = id
-        noteEditor.text = mk.text
-        openNoteEditor(id)
-        onChange?()
+        noteEvent(Int32(SAFEPDF_NOTE_EV_OPEN), id: id)
     }
 
     private func openNoteEditor(_ id: UInt64) {
@@ -476,40 +480,91 @@ struct MarkClip {
         noteEditor.show(relativeTo: t.rect(r), of: c, title: mk.isComment ? "Comment" : "Note")
     }
 
-    /// The note editor's Save (⌘Return): the typed text into the note (unchanged: nothing).
-    func noteSave(_ text: String) {
-        guard let id = noteOpen, let m = model else { return }
-        noteEditor.close()
-        noteOpen = nil
-        guard let mk = m.find(id) else { return }
-        if mk.text == text {
+    // MARK: the note editor's modes (Shell.App.Note through safepdf_marks_note_event, 16.5)
+
+    /// The note editor's mode (SAFEPDF_NOTE_MODE_*).
+    var noteMode: Int32 { model?.noteMode.mode ?? Int32(SAFEPDF_NOTE_MODE_CLOSED) }
+
+    /// Whether the open note editor is in edit mode (else read-only, or closed).
+    var noteEditing: Bool { noteMode == Int32(SAFEPDF_NOTE_MODE_EDIT) }
+
+    /// One step of the note editor: event `event` (SAFEPDF_NOTE_EV_*) with the note `id` (open
+    /// only) and the editor's text (`text`, else the text shown) goes to the mode machine, whose
+    /// effects are carried out in order: save through the Save path (setText), delete through
+    /// the Delete path (deleteMark: a highlight's comment goes, the highlight stays), the rest
+    /// in the editor (reload, newline, close, open, raise, view, edit).
+    func noteEvent(_ event: Int32, id: UInt64 = 0, text: String? = nil) {
+        guard let m = model else { return }
+        let step: NoteStep
+        switch m.noteEvent(event, id: id, text: text ?? noteEditor.text) {
+        case .success(let s): step = s
+        case .failure(let e):
+            status("note: \(e.message)")
+            return
+        }
+        noteOpen = step.mode == Int32(SAFEPDF_NOTE_MODE_CLOSED) ? nil : step.id
+        noteStepping = true
+        defer { noteStepping = false }
+        var saved = false
+        for fx in step.effects {
+            switch fx.effect {
+            case Int32(SAFEPDF_NOTE_FX_SAVE):
+                if let e = m.setText(fx.id, fx.text) { status("note: \(e)") } else {
+                    status("note saved (\(fx.text.count) characters)")
+                }
+                saved = true
+            case Int32(SAFEPDF_NOTE_FX_DELETE):
+                deleteMark(fx.id)
+                if event != Int32(SAFEPDF_NOTE_EV_DELETE_BUTTON) { status("empty note removed") }
+            case Int32(SAFEPDF_NOTE_FX_RELOAD):
+                noteEditor.text = fx.text
+                if event != Int32(SAFEPDF_NOTE_EV_CHANGED) { status("note edits discarded") }
+            case Int32(SAFEPDF_NOTE_FX_NEWLINE):
+                noteEditor.insertNewline()
+            case Int32(SAFEPDF_NOTE_FX_CLOSE):
+                // Switching notes closes and reopens the editor in one step: it is moved instead.
+                if !step.effects.contains(where: { $0.effect == Int32(SAFEPDF_NOTE_FX_OPEN) }) { noteEditor.close() }
+            case Int32(SAFEPDF_NOTE_FX_OPEN):
+                noteEditor.text = fx.text
+                noteEditor.setEditing(false)
+                openNoteEditor(fx.id)
+            case Int32(SAFEPDF_NOTE_FX_RAISE):
+                if let n = noteOpen { openNoteEditor(n) }
+            case Int32(SAFEPDF_NOTE_FX_VIEW):
+                noteEditor.setEditing(false)
+            case Int32(SAFEPDF_NOTE_FX_EDIT):
+                noteEditor.setEditing(true)
+                if event == Int32(SAFEPDF_NOTE_EV_DOUBLE_CLICK) || event == Int32(SAFEPDF_NOTE_EV_EDIT_BUTTON) {
+                    status("editing the note (Return saves, ⌘Return inserts a new line, Escape cancels)")
+                }
+            default:
+                break
+            }
+        }
+        if !saved && step.mode == Int32(SAFEPDF_NOTE_MODE_VIEW)
+            && (event == Int32(SAFEPDF_NOTE_EV_ENTER) || event == Int32(SAFEPDF_NOTE_EV_SAVE_BUTTON))
+            && step.effects.contains(where: { $0.effect == Int32(SAFEPDF_NOTE_FX_VIEW) }) {
             status("note unchanged")
-        } else if let e = m.setText(id, text) {
-            status("note: \(e)")
-        } else {
-            status("note saved (\(text.count) characters)")
         }
         onChange?()
     }
 
-    /// The note editor closed without Save (Escape, ⌘., a click away; Viewer.noteClose):
-    /// Store.onUnsavedClose keeps the stored text, saves a new note's typed text, or deletes an
-    /// empty note (a highlight's comment goes, the highlight stays).
+    /// Save with `text` (the scripted path of the smoke session and the self-test): the editor
+    /// shows `text`; a read-only editor first enters edit (Edit), then Save (Shell.App.Note:
+    /// stored when changed, back to read-only).
+    func noteSave(_ text: String) {
+        guard noteOpen != nil else { return }
+        if !noteEditing { noteEvent(Int32(SAFEPDF_NOTE_EV_EDIT_BUTTON)) }
+        noteEditor.text = text
+        noteEvent(Int32(SAFEPDF_NOTE_EV_SAVE_BUTTON), text: text)
+    }
+
+    /// The editor closed by a window close showing `shown` (the smoke session's `note-close`;
+    /// Store.onUnsavedClose, 9.r12): a stored text is kept, a new note's typed text is saved, an
+    /// empty new note is deleted (a highlight's comment goes, the highlight stays).
     func noteCloseWithoutSave(_ shown: String) {
-        guard let id = noteOpen, let m = model else { return }
-        noteEditor.close()
-        noteOpen = nil
-        switch m.noteClose(id, shown: shown) {
-        case Int32(SAFEPDF_NOTE_SAVE):
-            _ = m.setText(id, shown)
-            status("note saved (\(shown.count) characters)")
-        case Int32(SAFEPDF_NOTE_DELETE):
-            deleteMark(id)
-            status("empty note removed")
-        default:
-            if m.find(id) != nil { status("note edits discarded") }
-        }
-        onChange?()
+        guard noteOpen != nil else { return }
+        noteEvent(Int32(SAFEPDF_NOTE_EV_CLOSE_BUTTON), text: shown)
     }
 
     /// Removes mark `id` (a highlight's comment goes with it; Viewer.deleteMark).
@@ -521,10 +576,8 @@ struct MarkClip {
             status("delete: \(e)")
             return
         }
-        if let n = noteOpen, m.find(n) == nil {
-            noteEditor.close()
-            noteOpen = nil
-        }
+        // The open note editor learns of the change (its note may be gone: it closes).
+        if noteOpen != nil && !noteStepping { noteEvent(Int32(SAFEPDF_NOTE_EV_CHANGED)) }
         status("\(mk.name) deleted")
     }
 
@@ -661,20 +714,28 @@ struct MarkClip {
         }
         func p(_ v: CGPoint) -> CGPoint { CGPoint(x: Double(v.x) + dx, y: Double(v.y) + dy) }
         let rgb = (UInt32(mk.rgb.r) << 16) | (UInt32(mk.rgb.g) << 8) | UInt32(mk.rgb.b)
+        /// A note on quads whose icon was moved gets its icon moved the same (task 16.5).
+        func keepIcon(_ note: Mark, _ r: Result<UInt64, EditError>) -> Result<UInt64, EditError> {
+            guard case .success(let id) = r, note.iconMoved, let old = note.rect,
+                  let now = m.find(id, page: page)?.rect else { return r }
+            if let e = m.moveNote(id, dx: old.llx + dx - now.llx, dy: old.ury + dy - now.ury) {
+                return .failure(EditError(message: e))
+            }
+            return r
+        }
         switch mk.kind {
         case Int32(SAFEPDF_MARK_HIGHLIGHT):
             let quads = mk.quads.map(q)
             let r = m.addHighlight(page: page, color: mk.color, quads: quads)
             guard case .success = r, let cm = clip.comment else { return r }
-            if case .failure(let e) = m.addNote(page: page, color: cm.color, text: cm.text,
-                                                anchor: Int32(SAFEPDF_ANCHOR_QUADS), point: nil, quads: quads) {
-                return .failure(e)
-            }
+            let rc = keepIcon(cm, m.addNote(page: page, color: cm.color, text: cm.text,
+                                            anchor: Int32(SAFEPDF_ANCHOR_QUADS), point: nil, quads: quads))
+            if case .failure(let e) = rc { return .failure(e) }
             return r
         case Int32(SAFEPDF_MARK_NOTE):
             if !mk.quads.isEmpty {
-                return m.addNote(page: page, color: mk.color, text: mk.text, anchor: Int32(SAFEPDF_ANCHOR_QUADS),
-                                 point: nil, quads: mk.quads.map(q))
+                return keepIcon(mk, m.addNote(page: page, color: mk.color, text: mk.text,
+                                              anchor: Int32(SAFEPDF_ANCHOR_QUADS), point: nil, quads: mk.quads.map(q)))
             }
             guard let pt = mk.point else { return .failure(EditError(message: "the note has no anchor")) }
             return m.addNote(page: page, color: mk.color, text: mk.text, anchor: Int32(SAFEPDF_ANCHOR_POINT),
@@ -699,21 +760,19 @@ struct MarkClip {
 
     /// Undo or Redo of a mark edit (Viewer.undoRedo): an open text box is committed first; the
     /// selection is kept when its mark is still there; a drawing session ends; an open note
-    /// editor whose note is gone or changed closes.
+    /// editor learns of the change (Shell.App.Note `changed`: its note gone, it closes; read-only,
+    /// it shows the stored text; in edit, the edits stay).
     func undoRedo(undo: Bool) {
         guard let m = model else { return }
         _ = commitFreeText()
-        let noteText = noteOpen.flatMap { m.find($0)?.text }
         inkSession = nil
         moveFrom = nil
+        noteDrag = nil
         if let e = undo ? m.undo() : m.redo() {
             status(e)
             return
         }
-        if let n = noteOpen, m.find(n)?.text != noteText {
-            noteEditor.close()
-            noteOpen = nil
-        }
+        if noteOpen != nil { noteEvent(Int32(SAFEPDF_NOTE_EV_CHANGED)) }
         let st = m.state
         let undoKey = TextController.keyText(SAFEPDF_CMD_UNDO), redoKey = TextController.keyText(SAFEPDF_CMD_REDO)
         if undo {
@@ -862,6 +921,53 @@ struct MarkClip {
         model?.translate(id, dx: dx, dy: dy)
     }
 
+    /// The note whose icon is under a page point (the topmost shown mark there, on its icon box:
+    /// a press on a note's quads selects text as before).
+    private func noteIconAt(page: Int, _ p: CGPoint) -> Mark? {
+        guard let id = hitVisible(page: page, x: Double(p.x), y: Double(p.y)),
+              let mk = model?.find(id, page: page), mk.isNote, let r = mk.rect,
+              Double(p.x) >= r.llx, Double(p.x) <= r.urx, Double(p.y) >= r.lly, Double(p.y) <= r.ury
+        else { return nil }
+        return mk
+    }
+
+    /// Whether a press at view point `v` keeps the open note editor (task 16.c2; the Tk viewer's
+    /// keepNote, 16.4): a press on the icon of the note being shown — to drag it, or the second
+    /// press of a double click — is no click-away for its editor. A press that commits a text
+    /// box or draws is one. The popover's transient dismissal asks it (NoteEditor.keepsOpen).
+    func keepsNote(at v: CGPoint) -> Bool {
+        guard let id = noteOpen, ftEdit == nil, mode != SAFEPDF_MODE_DRAW.rawValue,
+              let (pg, p) = pagePoint(v), let mk = noteIconAt(page: pg, p) else { return false }
+        return mk.id == id
+    }
+
+    /// A press on a note's icon, dragged or released (task 16.5; the free-text move's model,
+    /// Viewer.moveDrag): once the pointer leaves the click slop the icon is drawn where it is
+    /// dragged; on release the note moves by the distance dragged (Store.moveNote; the press
+    /// sealed the history, so the drag is one undo step). A release within the slop is a click:
+    /// the note is selected and its editor opens.
+    private func noteMove(_ v: CGPoint, final: Bool) {
+        guard let nd = noteDrag else { return }
+        let moved = nd.moved || hypot(v.x - nd.v0.x, v.y - nd.v0.y) > TextController.clickSlop
+        let p = pagePoint(on: nd.page, v) ?? nd.last
+        noteDrag = final ? nil : (nd.id, nd.page, nd.p0, nd.v0, p, moved)
+        if moved { redrawAll() }
+        guard final else { return }
+        guard moved, let m = model else {
+            selectMark(page: nd.page, at: nd.p0, openIt: true)
+            return
+        }
+        let dx = Double(p.x - nd.p0.x), dy = Double(p.y - nd.p0.y)
+        if let e = m.moveNote(nd.id, dx: dx, dy: dy, merge: true) { status("move: \(e)") } else {
+            markSel = nd.id
+            status("note moved (\(TextController.keyText(SAFEPDF_CMD_UNDO)) puts it back)")
+            if noteOpen == nd.id { openNoteEditor(nd.id) }
+        }
+        redrawAll()
+        placeBubble()
+        onChange?()
+    }
+
     // MARK: pop-overs (Highlight colour, Add text / Draw)
 
     /// A swatch of the Highlight pop-over: the current colour; recolours a selected highlight.
@@ -940,7 +1046,9 @@ struct MarkClip {
             opened |= UInt32(SAFEPDF_TRANSIENT_ED_POP)
         }
         let closes = safepdf_marks_escape_closes(opened)
-        if closes & UInt32(SAFEPDF_TRANSIENT_NOTE) != 0 { noteCloseWithoutSave(noteEditor.text) }
+        // Escape goes to the note editor when it is the topmost transient (Shell.App.Note: in
+        // edit it goes back to read-only, else the editor closes).
+        if closes & UInt32(SAFEPDF_TRANSIENT_NOTE) != 0 { noteEvent(Int32(SAFEPDF_NOTE_EV_ESCAPE)) }
         if closes & UInt32(SAFEPDF_TRANSIENT_PICKER) != 0 { ui.picker = 0 }
         if closes & UInt32(SAFEPDF_TRANSIENT_HL_POP) != 0 { ui.popover = 0 }
         if closes & UInt32(SAFEPDF_TRANSIENT_ED_POP) != 0 { ui.ed_pop = 0 }
@@ -950,6 +1058,7 @@ struct MarkClip {
         inkStroke = nil
         inkSession = nil
         moveFrom = nil
+        noteDrag = nil
         syncPopovers()
         redrawAll()
         placeBubble()
@@ -965,6 +1074,7 @@ struct MarkClip {
             return
         }
         moveFrom = nil
+        noteDrag = nil
         press = nil
         // A click elsewhere commits an open text box (and does nothing else, as PDF.js).
         if commitFreeText() {
@@ -992,6 +1102,30 @@ struct MarkClip {
                 ftOpen(id: mk.id, page: pg, pos: pos, text: mk.text, size: mk.size,
                        rgb: UInt32(mk.rgb.r) << 16 | UInt32(mk.rgb.g) << 8 | UInt32(mk.rgb.b))
             }
+            return
+        }
+        if clicks >= 2, let (pg, p) = pp, let mk = noteIconAt(page: pg, p) {
+            // A double click on a note's icon edits the note (Viewer.selectWord, 16.4): its
+            // first click opened it (else it opens now; keepsNote kept its editor through this
+            // press), then the double-click event of the mode machine.
+            route = .consumed
+            t.setSelection(nil)
+            markSel = mk.id
+            if noteOpen != mk.id { openNote(mk.id) }
+            noteEvent(Int32(SAFEPDF_NOTE_EV_DOUBLE_CLICK))
+            if noteOpen == mk.id { noteEditor.takeFocus() }
+            redrawAll()
+            placeBubble()
+            return
+        }
+        if clicks < 2, let (pg, p) = pp, let mk = noteIconAt(page: pg, p) {
+            // A press on a note's icon: a click opens the note, a drag moves it (task 16.5).
+            // The press seals the history: the drag's move is an undo step of its own.
+            t.setSelection(nil)
+            model?.seal()
+            noteDrag = (mk.id, pg, p, v, p, false)
+            route = .note
+            placeBubble()
             return
         }
         if clicks < 2, let (pg, p) = pp, let mk = editorAt(page: pg, p) {
@@ -1023,6 +1157,7 @@ struct MarkClip {
         switch route {
         case .ink: inkMove(v, final: false)
         case .move: moveDrag(v, final: false)
+        case .note: noteMove(v, final: false)
         case .text:
             if let p = press, hypot(v.x - p.view.x, v.y - p.view.y) > TextController.clickSlop {
                 press = (p.page, p.x, p.y, p.view, true)
@@ -1041,6 +1176,7 @@ struct MarkClip {
         switch r {
         case .ink: inkMove(v, final: true)
         case .move: moveDrag(v, final: true)
+        case .note: noteMove(v, final: true)
         case .text:
             let p = press
             press = nil
@@ -1202,6 +1338,8 @@ struct MarkClip {
         for mk in visible(page) {
             let shift = moveFrom.flatMap { mf -> CGSize? in
                 mf.id == mk.id ? CGSize(width: mf.last.x - mf.p0.x, height: mf.last.y - mf.p0.y) : nil
+            } ?? noteDrag.flatMap { nd -> CGSize? in
+                nd.id == mk.id && nd.moved ? CGSize(width: nd.last.x - nd.p0.x, height: nd.last.y - nd.p0.y) : nil
             }
             let tt = shift.map { PageTransform(ox: t.ox + t.ax * Double($0.width) + t.bx * Double($0.height),
                                                oy: t.oy + t.ay * Double($0.width) + t.by * Double($0.height),
@@ -1218,14 +1356,23 @@ struct MarkClip {
                     cg.restoreGState()
                 }
             case Int32(SAFEPDF_MARK_NOTE):
+                // The anchor's quads stay where they are while the icon is dragged (tt).
                 cg.saveGState()
                 cg.setStrokeColor(Self.anchorColor.cgColor)
                 cg.setLineWidth(1)
                 cg.setLineDash(phase: 0, lengths: [4, 2])
-                for q in mk.quads { cg.stroke(c.pixelOutward(tt.rect(q))) }
+                for q in mk.quads { cg.stroke(c.pixelOutward(t.rect(q))) }
+                // A moved icon's dashed leader line to its first quad (Decisions 16.1(a)).
+                if mk.iconMoved || shift != nil, let (a, b) = mk.leader {
+                    let d = shift ?? .zero
+                    cg.setLineDash(phase: 0, lengths: [3, 3])
+                    cg.move(to: t.view(Double(a.x), Double(a.y)))
+                    cg.addLine(to: t.view(Double(b.x + d.width), Double(b.y + d.height)))
+                    cg.strokePath()
+                }
                 cg.restoreGState()
-                if (!mk.isSaved || mk.isComment || changed), let r = mk.rect {
-                    NoteIcon.draw(in: c.pixelOutward(tt.rect(r)), color: MarksPalette.color(mk.color), cg: cg)
+                if (!mk.isSaved || mk.isComment || changed || shift != nil), let r = mk.rect {
+                    NoteIcon.draw(box: r, tt, color: MarksPalette.color(mk.color), cg: cg)
                 }
             default:
                 if drawn && ftEdit?.id != mk.id { drawEditorMark(mk, tt, s, cg) }
@@ -1337,27 +1484,124 @@ struct MarkClip {
     }
 }
 
-/// The note icon (Tk's `::safepdf::noteIcon`): a speech bubble in the note's colour with lines.
+/// The note icon (Tk's `::safepdf::noteIcon`, the saved appearance's `noteIcon`): the rounded
+/// sticky note of task 16.1(b) with its folded corner and two text lines, drawn from the one
+/// geometry `Core.Write.Annots.noteGlyph`, exported as path texts (safepdf_marks_note_glyph)
+/// and parsed here into NSBezierPaths: no second copy of the geometry in Swift.
 @MainActor enum NoteIcon {
-    static func draw(in r: CGRect, color: NSColor, cg: CGContext) {
-        cg.saveGState()
-        let body = CGRect(x: r.minX + 1, y: r.minY + 1, width: r.width - 2, height: r.height * 0.72)
-        let path = CGMutablePath()
-        path.addRoundedRect(in: body, cornerWidth: min(3, body.width / 4), cornerHeight: min(3, body.height / 4))
-        path.move(to: CGPoint(x: body.minX + body.width * 0.25, y: body.maxY))
-        path.addLine(to: CGPoint(x: body.minX + body.width * 0.2, y: r.maxY - 1))
-        path.addLine(to: CGPoint(x: body.minX + body.width * 0.45, y: body.maxY))
-        cg.addPath(path)
-        cg.setFillColor(color.cgColor)
-        cg.setStrokeColor(NSColor(white: 0.25, alpha: 1).cgColor)
-        cg.setLineWidth(1)
-        cg.drawPath(using: .fillStroke)
-        cg.setStrokeColor(NSColor(white: 0.25, alpha: 0.8).cgColor)
-        for k in 1...3 {
-            let y = body.minY + body.height * CGFloat(k) / 4
-            cg.move(to: CGPoint(x: body.minX + body.width * 0.2, y: y))
-            cg.addLine(to: CGPoint(x: body.maxX - body.width * 0.2, y: y))
+    /// The exported glyph: its numbers and its three paths in the box [0, side]² with y up.
+    struct Glyph {
+        let side: CGFloat
+        let outline: CGFloat
+        let lineWidth: CGFloat
+        let ink: NSColor
+        let foldShade: CGFloat
+        let body: NSBezierPath
+        let fold: NSBezierPath
+        let lines: NSBezierPath
+        /// The path texts as exported (body, fold, lines; the self-test compares the parsed
+        /// paths with them).
+        let texts: [String]
+    }
+
+    /// The glyph, read once (nil when the export or a path text is refused).
+    static let glyph: Glyph? = {
+        var g = safepdf_note_glyph()
+        guard safepdf_marks_note_glyph(&g) == 0 else { return nil }
+        defer { safepdf_free_note_glyph(&g) }
+        guard let b = g.body, let f = g.fold, let l = g.lines, g.side > 0 else { return nil }
+        let texts = [String(cString: b), String(cString: f), String(cString: l)]
+        guard let body = path(texts[0]), let fold = path(texts[1]), let lines = path(texts[2]) else {
+            return nil
         }
+        return Glyph(side: CGFloat(g.side), outline: CGFloat(g.outline_width), lineWidth: CGFloat(g.line_width),
+                     ink: NSColor(srgbRed: CGFloat(g.ink_r), green: CGFloat(g.ink_g), blue: CGFloat(g.ink_b), alpha: 1),
+                     foldShade: CGFloat(g.fold_shade), body: body, fold: fold, lines: lines, texts: texts)
+    }()
+
+    /// The segments of a path text (`M x y`, `L x y`, `C x1 y1 x2 y2 x y`, `Z`, separated by
+    /// spaces): each its operator and numbers; nil when the text is malformed or does not start
+    /// with `M`.
+    nonisolated static func segments(_ s: String) -> [(op: String, nums: [Double])]? {
+        let words = s.split(separator: " ").map(String.init)
+        var out: [(op: String, nums: [Double])] = []
+        var i = 0
+        while i < words.count {
+            let op = words[i]
+            let n: Int
+            switch op {
+            case "M", "L": n = 2
+            case "C": n = 6
+            case "Z": n = 0
+            default: return nil
+            }
+            guard i + n < words.count else { return nil }
+            var nums: [Double] = []
+            for k in 0..<n {
+                guard let v = Double(words[i + 1 + k]), v.isFinite else { return nil }
+                nums.append(v)
+            }
+            out.append((op, nums))
+            i += 1 + n
+        }
+        guard out.first?.op == "M" else { return nil }
+        return out
+    }
+
+    /// The NSBezierPath of a path text (glyph space, y up); nil when it is malformed.
+    nonisolated static func path(_ s: String) -> NSBezierPath? {
+        guard let segs = segments(s) else { return nil }
+        let p = NSBezierPath()
+        for g in segs {
+            let v = g.nums
+            switch g.op {
+            case "M": p.move(to: NSPoint(x: v[0], y: v[1]))
+            case "L": p.line(to: NSPoint(x: v[0], y: v[1]))
+            case "C":
+                p.curve(to: NSPoint(x: v[4], y: v[5]), controlPoint1: NSPoint(x: v[0], y: v[1]),
+                        controlPoint2: NSPoint(x: v[2], y: v[3]))
+            default: p.close()
+            }
+        }
+        return p
+    }
+
+    /// The fold's colour: the note's colour times the glyph's shade.
+    nonisolated static func shade(_ c: NSColor, _ k: CGFloat) -> NSColor {
+        let s = c.usingColorSpace(.sRGB) ?? c
+        return NSColor(srgbRed: s.redComponent * k, green: s.greenComponent * k, blue: s.blueComponent * k,
+                       alpha: s.alphaComponent)
+    }
+
+    /// Draws the icon of page-space box `box` (the note's /Rect, Mark.iconBox) through the page
+    /// transform `t` (it turns with the page, as the saved appearance): the body filled with
+    /// `color`, the fold with its shade, both outlined; the text lines stroked.
+    static func draw(box: safepdf_box, _ t: PageTransform, color: NSColor, cg: CGContext) {
+        guard let g = glyph else { return }
+        let kx = CGFloat(box.urx - box.llx) / g.side, ky = CGFloat(box.ury - box.lly) / g.side
+        // glyph (x, y) -> page (llx + kx x, lly + ky y) -> view (t)
+        let o = t.view(box.llx, box.lly)
+        let m = AffineTransform(m11: CGFloat(t.ax) * kx, m12: CGFloat(t.ay) * kx,
+                                m21: CGFloat(t.bx) * ky, m22: CGFloat(t.by) * ky, tX: o.x, tY: o.y)
+        func placed(_ p: NSBezierPath) -> CGPath {
+            let q = (p.copy() as? NSBezierPath) ?? NSBezierPath()
+            q.transform(using: m)
+            return q.cgPath
+        }
+        let unit = MarksController.scale(t) * min(kx, ky)
+        cg.saveGState()
+        cg.setLineJoin(.round)
+        cg.setStrokeColor(g.ink.cgColor)
+        cg.setLineWidth(max(0.5, g.outline * unit))
+        cg.setFillColor(color.cgColor)
+        cg.addPath(placed(g.body))
+        cg.drawPath(using: .fillStroke)
+        cg.setFillColor(shade(color, g.foldShade).cgColor)
+        cg.addPath(placed(g.fold))
+        cg.drawPath(using: .fillStroke)
+        cg.setLineCap(.round)
+        cg.setLineWidth(max(0.5, g.lineWidth * unit))
+        cg.addPath(placed(g.lines))
         cg.strokePath()
         cg.restoreGState()
     }

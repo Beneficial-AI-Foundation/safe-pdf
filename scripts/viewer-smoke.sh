@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke test of the native viewer (tasks 8.2a–8.2d, 9.1–9.4, 9.5c, 9.5g, 9.6–9.9, 9.11, 9.r1, 9.r2, 9.r3, 9.r4, 9.r6, 9.r8, 9.r9, 9.r10, 9.r11b, 9.r12; docs/viewer.md). Run from the repo root.
+# Smoke test of the native viewer (tasks 8.2a–8.2d, 9.1–9.4, 9.5c, 9.5g, 9.6–9.9, 9.11, 9.r1, 9.r2, 9.r3, 9.r4, 9.r6, 9.r8, 9.r9, 9.r10, 9.r11b, 9.r12, 16.4; docs/viewer.md). Run from the repo root.
 #   scripts/viewer-smoke.sh [--no-build]
 #
 # Builds `viewer` (needs Tcl/Tk development files), then runs it headless in smoke mode
@@ -92,6 +92,10 @@
 #      text widget, Cancel and the window's close button delete an empty new note (no icon
 #      left), save the typed text of a new one, keep a stored text; an empty highlight comment
 #      goes, the highlight stays (9.r12);
+#   16.4. moving notes and the note editor's modes (SAFEPDF_VIEWER_SMOKE_MODE=notemove): read-only
+#      on open, double-click edits, Return saves, Ctrl+Return newline, Escape discards, a
+#      click-away saves; a drag of the icon moves a note (one undo step), a highlight's comment
+#      stays its comment; Save and reopen keep the places; a saved note moves via the preview;
 #   1u. the thumbnails panel (SAFEPDF_VIEWER_SMOKE_MODE=thumbs) on generated files: view buttons
 #      per content, lazy rendering, click / keyboard / highlight following the main view, the
 #      image budget, rotation, /PageMode /UseThumbs, the toggle without an outline; and
@@ -709,8 +713,9 @@ case_begin "1h marks"
 # green with multiply (the black marker stays black, the paper above it turns green); a click
 # selects the "world" highlight and Delete makes it white again; right button at a blank
 # point + Add note... opens the note popup, its text (Tcl metacharacters) is saved verbatim
-# and the icon is drawn where the model puts it; a click on the icon reopens the popup with
-# that text, which is edited; zoom in, rotation, page 2 (no marks) and back keep the marks
+# (the popup stays open in view mode, task 16.4) and the icon is drawn where the model puts
+# it; a click on the icon reopens the popup with that text, read-only, which is edited after
+# Edit; zoom in, rotation, page 2 (no marks) and back keep the marks
 # in place; Edit > Delete mark removes the selected note; ids are never reused.
 mkdir -p "$work/out-marks"
 SAFEPDF_SUBST_FONTS=0 SAFEPDF_VIEWER_SMOKE_MODE=marks run_viewer "$work/out-marks" "$work/text.pdf"
@@ -741,10 +746,11 @@ want = {
     "note-popup": "1",
     "marks-after-note": "2",
     "note-text-ok": "true",
-    "note-popup-after-save": "0",
+    "note-popup-after-save": "1",
     "note-icon": "true true",
     "note-popup-reopened": "1",
     "note-popup-text-ok": "true",
+    "note-reopened-state": "disabled",
     "note-edited-ok": "true",
     "zoom-safe": black + "|" + green,
     "zoom-note-icon": "true true",
@@ -980,7 +986,7 @@ want = {
     "restored": "5 false false",
     "del-all": "4 true true true true",
     "recolour": "(some green) " + green,
-    "comment": "true 5",
+    "comment": "true 4",
     "del-safe": "true true",
     "pending": "5 true true",
     "saved": "true 4 false false true",
@@ -2149,13 +2155,15 @@ sys.exit(1 if errs else 0)
 case_begin "1t noteclose"
 # 1t. Closing a note popup without Save (task 9.r12, SAFEPDF_VIEWER_SMOKE_MODE=noteclose,
 #     `Viewer.smokeNoteClose`) on the text PDF: a new note + Escape (focus in the text widget)
-#     -> no note, no icon; a new note + typed text + Escape -> kept with the typed text; that
-#     note saved, reopened by a click, cleared + Escape -> kept with its text, still saved; an
+#     -> no note, no icon; a new note + typed text + Escape -> kept with the typed text and
+#     shown in view mode (task 16.4; also after Save and Cancel); that note saved, reopened
+#     by a click (read-only: the clear does nothing) + Escape -> kept with its text, still
+#     saved; an
 #     empty saved note reopened + Escape -> removed, an unsaved change (`*`); an empty
 #     highlight comment + Escape -> the comment goes, the highlight stays; white space only
 #     on a selection -> removed; Cancel and the window's close button as Escape; Add note…
 #     while an empty note's popup is open removes that note; a note deleted while its popup
-#     is open closes the popup, a stale close is ignored.
+#     is open closes the popup, stale editor events are ignored.
 SAFEPDF_SUBST_FONTS=0 SAFEPDF_VIEWER_SMOKE_MODE=noteclose run_viewer "$work/out-noteclose" "$work/text.pdf" || true
 cat "$work/out-noteclose/noteclose.txt" 2>/dev/null | cut -c1-160 || true
 python3 -I -c '
@@ -2166,16 +2174,16 @@ v = dict(l.split(": ", 1) for l in lines if ": " in l)
 want = {
     "menu-open": "notes=1 icons=true popup=1  focus=.note.t",
     "menu-esc": "notes=0 icons=false popup=0 ",
-    "typed-esc": "notes=1 icons=true popup=0 typed text",
+    "typed-esc": "notes=1 icons=true popup=1 typed text",
     "saved-clear-esc": "notes=1 icons=false popup=0 typed text shown=typed text dirty=false star=false",
-    "saved-empty-before": "notes=2 icons=false popup=0  star=false",
+    "saved-empty-before": "notes=2 icons=false popup=1  star=false",
     "saved-empty-open": "1",
     "saved-empty-esc": "notes=1 icons=false popup=0 <gone> dirty=true star=true",
     "comment-open": "1 anchored=true",
     "comment-esc": "notes=1 icons=false popup=0 <gone> highlight=true",
     "selection-blank-esc": "notes=1 icons=false popup=0 <gone>",
     "cancel-empty": "notes=1 icons=false popup=0 <gone>",
-    "cancel-typed": "notes=2 icons=true popup=0 via cancel",
+    "cancel-typed": "notes=2 icons=true popup=1 via cancel",
     "wm-empty": "notes=2 icons=true popup=0 <gone>",
     "wm-typed": "notes=3 icons=true popup=0 via close",
     "switch": "notes=4 icons=true popup=1 <gone> other=true for=true",
@@ -2193,6 +2201,60 @@ if "done" not in lines: errs.append("not done: %r" % lines[-1:])
 for e in errs: print("FAIL: noteclose: %s" % e, file=sys.stderr)
 sys.exit(1 if errs else 0)
 ' "$work/out-noteclose/noteclose.txt" || fail=1
+
+case_begin "16.4 notemove"
+# 16.4. Moving notes and the note editor's modes (task 16.4, SAFEPDF_VIEWER_SMOKE_MODE=notemove,
+#     `Viewer.smokeNoteMove`) on a copy of the text PDF: a new note opens in edit (Save and
+#     Cancel); Return saves and shows view (read-only, Edit and Delete); Return in view does
+#     nothing; a double click in the text edits; Ctrl+Return inserts a newline without saving;
+#     Escape in edit discards; Edit + Save; Edit + a press on the page saves and closes; a click
+#     on the icon opens view, a double click on it edits, Escape twice closes. A press on the
+#     icon with 2 px of movement is a click (opens, nothing moved); a 60x40 px drag moves the
+#     canvas items with the pointer (move cursor) and on release moves the note by that
+#     distance in page space, one undo step (undo/redo); a highlight's comment dragged away
+#     stays its comment with a dashed leader line. Save (Overwrite) and a reopen from disk keep
+#     both places and the comment tie; the saved note (drawn by the renderer) dragged 50 px
+#     down shows a canvas icon while dragged and is rendered at its new place from the
+#     preview (paper at the old place); saved and reopened again it stays there.
+mkdir -p "$work/notemove" "$work/out-notemove"
+cp "$work/text.pdf" "$work/notemove/text.pdf"
+SAFEPDF_SUBST_FONTS=0 SAFEPDF_VIEWER_SMOKE_MODE=notemove run_viewer "$work/out-notemove" "$work/notemove/text.pdf" || true
+cat "$work/out-notemove/notemove.txt" 2>/dev/null | cut -c1-160 || true
+python3 -I -c '
+import sys
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: notemove: no notemove.txt", file=sys.stderr); sys.exit(1)
+v = dict(l.split(": ", 1) for l in lines if ": " in l)
+view, edit = "view disabled [.note.b.edit .note.b.del]", "edit normal [.note.b.cancel .note.b.save]"
+want = {
+    "new": edit,
+    "enter": view + " line one",
+    "enter-view": view + " line one",
+    "dblclick": edit,
+    "newline": edit + " 2 line one",
+    "escape": view + " line one",
+    "savebtn": view + " line one more",
+    "clickaway": "closed line one more!",
+    "reopen": view + " line one more!",
+    "icon-dblclick": edit,
+    "esc-esc": view + " closed",
+    "jitter": "true " + view + " true",
+    "dragging": "true fleur true",
+    "moved": "true true 1 true closed true",
+    "move-undo": "true",
+    "move-redo": "true",
+    "comment-moved": "true true 0 1 true",
+    "saved": "false true true true",
+    "reopened": "2 true true true true true",
+    "saved-dragging": "0 true true",
+    "saved-moved": "true true true true true 1",
+    "saved-reopened": "true true false",
+}
+errs = ["%s = %r, want %r" % (k, v.get(k), w) for k, w in want.items() if v.get(k) != w]
+if "done" not in lines: errs.append("not done: %r" % lines[-1:])
+for e in errs: print("FAIL: notemove: %s" % e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work/out-notemove/notemove.txt" || fail=1
 
 case_begin "1u thumbs"
 # 1u. Thumbnails panel (task 9.r9, SAFEPDF_VIEWER_SMOKE_MODE=thumbs, `Viewer.smokeThumbs`) on

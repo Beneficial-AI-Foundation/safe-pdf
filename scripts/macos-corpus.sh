@@ -19,7 +19,8 @@
 #    --timeout (default 900 s).
 # 2. Session on three papers (outline, encrypted NTSB, long), each on a copy: open, outline jump
 #    (the page changes), find a word, double click the hit and copy (the word on the pasteboard),
-#    highlight (yellow pixels), a note left of it with metacharacters and ü, Save As
+#    highlight (yellow pixels), a note left of it with metacharacters and ü (since 16.5 its
+#    editor stays open read-only after the save; Escape closes it, as the Tk session), Save As
 #    FILE-annotated.pdf through the first-save question, close, reopen the saved file (the marks
 #    saved, the highlight yellow from the renderer), close; the original bytes a prefix of the
 #    saved file (C7); qpdf --check and mutool's annotation list when the tools exist.
@@ -191,6 +192,9 @@ expect mark.g > 0.45
 note-left
 note-save note [x] {y} \$z \\ ü
 expect pill ^ note saved
+expect note-open = 1
+escape
+expect note-open = 0
 expect edited = 1
 answer saveas
 saveurl $sdir/$paper-annotated.pdf

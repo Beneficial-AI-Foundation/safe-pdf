@@ -15,7 +15,7 @@ a header is silent the text says so. When this text and a header differ, the hea
 |---|---|---|---|
 | `safepdf_core.h` | `safepdf_core.c` | Document layer over the confined worker: open, reference counting, page geometry, open settings, asynchronous requests (render, page index, links, outline, labels, attachments, attachment bytes, layers), cancel; the sidebar's rules (11.3d2); the test-only in-process render | `tests/core_test.c` (144 checks) |
 | `safepdf_view.h` | `safepdf_view.c` | View and chrome logic: zoom, rotation, re-anchoring, spreads and layout, zoom and view-mode drop-downs, page field, commands, menus, key table, toolbar, enabled states, cursor; wheel step, page text, history, page → screen (11.3c2) | `tests/view_test.c` (314) |
-| `safepdf_marks.h` | `safepdf_marks.c` | Marks store (highlight, note, free text, ink) with undo/redo, Save (incremental update bytes), XFDF import and export, dialog texts; tool, bubble and pop-over rules (11.3e1); the preview, status texts and dialog helpers (11.3e2) | `tests/marks_test.c` (148) |
+| `safepdf_marks.h` | `safepdf_marks.c` | Marks store (highlight, note, free text, ink) with undo/redo, Save (incremental update bytes), XFDF import and export, dialog texts; tool, bubble and pop-over rules (11.3e1); the preview, status texts and dialog helpers (11.3e2); note moves, the note editor's mode machine and the note icon's geometry (16.5) | `tests/marks_test.c` (148 on 2026-11-24; more since 16.5) |
 | `safepdf_select.h` | `safepdf_select.c` | Text selection, copy and search over a page's index; pointer, links and the search allowance (11.3d1) | `tests/select_test.c` (70) |
 
 The Lean side is `SafePdf/Shell/Ffi.lean`, `Ffi/V2.lean`, `Ffi/Flat.lean`, `Ffi/Sidebar.lean`,
@@ -266,13 +266,17 @@ and `has_stream`. The list also carries `icons` (`safepdf_attachment_icon`: page
 | `safepdf_marks_create` | The store of a PDF's bytes, its saved marks listed as saved; NULL with `*error` |
 | `safepdf_marks_retain` / `safepdf_marks_release` | Add / drop a reference |
 | `safepdf_marks_get_state` | Counts, dirty flag, undo / redo availability |
-| `safepdf_marks_list` / `safepdf_marks_list_all` / `safepdf_free_mark_list` | The marks of a page / of every page |
+| `safepdf_marks_list` / `safepdf_marks_list_all` / `safepdf_free_mark_list` | The marks of a page / of every page (16.5: a note on text says whether its icon was moved, `icon_moved`, and gives its leader line's ends) |
 | `safepdf_marks_hit_at` | The topmost mark under a page point (note icons first); 0 none |
 | `safepdf_marks_note_anchor` | Where a new note anchors (`Marks.noteAnchor`: the clicked point, the selection's quads, or none) |
 | `safepdf_marks_note_close` | What closing a note popup without Save does: keep, save the text shown, or delete |
+| `safepdf_marks_note_event` / `safepdf_free_note_step` | One step of the note editor (`Note.step`, 16.5): an event (`SAFEPDF_NOTE_EV_*`: open, double click, Edit, Return, Save, ⌘Return, Escape, Cancel, click away, close, Delete, changed) with the editor's text in; the new mode and the effects (save, delete, reload, newline, close, open, raise, view, edit) out, which the caller carries out in order. The store keeps the mode; its marks are not changed |
+| `safepdf_marks_note_mode` | The note editor's mode (closed, view, edit) and the note it shows |
+| `safepdf_marks_note_glyph` / `safepdf_free_note_glyph` | The note icon's geometry (`Core.Write.Annots.noteGlyph`, 16.5): its side (14), outline and line widths, ink colour, fold shade, and the body, fold and text lines as path texts (`M`, `L`, `C`, `Z`, y up) |
 | `safepdf_marks_add_highlight` / `_add_note` / `_add_comment` / `_add_free_text` / `_add_ink` / `_add_stroke` | Add a mark (each one undo step; a comment reuses a highlight's existing note; a stroke joins a drawing) |
 | `safepdf_marks_set_text` / `_recolor` / `_set_rgb` / `_set_size` / `_set_opacity` / `_translate` | Edit a mark; `merge` joins the current slider drag's undo step |
-| `safepdf_marks_seal` | Close the open merge step (slider released) |
+| `safepdf_marks_move_note` | Move a note by the distance its icon was dragged (`Store.moveNote`, 16.5): a point note its point, a note on text only its icon (its quads and its highlight stay); dropped back on the default place it is unmoved again; `merge` after a `seal` on the press makes the drag one undo step |
+| `safepdf_marks_seal` | Close the open merge step (slider released; a note icon pressed) |
 | `safepdf_marks_begin_group` / `safepdf_marks_end_group` | The edits between them are one undo step (11.6a: Paste re-creates a cut mark — a highlight and its comment, a drawing's strokes) |
 | `safepdf_marks_delete` | Delete a mark (a highlight's comment goes with it) |
 | `safepdf_marks_undo` / `safepdf_marks_redo` | One step; -1 "nothing to undo" / "nothing to redo" |
@@ -531,8 +535,31 @@ it. A document's `/PageMode /FullScreen` enters full screen on open with the not
   five highlight colours and Comment (plus Copy, a native addition); on a selected highlight the
   edit bubble offers its colour (the picker), Comment and Delete. Placement is `Bubble.place`.
 * **Notes**: Add comment anchors by `Marks.noteAnchor` (the clicked point, or the selection's
-  quads); the note editor is an `NSPopover` with Delete, Cancel and Save (⌘Return); closing it
-  without Save follows `safepdf_marks_note_close`.
+  quads). **The icon** (16.5) is the rounded sticky note of Decisions 16.1(b): 14 × 14 page
+  units, a rounded square in the note's colour with its upper-right corner folded (the fold in
+  the colour times the fold shade), outlined `#3b3b44`, two dark text lines. `NoteIcon` parses
+  the paths of `safepdf_marks_note_glyph` into `NSBezierPath`s (no second copy of the
+  geometry in Swift), so it matches the Tk icon and the saved appearance the renderer paints
+  for saved notes; a comment's icon is always drawn by the view. A note on text shows its quads
+  dashed and, once its icon was moved, a dashed leader line from the first quad to the icon.
+  **Moving** (16.5): a press on a note's icon (`noteIconAt`: the icon box only; a press on its
+  quads still selects text) seals the history; past `TextController.clickSlop` the icon (with
+  its leader line) follows the pointer, and on release `safepdf_marks_move_note` moves the note
+  by the distance dragged in page space — one undo step, the note selected, the status "note
+  moved (⌘Z puts it back)"; an open editor follows the icon. A release within the slop is a
+  click: the note is selected and its editor opens. **The editor** (16.5) is an `NSPopover`
+  driven by `safepdf_marks_note_event` (the mode lives in the store): it opens **read-only**
+  (the text selectable; buttons Edit and Delete), a just-created note opens in **edit**
+  (buttons Save and Cancel). A double click in the read-only text or Edit enters edit; in
+  edit, **Return** or Save saves and goes back to read-only (the editor stays open), **⌘Return**
+  inserts a newline; Escape or ⌘. in edit discards the edits (back to read-only; a new note
+  follows 9.r12), read-only it closes the editor; Cancel is Escape; a click away (the
+  popover's transient close, 10.6) saves an edit and closes (a note left blank is deleted);
+  Delete removes the note (a highlight's comment goes, the highlight stays). The popover has
+  no close button; the smoke session's `note-close` sends the close event (9.r12,
+  `Store.onUnsavedClose`). A double click on a note's **icon** is not handled specially (Tk
+  opens the note in edit): the first click opens the editor read-only, the second press is a
+  click away for the popover and closes it.
 * **Edit**: a click on a mark selects it; free text and drawings move by dragging; a double click
   edits a text box in place (Escape or a click elsewhere commits); a drawing session's strokes are
   one mark; a slider drag is one undo step. Delete removes the selected mark (a highlight's comment
@@ -633,7 +660,11 @@ pages 1 to 10 at 2x, the real scroll view and page canvas at 1x and 2x backing, 
   of a generated `oc.pdf`, the page modes' panels, and the identity line;
 * `SelfTestMarks.swift` (11.3e1): highlights through the real pointer path and the bubble, the
   picker, comments and notes, free text, ink, undo / redo, the tools and cursors, the Edit
-  commands' states, saved marks listed after a reopen;
+  commands' states, saved marks listed after a reopen; since 16.5 the note glyph (parsed paths
+  as exported, inside the box), the note editor's modes (read-only first, double click, Return,
+  ⌘Return, Escape, Edit, click away, Delete), moving notes by their icons through the pointer
+  path (one undo step, a click opens read-only, a note on text keeps its quads with a leader
+  line, undo / redo) and the moved places after Save and reopen;
 * `SelfTestSave.swift` (11.3e2, 11.3f): Save on a copy in `DIR/save/` through the real controller
   with scripted dialogs (overwrite question, C7 prefix, reopen keeping the view, a second save
   appending, the preview after deleting a saved highlight — pixels — and, 11.3f, the thumbnails

@@ -27,6 +27,11 @@ struct Mark: Equatable {
     let rect: safepdf_box?
     let quads: [safepdf_box]
     let strokes: [[CGPoint]]
+    /// A note on quads whose icon the reader moved (Mark.iconMoved, task 16.5): its leader line
+    /// is drawn.
+    let iconMoved: Bool
+    /// A note on quads: its leader line, page space, from the first quad to the icon box.
+    let leader: (from: CGPoint, to: CGPoint)?
 
     static func == (a: Mark, b: Mark) -> Bool {
         a.id == b.id && a.kind == b.kind && a.page == b.page && a.color == b.color && a.rgb == b.rgb
@@ -34,6 +39,7 @@ struct Mark: Equatable {
             && a.opacity == b.opacity && a.point == b.point && a.strokes == b.strokes
             && a.quads.count == b.quads.count
             && zip(a.quads, b.quads).allSatisfy { MarksModel.same($0, $1) }
+            && a.iconMoved == b.iconMoved && MarksModel.sameRect(a.rect, b.rect)
     }
 
     var isHighlight: Bool { kind == Int32(SAFEPDF_MARK_HIGHLIGHT) }
@@ -92,7 +98,29 @@ struct Mark: Equatable {
             }
         }
         strokes = ss
+        iconMoved = m.icon_moved != 0
+        if m.has_leader != 0 {
+            leader = (from: CGPoint(x: m.leader_from.x, y: m.leader_from.y),
+                      to: CGPoint(x: m.leader_to.x, y: m.leader_to.y))
+        } else {
+            leader = nil
+        }
     }
+}
+
+/// One effect of a note-editor step (Note.Effect, SAFEPDF_NOTE_FX_*), carried out in order.
+struct NoteEffect {
+    let effect: Int32
+    let id: UInt64
+    let text: String
+}
+
+/// A step of the note editor (Note.step): the new mode (SAFEPDF_NOTE_MODE_*), the note it shows
+/// (0 when closed) and the effects.
+struct NoteStep {
+    let mode: Int32
+    let id: UInt64
+    let effects: [NoteEffect]
 }
 
 /// The tools' constants (safepdf_marks_tool_params: the palettes, slider ranges and defaults,
@@ -249,6 +277,38 @@ struct Mark: Equatable {
         safepdf_marks_note_close(handle, id, shown)
     }
 
+    /// The note editor's mode (SAFEPDF_NOTE_MODE_*) and the note it shows (task 16.5).
+    var noteMode: (mode: Int32, id: UInt64) {
+        var id: UInt64 = 0
+        let mode = safepdf_marks_note_mode(handle, &id)
+        return (mode, id)
+    }
+
+    /// One step of the note editor (safepdf_marks_note_event, Shell.App.Note.step): event
+    /// SAFEPDF_NOTE_EV_* with the note `id` (open only) and the editor's text. The store keeps
+    /// the mode; its marks are not changed here (the caller carries out the effects).
+    func noteEvent(_ event: Int32, id: UInt64 = 0, text: String) -> Result<NoteStep, EditError> {
+        var st = safepdf_note_step()
+        var err: UnsafeMutablePointer<CChar>? = nil
+        guard safepdf_marks_note_event(handle, event, id, text, &st, &err) == 0 else {
+            return .failure(EditError(message: Core.take(err) ?? "the note editor refused the event"))
+        }
+        if let err { free(err) }
+        defer { safepdf_free_note_step(&st) }
+        var fx: [NoteEffect] = []
+        if let es = st.effects {
+            for i in 0..<st.count {
+                let e = es[i]
+                var t = ""
+                if let p = e.text {
+                    t = String(decoding: UnsafeRawBufferPointer(start: p, count: e.text_len), as: UTF8.self)
+                }
+                fx.append(NoteEffect(effect: e.effect, id: e.id, text: t))
+            }
+        }
+        return .success(NoteStep(mode: st.mode, id: st.id, effects: fx))
+    }
+
     // MARK: edits (each returns nil on success, else the error message)
 
     private func changed() {
@@ -375,7 +435,16 @@ struct Mark: Equatable {
         return edit { safepdf_marks_translate(handle, id, dx, dy, merge ? 1 : 0, $0) }
     }
 
-    /// Ends the current slider drag's undo step.
+    /// Moves note `id` by (dx, dy) page units (task 16.5, dragging its icon; Store.moveNote): a
+    /// note at a point moves its point, a note on quads only its icon. `merge`: a further step of
+    /// the drag sealed at its press (one undo step).
+    @discardableResult
+    func moveNote(_ id: UInt64, dx: Double, dy: Double, merge: Bool = false) -> String? {
+        guard dx.isFinite, dy.isFinite else { return "not a finite distance" }
+        return edit { safepdf_marks_move_note(handle, id, dx, dy, merge ? 1 : 0, $0) }
+    }
+
+    /// Ends the current slider drag's (or note drag's) undo step.
     func seal() { safepdf_marks_seal(handle) }
 
     @discardableResult
@@ -410,6 +479,12 @@ struct Mark: Equatable {
     /// Two page-space boxes are the same (exactly).
     nonisolated static func same(_ a: safepdf_box, _ b: safepdf_box) -> Bool {
         a.llx == b.llx && a.lly == b.lly && a.urx == b.urx && a.ury == b.ury
+    }
+
+    /// Two optional page-space boxes are the same (both none, or the same box).
+    nonisolated static func sameRect(_ a: safepdf_box?, _ b: safepdf_box?) -> Bool {
+        if let a, let b { return same(a, b) }
+        return a == nil && b == nil
     }
 }
 

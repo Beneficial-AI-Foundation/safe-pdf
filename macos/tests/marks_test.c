@@ -133,7 +133,7 @@ int main(int argc, char **argv) {
           "highlight listed");
     CHECK(mn && mn->kind == SAFEPDF_MARK_NOTE && mn->has_point && mn->point.x == 300 &&
               strcmp(mn->text, "hello \xc3\xa9") == 0 && mn->text_len == 8 && !mn->is_comment &&
-              mn->has_rect && mn->rect.urx - mn->rect.llx == 20,
+              mn->has_rect && mn->rect.urx - mn->rect.llx == 14,
           "note listed");
     CHECK(mc && mc->is_comment && mc->quad_count == 1 && mc->color == SAFEPDF_COLOR_GREEN,
           "comment listed");
@@ -443,7 +443,7 @@ int main(int argc, char **argv) {
           "palettes");
     CHECK(tp.font_min == 5 && tp.font_max == 100 && tp.font_default == 10 && tp.width_min == 1 &&
               tp.width_max == 20 && tp.opacity_step == 5 && tp.opacity_default == 100 &&
-              tp.ft_pad == 2 && tp.line_factor == 1.35 && tp.note_size == 20,
+              tp.ft_pad == 2 && tp.line_factor == 1.35 && tp.note_size == 14,
           "sliders and metrics");
     safepdf_tool_ui ui;
     int hlnow = -1;
@@ -555,6 +555,135 @@ int main(int argc, char **argv) {
         t = safepdf_marks_one_line("a\n  b");
         CHECK(t && strcmp(t, "a b") == 0, "one line: %s", nz(t));
         free(t);
+    }
+
+    /* --- task 16.5: moving notes, the editor's modes, the icon --------------------------- */
+    {
+        safepdf_note_glyph g;
+        CHECK(safepdf_marks_note_glyph(&g) == 0 && g.side == 14 && g.outline_width == 1 &&
+                  g.line_width == 1.2 && g.ink_r == 59.0 / 255 && g.ink_b == 68.0 / 255 &&
+                  g.fold_shade == 0.75,
+              "note glyph numbers");
+        CHECK(g.body && strcmp(g.body, "M 3 0.5 L 11 0.5 C 12.4 0.5 13.5 1.6 13.5 3 L 13.5 9.5 "
+                                       "L 9.5 13.5 L 3 13.5 C 1.6 13.5 0.5 12.4 0.5 11 L 0.5 3 "
+                                       "C 0.5 1.6 1.6 0.5 3 0.5 Z") == 0,
+              "note glyph body: %s", nz(g.body));
+        CHECK(g.fold && strcmp(g.fold, "M 9.5 13.5 L 9.5 9.5 L 13.5 9.5 Z") == 0 && g.lines &&
+                  strcmp(g.lines, "M 3 7.5 L 8.5 7.5 M 3 4.5 L 11 4.5") == 0,
+              "note glyph fold and lines");
+        safepdf_free_note_glyph(&g);
+        CHECK(g.body == NULL && safepdf_marks_note_glyph(NULL) == -1, "glyph freed");
+
+        safepdf_marks *n = safepdf_marks_create(plain, plen, &err);
+        CHECK(n != NULL, "create: %s", nz(err));
+        uint64_t pn = 0, nh = 0, nc = 0;
+        safepdf_point at = {300, 400};
+        CHECK(safepdf_marks_add_note(n, 0, SAFEPDF_COLOR_YELLOW, "moved", SAFEPDF_ANCHOR_POINT, &at,
+                                     NULL, 0, &pn, &err) == 0 &&
+                  safepdf_marks_add_highlight(n, 0, SAFEPDF_COLOR_BLUE, &q, 1, &nh, &err) == 0 &&
+                  safepdf_marks_add_comment(n, nh, "c", &nc, &err) == 0,
+              "notes to move: %s", nz(err));
+        /* One drag: seal on the press, merged steps. */
+        safepdf_marks_get_state(n, &st);
+        size_t d0 = st.undo_depth;
+        safepdf_marks_seal(n);
+        CHECK(safepdf_marks_move_note(n, pn, 5, -5, 1, &err) == 0 &&
+                  safepdf_marks_move_note(n, pn, 5, -5, 1, &err) == 0 &&
+                  safepdf_marks_move_note(n, pn, 5, -5, 1, &err) == 0,
+              "drag steps: %s", nz(err));
+        safepdf_marks_get_state(n, &st);
+        CHECK(st.undo_depth == d0 + 1, "one drag is one undo step (%zu -> %zu)", d0, st.undo_depth);
+        safepdf_marks_seal(n);
+        CHECK(safepdf_marks_move_note(n, nc, 40, 30, 1, &err) == 0, "move the comment: %s", nz(err));
+        safepdf_marks_get_state(n, &st);
+        CHECK(st.undo_depth == d0 + 2, "a sealed press starts a new step");
+        CHECK(safepdf_marks_move_note(n, nh, 1, 1, 0, &err) == -1, "a highlight is not moved as a note");
+        free(err); err = NULL;
+        CHECK(safepdf_marks_move_note(n, pn, 0.0 / 0.0, 1, 0, &err) == -1, "NaN refused");
+        free(err); err = NULL;
+        CHECK(safepdf_marks_list(n, 0, &l, &err) == 0, "list");
+        const safepdf_mark *a = find(&l, pn), *c = find(&l, nc);
+        CHECK(a && a->point.x == 315 && a->point.y == 385 && a->rect.llx == 315 && a->rect.ury == 385 &&
+                  !a->icon_moved && !a->has_leader,
+              "the point note moved by the drag: %g %g", a ? a->point.x : -1, a ? a->point.y : -1);
+        CHECK(c && c->is_comment && c->quad_count == 1 && c->quads[0].llx == 100 && c->icon_moved &&
+                  c->rect.llx == 206 && c->rect.ury == 738 && c->rect.urx == 220 && c->has_leader &&
+                  c->leader_from.x == 166 && c->leader_from.y == 708 && c->leader_to.x == 206 &&
+                  c->leader_to.y == 724,
+              "the comment's icon moved, its quads stay, its leader line");
+        safepdf_free_mark_list(&l);
+        CHECK(safepdf_marks_undo(n, &err) == 0 && safepdf_marks_list(n, 0, &l, &err) == 0, "undo");
+        c = find(&l, nc);
+        CHECK(c && !c->icon_moved && c->has_leader && c->rect.llx == 166, "undo: the icon is back");
+        safepdf_free_mark_list(&l);
+        CHECK(safepdf_marks_redo(n, &err) == 0, "redo: %s", nz(err));
+
+        /* The editor's modes (Note.step). */
+        safepdf_note_step ns;
+        uint64_t mid = 0;
+        CHECK(safepdf_marks_note_mode(n, &mid) == SAFEPDF_NOTE_MODE_CLOSED && mid == 0, "closed");
+        CHECK(safepdf_marks_note_event(n, SAFEPDF_NOTE_EV_OPEN, pn, "", &ns, &err) == 0 &&
+                  ns.mode == SAFEPDF_NOTE_MODE_VIEW && ns.id == pn && ns.count == 2 &&
+                  ns.effects[0].effect == SAFEPDF_NOTE_FX_OPEN && ns.effects[0].id == pn &&
+                  strcmp(ns.effects[0].text, "moved") == 0 && ns.effects[0].text_len == 5 &&
+                  ns.effects[1].effect == SAFEPDF_NOTE_FX_VIEW,
+              "open: read-only first: %s", nz(err));
+        safepdf_free_note_step(&ns);
+        CHECK(safepdf_marks_note_event(n, SAFEPDF_NOTE_EV_ENTER, 0, "x", &ns, &err) == 0 &&
+                  ns.mode == SAFEPDF_NOTE_MODE_VIEW && ns.count == 0,
+              "Return in view does nothing");
+        safepdf_free_note_step(&ns);
+        CHECK(safepdf_marks_note_event(n, SAFEPDF_NOTE_EV_DOUBLE_CLICK, 0, NULL, &ns, &err) == 0 &&
+                  ns.mode == SAFEPDF_NOTE_MODE_EDIT && ns.count == 1 &&
+                  ns.effects[0].effect == SAFEPDF_NOTE_FX_EDIT,
+              "double click: edit");
+        safepdf_free_note_step(&ns);
+        CHECK(safepdf_marks_note_event(n, SAFEPDF_NOTE_EV_NEWLINE, 0, NULL, &ns, &err) == 0 &&
+                  ns.mode == SAFEPDF_NOTE_MODE_EDIT && ns.count == 1 &&
+                  ns.effects[0].effect == SAFEPDF_NOTE_FX_NEWLINE,
+              "Command-Return: a newline");
+        safepdf_free_note_step(&ns);
+        CHECK(safepdf_marks_note_event(n, SAFEPDF_NOTE_EV_ENTER, 0, "moved\nagain", &ns, &err) == 0 &&
+                  ns.mode == SAFEPDF_NOTE_MODE_VIEW && ns.count == 2 &&
+                  ns.effects[0].effect == SAFEPDF_NOTE_FX_SAVE && ns.effects[0].id == pn &&
+                  strcmp(ns.effects[0].text, "moved\nagain") == 0 &&
+                  ns.effects[1].effect == SAFEPDF_NOTE_FX_VIEW,
+              "Return saves and goes back to view");
+        safepdf_free_note_step(&ns);
+        CHECK(safepdf_marks_set_text(n, pn, "moved\nagain", &err) == 0, "the save effect");
+        CHECK(safepdf_marks_note_mode(n, &mid) == SAFEPDF_NOTE_MODE_VIEW && mid == pn, "mode kept");
+        CHECK(safepdf_marks_note_event(n, SAFEPDF_NOTE_EV_CLICK_AWAY, 0, "moved\nagain", &ns, &err) == 0 &&
+                  ns.mode == SAFEPDF_NOTE_MODE_CLOSED && ns.count == 1 &&
+                  ns.effects[0].effect == SAFEPDF_NOTE_FX_CLOSE,
+              "click-away in view closes");
+        safepdf_free_note_step(&ns);
+        CHECK(safepdf_marks_note_event(n, 12, 0, NULL, &ns, &err) == -1 && err, "unknown event");
+        free(err); err = NULL;
+        CHECK(safepdf_marks_note_event(n, -1, 0, NULL, &ns, &err) == -1, "negative event");
+        free(err); err = NULL;
+
+        /* Save and reopen: the moved places survive (the C7 read-back). */
+        rc = safepdf_marks_save_build(n, NULL, 0, fixed_date, 0, &sr, &err);
+        CHECK(rc == SAFEPDF_SAVE_OK && sr.marks_total == 3, "save the moved notes: %d %s", rc, nz(err));
+        safepdf_marks *n2 = rc == SAFEPDF_SAVE_OK ? safepdf_marks_create(sr.bytes, sr.size, &err) : NULL;
+        CHECK(n2 != NULL, "reopen: %s", nz(err));
+        if (n2) {
+            CHECK(safepdf_marks_list(n2, 0, &l, &err) == 0 && l.count == 3, "reopened list");
+            const safepdf_mark *a2 = NULL, *c2 = NULL;
+            for (size_t i = 0; i < l.count; i++) {
+                if (l.marks[i].kind == SAFEPDF_MARK_NOTE && l.marks[i].has_point) a2 = &l.marks[i];
+                if (l.marks[i].kind == SAFEPDF_MARK_NOTE && l.marks[i].is_comment) c2 = &l.marks[i];
+            }
+            CHECK(a2 && a2->point.x == 315 && a2->point.y == 385 && a2->state == SAFEPDF_MARK_SAVED,
+                  "the point note reopens at its new place");
+            CHECK(c2 && c2->icon_moved && c2->rect.llx == 206 && c2->rect.ury == 738,
+                  "the comment's icon reopens at its new place");
+            safepdf_free_mark_list(&l);
+            safepdf_marks_release(n2);
+        }
+        safepdf_free_save_result(&sr);
+        free(err); err = NULL;
+        safepdf_marks_release(n);
     }
 
     /* --- reference counting -------------------------------------------------------------- */

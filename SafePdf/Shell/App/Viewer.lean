@@ -8,6 +8,7 @@ import SafePdf.Shell.App.Toolbar
 import SafePdf.Shell.App.Sidebar
 import SafePdf.Shell.App.Attach
 import SafePdf.Shell.App.Marks
+import SafePdf.Shell.App.Note
 import SafePdf.Shell.App.Bubble
 import SafePdf.Shell.App.Save
 import SafePdf.Shell.App.Xfdf
@@ -134,6 +135,19 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   icons, note anchors and the selected-mark outline are canvas items (tag `mark`). A click on
   a mark selects it (a note also opens its popup); Delete or Edit → Delete mark removes it,
   a colour entry recolours it.
+* **Notes UX** (task 16.4, Plan.md §6 Phase 16): the note icon is the rounded sticky note of
+  `Core.Write.Annots.noteGlyph` (`drawNoteIcon`: the saved appearance's geometry as `-smooth
+  raw` polygons, mapped through the page transform); a moved quad note's icon has a dashed
+  leader line to its first quad (`drawNote`, `leaderEnds`). Dragging a note icon moves the
+  note (`noteDrag`: past `noteDragPx` the canvas items follow the pointer under a move cursor,
+  the release applies `Marks.Store.moveNote` as one undo step; a point note moves its point, a
+  quad note only its icon and stays a highlight's comment; saved notes through the preview);
+  less movement is a click, which opens the note, and a double click on the icon edits it.
+  The note popup is the mode machine `Note.step` (`noteStep`, `noteApply`): read-only on open
+  (Edit, Delete), a double click or Edit edits (Save, Cancel), Return saves and returns to
+  view, Ctrl+Return (⌘Return) inserts a newline, Escape discards in edit and closes in view, a
+  click-away saves and closes, the close button follows 9.r12; opening another note, a delete
+  elsewhere and undo/redo (`changed`) go through it too; a new note opens in edit.
 * **Selection bubble and Highlight pop-over** (task 9.8, pure logic in `Bubble`): after a
   text selection a floating bubble at the selection's end with Highlight and Add comment (task
   9.r4: a note anchored to the selection; tooltips on both); on a selected highlight
@@ -147,8 +161,9 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   (the topmost one; only with none open does Escape leave full screen) and on a mouse press
   elsewhere in the main window (`::safepdf::clickAway` on the tag `all`, `clickAway`; the
   press is not consumed). A press on the page keeps the tool pop-overs (their tool is in use
-  there) and is the picker's own (`press`); the note closes through `noteDone … close`
-  (9.r12); opening the find or go-to bar closes the other (`opening`).
+  there) and is the picker's own (`press`); the note editor gets Escape or the click-away
+  as an event of its mode machine (task 16.4, `dismiss`; a press on the shown note's own
+  icon is none); opening the find or go-to bar closes the other (`opening`).
 * **Review 2026-11-23** (task 9.r4): the toolbar's view-mode drop-down `.bar.vmode` after the
   page count (`Toolbar.ViewChoice`, kept in sync with the View and `»` menus by
   `setViewMode` / `showViewChoice`); opening or closing the outline sidebar lays the pages out
@@ -659,8 +674,15 @@ structure State where
   inkSession : Option Nat := none
   /-- The stroke being drawn: its page and points (page space). -/
   inkStroke : Option (Nat × Array Pt) := none
-  /-- A free text or drawing being dragged: its id, the press point and the last point. -/
+  /-- A free text, drawing or note (task 16.4) being dragged: its id, the press point and the
+  last point. -/
   moveFrom : Option (Nat × Pt × Pt) := none
+  /-- The note editor's mode (task 16.4, `Note.Mode`; `noteModeNow` reads it, closed when
+  the `.note` window is gone). -/
+  noteMode : Note.Mode := .closed
+  /-- The last press was on the icon of the note whose editor is open (task 16.4): that press
+  is no click-away for it (`clickAway` clears this). -/
+  keepNote : Bool := false
   /-- The pop-over slider row being dragged (task 9.9). -/
   edSlide : Option Nat := none
   /-- The document worker session (task 12.2c); `none`: everything renders in this process. -/
@@ -2027,77 +2049,105 @@ bind . <Key-h> {::safepdf::emit highlight}
 bind . <Key-Delete> {::safepdf::emit markDelete}
 bind . <Control-z> {::safepdf::emit undo}
 bind . <Control-Z> {::safepdf::emit redo}
-# A note icon (a speech bubble, after the /Text annotation's Comment icon) in the box
-# x0 y0 x1 y1 of canvas c, filled with colour fill; selected: a blue ring.
-proc ::safepdf::noteIcon {c x0 y0 x1 y1 fill tags} {
-  set w [expr {$x1 - $x0}]; set h [expr {$y1 - $y0}]
-  set r [expr {max(1.0, $w / 8.0)}]
-  set by [expr {$y0 + $h * 0.75}]
-  ::safepdf::rrect $c $x0 $y0 $x1 $by $r -fill $fill -outline #3b3b44 -width 1 -tags $tags
-  $c create polygon [expr {$x0 + $w * 0.25}] [expr {$by - 0.5}] [expr {$x0 + $w * 0.25}] $y1 \
-    [expr {$x0 + $w * 0.5}] [expr {$by - 0.5}] -fill $fill -outline #3b3b44 -width 1 -tags $tags
-  $c create line [expr {$x0 + $w * 0.25}] [expr {$by - 0.5}] [expr {$x0 + $w * 0.5}] [expr {$by - 0.5}] \
-    -fill $fill -width 2 -tags $tags
-  foreach f {0.28 0.5} {
-    set y [expr {$y0 + $h * $f}]
-    $c create line [expr {$x0 + $w * 0.22}] $y [expr {$x1 - $w * 0.22}] $y -fill #3b3b44 \
-      -width [expr {max(1.0, $h / 16.0)}] -tags $tags
+# A note icon (task 16.4): the rounded sticky note of Core.Write.Annots.noteGlyph, the geometry
+# of the saved appearance, drawn by Lean's `drawNoteIcon` with the coordinates it computed:
+# body and fold are `-smooth raw` Bézier polygons (knot, control, control, knot, …), lines a
+# flat list of x0 y0 x1 y1 per text line; fill the note colour, shade the fold's colour.
+proc ::safepdf::noteIcon {c body fold lines fill shade ink ow lw tags} {
+  $c create polygon {*}$body -smooth raw -fill $fill -outline $ink -width $ow -joinstyle round \\
+    -tags $tags
+  $c create polygon {*}$fold -smooth raw -fill $shade -outline $ink -width $ow -joinstyle round \\
+    -tags $tags
+  foreach {x0 y0 x1 y1} $lines {
+    $c create line $x0 $y0 $x1 $y1 -fill $ink -width $lw -capstyle round -tags $tags
   }
 }
-# Note popup: a small window with the note text (inserted by variable substitution, never
-# parsed as script); Save (Ctrl+Return) sends the text back as one word, Delete removes the
-# note. Closing it without Save — Escape (bound on the toplevel, so it works in the text
-# widget), Cancel or the window's close button — sends the text as `noteClose` and Lean
-# decides (Marks.Store.onUnsavedClose, 9.r12): a note with a stored text keeps it (the edits
-# are discarded); a new note (stored text empty) gets the typed text, or is deleted when the
-# popup is empty or white space only. Opening another note's popup first closes this one
-# the same way; reopening the same note's popup keeps it and its edits.
+# Note editor (task 16.4): the popup of the mode machine `Note.step` (Lean decides, these procs
+# only show). Every user action is `::safepdf::noteEv WORD` and reaches Lean as
+# `emit noteEv WORD [TEXT]` (`Note.Event.ofWords`; the widget's text is one word, passed by
+# variable substitution and never parsed as script). Lean answers with the effects: noteOpen
+# (a new window showing TEXT), noteMode view|edit, noteReload, noteNewline, noteRaise,
+# noteClose. View: the text is read-only but selectable, buttons Edit and Delete;
+# double-click or Edit edits. Edit: buttons Save and Cancel; Return saves (back to view),
+# Ctrl+Return (Command+Return on macOS) inserts a newline; Escape (bound on the toplevel, so
+# it works in the text widget) and Cancel discard; the window's close button follows 9.r12.
 set ::safepdf::noteId {}
-proc ::safepdf::noteEdit {id text x y} {
-  set w .note
-  if {[winfo exists $w]} {
-    if {$::safepdf::noteId eq $id} { raise $w; focus $w.t; return }
-    ::safepdf::noteDone $::safepdf::noteId close
+proc ::safepdf::noteEv {what} {
+  if {![winfo exists .note.t]} return
+  switch -- $what {
+    enter - savebtn - escape - cancelbtn - clickaway - closebtn {
+      ::safepdf::emit noteEv $what [.note.t get 1.0 {end - 1 chars}]
+    }
+    default { ::safepdf::emit noteEv $what }
   }
+}
+proc ::safepdf::noteOpen {id text x y} {
+  set w .note
   destroy $w
   set ::safepdf::noteId $id
   toplevel $w -background $::safepdf::col(panel)
   wm title $w Note
   wm transient $w .
   wm geometry $w +$x+$y
-  wm protocol $w WM_DELETE_WINDOW [list ::safepdf::noteDone $id close]
-  text $w.t -wrap word -width 36 -height 6 -font ::safepdf::fOl -relief solid -borderwidth 1 \
+  wm protocol $w WM_DELETE_WINDOW {::safepdf::noteEv closebtn}
+  text $w.t -wrap word -width 36 -height 6 -font ::safepdf::fOl -relief solid -borderwidth 1 \\
     -undo 1 -background #ffffe8 -foreground $::safepdf::col(text) -padx 6 -pady 4
   $w.t insert end $text
+  $w.t edit reset
   ttk::frame $w.b
-  ttk::button $w.b.save -text Save -command [list ::safepdf::noteDone $id save]
-  ttk::button $w.b.del -text Delete -command [list ::safepdf::noteDone $id delete]
-  ttk::button $w.b.cancel -text Cancel -command [list ::safepdf::noteDone $id close]
-  pack $w.b.cancel $w.b.save -side right -padx 4 -pady 4
-  pack $w.b.del -side left -padx 4 -pady 4
+  ttk::button $w.b.edit -text Edit -command {::safepdf::noteEv editbtn}
+  ttk::button $w.b.del -text Delete -command {::safepdf::noteEv delete}
+  ttk::button $w.b.save -text Save -command {::safepdf::noteEv savebtn}
+  ttk::button $w.b.cancel -text Cancel -command {::safepdf::noteEv cancelbtn}
   pack $w.b -side bottom -fill x
   pack $w.t -side top -fill both -expand 1 -padx 6 -pady {6 0}
-  bind $w <Escape> [list ::safepdf::noteDone $id close]
-  ::safepdf::cancelBind $w [list ::safepdf::noteDone $id close]
-  # break: the popup is gone after noteDone, so the Text class binding must not run.
-  ::safepdf::primaryBind $w.t Return \"[list ::safepdf::noteDone $id save]; break\"
+  bind $w <Escape> {::safepdf::noteEv escape}
+  ::safepdf::cancelBind $w {::safepdf::noteEv cancelbtn}
+  bind $w.t <Double-Button-1> {::safepdf::noteEv dblclick}
+  # break: Return never reaches the Text class binding (no newline); the window may be gone.
+  bind $w.t <Return> {::safepdf::noteEv enter; break}
+  bind $w.t <KP_Enter> {::safepdf::noteEv enter; break}
+  ::safepdf::primaryBind $w.t Return {::safepdf::noteEv newline; break}
+}
+proc ::safepdf::noteMode {mode} {
+  set w .note
+  if {![winfo exists $w]} return
+  pack forget $w.b.edit $w.b.del $w.b.save $w.b.cancel
+  if {$mode eq {edit}} {
+    $w.t configure -state normal -background #ffffe8
+    pack $w.b.cancel $w.b.save -side right -padx 4 -pady 4
+    wm title $w {Edit note}
+  } else {
+    $w.t configure -state disabled -background #f7f7ee
+    pack $w.b.edit -side right -padx 4 -pady 4
+    pack $w.b.del -side left -padx 4 -pady 4
+    wm title $w Note
+  }
   focus $w.t
 }
-proc ::safepdf::noteDone {id what} {
+proc ::safepdf::noteReload {text} {
+  if {![winfo exists .note.t]} return
+  set s [.note.t cget -state]
+  .note.t configure -state normal
+  .note.t delete 1.0 end
+  .note.t insert end $text
+  .note.t edit reset
+  .note.t configure -state $s
+}
+proc ::safepdf::noteNewline {} {
+  if {![winfo exists .note.t]} return
+  .note.t insert insert \\n
+  .note.t see insert
+}
+proc ::safepdf::noteRaise {} {
   if {![winfo exists .note]} return
-  set t [.note.t get 1.0 {end - 1 chars}]
+  raise .note
+  focus .note.t
+}
+# Closes the editor (idempotent; also when a document is opened or closed).
+proc ::safepdf::noteClose {} {
   destroy .note
   set ::safepdf::noteId {}
-  switch -- $what {
-    save { ::safepdf::emit noteSave $id $t }
-    delete { ::safepdf::emit noteDelete $id }
-    default { ::safepdf::emit noteClose $id $t }
-  }
-}
-# Note id was deleted elsewhere (Delete key, Edit → Delete mark, its highlight deleted): its
-# open popup goes too (called by Lean's deleteMark).
-proc ::safepdf::noteGone {id} {
-  if {[winfo exists .note] && $::safepdf::noteId eq $id} { destroy .note; set ::safepdf::noteId {} }
 }
 # Selection bubble, colour picker and Highlight pop-over (9.8), after PDF.js's editToolbar,
 # colorPicker and #editorHighlightParamsToolbar; positions come from Bubble.lean. Colours
@@ -2633,25 +2683,129 @@ def drawEditorMark (s : State) (sl : Slot) (m : Marks.Mark) (tags : String) : IO
           ["-tags", s!"{tags} ink"])
   | _ => pure ()
 
+/-! ### The note icon and its leader line (task 16.4) -/
+
+/-- The points of a glyph path (`Core.Write.Annots.GlyphSeg`, one subpath) for a Tk polygon
+with `-smooth raw` (task 16.4): the first knot, then per segment two control points and the
+next knot; a straight segment gets control points equal to its endpoints, and `close` adds
+such a segment back to the start unless the path is there already. The list is closed (its
+last point is its first), so Tk adds no segment of its own. -/
+def glyphKnots (segs : List SafePdf.Core.Write.Annots.GlyphSeg) : List (Rat × Rat) :=
+  let step (acc : Option (Rat × Rat) × (Rat × Rat) × Array (Rat × Rat))
+      (g : SafePdf.Core.Write.Annots.GlyphSeg) :=
+    let (start, cur, out) := acc
+    match g with
+    | .move x y => (some (x, y), (x, y), out.push (x, y))
+    | .line x y => (start, (x, y), ((out.push cur).push (x, y)).push (x, y))
+    | .curve x1 y1 x2 y2 x y => (start, (x, y), ((out.push (x1, y1)).push (x2, y2)).push (x, y))
+    | .close =>
+      match start with
+      | some p => if p == cur then acc else (start, p, ((out.push cur).push p).push p)
+      | none => acc
+  (segs.foldl step (none, (0, 0), #[])).2.2.toList
+
+-- The body: a start knot and eight segments, closed by its last curve; the fold: a start
+-- knot, two lines and the closing line.
+#guard (glyphKnots SafePdf.Core.Write.Annots.noteGlyph.body).length == 25 &&
+  (glyphKnots SafePdf.Core.Write.Annots.noteGlyph.body).head? ==
+    (glyphKnots SafePdf.Core.Write.Annots.noteGlyph.body).getLast?
+#guard glyphKnots SafePdf.Core.Write.Annots.noteGlyph.fold ==
+  [(19 / 2, 27 / 2), (19 / 2, 27 / 2), (19 / 2, 19 / 2), (19 / 2, 19 / 2),
+   (19 / 2, 19 / 2), (27 / 2, 19 / 2), (27 / 2, 19 / 2), (27 / 2, 19 / 2), (19 / 2, 27 / 2),
+   (19 / 2, 27 / 2)]
+#guard glyphKnots [.move 0 0, .curve 1 2 3 4 5 6, .close] ==
+  [(0, 0), (1, 2), (3, 4), (5, 6), (5, 6), (0, 0), (0, 0)]
+
+/-- A colour component in `[0, 1]` as a byte (rounded). -/
+def unitByte (v : Rat) : Nat := (v * 255 + 1 / 2).floor.toNat
+
+/-- The note glyph's outline and line colour (`noteGlyph.ink`) as `#rrggbb`. -/
+def noteInkHex : String :=
+  let (r, g, b) := SafePdf.Core.Write.Annots.noteGlyph.ink
+  Marks.rgbHex (unitByte r, unitByte g, unitByte b)
+
+/-- The fill of a note's folded corner: its colour times `noteGlyph.foldShade` (as the saved
+appearance's `noteIcon`). -/
+def foldHex (c : Marks.Color) : String :=
+  let k := SafePdf.Core.Write.Annots.noteGlyph.foldShade
+  let sh (n : Nat) : Nat := ((n : Rat) * k).floor.toNat
+  let (r, g, b) := c.rgb
+  Marks.rgbHex (sh r, sh g, sh b)
+
+#guard noteInkHex.toLower == "#3b3b44"
+#guard foldHex .yellow == Marks.rgbHex (Marks.Color.yellow.rgb.1 * 3 / 4,
+  Marks.Color.yellow.rgb.2.1 * 3 / 4, Marks.Color.yellow.rgb.2.2 * 3 / 4)
+
+/-- `v` moved into `[lo, hi]`. -/
+def clampTo (lo hi v : Rat) : Rat := max lo (min hi v)
+
+/-- The ends of the dashed leader line of a moved note icon (task 16.2/16.4, `Mark.iconMoved`):
+the point of the first quad `q` nearest to the icon box `ib`'s centre, and the point of `ib`
+nearest to that one (so the line runs between the facing edges, and has length zero when
+they touch). -/
+def leaderEnds (q ib : Box) : Pt × Pt :=
+  let c : Pt := ⟨(ib.llx + ib.urx) / 2, (ib.lly + ib.ury) / 2⟩
+  let a : Pt := ⟨clampTo q.llx q.urx c.x, clampTo q.lly q.ury c.y⟩
+  (a, ⟨clampTo ib.llx ib.urx a.x, clampTo ib.lly ib.ury a.y⟩)
+
+-- An icon above and right of the quad: from the quad's upper-right corner to the icon's
+-- lower-left one; an icon straight below: vertical, between the facing edges.
+#guard leaderEnds ⟨100, 700, 160, 710⟩ ⟨200, 750, 214, 764⟩ == (⟨160, 710⟩, ⟨200, 750⟩)
+#guard leaderEnds ⟨100, 700, 160, 710⟩ ⟨120, 600, 134, 614⟩ == (⟨127, 700⟩, ⟨127, 614⟩)
+
+/-- The canvas point of page point `p` on the page of slot `sl`. -/
+def Slot.pt (sl : Slot) (p : Pt) : Rat × Rat :=
+  let (x, y, _, _) := sl.rect ⟨p.x, p.y, p.x, p.y⟩
+  (x, y)
+
+/-- Draws the note icon (task 16.4) in the page-space icon box `ib` on the page of slot `sl`
+in colour `c`: `Core.Write.Annots.noteGlyph`, the geometry of the saved appearance, scaled
+to the box (`noteSide` page units) and mapped point by point through the page transform, so
+on a rotated page it turns with the page as the renderer turns the saved icon; drawn by
+`::safepdf::noteIcon` with `-smooth raw` polygons (tags `tags note`). -/
+def drawNoteIcon (sl : Slot) (ib : Box) (c : Marks.Color) (tags : String) : IO Unit := do
+  let g := SafePdf.Core.Write.Annots.noteGlyph
+  let k := (ib.urx - ib.llx) / SafePdf.Core.Write.Annots.noteSide
+  let at' (x y : Rat) : Rat × Rat := sl.pt ⟨ib.llx + x * k, ib.lly + y * k⟩
+  let flat (ps : List (Rat × Rat)) : String :=
+    " ".intercalate (ps.flatMap fun (x, y) => let (a, b) := at' x y; [num a, num b])
+  let lines := g.lines.flatMap fun (a, b) => [a, b]
+  let z := sl.vp.zoom * k
+  discard <| run ["::safepdf::noteIcon", ".c", flat (glyphKnots g.body), flat (glyphKnots g.fold),
+    flat lines, c.hex, foldHex c, noteInkHex, num (max 1 (g.outline * z)),
+    num (max 1 (g.lineWidth * z)), s!"{tags} note"]
+
+/-- Draws the canvas items of note `m` on the page of slot `sl` (tags `tags`): the dashed
+quads it is anchored to, the dashed leader line from a moved icon to its first quad
+(`Mark.iconMoved`, task 16.4), and, when `icon` is set, its icon (`drawNoteIcon`). -/
+def drawNote (sl : Slot) (m : Marks.Mark) (tags : String) (icon : Bool) : IO Unit := do
+  let bx := sl.vp.box
+  for q in m.quads do
+    let (x0, y0, x1, y1) := sl.rect q
+    discard <| run [".c", "create", "rectangle", toString x0.floor, toString y0.floor,
+      toString x1.ceil, toString y1.ceil, "-outline", "#c99a00", "-dash", "4 2",
+      "-width", "1", "-tags", tags]
+  let ib? := m.iconBox bx
+  if m.iconMoved then
+    if let (some q, some ib) := (m.quads.head?, ib?) then
+      let (a, b) := leaderEnds q ib
+      let (ax, ay) := sl.pt a
+      let (bx', by') := sl.pt b
+      discard <| run [".c", "create", "line", num ax, num ay, num bx', num by', "-fill",
+        "#c99a00", "-dash", "4 2", "-width", "1", "-tags", s!"{tags} leader"]
+  if icon then
+    if let some ib := ib? then drawNoteIcon sl ib m.color tags
+
 /-- Draws the canvas items of the marks of the page of slot `sl` (tag `mark`, task 9.4): note
-icons (`::safepdf::noteIcon`, tag `note` and `mID`), the dashed quads a note is anchored to,
-and the outline of the selected mark (tag `marksel`). Highlight fills are pixels
-(`showPhoto`). -/
+icons (`drawNote`, tag `note` and `mID`; a saved note's icon is drawn by the renderer, a
+comment's by the viewer), the dashed quads a note is anchored to and its leader line, and the
+outline of the selected mark (tag `marksel`). Highlight fills are pixels (`showPhoto`). -/
 def drawMarks (s : State) (sl : Slot) : IO Unit := do
   let bx := sl.vp.box
   for m in visibleMarks s sl.place.page do
     let tags := s!"mark m{m.id}"
     if m.isNote then
-      for q in m.quads do
-        let (x0, y0, x1, y1) := sl.rect q
-        discard <| run [".c", "create", "rectangle", toString x0.floor, toString y0.floor,
-          toString x1.ceil, toString y1.ceil, "-outline", "#c99a00", "-dash", "4 2",
-          "-width", "1", "-tags", tags]
-      if let some ib := (if s.marks.isSaved m.id && !s.marks.isComment m then none
-          else m.iconBox bx) then
-        let (x0, y0, x1, y1) := sl.rect ib
-        discard <| run ["::safepdf::noteIcon", ".c", toString x0.floor, toString y0.floor,
-          toString x1.ceil, toString y1.ceil, m.color.hex, s!"{tags} note"]
+      drawNote sl m tags (!s.marks.isSaved m.id || s.marks.isComment m)
     if (!s.marks.isSaved m.id || (m.isFreeText && !s.paintsHelvetica)) &&
         (s.ftEdit.bind (·.id)) != some m.id then
       drawEditorMark s sl m tags
@@ -4249,7 +4403,8 @@ def openWith (st : IO.Ref State) (path : String) (load : IO (Except String Doc))
   clearPages st
   discard <| run ["::safepdf::attClear"]
   fillLayers st
-  discard <| run ["destroy", ".note"]
+  discard <| run ["::safepdf::noteClose"]
+  st.modify ({ · with noteMode := .closed })
   discard <| run ["destroy", ".c.ft"]
   discard <| run [".c", "delete", "ftedit", "inkcur"]
   fillOutline st
@@ -4863,19 +5018,21 @@ def importStatus (name : String) (added dups : Nat) (rep : Xfdf.Report) : String
 #guard importStatus "a.xfdf" 3 1 {} == "a.xfdf: 3 imported, 1 already present, 0 skipped"
 
 /-- **Import annotations…** (File menu, `»` menu): reads the XFDF file `path` (else asks for
-one, `::safepdf::askXfdfOpen`) with the document's page count as bound, adds its marks to the
+one, `::safepdf::askXfdfOpen`) with the document's page count as bound and its page boxes
+(`Save.pageBox`, task 16.4), adds its marks to the
 store as unsaved marks (`Xfdf.importItems`: marks already present are not added again) and
 redraws. A refused or unreadable file only shows its error in the status line. -/
 def importXfdf (st : IO.Ref State) (path : Option String := none) : IO Unit := do
   let s ← st.get
-  let (some pdf, some _) := (s.path, s.doc) | return
+  let (some pdf, some doc) := (s.path, s.doc) | return
   let path ← match path with
     | some p => pure p
     | none => run ["::safepdf::askXfdfOpen", ← dialogDirOf s pdf (write := false)]
   if path.isEmpty then
     setStatus "import cancelled"
     return
-  match ← Xfdf.readFile {} path (pages := some s.pageCount) with
+  -- Task 16.4: the page boxes place a moved icon's default exactly on non-Letter pages.
+  match ← Xfdf.readFile {} path (pages := some s.pageCount) (boxes := Save.pageBox doc) with
   | .error e => setStatus s!"cannot import {baseName path}: {e}"
   | .ok rep =>
     let s ← st.get
@@ -4996,7 +5153,8 @@ def closeFile (st : IO.Ref State) : IO Unit := do
   workerStop st
   fillLayers st
   discard <| run ["pack", "forget", ".find", ".goto"]
-  discard <| run ["destroy", ".note"]
+  discard <| run ["::safepdf::noteClose"]
+  st.modify ({ · with noteMode := .closed })
   discard <| run ["::safepdf::popHide"]
   discard <| run ["::safepdf::btnToggled", ".bar.highlight", "0"]
   discard <| run ["::safepdf::btnToggled", ".bar.select",
@@ -5584,21 +5742,138 @@ def highlight (st : IO.Ref State) (color : Option String) : IO Unit := do
     | _, some c => setStatus s!"highlight colour: {c.name} (select text, then Highlight)"
     | _, none => setStatus "select text first (drag over it or double-click a word), then Highlight"
 
-/-- Opens the popup of note `id` next to its icon. -/
-def openNote (st : IO.Ref State) (id : Nat) : IO Unit := do
+/-! ### The note editor (task 16.4, the mode machine `Note.step`) -/
+
+/-- The note editor's mode, closed when the `.note` window is gone (a document was opened or
+closed, or the window was destroyed otherwise). -/
+def noteModeNow (st : IO.Ref State) : IO Note.Mode := do
+  let m := (← st.get).noteMode
+  if m.isOpen && (← try run ["winfo", "exists", ".note"] catch _ => pure "0") != "1" then
+    st.modify ({ · with noteMode := .closed })
+    return .closed
+  return m
+
+/-- The text the note editor shows now (empty when it is closed). -/
+def noteShown : IO String := do
+  try run [".note.t", "get", "1.0", "end - 1 chars"] catch _ => pure ""
+
+/-- Opens the editor window of note `id` showing `text` next to the note's icon (the
+`openWindow` effect); at the top left of the page canvas when the icon is not laid out. -/
+def noteWindow (st : IO.Ref State) (id : Nat) (text : String) : IO Unit := do
   let s ← st.get
-  let some m := s.marks.find? id | return
-  let some sl := slotOf s m.page | return
-  let some ib := m.iconBox sl.vp.box | return
-  let (_, y0, x1, _) := sl.rect ib
-  let (some vx, some vy) := (View.parseDecimal (← run [".c", "canvasx", "0"]),
-    View.parseDecimal (← run [".c", "canvasy", "0"])) | return
   let (some rx, some ry) := ((← run ["winfo", "rootx", ".c"]).toInt?,
     (← run ["winfo", "rooty", ".c"]).toInt?) | return
-  let x := rx + (x1 - vx).ceil + 8
-  let y := ry + (y0 - vy).floor
-  discard <| run ["::safepdf::noteEdit", toString id, m.text, toString (max 0 x),
+  let mut x : Int := rx + 40
+  let mut y : Int := ry + 40
+  if let some m := s.marks.find? id then
+    if let some sl := slotOf s m.page then
+      if let some ib := m.iconBox sl.vp.box then
+        let (_, y0, x1, _) := sl.rect ib
+        if let (some vx, some vy) := (View.parseDecimal (← run [".c", "canvasx", "0"]),
+            View.parseDecimal (← run [".c", "canvasy", "0"])) then
+          x := rx + (x1 - vx).ceil + 8
+          y := ry + (y0 - vy).floor
+  discard <| run ["::safepdf::noteOpen", toString id, text, toString (max 0 x),
     toString (max 0 y)]
+
+/-- Stores `text` into note `id` (the editor's `save` effect; Save, Return, a click-away). -/
+def noteSave (st : IO.Ref State) (idS text : String) : IO Unit := do
+  let some id := idS.toNat? | return
+  let s ← st.get
+  let some m := s.marks.find? id | return
+  if m.text == text then
+    setStatus "note unchanged"
+    return
+  st.modify ({ · with marks := s.marks.setText id text })
+  marksChanged st
+  if !(← updatePreview st) then drawOverlay st
+  setStatus s!"note saved ({text.length} characters)"
+
+/-- Removes mark `id` and, for a highlight, its comment (`Marks.Store.removeWithComment`);
+the note editor is not told (`deleteMark` tells it). -/
+def deleteMarkCore (st : IO.Ref State) (id : Nat) : IO Unit := do
+  let s ← st.get
+  let some m := s.marks.find? id | return
+  st.modify ({ · with marks := s.marks.removeWithComment id,
+                      markSel := if s.markSel == some id then none else s.markSel })
+  marksChanged st
+  if !(← updatePreview st) then repaint st
+  setStatus s!"{markName m} deleted"
+
+/-- Carries out one effect of the note editor (`Note.Effect`, task 16.4). Texts reach Tcl as
+words (`run` quotes every word), never as script. -/
+def noteApply (st : IO.Ref State) : Note.Effect → IO Unit
+  | .save id t => noteSave st (toString id) t
+  | .delete id => deleteMarkCore st id
+  | .reload t => discard <| run ["::safepdf::noteReload", t]
+  | .newline => discard <| run ["::safepdf::noteNewline"]
+  | .closeWindow => discard <| run ["::safepdf::noteClose"]
+  | .openWindow id t => noteWindow st id t
+  | .raise => discard <| run ["::safepdf::noteRaise"]
+  | .view => discard <| run ["::safepdf::noteMode", "view"]
+  | .edit => discard <| run ["::safepdf::noteMode", "edit"]
+
+/-- The status line after a step of the note editor from mode `m` to `m'` with effects `fx`
+(`none`: keep what the effects said, e.g. `noteSave`'s "note saved"). -/
+def noteStepStatus (m m' : Note.Mode) (e : Note.Event) (fx : List Note.Effect) :
+    Option String :=
+  let deleted := fx.any fun | .delete _ => true | _ => false
+  let saved := fx.any fun | .save .. => true | _ => false
+  let opened := fx.any fun | .openWindow .. => true | _ => false
+  let reloaded := fx.any fun | .reload _ => true | _ => false
+  let isEdit : Note.Mode → Bool := fun | .edit _ => true | _ => false
+  if deleted then
+    some (if e == .deleteButton then "note deleted" else "empty note removed")
+  else if saved then none
+  else if isEdit m' && !(isEdit m && m.id? == m'.id?) then
+    some "editing the note: Return saves, Ctrl+Return starts a new line, Escape cancels"
+  else if opened then
+    some "note: double-click the text (or Edit) to change it"
+  else if reloaded && isEdit m && !isEdit m' then some "note edits discarded"
+  else match e with
+    | .enter _ | .saveButton _ => if isEdit m then some "note unchanged" else none
+    | _ => none
+
+#guard noteStepStatus .closed (.view 1) (.openNote 1 "") [.openWindow 1 "a", .view] ==
+  some "note: double-click the text (or Edit) to change it"
+#guard noteStepStatus (.view 1) (.edit 1) .doubleClick [.edit] ==
+  some "editing the note: Return saves, Ctrl+Return starts a new line, Escape cancels"
+#guard noteStepStatus (.edit 1) (.view 1) (.escape "x") [.reload "a", .view] ==
+  some "note edits discarded"
+#guard noteStepStatus (.edit 1) .closed (.clickAway "") [.delete 1, .closeWindow] ==
+  some "empty note removed"
+#guard noteStepStatus (.edit 1) (.view 1) (.enter "b") [.save 1 "b", .view] == none
+#guard noteStepStatus (.edit 1) (.view 1) (.enter "a") [.view] == some "note unchanged"
+
+/-- **One step of the note editor** (task 16.4): `Note.step` on the store as it is now and the
+current mode, then its effects in order (`noteApply`), then the status line
+(`noteStepStatus`). Every way the editor changes goes through here: the editor's own keys and
+buttons (`noteEvent`), opening a note (`openNote`), the click-away and Escape dismissals
+(`dismiss`), and a store changed elsewhere (`changed`, from `deleteMark` and `undoRedo`). -/
+def noteStep (st : IO.Ref State) (e : Note.Event) : IO Unit := do
+  let m ← noteModeNow st
+  let (m', fx) := Note.step (← st.get).marks m e
+  st.modify ({ · with noteMode := m' })
+  for x in fx do noteApply st x
+  if let some msg := noteStepStatus m m' e fx then setStatus (← keyText msg)
+
+/-- Opens the editor of note `id` (a click on its icon, a new note, a highlight's Comment):
+the `open` event of `Note.step` (a new note opens in edit, any other in view; another open
+note is closed first as by a click-away). -/
+def openNote (st : IO.Ref State) (id : Nat) : IO Unit := do
+  noteStep st (.openNote id (← noteShown))
+
+/-- Handles `noteEv WORD [TEXT]` from the editor window (`::safepdf::noteEv`;
+`Note.Event.ofWords`). Unknown words are ignored. -/
+def noteEvent (st : IO.Ref State) (words : List String) : IO Unit := do
+  if let some e := Note.Event.ofWords words then noteStep st e
+
+/-- Removes mark `id` (Delete, Edit → Delete mark, a highlight's bubble Delete); the note
+editor is told (`changed`: it closes when its note went, the note or a deleted highlight's
+comment). -/
+def deleteMark (st : IO.Ref State) (id : Nat) : IO Unit := do
+  deleteMarkCore st id
+  noteStep st .changed
 
 /-- Handles `note [X Y]` (Edit → Add note…, the selection bubble's Add comment, or the context
 menu at window position `(X, Y)`). Without a position: a note anchored to the selection on the
@@ -5626,7 +5901,7 @@ def addNote (st : IO.Ref State) (pos : Option (Int × Int)) : IO Unit := do
   if let some (pg, pt) := click then
     -- A click on another page than the selection is never inside it.
     anchor := Marks.noteAnchor (if pg == selPage then selQs else []) (some pt)
-    page := if (anchor.map fun | .quads _ => true | _ => false) == some true then selPage else pg
+    page := if (anchor.map fun | .quads _ _ => true | _ => false) == some true then selPage else pg
   else if pos.isNone then
     anchor := Marks.noteAnchor selQs none
     page := selPage
@@ -5640,7 +5915,7 @@ def addNote (st : IO.Ref State) (pos : Option (Int × Int)) : IO Unit := do
           setStatus s!"page {m.page + 1}: comment of the {m.color.name} highlight"
           openNote st id
           return
-        anchor := some (.quads m.quads)
+        anchor := some (.quads m.quads none)
         page := m.page
         color := m.color
   if anchor.isNone then
@@ -5653,47 +5928,9 @@ def addNote (st : IO.Ref State) (pos : Option (Int × Int)) : IO Unit := do
   st.modify ({ · with marks, markSel := some id, sel := none })
   marksChanged st
   repaint st
-  setStatus s!"page {page + 1}: note added (type its text, then Save)"
   openNote st id
-
-/-- Handles `noteSave ID TEXT` from the note popup. -/
-def noteSave (st : IO.Ref State) (idS text : String) : IO Unit := do
-  let some id := idS.toNat? | return
-  let s ← st.get
-  let some m := s.marks.find? id | return
-  if m.text == text then
-    setStatus "note unchanged"
-    return
-  st.modify ({ · with marks := s.marks.setText id text })
-  marksChanged st
-  if !(← updatePreview st) then drawOverlay st
-  setStatus s!"note saved ({text.length} characters)"
-
-/-- Removes mark `id` (Delete, Edit → Delete mark, the note popup's Delete). -/
-def deleteMark (st : IO.Ref State) (id : Nat) : IO Unit := do
-  let s ← st.get
-  let some m := s.marks.find? id | return
-  st.modify ({ · with marks := s.marks.removeWithComment id,
-                      markSel := if s.markSel == some id then none else s.markSel })
-  marksChanged st
-  if !(← updatePreview st) then repaint st
-  -- An open popup of a note that is gone now (the note, or a deleted highlight's comment).
-  if let some nid := (← run ["set", "::safepdf::noteId"]).toNat? then
-    if ((← st.get).marks.find? nid).isNone then discard <| run ["::safepdf::noteGone", toString nid]
-  setStatus s!"{markName m} deleted"
-
-/-- Handles `noteClose ID TEXT`: the note popup closed without Save (Escape, Cancel, the
-window's close button; task 9.r12) showing `TEXT`; `Marks.Store.onUnsavedClose` decides
-between keeping the stored text, saving the typed text of a new note, and deleting an empty
-note (the Delete path: a highlight's comment goes, the highlight stays). -/
-def noteClose (st : IO.Ref State) (idS text : String) : IO Unit := do
-  let some id := idS.toNat? | return
-  match (← st.get).marks.onUnsavedClose id text with
-  | .keep => if ((← st.get).marks.find? id).isSome then setStatus "note edits discarded"
-  | .save t => noteSave st idS t
-  | .delete =>
-    deleteMark st id
-    setStatus "empty note removed"
+  setStatus (← keyText s!"page {page + 1}: note added (type its text; Return saves, \
+    Ctrl+Return starts a new line, Escape cancels)")
 
 /-- Handles `markDelete`: removes the selected mark. -/
 def markDelete (st : IO.Ref State) : IO Unit := do
@@ -5839,15 +6076,17 @@ def openTransients (st : IO.Ref State) : IO (List Toolbar.Transient) := do
     | .goto => goto
     | .find => find
 
-/-- Closes transient `t` the way its own Close does: the note popup through `noteDone … close`
-(task 9.r12: a typed text is kept, an empty new note removed; never a bare `destroy .note`),
-the bars through `hideFind` / `hideGoto`, the picker and the pop-overs in the tool state
-(`Transient.closeUi`: the tool and the mode stay on). -/
-def dismiss (st : IO.Ref State) (t : Toolbar.Transient) : IO Unit := do
+/-- Closes transient `t` the way its own Close does: the note editor through the mode machine
+(task 16.4, `Note.step`): `escape` for Escape (`esc`; in edit it only leaves edit mode,
+`Note.escapeCloses`), else `clickAway` (edit: the text is saved, a blank note removed; view:
+closed, 9.r12), never a bare `destroy .note`; the bars through `hideFind` / `hideGoto`, the
+picker and the pop-overs in the tool state (`Transient.closeUi`: the tool and the mode stay
+on). -/
+def dismiss (st : IO.Ref State) (t : Toolbar.Transient) (esc : Bool := false) : IO Unit := do
   match t with
   | .note =>
-    let id ← try run ["set", "::safepdf::noteId"] catch _ => pure ""
-    discard <| run ["::safepdf::noteDone", id, "close"]
+    let shown ← noteShown
+    noteStep st (if esc then .escape shown else .clickAway shown)
   | .goto => discard <| run ["::safepdf::hideGoto"]
   | .find => discard <| run ["::safepdf::hideFind"]
   | .picker =>
@@ -5861,7 +6100,14 @@ def dismiss (st : IO.Ref State) (t : Toolbar.Transient) : IO Unit := do
 the open transients it lies outside of (`Toolbar.onClick`). The press is not consumed: the
 widget's own bindings have already run (the binding sits on the tag `all`). -/
 def clickAway (st : IO.Ref State) (w : String) : IO Unit := do
-  for t in Toolbar.onClick (← openTransients st) w do dismiss st t
+  -- Task 16.4: a press on the icon of the note being shown (to drag it, or the second press
+  -- of a double click) is not a click-away for its editor.
+  let keep := (← st.get).keepNote
+  st.modify ({ · with keepNote := false })
+  for t in Toolbar.onClick (← openTransients st) w do
+    match t with
+    | .note => if !keep then dismiss st t
+    | _ => dismiss st t
 
 /-- Handles `opening find` / `opening goto` (task 10.6): before a bar opens, its rival closes
 (`Toolbar.onOpen`; the pop-overs' rivalry is in `Bubble.Ui`). -/
@@ -5881,7 +6127,7 @@ picker with it) and ends a drawing session; the Highlight tool and the Add text 
 stay on. -/
 def escape (st : IO.Ref State) : IO Unit := do
   let closed := Toolbar.onEscape (← openTransients st)
-  for t in closed do dismiss st t
+  for t in closed do dismiss st t (esc := true)
   if closed.isEmpty then discard <| escapeWindow st
   st.modify fun s => { s with ui := { s.ui with picker := false }, sel := none, markSel := none,
                               pressPt := none, inkSession := none }
@@ -6116,14 +6362,90 @@ def inkMove (st : IO.Ref State) (wx wy : Int) (final : Bool) : IO Unit := do
         discard <| run ["::safepdf::inkAdd", num x, num y]
   if final then inkEnd st
 
+/-- The marks a click can hit: all of them, or none of the highlights while "Show all" is off
+(task 9.8). -/
+def hittable (s : State) : Marks.Store :=
+  if s.ui.showAll then s.marks
+  else { s.marks with marks := s.marks.marks.filter (!·.isHighlight) }
+
+/-- The note whose icon is the topmost mark under page point `p` of page `pg` (task 16.4: a
+press there starts a drag of the note; its quads do not). -/
+def noteIconAt (s : State) (pg : Nat) (p : Pt) : Option Marks.Mark := do
+  let sl ← slotOf s pg
+  let id ← (hittable s).hitAt sl.vp.box pg p
+  let m ← s.marks.find? id
+  if m.isNote && (m.iconBox sl.vp.box).any (Marks.Box.contains · p) then some m else none
+
+/-- How far (in pixels, along x plus along y) the pointer must move after a press on a note
+icon before the press is a drag (task 16.4): less is a click, which opens the note, so a
+click or a double click is never a tiny move. -/
+def noteDragPx : Rat := 4
+
+/-- The status line after note `m` (before the move) was dragged to `moved`. -/
+def noteMoveStatus (s : Marks.Store) (m moved : Marks.Mark) : String :=
+  match moved.kind with
+  | .note _ (.quads _ none) => "the note's icon is back at its place"
+  | .note _ (.quads _ (some _)) =>
+    if s.isComment m then
+      s!"comment moved (it stays the comment of its {m.color.name} highlight; the dashed \
+        line leads to it)"
+    else "note moved (it stays anchored to its text; the dashed line leads to it)"
+  | _ => "note moved"
+
+/-- A drag of note `id` from page point `p0` to `p` on the page of slot `sl` (task 16.4):
+past `noteDragPx` its canvas items follow the pointer (drawn again at the moved place,
+`Store.moveNote`, with the leader line of a moved comment; a saved note, drawn by the
+renderer, gets its icon on the canvas while dragged) and the cursor is a move cursor. On
+release a drag moves the note (`Store.moveNote`: one undo step) and redraws it, saved notes
+through the preview as moved saved free text and ink; a release before `noteDragPx` is a
+click: the note is selected and its editor opens (`openNote`). -/
+def noteDrag (st : IO.Ref State) (sl : Slot) (id : Nat) (p0 p : Pt) (final : Bool) :
+    IO Unit := do
+  let s ← st.get
+  let some m := s.marks.find? id | return
+  let dx := p.x - p0.x
+  let dy := p.y - p0.y
+  let far := sl.vp.zoom * (max dx (-dx) + max dy (-dy)) ≥ noteDragPx
+  let bx := sl.vp.box
+  if !final then
+    st.modify ({ · with moveFrom := some (id, p0, p) })
+    let shown := if far then m.moveIcon bx dx dy else m
+    discard <| run [".c", "delete", s!"m{id}"]
+    drawNote sl shown s!"mark m{id}" true
+    if let some ib := shown.iconBox bx then
+      let (x0, y0, x1, y1) := sl.rect ib
+      discard <| run [".c", "create", "rectangle", toString (x0.floor - 2),
+        toString (y0.floor - 2), toString (x1.ceil + 2), toString (y1.ceil + 2),
+        "-outline", "#0060df", "-width", "2", "-tags", s!"mark m{id} marksel"]
+    setCursor (if far then "fleur" else "hand2")
+    if far then setStatus "moving the note (release to drop it)"
+    return
+  st.modify ({ · with moveFrom := none })
+  if far then
+    let marks := s.marks.moveNote bx id dx dy
+    st.modify ({ · with marks, markSel := some id })
+    marksChanged st
+    if !(← updatePreview st) then drawOverlay st
+    refreshCursor st
+    setStatus (noteMoveStatus s.marks m ((marks.find? id).getD m))
+  else
+    st.modify ({ · with markSel := some id })
+    drawOverlay st
+    refreshCursor st
+    openNote st id
+
 /-- A drag of a free text or drawing (task 9.9): its canvas items follow the pointer; on
-release the mark is moved by the distance dragged (`Marks.Store.translate`). -/
+release the mark is moved by the distance dragged (`Marks.Store.translate`). A note is
+dragged by `noteDrag` (task 16.4). -/
 def moveDrag (st : IO.Ref State) (wx wy : Int) (final : Bool) : IO Unit := do
   let s ← st.get
   let some (id, p0, last) := s.moveFrom | return
   let some m := s.marks.find? id | return
   let some sl := slotOf s m.page | return
   let some p ← pagePointOn st m.page wx wy | return
+  if m.isNote then
+    noteDrag st sl id p0 p final
+    return
   let (ax, ay, _, _) := sl.rect ⟨last.x, last.y, last.x, last.y⟩
   let (bx, by', _, _) := sl.rect ⟨p.x, p.y, p.x, p.y⟩
   discard <| run [".c", "move", s!"m{id}", num (bx - ax), num (by' - ay)]
@@ -6143,7 +6465,8 @@ edit (task 10.7, `Marks.History`): an open text box is committed first (its edit
 step undone); the marks go back (forward) one step and are drawn again — saved marks through
 the preview (9.5g), so a saved mark whose edit or deletion is undone shows as in the file and
 the title's `*` goes when nothing is left to save. The selection is kept when its mark is
-still there; a drawing session ends; an open note popup whose note is gone or changed closes. -/
+still there; a drawing session ends; the note editor is told (`changed`: it closes when its note
+is gone, shows the restored text in view mode). -/
 def undoRedo (st : IO.Ref State) (undo : Bool) : IO Unit := do
   if (← st.get).doc.isNone then return
   discard <| commitFt st
@@ -6157,9 +6480,9 @@ def undoRedo (st : IO.Ref State) (undo : Bool) : IO Unit := do
                       moveFrom := none })
   marksChanged st
   if !(← updatePreview st) then repaint st
-  if let some nid := (← run ["set", "::safepdf::noteId"]).toNat? then
-    if ((marks.find? nid).map (·.text)) != ((s.marks.find? nid).map (·.text)) then
-      discard <| run ["::safepdf::noteGone", toString nid]
+  -- Task 16.4: the note editor reloads the stored text in view (keeps the edits in edit) and
+  -- closes when its note is gone (`Note.Event.changed`).
+  noteStep st .changed
   let n := (if undo then h.future else h.past).length
   let left := if undo then h.past.length else h.future.length
   setStatus (← keyText (if undo then
@@ -6208,7 +6531,7 @@ def selStatus (st : IO.Ref State) : IO Unit := do
 /-- Mouse press at window position `(wx, wy)`: clears the selection and remembers the page
 point where a drag starts. -/
 def press (st : IO.Ref State) (wx wy : Int) : IO Unit := do
-  st.modify ({ · with bubblePress := false, moveFrom := none })
+  st.modify ({ · with bubblePress := false, moveFrom := none, keepNote := false })
   if ← bubbleClick st wx wy then return
   -- Task 9.9: a click elsewhere commits an open text box (and does nothing else, as PDF.js);
   -- in Draw mode a press starts a stroke; a press on a free text or drawing selects it and
@@ -6226,6 +6549,17 @@ def press (st : IO.Ref State) (wx wy : Int) : IO Unit := do
       drawOverlay st
       let dbl := if isFt m then "; double-click edits it" else ""
       setStatus s!"{markName m} selected (drag to move it; Delete removes it{dbl})"
+      return
+    -- Task 16.4: a press on a note icon may start a drag of the note (`noteDrag`); released
+    -- in place it opens the note. A press on the icon of the note being shown keeps its
+    -- editor open (`keepNote`, read by the click-away that follows).
+    if let some m := noteIconAt (← st.get) pg p then
+      let shownId := (← noteModeNow st).id?
+      st.modify fun s => { s with sel := none, pressPt := none, markSel := some m.id,
+                                  moveFrom := some (m.id, p, p), keepNote := shownId == some m.id,
+                                  ui := { s.ui with picker := false } }
+      drawOverlay st
+      setStatus "note selected (drag the icon to move it; a click opens it, Delete removes it)"
       return
   st.modify fun s => { s with sel := none, pressPt := none, markSel := none,
                               ui := { s.ui with picker := false } }
@@ -6278,7 +6612,7 @@ def dragTo (st : IO.Ref State) (wx wy : Int) (final : Bool) : IO Unit := do
 
 /-- Double click at `(wx, wy)`: selects the word of the nearest glyph (`Select.wordAt`). -/
 def selectWord (st : IO.Ref State) (wx wy : Int) : IO Unit := do
-  st.modify ({ · with pressPt := none, moveFrom := none })
+  st.modify ({ · with pressPt := none, moveFrom := none, keepNote := false })
   let s ← st.get
   -- The second click of a double click on the bubble is not a word selection (task 9.8).
   if let some (cx, cy) ← canvasPos wx wy then
@@ -6295,6 +6629,14 @@ def selectWord (st : IO.Ref State) (wx wy : Int) : IO Unit := do
       if let .freeText t pos sz c := m.kind then
         st.modify ({ · with markSel := some m.id })
         ftOpenAt st (some m.id) pg pos t sz c
+      return
+    -- Task 16.4: a double click on a note icon edits the note (its first click opened it;
+    -- this press is no click-away for it).
+    if let some m := noteIconAt s pg p then
+      st.modify ({ · with markSel := some m.id })
+      if (← noteModeNow st).id? != some m.id then openNote st m.id
+      st.modify ({ · with keepNote := true })
+      noteStep st .doubleClick
       return
   let some (pg, p) ← pagePointAt st wx wy | return
   match ← pageIndex st pg with
@@ -7066,6 +7408,9 @@ def smokeMarks (st : IO.Ref State) (dir : String) : IO Unit := do
   out := out.push s!"note-popup-text-ok: {shown == text1}"
   let text2 := "Edited: ünïcode ✓"
   try
+    -- Task 16.4: a reopened note is read-only until Edit (or a double click).
+    out := out.push s!"note-reopened-state: {← run [".note.t", "cget", "-state"]}"
+    discard <| run [".note.b.edit", "invoke"]
     discard <| run [".note.t", "delete", "1.0", "end"]
     discard <| run [".note.t", "insert", "end", text2]
     discard <| run [".note.b.save", "invoke"]
@@ -7274,14 +7619,16 @@ def smokeBubble (st : IO.Ref State) (dir : String) : IO Unit := do
   out := out.push s!"before-escape: {← kindName} {← run ["winfo", "ismapped", ".hlbar"]} {← count}"
   sendKey "Escape"
   out := out.push s!"after-escape: {← kindName} {← tagCount "bub"} {← run ["winfo", "ismapped", ".hlbar"]} {(← st.get).ui.tool}"
-  -- 13. Tool off (Edit menu); a selection's bubble goes on Escape and on a page change.
+  -- 13. Tool off (Edit menu); a selection's bubble goes on Escape and on a page change. The
+  -- drags run from the end of `world` back to its start: the `safe` comment's icon covers the
+  -- start of `world`, and since task 16.4 a press on a note icon drags the note.
   discard <| run [".menubar.edit", "invoke", Menu.Cmd.hlTool.label]
   out := out.push s!"tool-off: {(← st.get).ui.tool} {← run ["set", Menu.hlToolVar]}"
-  dragSel wa wb
+  dragSel (wb - 1) wa
   out := out.push s!"float-again: {← kindName} {← count}"
   sendKey "Escape"
   out := out.push s!"float-escape: {← kindName} {(← st.get).sel.isSome}"
-  dragSel wa wb
+  dragSel (wb - 1) wa
   sendKey "End"
   out := out.push s!"page-change: {(← st.get).page + 1} {← kindName} {← tagCount "bub"}"
   IO.FS.writeFile (file "bubble.txt") ("\n".intercalate out.toList ++ "\n")
@@ -7325,7 +7672,7 @@ def saveKit (st : IO.Ref State) : SaveKit where
   status := run [".status", "cget", "-text"]
 
 /-- Adds a note at page point `(x, y)` of the shown page through the context menu, with
-`text`. -/
+`text` (typed in edit mode, Save, then Escape closes the editor). -/
 def smokeNoteAt (st : IO.Ref State) (x y : Rat) (text : String) : IO Unit := do
   let some npos ← boxWindowPos st ⟨x, y, x, y⟩ | return
   sendEvent ".c" "<ButtonPress-3>" ["-x", npos.1, "-y", npos.2]
@@ -7333,6 +7680,8 @@ def smokeNoteAt (st : IO.Ref State) (x y : Rat) (text : String) : IO Unit := do
   discard <| run ["update", "idletasks"]
   discard <| run [".note.t", "insert", "end", text]
   discard <| run [".note.b.save", "invoke"]
+  -- Task 16.4: Save shows the note in view mode; Escape there closes the editor.
+  discard <| run ["::safepdf::noteEv", "escape"]
 
 /-- The note text of the save smoke steps (Tcl metacharacters and non-ASCII). -/
 def smokeNoteText : String := "Saved note [exit 7] $HOME {x\" ü ✓"
@@ -8435,11 +8784,11 @@ def smokeR4 (st : IO.Ref State) (dir : String) : IO Unit := do
           let s ← st.get
           let added := s.marks.marks.toList.drop n0
           let anchored := added.any fun m => match m.kind with
-            | .note _ (.quads qs) => qs == quads && !qs.isEmpty
+            | .note _ (.quads qs _) => qs == quads && !qs.isEmpty
             | _ => false
           out := out.push s!"comment: added={added.length} note-on-selection={anchored} popup={← run ["winfo", "exists", ".note"]} bubble-after={s.bubble.isSome} sel-after={s.sel.isSome}"
-          if let some m := added.head? then
-            discard <| run ["::safepdf::noteDone", toString m.id, "save"]
+          if let some _ := added.head? then
+            discard <| run ["::safepdf::noteEv", "savebtn"]
             discard <| run ["update"]
         | none => out := out.push "bubble: none"
   -- (c) The outline toggle at Page Fit.
@@ -9462,15 +9811,16 @@ task 9.r12, script case 1t) on the text PDF of `smokeText`. Each line of `notecl
 the notes left (`notes=`), whether a note icon is on the canvas (`icons=`), whether the popup
 is open (`popup=`) and the case's note text or state:
 `menu-esc` (Edit → Add note…, Escape in the text widget: removed, no icon),
-`typed-esc` (context menu, typed text, Escape: kept with the text), `saved-clear-esc` (that
-note made saved, reopened by a click on its icon, cleared, Escape: kept, still saved),
+`typed-esc` (context menu, typed text, Escape: kept with the text, shown in view mode since
+task 16.4), `saved-clear-esc` (that note made saved, reopened by a click on its icon in view
+mode, read-only: the clear does nothing, Escape closes: kept, still saved),
 `saved-empty-esc` (an empty saved note, reopened by a click: removed, the title gets `*`),
 `comment-esc` (Edit → Add note… on a selected highlight, Escape: the comment goes, the
 highlight stays), `selection-blank-esc` (a note on the selection with white space only:
 removed), `cancel-empty` / `cancel-typed` (the Cancel button), `wm-empty` / `wm-typed` (the
 window's close button, its `WM_DELETE_WINDOW` script), `switch` (Add note… while an empty
 note's popup is open removes that note), `deleted-open` (the note deleted while its popup is
-open: the popup goes; a stale `noteClose` is ignored). -/
+open: the popup goes; stale `noteEv` events are ignored). -/
 def smokeNoteClose (st : IO.Ref State) (dir : String) : IO Unit := do
   let file (name : String) : String := ((dir : System.FilePath) / name).toString
   let k := saveKit st
@@ -9600,8 +9950,9 @@ def smokeNoteClose (st : IO.Ref State) (dir : String) : IO Unit := do
   let d ← newest
   discard <| run [".menubar.edit", "invoke", Menu.Cmd.deleteMark.label]
   out := out.push s!"deleted-open: {← state (← textOf d)}"
-  discard <| run ["::safepdf::emit", "noteClose", toString (d.getD 0), ""]
-  discard <| run ["::safepdf::emit", "noteClose", "999", "x"]
+  discard <| run ["::safepdf::emit", "noteEv", "escape", ""]
+  discard <| run ["::safepdf::emit", "noteEv", "enter", "x"]
+  discard <| run ["::safepdf::emit", "noteEv", "open", "999", "x"]
   out := out.push s!"stale-close: {← state ""}"
   out := out.push s!"texts: {(← notes).map (·.text)}"
   out := out.push "done"
@@ -10531,6 +10882,8 @@ def smokeUndo (st : IO.Ref State) (dir : String) : IO Unit := do
   sendEvent ".find.e" "<Key-Escape>"
   if let some n := (← st.get).marks.marks.toList.find? (·.isNote) then
     openNote st n.id
+    -- Task 16.4: the text is read-only in view mode; Edit makes it editable.
+    discard <| run [".note.b.edit", "invoke"]
     discard <| run ["update"]
     discard <| run [".note.t", "mark", "set", "insert", "1.2"]
     sendEvent ".note.t" "<Key-BackSpace>"
@@ -10762,6 +11115,269 @@ def smokeHonest (st : IO.Ref State) (dir : String) : IO Unit := do
   IO.FS.writeFile ((dir : System.FilePath) / "honest.txt") ("\n".intercalate out.toList ++ "\n")
   discard <| run ["destroy", "."]
 
+/-- A note editor mode for the smoke output: `closed`, `view`, `edit`. -/
+def modeWord : Note.Mode → String
+  | .closed => "closed"
+  | .view _ => "view"
+  | .edit _ => "edit"
+
+/-- Smoke steps of moving notes and of the note editor's modes (`SAFEPDF_VIEWER_SMOKE_MODE=
+notemove`, task 16.4, script case 16.4) on a copy of the text PDF of `smokeText` (substitute
+fonts off). Each line of `notemove.txt` is `key: value`:
+
+* modes: a new note (context menu) opens in edit (`new`: mode, text state, the packed
+  buttons); Return saves and shows view (`enter`); Return in view does nothing
+  (`enter-view`); a double click in the text edits (`dblclick`); Ctrl+Return inserts a
+  newline without saving (`newline`); Escape in edit discards and shows view (`escape`); Edit,
+  typing and Save (`savebtn`); Edit, typing and a press on the page saves and closes
+  (`clickaway`); a click on the icon opens in view (`reopen`), a double click on it edits
+  (`icon-dblclick`), Escape twice closes (`esc-esc`);
+* moving: a press on the icon and a drag of a few pixels is a click (`jitter`: not moved, the
+  editor open); a drag of the icon moves the canvas items with the pointer under a move
+  cursor (`dragging`) and on release moves the note by the distance dragged in page space
+  (`moved`), as one undo step (`move-undo`, `move-redo`);
+* a highlight's comment dragged away stays its comment, with a dashed leader line
+  (`comment-moved`);
+* Save (Overwrite) reads the marks back (`saved`); reopening the file from disk restores the
+  note at its new place and the comment's moved icon, still the highlight's comment
+  (`reopened`); the saved note, drawn by the renderer, dragged again: a canvas icon follows
+  while dragging (`saved-dragging`), the page is rendered from the preview with the icon at
+  the new place and paper at the old one (`saved-moved`); saved and reopened again it stays
+  there (`saved-reopened`). -/
+def smokeNoteMove (st : IO.Ref State) (dir : String) : IO Unit := do
+  let file (name : String) : String := ((dir : System.FilePath) / name).toString
+  let k := saveKit st
+  let mut out : Array String := #[]
+  discard <| run ["update"]
+  let path := (← st.get).path.getD ""
+  let .ok ix ← pageIndex st 0 | throw (IO.userError "no text index")
+  let upd : IO Unit := discard <| run ["update"]
+  let clock ← IO.mkRef ((← IO.monoMsNow) % 1000000000)
+  -- Each click or drag starts 2 s after the previous one (never a double click unless meant).
+  let tick : IO Nat := do
+    clock.modify (· + 2000)
+    clock.get
+  let modeNow : IO String := do
+    let m ← noteModeNow st
+    if !m.isOpen then return "closed"
+    return s!"{modeWord m} {← run [".note.t", "cget", "-state"]} [{← run ["pack", "slaves", ".note.b"]}]"
+  let widget : IO String := noteShown
+  let stored (id : Nat) : IO String := do
+    return (((← st.get).marks.find? id).map (·.text)).getD "<gone>"
+  let key (k : String) : IO Unit := do
+    sendEvent ".note.t" s!"<{k}>"
+    upd
+  let iconBoxOf (id : Nat) : IO (Option Box) := do
+    let s ← st.get
+    let some bx := shownBox s | return none
+    return (s.marks.find? id).bind (·.iconBox bx)
+  let iconPos (id : Nat) : IO (String × String) := do
+    settle st
+    let some ib ← iconBoxOf id | throw (IO.userError s!"note {id} has no icon")
+    let some p ← boxWindowPos st ib | throw (IO.userError "icon not shown")
+    return p
+  let clickWin (p : String × String) : IO Unit := do
+    let t := toString (← tick)
+    sendEvent ".c" "<ButtonPress-1>" ["-x", p.1, "-y", p.2, "-time", t]
+    sendEvent ".c" "<ButtonRelease-1>" ["-x", p.1, "-y", p.2, "-time", t]
+    upd
+  let dblWin (p : String × String) : IO Unit := do
+    let t ← tick
+    for i in [0:2] do
+      sendEvent ".c" "<ButtonPress-1>" ["-x", p.1, "-y", p.2, "-time", toString (t + 100 * i)]
+      sendEvent ".c" "<ButtonRelease-1>" ["-x", p.1, "-y", p.2, "-time", toString (t + 100 * i + 20)]
+    upd
+  -- A press at `p`, motion in four steps to `p + (dx, dy)` pixels, and (when `release`) the
+  -- release there; returns the end position.
+  let dragWin (p : String × String) (dx dy : Int) (release : Bool := true) :
+      IO (String × String) := do
+    let t ← tick
+    let (some x0, some y0) := (p.1.toInt?, p.2.toInt?) | return p
+    sendEvent ".c" "<ButtonPress-1>" ["-x", p.1, "-y", p.2, "-time", toString t]
+    for i in [1:5] do
+      sendEvent ".c" "<Motion>" ["-x", toString (x0 + dx * i / 4), "-y", toString (y0 + dy * i / 4),
+        "-state", "256", "-time", toString (t + 50 * i)]
+    let e := (toString (x0 + dx), toString (y0 + dy))
+    if release then
+      sendEvent ".c" "<ButtonRelease-1>" ["-x", e.1, "-y", e.2, "-state", "256",
+        "-time", toString (t + 300)]
+    upd
+    return e
+  let releaseWin (p : String × String) : IO Unit := do
+    let t ← tick
+    sendEvent ".c" "<ButtonRelease-1>" ["-x", p.1, "-y", p.2, "-state", "256", "-time", toString t]
+    upd
+  let pointOf (id : Nat) : IO (Option Pt) := do
+    let some m := (← st.get).marks.find? id | return none
+    match m.kind with
+    | .note _ (.point p) => return some p
+    | .note _ (.quads _ i) => return i
+    | _ => return none
+  let near (a b : Rat) : Bool := a - b ≤ 1 && b - a ≤ 1
+  let zoom : IO Rat := return (← st.get).shownZoom
+  -- A note fill pixel of the page image (renderer) inside icon box `ib`: below the text lines.
+  let fillPx (ib : Box) : IO String := k.px ⟨ib.llx + 6, ib.lly + 5 / 2⟩
+  let yellowish (px : String) : Bool :=
+    match (px.splitOn " ").filterMap String.toNat? with
+    | [r, g, b] => r > 200 && g > 200 && b < 200
+    | _ => false
+  let whiteish (px : String) : Bool :=
+    match (px.splitOn " ").filterMap String.toNat? with
+    | [r, g, b] => r > 240 && g > 240 && b > 240
+    | _ => false
+  let dragSel (q : String) : IO Unit := do
+    let some (wa, wb) := (ix.hits (Select.normQuery q))[0]? | return
+    let (some p0, some p1) := (← cellWindowPos st ix wa, ← cellWindowPos st ix (wb - 1)) | return
+    let t ← tick
+    sendEvent ".c" "<ButtonPress-1>" ["-x", p0.1, "-y", p0.2, "-time", toString t]
+    sendEvent ".c" "<Motion>" ["-x", p1.1, "-y", p1.2, "-state", "256", "-time", toString (t + 50)]
+    sendEvent ".c" "<ButtonRelease-1>" ["-x", p1.1, "-y", p1.2, "-state", "256",
+      "-time", toString (t + 100)]
+    upd
+  -- 1. A new note at (300, 400): edit mode, Return saves and shows view.
+  let some npos ← boxWindowPos st ⟨300, 400, 300, 400⟩ | throw (IO.userError "no page")
+  sendEvent ".c" "<ButtonPress-3>" ["-x", npos.1, "-y", npos.2]
+  discard <| run [Menu.popPath, "invoke", Menu.Cmd.addNote.label]
+  upd
+  let some nid := ((← st.get).marks.marks.toList.find? (·.isNote)).map (·.id)
+    | throw (IO.userError "no note")
+  out := out.push s!"new: {← modeNow}"
+  discard <| run [".note.t", "insert", "end", "line one"]
+  key "Key-Return"
+  out := out.push s!"enter: {← modeNow} {← stored nid}"
+  key "Key-Return"
+  out := out.push s!"enter-view: {← modeNow} {← widget}"
+  -- 2. A double click in the text edits; Ctrl+Return inserts a newline (nothing saved).
+  let t ← tick
+  for i in [0:2] do
+    sendEvent ".note.t" "<ButtonPress-1>" ["-x", "30", "-y", "10", "-time", toString (t + 100 * i)]
+    sendEvent ".note.t" "<ButtonRelease-1>" ["-x", "30", "-y", "10", "-time", toString (t + 100 * i + 20)]
+  upd
+  out := out.push s!"dblclick: {← modeNow}"
+  discard <| run [".note.t", "mark", "set", "insert", "end"]
+  key "Control-Key-Return"
+  out := out.push s!"newline: {← modeNow} {((← widget).splitOn "\n").length} {← stored nid}"
+  -- 3. Escape in edit discards the edits and shows view.
+  key "Key-Escape"
+  out := out.push s!"escape: {← modeNow} {← widget}"
+  -- 4. Edit, typing, Save.
+  discard <| run [".note.b.edit", "invoke"]
+  discard <| run [".note.t", "insert", "end", " more"]
+  discard <| run [".note.b.save", "invoke"]
+  upd
+  out := out.push s!"savebtn: {← modeNow} {← stored nid}"
+  -- 5. Edit, typing, a press on the page (a click-away): saved and closed.
+  discard <| run [".note.b.edit", "invoke"]
+  discard <| run [".note.t", "insert", "end", "!"]
+  let some away ← boxWindowPos st ⟨100, 300, 100, 300⟩ | throw (IO.userError "no page")
+  clickWin away
+  out := out.push s!"clickaway: {← modeNow} {← stored nid}"
+  -- 6. A click on the icon opens view; a double click on it edits; Escape twice closes.
+  clickWin (← iconPos nid)
+  out := out.push s!"reopen: {← modeNow} {← widget}"
+  discard <| run ["::safepdf::noteEv", "escape"]
+  upd
+  dblWin (← iconPos nid)
+  out := out.push s!"icon-dblclick: {← modeNow}"
+  key "Key-Escape"
+  let m1 ← modeNow
+  key "Key-Escape"
+  out := out.push s!"esc-esc: {m1} {← modeNow}"
+  -- 7. A press on the icon and 2 px of movement: a click (opens), nothing moved.
+  let some pt0 ← pointOf nid | throw (IO.userError "no point")
+  let hist0 := (← st.get).markHist.past.length
+  let ip ← iconPos nid
+  discard <| dragWin ip 1 1
+  out := out.push s!"jitter: {(← pointOf nid) == some pt0} {← modeNow} {(← st.get).markHist.past.length == hist0}"
+  discard <| run ["::safepdf::noteEv", "escape"]
+  upd
+  -- 8. A drag of 60 px right and 40 px down moves the note (one undo step).
+  let ip ← iconPos nid
+  let before ← run [".c", "bbox", s!"m{nid}"]
+  let e ← dragWin ip 60 40 (release := false)
+  let during ← run [".c", "bbox", s!"m{nid}"]
+  let movedItems := match (before.splitOn " ").filterMap String.toInt?,
+      (during.splitOn " ").filterMap String.toInt? with
+    | [a, b, _, _], [c, d, _, _] => (c - a - 60).natAbs ≤ 3 && (d - b - 40).natAbs ≤ 3
+    | _, _ => false
+  out := out.push s!"dragging: {movedItems} {← run [".c", "cget", "-cursor"]} {(← pointOf nid) == some pt0}"
+  releaseWin e
+  let z ← zoom
+  let some pt1 ← pointOf nid | throw (IO.userError "no point")
+  out := out.push s!"moved: {near (pt1.x - pt0.x) (60 / z)} {near (pt1.y - pt0.y) (-40 / z)} {(← st.get).markHist.past.length - hist0} {(← st.get).markSel == some nid} {← modeNow} {(← k.status).startsWith "note moved"}"
+  undoRedo st true
+  out := out.push s!"move-undo: {(← pointOf nid) == some pt0}"
+  undoRedo st false
+  out := out.push s!"move-redo: {(← pointOf nid) == some pt1}"
+  -- 9. A highlight's comment: dragged away it stays the comment, with a leader line.
+  dragSel "world"
+  discard <| run [".menubar.edit", "invoke", Menu.Cmd.highlight.label]
+  upd
+  let some hid := (← st.get).markSel | throw (IO.userError "no highlight")
+  discard <| run [".menubar.edit", "invoke", Menu.Cmd.addNote.label]
+  upd
+  let some cid := (← noteModeNow st).id? | throw (IO.userError "no comment")
+  discard <| run [".note.t", "insert", "end", "On world"]
+  key "Key-Return"
+  key "Key-Escape"
+  let commentOf : IO (Option Nat) := do
+    let s ← st.get
+    return ((s.marks.find? hid).bind s.marks.commentOf).map (·.id)
+  let leaders0 ← tagCount "leader"
+  discard <| dragWin (← iconPos cid) 80 (-50)
+  let cm := (← st.get).marks.find? cid
+  out := out.push s!"comment-moved: {(← commentOf) == some cid} {(cm.map (·.iconMoved)) == some true} {leaders0} {← tagCount "leader"} {(← k.status).startsWith "comment moved"}"
+  let cIcon ← pointOf cid
+  -- 10. Save (Overwrite): read back; reopen from disk.
+  discard <| run ["set", "::safepdf::autoAnswer", "overwrite"]
+  sendEvent ".c" "<Control-Key-s>"
+  upd
+  let placeOk (id : Nat) (p : Option Pt) : IO Bool := do
+    let q ← pointOf id
+    return match q, p with
+      | some a, some b => Marks.nearPt a b || (near a.x b.x && near a.y b.y)
+      | _, _ => false
+  out := out.push s!"saved: {(← st.get).marks.dirty} {← placeOk nid (some pt1)} {← placeOk cid cIcon} {(← commentOf) == some cid}"
+  openFile st path
+  settle st
+  let s ← st.get
+  let notes := s.marks.marks.toList.filter (·.isNote)
+  let plain := notes.find? fun m => !s.marks.isComment m
+  let cmt := notes.find? fun m => s.marks.isComment m
+  let hl := s.marks.marks.toList.find? (·.isHighlight)
+  let nid2 := (plain.map (·.id)).getD 0
+  let cid2 := (cmt.map (·.id)).getD 0
+  out := out.push s!"reopened: {notes.length} {← placeOk nid2 (some pt1)} {← placeOk cid2 cIcon} {(cmt.map (·.iconMoved)) == some true} {((hl.bind s.marks.commentOf).map (·.id)) == cmt.map (·.id)} {s.marks.isSaved nid2}"
+  -- 11. The saved note (drawn by the renderer) dragged 50 px down: a canvas icon follows;
+  -- the preview renders it at its new place.
+  let some ib0 ← iconBoxOf nid2 | throw (IO.userError "no saved icon")
+  let items0 ← tagCount s!"m{nid2}"
+  let px0 ← fillPx ib0
+  let e ← dragWin (← iconPos nid2) 0 50 (release := false)
+  out := out.push s!"saved-dragging: {items0} {decide ((← tagCount s!"m{nid2}") > 0)} {yellowish px0}"
+  releaseWin e
+  settle st
+  let some ib1 ← iconBoxOf nid2 | throw (IO.userError "no saved icon")
+  let z ← zoom
+  let s ← st.get
+  out := out.push s!"saved-moved: {near (ib0.lly - ib1.lly) (50 / z)} {s.marks.dirty} {s.view.isSome} {yellowish (← fillPx ib1)} {whiteish (← fillPx ib0)} {← tagCount s!"m{nid2}"}"
+  let pt2 ← pointOf nid2
+  sendEvent ".c" "<Control-Key-s>"
+  upd
+  openFile st path
+  settle st
+  let s ← st.get
+  let plain := s.marks.marks.toList.find? fun m => m.isNote && !s.marks.isComment m
+  let nid3 := (plain.map (·.id)).getD 0
+  let ib3 ← iconBoxOf nid3
+  let fill3 ← match ib3 with
+    | some b => pure (yellowish (← fillPx b))
+    | none => pure false
+  out := out.push s!"saved-reopened: {← placeOk nid3 pt2} {fill3} {(← st.get).marks.dirty}"
+  out := out.push "done"
+  IO.FS.writeFile (file "notemove.txt") ("\n".intercalate out.toList ++ "\n")
+  discard <| run ["destroy", "."]
+
 /-- One step of the smoke test. Every step but the last schedules the next one 300 ms later
 (the prefetch runs 100 ms after a page is shown). Files written into the smoke directory:
 * step 0: `f` (fit page; the viewer opens in Automatic Zoom);
@@ -10803,6 +11419,12 @@ def smoke (st : IO.Ref State) : IO Unit := do
       else smokeEncrypted st dir
     catch e =>
       IO.FS.writeFile ((dir : System.FilePath) / name) s!"error: {e}\n"
+      discard <| run ["destroy", "."]
+    return
+  if s.smokeMode == "notemove" then
+    try smokeNoteMove st dir
+    catch e =>
+      IO.FS.writeFile ((dir : System.FilePath) / "notemove.txt") s!"error: {e}\n"
       discard <| run ["destroy", "."]
     return
   if s.smokeMode == "undo" then
@@ -11081,9 +11703,7 @@ def handle (st : IO.Ref State) (args : Array String) : IO Unit := do
   | ["highlight", c] => highlight st (some c)
   | ["note"] => addNote st none
   | ["note", x, y] => addNote st (intPos x y)
-  | ["noteSave", id, text] => noteSave st id text
-  | ["noteDelete", id] => if let some id := id.toNat? then deleteMark st id
-  | ["noteClose", id, text] => noteClose st id text
+  | "noteEv" :: ws => noteEvent st ws
   | ["markDelete"] => markDelete st
   | ["backspace"] =>
     if s.doc.isSome && s.markSel.isSome then markDelete st
