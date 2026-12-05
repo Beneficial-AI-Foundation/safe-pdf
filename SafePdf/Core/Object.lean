@@ -275,6 +275,24 @@ theorem data_toList_push (a : ByteArray) (x : UInt8) :
 @[simp] theorem length_byteList (a : ByteArray) : (byteList a).length = a.size := by
   simp [byteList]
 
+/-- The byte list from index `i` on starts with `a[i]` (task 13.67c: index loops over a
+payload are proved against `byteList` with this step). -/
+theorem byteList_drop (a : ByteArray) (i : Nat) (h : i < a.size) :
+    (byteList a).drop i = a[i] :: (byteList a).drop (i + 1) := by
+  have hi : i < (byteList a).length := by simpa using h
+  rw [List.drop_eq_getElem_cons hi]
+  simp [byteList]
+  rfl
+
+/-- The first `i + 1` bytes are the first `i` and `a[i]` (task 13.67c: loops that build a list
+from the end). -/
+theorem byteList_take_succ (a : ByteArray) (i : Nat) (h : i < a.size) :
+    (byteList a).take (i + 1) = (byteList a).take i ++ [a[i]] := by
+  have hi : i < (byteList a).length := by simpa using h
+  rw [List.take_add_one, List.getElem?_eq_getElem hi]
+  simp [byteList]
+  rfl
+
 /-- `Repr` of a byte array as its byte list (core Lean 4.36 has none). -/
 instance : Repr ByteArray := ⟨fun b p => reprPrec (byteList b) p⟩
 

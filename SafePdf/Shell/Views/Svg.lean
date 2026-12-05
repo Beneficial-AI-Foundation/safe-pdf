@@ -645,7 +645,7 @@ def fillElem (path : Path) (rule : FillRule) (s : FillStyle) : String :=
 /-- Shown bytes of a run as Latin-1 text (adjustments dropped). -/
 def runText (parts : List TextPart) : String :=
   String.join (parts.map fun
-    | .str bs => String.ofList (bs.map fun b => Char.ofNat b.toNat)
+    | .str bs => bs.foldl (fun acc b => acc.push (Char.ofNat b.toNat)) ""
     | .adjust _ => "")
 
 /-- Does a render mode fill? -/

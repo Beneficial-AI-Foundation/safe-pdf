@@ -275,3 +275,57 @@ Peak RSS of `inspect FILE VIEW` (binaries run directly), 64 MiB token:
 
 Still list-based (13.67c): `TextPart.str` and font decoding, `Api.textString`, the printer's
 `hexBytes`, the `objects` view's pretty-printer.
+
+## Done in 13.67c
+
+* **Text showing.** `TextPart.str` carries the packed operand (`ByteArray`); `Interp.lastString?`
+  and `textPart?` return the payload itself. They used to build its byte list even when no
+  font was set and nothing was shown. `Config.advance` takes the `ByteArray`. In `Spec/Content`,
+  `SimpleStep.Tj`, `quote` and `quoteNoFont` bind `s : ByteArray` (was `List UInt8`), and
+  `dquote` shows `[.str s]` (was `[.str (byteList s)]`). The meaning is unchanged: the run
+  shows the operand's bytes.
+* **Font decoding.** `Text.SplitKind.codesOf k a` is specified as `k.codes (byteList a)`.
+  `@[csimp] codesOf_eq_impl` builds one- and two-byte codes straight from the array, from the
+  end, so no byte list is made. CMap splitting still reads the byte list. `layoutParts` splits
+  through `codesOf`. `strParts` keeps its type through `byteList`, so `layoutParts_codes`,
+  `runGlyphs_codes` and `Api.glyph_codes` keep their statements. `advanceFn` takes the
+  `ByteArray`. `@[csimp] advanceFn_eq_impl` sums one- and two-byte code advances in an index
+  loop (`advOnes_eq`, `advTwos_eq`) that builds no codes.
+* **`Api.textStringOf a`** is specified as `textString (byteList a)`.
+  `@[csimp] textStringOf_eq_impl` tests the byte-order marks in place, then appends to one
+  `String`: `utf16Go` for UTF-16BE (proved against `CMap.utf16`, `utf16Go_eq`), `String.fromUTF8?`
+  of `a.extract 3 a.size`, or `pdfDocGo`. `textString` itself is unchanged (`pdfDoc` maps the
+  new `pdfDocPiece`). `strOf` and `Save` use `textStringOf`.
+* **Printer.** `@[csimp] tokBytes_eq_fast`: a string token is spelled by `hexTok`, in one pass
+  from the end of the array (no byte list, no `flatMap`, no `++ [62]` copy). The writer's output
+  is still a `List UInt8`.
+* **`objects` view.** Strings are rendered from the payload onto one `String`. In the text
+  form, a string of more than **65,536 bytes** (`stringShowMax`) shows its first 256 bytes
+  (`stringPrefixLen`), then ` … <N bytes>`. Shorter strings print as before. The JSON form keeps
+  the whole string: a line is written piece by piece (`jsonLineEmit`; strings in hex chunks of
+  64 KiB), so it is never built in memory. On the 125 PDFs of `Tests/golden` and
+  `Tests/adversarial`, the text and JSON outputs are byte-identical. On the 81 corpus files, JSON
+  is identical, and the text differs on one line, where the threshold applies: a 153,060-byte
+  `/Subject`.
+* `Core/Object.lean`: `byteList_drop` and `byteList_take_succ`, the step lemmas the index loops
+  are proved with.
+
+Peak RSS of `inspect FILE VIEW` (binaries run directly), 64 MiB token:
+
+| file | view | before (13.67b) | after |
+|---|---|---|---|
+| literal in content stream | `text` / `raster` | 1,726,800 / 1,740,768 KB | 270,480 / 273,552 KB |
+| hex in content stream | `text` / `raster` | 906,272 / 919,904 KB | 238,224 / 240,784 KB |
+| literal in page dict | `objects` | ≈ 80 B per string byte (4 MiB: 332,624 KB) | 204,960 KB |
+| non-printable literal (`\x01`) in page dict | `objects` | 4 MiB: 346,704 KB | 204,944 KB |
+| literal in page dict | `objects --json` | 4 MiB: 641,120 KB | 204,960 KB (4 MiB: 30,368 KB) |
+
+What remains in the content-stream rows is not string-specific. The same file with a 64 MiB
+comment in place of the string costs 204,944 KB for `text`. The string adds its payload
+(1 byte per byte) on top of the copies of the content stream the page path keeps: the input,
+the stream object's data, and the decoded and joined content.
+
+A string shown with a font still costs per glyph (`Glyph` records, layout): a 1 MiB string
+shown with the substitute font costs 719,184 KB for `text` before and 698,512 KB after. Glyph
+output is inherent to showing the text and is not a string payload. `actualTextOf`
+(`/ActualText`) and the `DisplayItem.actualTextBegin` payload are still byte lists.

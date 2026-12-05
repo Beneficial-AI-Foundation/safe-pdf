@@ -98,6 +98,14 @@ instance : ToString Error := ⟨Error.message⟩
 
 /-! ## Text strings -/
 
+/-- The PDFDocEncoding text of one byte (Annex D, through the glyph list): tab, line feed and
+carriage return are kept, other undefined bytes become U+FFFD. -/
+def pdfDocPiece (b : UInt8) : String :=
+  if b == 9 || b == 10 || b == 13 then String.singleton (Char.ofNat b.toNat)
+  else match (Font.pdfDocEncoding.glyph b.toNat).bind Font.glyphToUnicode with
+    | some s => s
+    | none => String.singleton Font.CMap.replacement
+
 /-- Decode a PDF text string (ISO 32000-2 §7.9.2.2): UTF-16BE after the `FE FF` byte-order
 mark, UTF-8 after `EF BB BF` (PDF 2.0), otherwise PDFDocEncoding (Annex D) through the glyph
 list; tab, line feed and carriage return are kept, other undefined bytes become U+FFFD. -/
@@ -111,12 +119,185 @@ def textString (bs : List UInt8) : String :=
   | _ => pdfDoc bs
 where
   /-- PDFDocEncoding, byte by byte. -/
-  pdfDoc (bs : List UInt8) : String :=
-    String.join (bs.map fun (b : UInt8) =>
-      if b == 9 || b == 10 || b == 13 then String.singleton (Char.ofNat b.toNat)
-      else match (Font.pdfDocEncoding.glyph b.toNat).bind Font.glyphToUnicode with
-        | some s => s
-        | none => String.singleton Font.CMap.replacement)
+  pdfDoc (bs : List UInt8) : String := String.join (bs.map pdfDocPiece)
+
+/-- `textString` of a packed string payload (task 13.67c): specified as
+`textString (byteList a)`, compiled as `textStringOfImpl` (`textStringOf_eq_impl`), which reads
+the array by index and appends to one `String`, without a byte list or a list of pieces. -/
+def textStringOf (a : ByteArray) : String := textString (byteList a)
+
+/-- PDFDocEncoding of `a[i], a[i+1], …` appended to `acc`. -/
+def pdfDocGo (a : ByteArray) (i : Nat) (acc : String) : String :=
+  if h : i < a.size then pdfDocGo a (i + 1) (acc ++ pdfDocPiece a[i]) else acc
+termination_by a.size - i
+
+/-- `pdfDocGo` appends `textString.pdfDoc` of the bytes from `i` on. -/
+theorem pdfDocGo_eq (a : ByteArray) (i : Nat) (acc : String) :
+    pdfDocGo a i acc = acc ++ textString.pdfDoc ((byteList a).drop i) := by
+  fun_induction pdfDocGo a i acc with
+  | case1 i acc h ih =>
+    rw [ih, byteList_drop a i h]
+    simp [textString.pdfDoc, String.join_cons, String.append_assoc]
+  | case2 i acc h =>
+    rw [List.drop_of_length_le (by simp; omega)]
+    simp [textString.pdfDoc]
+
+/-- UTF-16BE decoding (`CMap.utf16`) of `a[i], a[i+1], …` pushed onto `acc`. -/
+def utf16Go (a : ByteArray) (i : Nat) (acc : String) : String :=
+  if h : i + 1 < a.size then
+    let u := a[i].toNat * 256 + a[i + 1].toNat
+    if 0xD800 ≤ u ∧ u ≤ 0xDBFF then
+      if h2 : i + 3 < a.size then
+        let u2 := a[i + 2].toNat * 256 + a[i + 3].toNat
+        if 0xDC00 ≤ u2 ∧ u2 ≤ 0xDFFF then
+          utf16Go a (i + 4) (acc.push (Char.ofNat (0x10000 + (u - 0xD800) * 1024 + (u2 - 0xDC00))))
+        else utf16Go a (i + 2) (acc.push Font.CMap.replacement)
+      else utf16Go a (i + 2) (acc.push Font.CMap.replacement)
+    else if 0xDC00 ≤ u ∧ u ≤ 0xDFFF then utf16Go a (i + 2) (acc.push Font.CMap.replacement)
+    else utf16Go a (i + 2) (acc.push (Char.ofNat u))
+  else if h1 : i < a.size then acc.push (Char.ofNat a[i].toNat)
+  else acc
+termination_by a.size - i
+
+/-- Two bytes from index `i` on. -/
+theorem byteList_drop_two (a : ByteArray) (i : Nat) (h : i + 1 < a.size) :
+    (byteList a).drop i = a[i] :: a[i + 1] :: (byteList a).drop (i + 2) := by
+  rw [byteList_drop a i (by omega), byteList_drop a (i + 1) h]
+
+open Font.CMap in
+/-- `utf16` of a high surrogate followed by a low one. -/
+theorem utf16_pair (h l h2 l2 : UInt8) (rest : List UInt8)
+    (hu : 0xD800 ≤ h.toNat * 256 + l.toNat ∧ h.toNat * 256 + l.toNat ≤ 0xDBFF)
+    (hu2 : 0xDC00 ≤ h2.toNat * 256 + l2.toNat ∧ h2.toNat * 256 + l2.toNat ≤ 0xDFFF) :
+    utf16 (h :: l :: h2 :: l2 :: rest) =
+      Char.ofNat (0x10000 + (h.toNat * 256 + l.toNat - 0xD800) * 1024 +
+        (h2.toNat * 256 + l2.toNat - 0xDC00)) :: utf16 rest := by
+  rw [utf16]; simp [hu, hu2]
+
+open Font.CMap in
+/-- `utf16` of a high surrogate not followed by a low one. -/
+theorem utf16_high_bad (h l h2 l2 : UInt8) (rest : List UInt8)
+    (hu : 0xD800 ≤ h.toNat * 256 + l.toNat ∧ h.toNat * 256 + l.toNat ≤ 0xDBFF)
+    (hu2 : ¬(0xDC00 ≤ h2.toNat * 256 + l2.toNat ∧ h2.toNat * 256 + l2.toNat ≤ 0xDFFF)) :
+    utf16 (h :: l :: h2 :: l2 :: rest) = replacement :: utf16 (h2 :: l2 :: rest) := by
+  rw [utf16]; simp [hu, hu2]
+
+open Font.CMap in
+/-- `utf16` of a high surrogate at the end. -/
+theorem utf16_high_end (h l : UInt8) (rest : List UInt8)
+    (hu : 0xD800 ≤ h.toNat * 256 + l.toNat ∧ h.toNat * 256 + l.toNat ≤ 0xDBFF)
+    (hr : rest.length < 2) :
+    utf16 (h :: l :: rest) = replacement :: utf16 rest := by
+  match rest, hr with
+  | [], _ =>
+    conv => lhs; unfold utf16
+    simp [hu, utf16]
+  | [x], _ =>
+    conv => lhs; unfold utf16
+    simp [hu, utf16]
+
+open Font.CMap in
+/-- `utf16` of a unit that is not a high surrogate. -/
+theorem utf16_unit (h l : UInt8) (rest : List UInt8)
+    (hu : ¬(0xD800 ≤ h.toNat * 256 + l.toNat ∧ h.toNat * 256 + l.toNat ≤ 0xDBFF)) :
+    utf16 (h :: l :: rest) =
+      (if 0xDC00 ≤ h.toNat * 256 + l.toNat ∧ h.toNat * 256 + l.toNat ≤ 0xDFFF then replacement
+       else Char.ofNat (h.toNat * 256 + l.toNat)) :: utf16 rest := by
+  conv => lhs; unfold utf16
+  simp only [hu, ite_false]
+  split <;> rfl
+
+/-- `utf16Go` pushes `CMap.utf16` of the bytes from `i` on. -/
+theorem utf16Go_eq (a : ByteArray) (i : Nat) (acc : String) :
+    (utf16Go a i acc).toList = acc.toList ++ Font.CMap.utf16 ((byteList a).drop i) := by
+  fun_induction utf16Go a i acc with
+  | case1 i acc h u hu h2 u2 hu2 ih =>
+    rw [ih, byteList_drop_two a i h, byteList_drop_two a (i + 2) (by omega),
+      utf16_pair _ _ _ _ _ hu hu2]
+    simp [String.toList_push, u, u2]
+  | case2 i acc h u hu h2 u2 hu2 ih =>
+    rw [ih, byteList_drop_two a i h, byteList_drop_two a (i + 2) (by omega),
+      utf16_high_bad _ _ _ _ _ hu hu2]
+    simp [String.toList_push]
+  | case3 i acc h u hu h2 ih =>
+    rw [ih, byteList_drop_two a i h, utf16_high_end _ _ _ hu (by simp; omega)]
+    simp [String.toList_push]
+  | case4 i acc h u hu hl ih =>
+    rw [ih, byteList_drop_two a i h, utf16_unit _ _ _ hu]
+    simp [String.toList_push, u, hl]
+  | case5 i acc h u hu hl ih =>
+    rw [ih, byteList_drop_two a i h, utf16_unit _ _ _ hu]
+    simp [String.toList_push, u, hl]
+  | case6 i acc h h1 =>
+    rw [byteList_drop a i h1, List.drop_of_length_le (l := byteList a) (by simp; omega)]
+    simp [Font.CMap.utf16, String.toList_push]
+  | case7 i acc h h1 =>
+    rw [List.drop_of_length_le (by simp; omega)]
+    simp [Font.CMap.utf16]
+
+/-- Whether byte `i` exists and is `b`. -/
+def byteIs (a : ByteArray) (i : Nat) (b : UInt8) : Bool :=
+  if h : i < a.size then a[i] == b else false
+
+/-- `byteIs` reads the byte list. -/
+theorem byteIs_eq (a : ByteArray) (i : Nat) (b : UInt8) :
+    byteIs a i b = ((byteList a)[i]? == some b) := by
+  unfold byteIs
+  by_cases h : i < a.size
+  · have hi : i < (byteList a).length := by simpa using h
+    rw [List.getElem?_eq_getElem hi]
+    simp only [h, ↓reduceDIte]
+    simp [byteList]
+    rfl
+  · rw [List.getElem?_eq_none (by simp; omega)]
+    simp only [h, ↓reduceDIte]
+    rfl
+
+/-- The extract of a suffix is the packing of the dropped byte list. -/
+theorem extract_eq_drop (a : ByteArray) (i : Nat) :
+    a.extract i a.size = ⟨((byteList a).drop i).toArray⟩ := by
+  apply ByteArray.ext
+  simp [ByteArray.data_extract, byteList]
+  apply Array.toList_inj.mp
+  simp only [Array.toList_extract, List.extract_eq_take_drop]
+  exact List.take_of_length_le (by simp)
+
+/-- `textStringOf` by index: the byte-order marks tested in place, then `utf16Go`, a
+UTF-8 check of the extracted rest, or `pdfDocGo`. -/
+def textStringOfImpl (a : ByteArray) : String :=
+  if byteIs a 0 0xFE && byteIs a 1 0xFF then utf16Go a 2 ""
+  else if byteIs a 0 0xEF && byteIs a 1 0xBB && byteIs a 2 0xBF then
+    match String.fromUTF8? (a.extract 3 a.size) with
+    | some s => s
+    | none => pdfDocGo a 3 ""
+  else pdfDocGo a 0 ""
+
+/-- **The compiler runs `textStringOfImpl` for `textStringOf`.** -/
+@[csimp] theorem textStringOf_eq_impl : @textStringOf = @textStringOfImpl := by
+  funext a
+  have hu : utf16Go a 2 "" = Font.CMap.ofUtf16 ((byteList a).drop 2) := by
+    apply String.toList_injective
+    rw [utf16Go_eq]; simp [Font.CMap.ofUtf16]
+  unfold textStringOf textStringOfImpl
+  simp only [byteIs_eq, hu, pdfDocGo_eq, extract_eq_drop, String.empty_append]
+  generalize byteList a = l
+  match l with
+  | [] => simp [textString]
+  | [x] => simp [textString]
+  | [x, y] =>
+    by_cases hx : x = 0xFE <;> by_cases hy : y = 0xFF <;> simp_all [textString]
+  | x :: y :: z :: rest =>
+    by_cases hx : x = 0xFE <;> by_cases hy : y = 0xFF <;> simp_all [textString]
+    split
+    · simp_all
+    · simp_all
+    · rename_i hne
+      have : ¬((x = 239 ∧ y = 187) ∧ z = 191) := by
+        rintro ⟨⟨rfl, rfl⟩, rfl⟩
+        exact hne rest rfl
+      simp only [this, ite_false]
+
+
 
 /-! ## Opening -/
 
@@ -693,7 +874,7 @@ structure Annotation where
 
 /-- A string value as text. -/
 def strOf : SafePdf.PdfObject → Option String
-  | .string s => some (textString (byteList s))
+  | .string s => some (textStringOf s)
   | _ => none
 
 /-- A number as an exact rational. -/
@@ -952,6 +1133,14 @@ private def tinyDoc (_ : Unit) : Except Error Document := openBytes (tiny ())
 -- Text strings.
 #guard textString [0xFE, 0xFF, 0, 0x41, 0x20, 0xAC] == "A€" && textString "abc".toUTF8.toList == "abc" &&
   textString [0xA0] == "€" && textString [0xEF, 0xBB, 0xBF, 0xC3, 0xA9] == "é"
+-- The compiled `textStringOf` agrees with `textString` (BOMs, surrogates, bad UTF-8).
+#guard textStringOfImpl ⟨#[0xFE, 0xFF, 0, 0x41, 0x20, 0xAC]⟩ == "A€"
+#guard textStringOfImpl "abc".toUTF8 == "abc"
+#guard textStringOfImpl ⟨#[0xA0]⟩ == "€"
+#guard textStringOfImpl ⟨#[0xEF, 0xBB, 0xBF, 0xC3, 0xA9]⟩ == "é"
+#guard textStringOfImpl ⟨#[0xEF, 0xBB, 0xBF, 0xFF, 0xA9]⟩ == textString [0xEF, 0xBB, 0xBF, 0xFF, 0xA9]
+#guard textStringOfImpl ⟨#[0xFE, 0xFF, 0xD8, 0x3D, 0xDE, 0x00, 0xD8, 0x00, 0x41]⟩ == textString [0xFE, 0xFF, 0xD8, 0x3D, 0xDE, 0x00, 0xD8, 0x00, 0x41]
+
 -- Strict mode refuses a damaged file (no xref at all) that the repair path opens.
 #guard match openBytes ("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" ++
     "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n").toUTF8,

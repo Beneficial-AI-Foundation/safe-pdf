@@ -23,7 +23,9 @@ printTokens o`, one lemma per token kind) and a parsing half (`parse (printToken
   `⟨0, 0⟩` as `0.`. The lexer reads these back as `Token.real ⟨m, s⟩` because a canonical
   decimal is its own normal form.
 * **Strings** are always written as hex strings `<…>` with two **uppercase** hex digits per
-  byte (§7.3.4.3); the literal/hex distinction is not part of the object model.
+  byte (§7.3.4.3); the literal/hex distinction is not part of the object model. The compiled
+  printer spells a string token in one pass from the end of its packed payload, without its
+  byte list (`hexTok`, `@[csimp] tokBytes_eq_fast`, task 13.67c).
 * **Names**: `/` followed by each byte, kept as is when it is a printable ASCII regular byte
   (0x21–0x7E, not a delimiter `( ) < > [ ] { } / %` and not `#`), else written `#XX` with
   uppercase hex digits (§7.3.5). Byte 0 cannot be written (`#00` is illegal); canonical
@@ -121,6 +123,38 @@ def tokBytes : Token → List UInt8
   | .braceOpen => [123]
   | .braceClose => [125]
   | .keyword kw => kw
+
+/-- The hex digits of the bytes `a[0], …, a[i-1]` consed onto `acc`, built from the end. -/
+def hexGo (a : ByteArray) : (i : Nat) → i ≤ a.size → List UInt8 → List UInt8
+  | 0, _, acc => acc
+  | i + 1, h, acc => hexGo a i (by omega) (hexDigit (a[i] / 16) :: hexDigit (a[i] % 16) :: acc)
+
+/-- `hexGo` conses the hex digits of the first `i` bytes. -/
+theorem hexGo_eq (a : ByteArray) : ∀ (i : Nat) (h : i ≤ a.size) (acc : List UInt8),
+    hexGo a i h acc = hexBytes ((byteList a).take i) ++ acc
+  | 0, _, acc => by simp [hexGo, hexBytes]
+  | i + 1, h, acc => by
+    rw [hexGo, hexGo_eq a i _ _, byteList_take_succ a i (by omega)]
+    simp [hexBytes, hexPair]
+
+/-- The spelling `<…>` of a string token with a packed payload, in one pass from the end of
+the array (no byte list, no append; task 13.67c). -/
+def hexTok (a : ByteArray) : List UInt8 := 60 :: hexGo a a.size (Nat.le_refl _) [62]
+
+/-- `hexTok` is the hex-string spelling of `tokBytes`. -/
+theorem hexTok_eq (a : ByteArray) : hexTok a = 60 :: (hexBytes (byteList a) ++ [62]) := by
+  rw [hexTok, hexGo_eq, List.take_of_length_le (by simp)]
+
+/-- `tokBytes` with string payloads spelled by `hexTok` (`tokBytes_eq_fast`). -/
+def tokBytesFast : Token → List UInt8
+  | .litString s => hexTok s
+  | .hexString s => hexTok s
+  | t => tokBytes t
+
+/-- **The compiler runs `tokBytesFast` for `tokBytes`.** -/
+@[csimp] theorem tokBytes_eq_fast : @tokBytes = @tokBytesFast := by
+  funext t
+  cases t <;> simp [tokBytesFast, tokBytes, hexTok_eq]
 
 /-- The tokens the lexer reads back exactly from `tokBytes`: everything the printer emits
 for a canonical object (canonical reals, NUL-free names, the four keywords). -/
@@ -235,6 +269,8 @@ private def bs (s : String) : List UInt8 := s.toUTF8.toList
     (Name.ofString "Kids", .array [.ref 4 0, .dict []]), (Name.ofString "N", .null)]) ==
   bs "<< /Type /Page /Kids [ 4 0 R << >> ] /N null >>"
 #guard (print (.array [.int 1])).size == 5
+#guard hexTok [0, 255, 0xab].toByteArray == bs "<00FFAB>"
+#guard hexTok [].toByteArray == bs "<>"
 #guard refsInRange (.array [.ref 1 65535])
 #guard !refsInRange (.dict [(Name.ofString "P", .ref 0 0)])
 #guard !refsInRange (.ref 1 65536)
