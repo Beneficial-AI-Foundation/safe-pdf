@@ -1,4 +1,4 @@
-import SafePdf.Core.Raster.Fill
+import SafePdf.Core.Raster.Stroke
 
 /-!
 # The 64-bit fast paths compute the exact fixed-point definitions (task 13.19)
@@ -23,10 +23,23 @@ and `Core/Raster/Fill.lean`) because `csimp` only acts on code compiled after it
 | `Fill.bezAt` | `bezAtW` | `bezAt_eq_bezAtW` | `bezOk` (`n ≤ 512`, coordinates `±2³⁰`), `k ≤ n` |
 | `Fill.cubicFD` | `cubicFDW` | `cubicFD_eq_cubicFDW` | `bezOk` |
 
+Task 13.20 adds the transform and stroke paths: core's `Rat.mul`/`Rat.add` normalise with
+`Nat.gcd`, which the runtime computes through GMP even for small values, and the stroker's
+divisors `S · f` exceed 64 bits on most chords of plots:
+
+| exact (spec) | compiled as | equality | guard of the 64-bit branch |
+|---|---|---|---|
+| `Geom.Aff.mul` | `Aff.mulW` (entries by `qmulW`, `qaddW`) | `Aff.mul_eq_mulW` (`qmulW_eq`, `qaddW_eq`) | per operation: numerators and denominators `small31` |
+| `roundDivI (±A·2³⁶) (S·f)` in `Stroke.mkSegW` | `rdiv36f` | `rdiv36f_eq` | `rfitf A S f` (`A / S < 2²⁶`, `S ≤ 2⁶²`, `0 < f ≤ 2⁶²`) |
+
+(`mkSegW` is not a `csimp` target: `mkSeg` tries it and falls back to `mkSegExact`; the two
+agree by the kernel theorems and the tests, as before.)
+
 Outside its guard each fast definition *is* the exact one (the `else` branch). This file
 collects the equalities (`compiled_eq_exact`) and states what the compiled code computes
 inside the guards, in terms of the exact arithmetic: the 64-bit result, read back as an
-`Int`, is the exact rounded value (`mul_fast`, `apply_fast`, `toSub_fast`, `bezAt_fast`).
+`Int`, is the exact rounded value (`mul_fast`, `apply_fast`, `toSub_fast`, `bezAt_fast`,
+`qmulW_fast`, `qaddW_fast`).
 -/
 
 namespace SafePdf.Spec.FixedFast
@@ -98,5 +111,40 @@ theorem apply_guard_of_small (m : Matrix) (p : Point)
   simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq] at h
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := h
   simp only [f _ h1, f _ h2, f _ h3, f _ h4, f _ h5, f _ h6, f _ h7, f _ h8, Bool.and_self]
+
+/-! ## Task 13.20 -/
+
+open SafePdf.Core.Raster.Geom in
+/-- **The transform fast paths equal the exact definitions**: `Aff.mul` is compiled as
+`Aff.mulW`, whose entries use `qmulW`/`qaddW`, which are `Rat.mul`/`Rat.add`. -/
+theorem aff_compiled_eq_exact :
+    (@Aff.mul = @Aff.mulW) ∧ (∀ a b : Rat, qmulW a b = a * b) ∧
+      (∀ a b : Rat, qaddW a b = a + b) :=
+  ⟨Aff.mul_eq_mulW, qmulW_eq, qaddW_eq⟩
+
+open SafePdf.Core.Raster.Geom in
+/-- Inside the guard, a product of rationals is the 64-bit kernel: the numerator product in
+`Int64` (exact, below `2⁶²`), normalised by the 64-bit gcd (`sratQ`). -/
+theorem qmulW_fast (a b : Rat) (h : (small31 a && small31 b) = true) :
+    a * b = sratQ (decide (a.num.toInt64 * b.num.toInt64 < 0))
+      (absQ64 (a.num.toInt64 * b.num.toInt64)) (a.den.toUInt64 * b.den.toUInt64) := by
+  rw [← qmulW_eq]; unfold qmulW; simp only [h, ↓reduceIte]
+
+open SafePdf.Core.Raster.Geom in
+/-- Inside the guard, a sum of rationals is the 64-bit kernel (cross products below `2⁶²`,
+their sum below `2⁶³`). -/
+theorem qaddW_fast (a b : Rat) (h : (small31 a && small31 b) = true) :
+    a + b = sratQ (decide (a.num.toInt64 * (b.den : Int).toInt64 +
+        b.num.toInt64 * (a.den : Int).toInt64 < 0))
+      (absQ64 (a.num.toInt64 * (b.den : Int).toInt64 + b.num.toInt64 * (a.den : Int).toInt64))
+      (a.den.toUInt64 * b.den.toUInt64) := by
+  rw [← qaddW_eq]; unfold qaddW; simp only [h, ↓reduceIte]
+
+open SafePdf.Core.Raster.Stroke in
+/-- The stroker's rounded division by a product (task 13.20) is `roundDivI` of the exact
+`Nat` values within its guard. -/
+theorem rdiv36f_exact (neg : Bool) (A S f : UInt64) (h : rfitf A S f = true) :
+    (rdiv36f neg A S f).toInt = roundDivI (sgnI neg (A.toNat * 2 ^ 36)) ((S.toNat * f.toNat : Nat) : Int) :=
+  rdiv36f_eq neg A S f h
 
 end SafePdf.Spec.FixedFast

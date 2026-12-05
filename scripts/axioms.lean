@@ -1517,6 +1517,24 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Spec.FixedFast.toSub_fast
 #print axioms SafePdf.Spec.FixedFast.bezAt_fast
 #print axioms SafePdf.Spec.FixedFast.apply_guard_of_small
+-- Task 13.20: 64-bit rationals in `Geom.Aff.mul` (`@[csimp]`), rounded division by a product in `Stroke.mkSegW`.
+#print axioms SafePdf.Core.Raster.Geom.gcdQ_eq
+#print axioms SafePdf.Core.Raster.Geom.ratQ_eq
+#print axioms SafePdf.Core.Raster.Geom.sratQ_eq
+#print axioms SafePdf.Core.Raster.Geom.absQ64_toNat
+#print axioms SafePdf.Core.Raster.Geom.sratQ_abs
+#print axioms SafePdf.Core.Raster.Geom.small31_num
+#print axioms SafePdf.Core.Raster.Geom.small31_den
+#print axioms SafePdf.Core.Raster.Geom.qmulW_eq
+#print axioms SafePdf.Core.Raster.Geom.qaddW_eq
+#print axioms SafePdf.Core.Raster.Geom.Aff.mul_eq_mulW
+#print axioms SafePdf.Core.Raster.Stroke.rdivFin2_eq
+#print axioms SafePdf.Core.Raster.Stroke.shLoop2_eq
+#print axioms SafePdf.Core.Raster.Stroke.rdiv36f_eq
+#print axioms SafePdf.Spec.FixedFast.aff_compiled_eq_exact
+#print axioms SafePdf.Spec.FixedFast.qmulW_fast
+#print axioms SafePdf.Spec.FixedFast.qaddW_fast
+#print axioms SafePdf.Spec.FixedFast.rdiv36f_exact
 -- Task 13.13a: worker protocol, document facts and attachments (Shell/Worker/Protocol.lean, Serve.lean)
 #print axioms SafePdf.Shell.Worker.Protocol.encNat_size_le
 #print axioms SafePdf.Shell.Worker.Protocol.nat_size_le
