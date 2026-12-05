@@ -261,3 +261,28 @@ over-budget sizes are the same recipe with more entries (tables below).
 * Possible fixes (owner of `SafePdf/Core/Write/`): refuse (`Error.limitExceeded`) an update that
   would leave a page with more than `Annot.maxAnnots` annotation references, so writer and
   readers share one cap.
+
+## F6 — `CMap.tokenize` is quadratic in the number of unterminated literal strings
+
+* Target and entry point: `fonts` / `cmap` (`Tests/Fuzz/Fonts.lean`, `runCMap`). Found by task
+  13.39's bounded long run once the CMap caps of F2/F3 were lifted (the 32 KiB cap had hidden
+  it): `FUZZ_LONG_TARGET_SECONDS=600 scripts/fuzz.sh long --target fonts` abandoned two `cmap`
+  calls, a seed slice ` stream(UNI_PA` repeated 80,000 times (1.1 MB, no result after 8.6 s,
+  budget 4.3 s) and `try (Ad` repeated 599,186 times (4.2 MB, 26.6 s, budget 13.3 s).
+* Input: no file; the shape is `begincmap 1 beginbfchar` followed by
+  ` stream(UNI_PA` repeated `n` times. Compiled replay, the same before and after task 13.39:
+  2,000 / 4,000 / 8,000 / 16,000 copies 115 / 467 / 1,882 ms (over budget) / abandoned after
+  3.3 s. Doubling the copies multiplies the time by four.
+* Cause (reading `SafePdf/Core/Font/CMap.lean` and `Core/Lex.lean`): every `(` starts a literal
+  string; `Lex.next` scans it to the end of the input looking for the balancing `)` and reports
+  `unterminatedString` at the string's **start**, and `CMap.tokenizeAux` resumes one byte
+  later, so each unterminated `(` costs the rest of the input. Not every later `(` is
+  unterminated too (in `((a)` the second string closes), so the tokenizer cannot simply skip to
+  the end; an exact fix needs the depth profile of the first failed scan (the matching `)` of
+  each later `(` is where that scan's depth returns to its value there), or a decision to drop
+  the rest of the stream after an unterminated string (a behaviour change).
+* Reach: every `/ToUnicode` and embedded CMap stream (`Core.Text`); bounded by
+  `Limits.maxDecodedStreamBytes` and `maxTokens`, but a stream of a few MB of `(` takes minutes.
+* Filter (lifted by `--findings`): a CMap input of more than 32 KiB with more than 64 `(` that
+  have no later `)` (`Fonts.unmatchedOpen`, escapes ignored) is cut to its first 32 KiB and
+  counted as known (`Fonts.f6Unmatched`, `Fonts.f6Bytes`).
