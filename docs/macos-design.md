@@ -210,8 +210,13 @@ the Tk viewer through the C API:
   to read-only (the popover stays), ⌘Return inserts a newline, Escape / ⌘. / Cancel discard the
   edits; read-only, Escape closes. A click away (the popover's transient close) saves an edit
   and closes; a note left blank is deleted.
-* **Not as Tk**: a double click on a note's *icon* does not open it in edit (Tk does): the
-  second press closes the transient popover again (recorded by 16.6 for a follow-up).
+* **The icon's double click** (task 16.c2, as Tk's `selectWord` and `keepNote`): a press on the
+  icon of the note being shown — to drag it, or the second press of a double click — is no
+  click-away: the popover's transient dismissal asks its delegate (`popoverShouldClose`), which
+  keeps it open when `MarksController.keepsNote` finds the open note's icon under the press
+  (`NSApp.currentEvent`, a left mouse down in the page view's window). A press with
+  `clickCount >= 2` on a note's icon opens the note if it is not open and sends the mode
+  machine's double-click event: the note is in edit and the popover takes the keys again.
 
 ## 5. Acceptance
 

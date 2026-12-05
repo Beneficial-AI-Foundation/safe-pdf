@@ -457,7 +457,34 @@ extension SelfTest {
             check(mc.noteOpen == pn && !mc.noteEditing && m.state.undo_depth == d1
                   && MarksModel.sameRect(m.find(pn)?.rect, r1),
                   "move: a click on the icon opens the note read-only and moves nothing")
+            // Task 16.c2: a press on the open note's own icon is no click-away (the popover's
+            // transient dismissal asks keepsNote); a press elsewhere is one. A second click on
+            // the icon keeps the editor open, read-only.
+            check(mc.keepsNote(at: c1) && !mc.keepsNote(at: CGPoint(x: vis.midX - 200, y: vis.maxY - 40)),
+                  "icon: a press on the open note's icon keeps its editor, a press elsewhere does not")
+            mc.pointerDown(at: c1, clicks: 1, shift: false)
+            mc.pointerUp(at: c1)
+            check(mc.noteOpen == pn && !mc.noteEditing && m.state.undo_depth == d1,
+                  "icon: a second click on the open note's icon keeps it open, read-only")
+            // A double click on the icon: the first click opens read-only, the second press
+            // (clicks 2) edits it.
             mc.noteCloseWithoutSave(mc.noteEditor.text)
+            mc.pointerDown(at: c1, clicks: 1, shift: false)
+            mc.pointerUp(at: c1)
+            let firstOpen = mc.noteOpen == pn && !mc.noteEditing
+            mc.pointerDown(at: c1, clicks: 2, shift: false)
+            mc.pointerUp(at: c1)
+            check(firstOpen && mc.noteOpen == pn && mc.noteEditing && mc.noteEditor.isEditing
+                  && m.find(pn)?.text == "dragged" && m.state.undo_depth == d1,
+                  "icon: a double click on a note's icon opens it in edit")
+            // A double click on the icon of a closed note (its first click lost) opens it in edit.
+            mc.noteCloseWithoutSave(mc.noteEditor.text)
+            mc.pointerDown(at: c1, clicks: 2, shift: false)
+            mc.pointerUp(at: c1)
+            check(mc.noteOpen == pn && mc.noteEditing && m.find(pn)?.text == "dragged",
+                  "icon: a double click on a closed note's icon opens it in edit")
+            mc.noteCloseWithoutSave(mc.noteEditor.text)
+            check(mc.noteOpen == nil && m.find(pn)?.text == "dragged", "icon: the note closes unchanged")
         }
         // A note on quads: only its icon moves; its leader line.
         guard let qa = tr.page(CGPoint(x: vis.midX - 140, y: vis.maxY - 170)),

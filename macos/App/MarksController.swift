@@ -118,6 +118,10 @@ struct MarkClip {
         bubble.onButton = { [weak self] b, arg in self?.bubbleButton(b, arg) }
         picker.onButton = { [weak self] b, arg in self?.bubbleButton(b, arg) }
         noteEditor.onEvent = { [weak self] event, text in self?.noteEvent(event, text: text) }
+        noteEditor.keepsOpen = { [weak self] ev in
+            guard let self, let c = self.canvas, let w = c.window, ev.window === w else { return false }
+            return self.keepsNote(at: c.convert(ev.locationInWindow, from: nil))
+        }
         preview.onSource = { [weak pv] s in pv?.canvas.setRenderSource(s) }
         preview.onStatus = { [weak self] s in self?.status(s) }
         popovers.onColor = { [weak self] c in self?.popoverColor(c) }
@@ -927,6 +931,16 @@ struct MarkClip {
         return mk
     }
 
+    /// Whether a press at view point `v` keeps the open note editor (task 16.c2; the Tk viewer's
+    /// keepNote, 16.4): a press on the icon of the note being shown — to drag it, or the second
+    /// press of a double click — is no click-away for its editor. A press that commits a text
+    /// box or draws is one. The popover's transient dismissal asks it (NoteEditor.keepsOpen).
+    func keepsNote(at v: CGPoint) -> Bool {
+        guard let id = noteOpen, ftEdit == nil, mode != SAFEPDF_MODE_DRAW.rawValue,
+              let (pg, p) = pagePoint(v), let mk = noteIconAt(page: pg, p) else { return false }
+        return mk.id == id
+    }
+
     /// A press on a note's icon, dragged or released (task 16.5; the free-text move's model,
     /// Viewer.moveDrag): once the pointer leaves the click slop the icon is drawn where it is
     /// dragged; on release the note moves by the distance dragged (Store.moveNote; the press
@@ -1088,6 +1102,20 @@ struct MarkClip {
                 ftOpen(id: mk.id, page: pg, pos: pos, text: mk.text, size: mk.size,
                        rgb: UInt32(mk.rgb.r) << 16 | UInt32(mk.rgb.g) << 8 | UInt32(mk.rgb.b))
             }
+            return
+        }
+        if clicks >= 2, let (pg, p) = pp, let mk = noteIconAt(page: pg, p) {
+            // A double click on a note's icon edits the note (Viewer.selectWord, 16.4): its
+            // first click opened it (else it opens now; keepsNote kept its editor through this
+            // press), then the double-click event of the mode machine.
+            route = .consumed
+            t.setSelection(nil)
+            markSel = mk.id
+            if noteOpen != mk.id { openNote(mk.id) }
+            noteEvent(Int32(SAFEPDF_NOTE_EV_DOUBLE_CLICK))
+            if noteOpen == mk.id { noteEditor.takeFocus() }
+            redrawAll()
+            placeBubble()
             return
         }
         if clicks < 2, let (pg, p) = pp, let mk = noteIconAt(page: pg, p) {

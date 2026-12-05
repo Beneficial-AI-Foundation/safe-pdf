@@ -334,6 +334,14 @@ final class BubbleView: NSView {
         p.contentViewController?.view.window?.makeFirstResponder(textView)
     }
 
+    /// Gives the shown editor the keys again (a press in the page view made its window key: the
+    /// double click on the note's icon, task 16.c2). Nothing when not shown (headless).
+    func takeFocus() {
+        guard let p = popover, p.isShown, let w = p.contentViewController?.view.window else { return }
+        w.makeKey()
+        w.makeFirstResponder(textView)
+    }
+
     /// Closes the popover without reporting anything (the controller already acted). The flag
     /// stays set until the popover reports its close (which may come after the animation).
     func close() {
@@ -349,6 +357,20 @@ final class BubbleView: NSView {
     @objc private func cancelClicked() { report(Int32(SAFEPDF_NOTE_EV_CANCEL_BUTTON)) }
 
     @objc private func deleteClicked() { report(Int32(SAFEPDF_NOTE_EV_DELETE_BUTTON)) }
+
+    /// Whether a mouse press (the event that asks the transient popover to close) keeps the
+    /// editor open: a press on the icon of the note being shown is no click-away (task 16.c2;
+    /// the Tk viewer's keepNote, 16.4). Set by the controller.
+    var keepsOpen: ((NSEvent) -> Bool)?
+
+    /// The transient dismissal asks first (NSPopoverDelegate): a press the controller keeps
+    /// (`keepsOpen`) leaves the popover open and goes on to the page view as usual; a quiet
+    /// `close` always closes.
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        if closingQuietly { return true }
+        guard let ev = NSApp.currentEvent, ev.type == .leftMouseDown, let keep = keepsOpen else { return true }
+        return !keep(ev)
+    }
 
     /// A click away (or the system) closed the popover: the transient dismissal (10.6), a
     /// click-away for the machine.
