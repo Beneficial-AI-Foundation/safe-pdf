@@ -43,9 +43,10 @@ is any `Token.keyword` other than `true`, `false`, `null`.
   every bracket: `O(maxObjectDepth · n)` token reads (7–18 µs per `[ ` at the default 256).
   `stepK`/`runK` give the same result (operators, operands, offsets, warnings, truncation) in
   linear time: the failed parse leaves a continuation (`Cont`) from which the next bracket's
-  parse is resumed instead of restarted (`operand`, see the section doc before `Parent`). The
-  agreement with `runRef` is checked by samples below and a differential fuzz run (13.29), not
-  proven.
+  parse is resumed instead of restarted (`operand`, see the section doc before `Parent`). Proven
+  equal (task 13.34): `Spec.ContentTokenize` (`tokenize_eq_tokenizeRef`, from the simulation
+  `go_sim` of the frame machine against `ObjParse.parseArray`/`parseDict`); the samples below
+  stay as smoke tests.
 * **Unterminated strings in inline image dictionaries** (task 13.47). A failed inline image
   dictionary resumes after the next `EI`, so a dictionary that fails on an unterminated `(` used
   to scan to the end of the stream once per `BI` (`BI ( EI` repeated: quadratic). `run` is
@@ -373,7 +374,7 @@ def lexErrStep (bytes : ByteArray) (pos : Nat) (e : LexError) : StepOut :=
 /-- One tokenizer step at `pos` with pending operands `stk` (newest first); `none` at the end
 of input. **Reference** step: every array or dictionary operand is parsed from scratch, so a
 run of unclosed brackets is re-parsed `Limits.maxObjectDepth` levels deep from each of them
-(the specification `stepK` is checked against; see `runRef`). -/
+(the specification `stepK` is proven equal to: `Spec/ContentTokenize.lean`). -/
 def step (limits : Limits) (bytes : ByteArray) (pos : Nat) (stk : List PdfObject) :
     Option StepOut :=
   match Lex.next bytes pos with

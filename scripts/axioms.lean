@@ -24,6 +24,8 @@ import SafePdf.Shell.Worker.Serve
 import SafePdf.Shell.Worker.Protocol
 -- Task 13.19 (until `SafePdf.lean` imports it; harmless afterwards)
 import SafePdf.Spec.FixedFast
+-- Task 13.34 (until `SafePdf.lean` imports it; harmless afterwards)
+import SafePdf.Spec.ContentTokenize
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -1762,3 +1764,12 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Font.CMap.CMap.lookupList_eq_spec
 #print axioms SafePdf.Core.Font.CMap.CMap.lookup_eq_spec
 #print axioms SafePdf.Core.Font.CMap.parse_lookup_spec
+
+
+-- Task 13.34: the resumable content tokenizer is the reference tokenizer
+#print axioms SafePdf.Core.Content.Ops.go_sim
+#print axioms SafePdf.Core.Content.Ops.operand_sim
+#print axioms SafePdf.Core.Content.Ops.stepK_sim
+#print axioms SafePdf.Core.Content.Ops.runK_eq_runRef
+#print axioms SafePdf.Core.Content.Ops.run_eq_runRef
+#print axioms SafePdf.Core.Content.Ops.tokenize_eq_tokenizeRef
