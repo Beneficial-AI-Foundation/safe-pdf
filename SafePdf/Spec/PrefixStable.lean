@@ -271,6 +271,41 @@ theorem nameRun_ext {b b' : ByteArray} (hE : Extends b b') (pos : Nat) (acc : Li
     simp only [Except.ok.injEq, Prod.mk.injEq] at h
     omega
 
+/-- A name that ends inside `b` stops at a byte of `b` that is not regular (task 13.64). -/
+theorem nameRun_stop {b : ByteArray} (pos : Nat) (acc : List UInt8) {s : List UInt8} {q : Nat}
+    (h : Lex.nameRun b pos acc = .ok (s, q)) (hq : q < b.size) :
+    Lex.isRegular b[q] = false := by
+  fun_induction Lex.nameRun b pos acc with
+  | case1 pos acc hp bb hr =>
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨-, rfl⟩ := h
+    simpa [bb] using hr
+  | case2 => simp at h
+  | case3 _ _ _ _ _ _ _ _ _ _ _ _ ih => exact ih h
+  | case4 => simp at h
+  | case5 _ _ _ _ _ _ ih => exact ih h
+  | case6 pos acc hp =>
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    omega
+
+/-- `regularFor` false because of a non-regular byte of `b` at or after `i` stays false in `b'`
+(task 13.64). -/
+theorem regularFor_false_ext {b b' : ByteArray} (hE : Extends b b') :
+    ∀ (n i : Nat), Lex.regularFor b i n = false → ∀ q, i ≤ q → (hq : q < b.size) →
+      Lex.isRegular b[q] = false → Lex.regularFor b' i n = false
+  | 0, i, h, _, _, _, _ => by simp [Lex.regularFor] at h
+  | n + 1, i, h, q, hiq, hq, hnr => by
+    unfold Lex.regularFor at h ⊢
+    by_cases hi : i < b.size
+    · simp only [hi, ↓reduceDIte, Bool.and_eq_false_iff] at h
+      simp only [hE.lt hi, ↓reduceDIte, hE.get hi, Bool.and_eq_false_iff]
+      rcases h with h | h
+      · exact Or.inl h
+      · by_cases hqi : q = i
+        · subst hqi; exact Or.inl hnr
+        · exact Or.inr (regularFor_false_ext hE n (i + 1) h q (by omega) hq hnr)
+    · omega
+
 /-- A token ending strictly inside `b` is lexed the same way in `b'`. -/
 theorem tokenOf_ext {b b' : ByteArray} (hE : Extends b b') (p : Nat) (c : UInt8)
     {t : Token} {q : Nat} (h : Lex.tokenOf b p c = .ok (some (t, q))) (hq : q < b.size) :
@@ -328,14 +363,21 @@ theorem tokenOf_ext {b b' : ByteArray} (hE : Extends b b') (p : Nat) (c : UInt8)
   split at h
   · rename_i c1 c2 c3 c4 c5 c6 c7 c8 c9
     simp only [c1, c2, c3, c4, c5, c6, c7, c8, c9, ↓reduceIte, Bool.false_eq_true]
+    split at h
+    · simp at h
+    rename_i hrf
     cases hx : Lex.nameRun b (p + 1) [] with
     | error k => simp [hx, Lex.liftAt] at h
     | ok v =>
       obtain ⟨s, q'⟩ := v
       rw [hx] at h
       simp only [Lex.liftAt, Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at h
+      have hq' : q' < b.size := by omega
+      have hrf' : Lex.regularFor b' (p + 1) (maxNameLen + 1) = false :=
+        regularFor_false_ext hE _ _ (by simpa using hrf) q'
+          (Lex.nameRun_bounds _ _ _ _ _ hx).1 hq' (nameRun_stop _ _ hx hq')
       rw [nameRun_ext hE _ _ hx (by omega)]
-      simp only [Lex.liftAt, h.1, h.2]
+      simp only [hrf', Bool.false_eq_true, ↓reduceIte, Lex.liftAt, h.1, h.2]
   · rename_i c1 c2 c3 c4 c5 c6 c7 c8 c9
     simp only [c1, c2, c3, c4, c5, c6, c7, c8, c9, ↓reduceIte, Bool.false_eq_true]
     have hrun : (Lex.readRun b (p + 1) [c]).2 = q := by
@@ -1473,8 +1515,10 @@ theorem classifyRun_shape {run : List UInt8} {t : Token} (h : Lex.classifyRun ru
         subst h
         exact Or.inr ‹_›
       · simp at h
-    · simp only [Except.ok.injEq] at h
-      exact Or.inl h.symm
+    · split at h
+      · simp at h
+      · simp only [Except.ok.injEq] at h
+        exact Or.inl h.symm
   · simp only [Except.ok.injEq] at h
     exact Or.inl h.symm
 

@@ -194,6 +194,24 @@ power. 255 matches the word buffers of MuPDF and pdfium; the longest number toke
 corpus and the test fixtures has 13 bytes. -/
 def maxNumberLen : Nat := 255
 
+/-- **Longest keyword token** (task 13.64): a regular run that does not start like a number and
+is longer than this many bytes is a `badNumber` error (the lexer's error for a regular run that
+is no token), in the spec lexer (`Spec.Lex.nextAt`) and in the efficient one
+(`Core.Lex.classifyRun`, which reports it after reading at most this many bytes of the run,
+`Core.Lex.tokenOfF`). Before the bound a keyword of `n` bytes built a `List UInt8` of `n` cells
+(about 24 bytes of heap per input byte: 1.6 GB for 64 MiB). The longest keyword of the format is
+`begincodespacerange` (19 bytes); 255 matches `maxNumberLen` and the word buffers of MuPDF and
+pdfium. -/
+def maxKeywordLen : Nat := 255
+
+/-- **Longest name token** (task 13.64): a name whose body (the regular run after `/`, `#xx`
+escapes counted as written) is longer than this many bytes is a `badNumber` error, in the spec
+lexer (`Spec.Lex.nextAt`) and in the efficient one (`Core.Lex.tokenOf`, which reads at most this
+many bytes plus one of the run before deciding). So a decoded name has at most this many bytes.
+ISO 32000-1 Annex C gives 127 bytes as an implementation limit; the longest name in the corpus
+and the test fixtures has 38 bytes. -/
+def maxNameLen : Nat := 255
+
 /-! ## Direct objects -/
 
 /-- A direct PDF object (ISO 32000-2 §7.3). Streams are not direct objects; see

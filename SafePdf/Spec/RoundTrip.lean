@@ -16,9 +16,10 @@ The round trip holds for objects that are `PdfObject.Canonical` (canonical reals
 names, distinct keys) **and** `Print.RefsInRange` (every reference `n g R` has `1 ≤ n` and
 `g ≤ 65535`; `Canonical` does not include this, but the grammar's G1 rejects other
 references), parsed with fuel `F ≥ o.depth`, and (task 13.61) `NumbersFit` (every printed
-number token is at most `maxNumberLen` bytes long: the lexer refuses longer number tokens, so
-this is the weakest hypothesis on the numbers; it is new in task 13.61 and was added to
-`lexAll_print`, `roundTrip_spec`, `roundTrip_core`, `roundTrip_core_spec` and, downstream,
+number token is at most `maxNumberLen` bytes long, and since task 13.64 every printed name at
+most `maxNameLen` bytes after its `/`: the lexer refuses longer number and name tokens, so this
+is the weakest hypothesis on them; it is new in task 13.61 and was added to `lexAll_print`,
+`roundTrip_spec`, `roundTrip_core`, `roundTrip_core_spec` and, downstream,
 `RoundTripCore.parseObject_print` and `Write.serialize_roundtrip`). All are decidable. The
 `#guard`s at the end show the round trip failing outside them.
 
@@ -203,7 +204,8 @@ theorem skipWs_head (b : UInt8) (l : List UInt8) (hw : isWhite b = false) (h37 :
     skipWs (b :: l) = b :: l := by
   simp [skipWs, hw, h37]
 
-/-- `nextAt` on a regular run `b :: w` ended by `rest`: a number or a keyword. -/
+/-- `nextAt` on a regular run `b :: w` ended by `rest`: a number, or a keyword if it has at most
+`maxKeywordLen` bytes (task 13.64). -/
 theorem nextAt_run (off : Nat) (b : UInt8) (w rest : List UInt8) (hb : isRegular b = true)
     (hw : w.all isRegular = true) (hs : StopsRun rest) :
     nextAt off (b :: (w ++ rest)) =
@@ -211,6 +213,7 @@ theorem nextAt_run (off : Nat) (b : UInt8) (w rest : List UInt8) (hb : isRegular
         (match lexNumber (b :: w) with
           | some t => .ok (some (t, rest))
           | none => .error ⟨off, .badNumber⟩)
+      else if maxKeywordLen < (b :: w).length then .error ⟨off, .badNumber⟩
       else .ok (some (.keyword (b :: w), rest)) := by
   obtain ⟨h91, h93, h123, h125, h41, h62, h60, h40, h47, -, -⟩ := regular_facts b hb
   simp only [nextAt, h91, h93, h123, h125, h41, h62, h60, h40, h47, regularRun_append w rest hw hs,
@@ -366,15 +369,21 @@ theorem decodeName_body (bytes : List UInt8) (h : (0 : UInt8) ∉ bytes) :
       conv => lhs; rw [decodeName.eq_def]
       simp [h35, h0, ih', Except.map]
 
-/-- A canonical name token lexes back. -/
-theorem lex_name (n : Name) (hc : n.isCanonical = true) (rest : List UInt8) (hs : StopsRun rest) :
+/-- A canonical name token whose spelling has at most `maxNameLen` bytes after the `/` (task
+13.64) lexes back. -/
+theorem lex_name (n : Name) (hc : n.isCanonical = true)
+    (hf : (tokBytes (.name n)).length ≤ maxNameLen + 1) (rest : List UInt8) (hs : StopsRun rest) :
     (∀ off, nextAt off (tokBytes (.name n) ++ rest) = .ok (some (.name n, rest))) ∧
       skipWs (tokBytes (.name n) ++ rest) = tokBytes (.name n) ++ rest := by
   have h0 : (0 : UInt8) ∉ n.bytes := by
     simpa [Name.isCanonical] using hc
+  have hl : ¬ maxNameLen < (n.bytes.flatMap nameByte).length := by
+    simp only [tokBytes, nameBytes, List.length_cons] at hf
+    omega
   refine ⟨fun off => ?_, skipWs_head _ _ (by decide) (by decide)⟩
   simp only [tokBytes, nameBytes, List.cons_append]
   simp [nextAt, regularRun_append _ rest (nameBody_regular n.bytes) hs, decodeName_body _ h0]
+  simpa [List.length_flatMap] using Nat.not_lt.mp hl
 
 /-- The nibbles of a byte string, as `hexBody` reads them. -/
 def nibbles (s : List UInt8) : List Nat := s.flatMap fun b => [b.toNat / 16, b.toNat % 16]
@@ -417,23 +426,27 @@ theorem lex_hex (s rest : List UInt8) :
   rw [hc] at hb ⊢
   simp [nextAt, hc60, hb, packNibbles_nibbles]
 
-/-- A keyword (a regular run not starting like a number) lexes back. -/
+/-- A keyword (a regular run not starting like a number) of at most `maxKeywordLen` bytes (task
+13.64) lexes back. -/
 theorem lex_keyword (b : UInt8) (w : List UInt8) (hb : isRegular b = true)
-    (hw : w.all isRegular = true) (hsn : startsNumber b = false) (rest : List UInt8)
-    (hs : StopsRun rest) :
+    (hw : w.all isRegular = true) (hsn : startsNumber b = false)
+    (hk : (b :: w).length ≤ maxKeywordLen) (rest : List UInt8) (hs : StopsRun rest) :
     (∀ off, nextAt off (b :: w ++ rest) = .ok (some (.keyword (b :: w), rest))) ∧
       skipWs (b :: w ++ rest) = b :: w ++ rest := by
   obtain ⟨-, -, -, -, -, -, -, -, -, hw', h37⟩ := regular_facts b hb
   refine ⟨fun off => ?_, skipWs_head _ _ hw' h37⟩
   rw [List.cons_append, nextAt_run off b w rest hb hw hs]
   simp [hsn]
+  simpa using hk
 
 /-- A token whose printed spelling the lexer accepts as a whole (task 13.61): a number token is
-spelled in at most `maxNumberLen` bytes (longer number runs are a `badNumber`); every other
-token qualifies. -/
+spelled in at most `maxNumberLen` bytes (longer number runs are a `badNumber`), and (task 13.64)
+a name token in at most `maxNameLen` bytes after its `/` (longer name runs are a `badNumber`);
+every other token qualifies. -/
 def fitTok : Token → Bool
   | .int i => decide ((tokBytes (.int i)).length ≤ maxNumberLen)
   | .real d => decide ((tokBytes (.real d)).length ≤ maxNumberLen)
+  | .name n => decide ((tokBytes (.name n)).length ≤ maxNameLen + 1)
   | _ => true
 
 /-- **One token.** Every printable token whose spelling fits (`fitTok`), followed by input that
@@ -447,14 +460,14 @@ theorem lex_tok (t : Token) (ht : printableTok t = true) (hf : fitTok t = true)
   | int i => exact lex_int i (by simpa [fitTok] using hf) rest hs
   | real d => exact lex_real d ht (by simpa [fitTok] using hf) rest hs
   | hexString s => exact lex_hex s rest
-  | name n => exact lex_name n ht rest hs
+  | name n => exact lex_name n ht (by simpa [fitTok] using hf) rest hs
   | keyword kw =>
     simp only [printableTok, Bool.or_eq_true, beq_iff_eq] at ht
     rcases ht with ((rfl | rfl) | rfl) | rfl
-    · exact lex_keyword 82 [] (by decide) rfl (by decide) rest hs
-    · exact lex_keyword 116 _ (by decide) rfl (by decide) rest hs
-    · exact lex_keyword 102 _ (by decide) rfl (by decide) rest hs
-    · exact lex_keyword 110 _ (by decide) rfl (by decide) rest hs
+    · exact lex_keyword 82 [] (by decide) rfl (by decide) (by decide) rest hs
+    · exact lex_keyword 116 _ (by decide) rfl (by decide) (by decide) rest hs
+    · exact lex_keyword 102 _ (by decide) rfl (by decide) (by decide) rest hs
+    · exact lex_keyword 110 _ (by decide) rfl (by decide) (by decide) rest hs
   | arrayOpen =>
     exact ⟨fun off => by simp [tokBytes, nextAt], skipWs_head _ _ (by decide) (by decide)⟩
   | arrayClose =>
@@ -549,11 +562,14 @@ theorem printEntries_printable : (es : List (Name × PdfObject)) →
       printTokens_printable v h.1, printEntries_printable es hk.2 h.2, Bool.and_self]
 end
 
-/-- **The round trip's number hypothesis** (task 13.61): every number the printer writes for
+/-- **The round trip's token-length hypothesis** (task 13.61): every number the printer writes for
 `o` (integers, reals, and both numbers of each reference) is spelled in at most `maxNumberLen`
-bytes. Decidable (`numbersFit`). It is exactly what the lexer needs: a printed number token
-that is longer is a `badNumber` (`Spec.Lex.lexNumber`), so no weaker hypothesis on the numbers
-gives the round trip. -/
+bytes, and (task 13.64) every name it writes (dictionary keys included) in at most
+`maxNameLen` bytes after the `/`, `#xx` escapes counted as written. Decidable (`numbersFit`). It
+is exactly what the lexer needs: a printed number or name token that is longer is a
+`badNumber` (`Spec.Lex.lexNumber`, `Spec.Lex.nextAt`), so no weaker hypothesis on the numbers
+and names gives the round trip. The name is kept from task 13.61 so that the statements using
+it are unchanged in text. -/
 def NumbersFit (o : PdfObject) : Prop := (printTokens o).all fitTok = true
 
 /-- `NumbersFit` as a Boolean. -/
@@ -764,6 +780,15 @@ private def samples : List PdfObject :=
 #guard numbersFit (.real ⟨-1, 252⟩) && rtCore (.real ⟨-1, 252⟩)
 #guard !numbersFit (.real ⟨1, 254⟩) && !rtCore (.real ⟨1, 254⟩)
 #guard !numbersFit (.ref (10 ^ 256) 0) && !rtSpec (.array [.ref (10 ^ 256) 0])
+-- names up to `maxNameLen` bytes after the `/` round-trip, escapes counted as written; one byte
+-- more is a `badNumber` (task 13.64)
+#guard numbersFit (.name ⟨List.replicate 255 65⟩) && rtSpec (.name ⟨List.replicate 255 65⟩) &&
+  rtCore (.name ⟨List.replicate 255 65⟩)
+#guard !numbersFit (.name ⟨List.replicate 256 65⟩) && !rtSpec (.name ⟨List.replicate 256 65⟩) &&
+  !rtCore (.name ⟨List.replicate 256 65⟩)
+#guard numbersFit (.name ⟨List.replicate 85 32⟩) && rtCore (.name ⟨List.replicate 85 32⟩)
+#guard !numbersFit (.dict [(⟨List.replicate 86 32⟩, .null)]) &&
+  !rtCore (.dict [(⟨List.replicate 86 32⟩, .null)])
 -- outside the theorem's hypotheses the round trip may fail
 #guard !rtSpec (.ref 0 0)
 #guard !rtSpec (.real ⟨50, 1⟩)

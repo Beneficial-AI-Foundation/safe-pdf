@@ -1116,11 +1116,49 @@ def writeMarksObjStmP : Probe :=
       | .error _ => (false, 0)
     else (false, 0)
 
+/-! ## Probe added by 13.64
+
+One keyword and one name of `n` bytes. Before task 13.64 the lexer built a `List UInt8` of the
+whole run (about 24 bytes of heap per input byte; peak resident set of `inspect FILE pages` on a
+64 MiB keyword or name in a page dictionary 1.67 GB). Now a keyword longer than `maxKeywordLen`
+or a name whose run is longer than `maxNameLen` bytes is a `badNumber` after at most 256 bytes of
+it (`Lex.tokenOfF`, `Lex.regularFor`), and a caller that resumes after the error jumps over the
+run's too-long suffixes at once (`Lex.badEnd`). -/
+
+/-- The probe of task 13.64: an `n`-byte name and an `n`-byte keyword in a page dictionary
+(`Api.openBytes` refuses the document with the lexer error; the `objects` view's scan reports the
+one failed object), as content stream tokens (`Ops.tokenize`: one warning each, the three
+operators kept) and in a CMap program (`CMap.tokenize`: the run's last `maxKeywordLen` bytes are
+a keyword; one token of fuel is charged per skipped position, so `2n` stays below
+`CMap.maxTokens`). -/
+def longTokensP : Probe where
+  name := "long-keyword-name"
+  entry := "Api.openBytes, Objects.discover, Ops.tokenize, CMap.tokenize"
+  n0 := 20000
+  maxN := 400000
+  setup n :=
+    let kw := String.ofList (List.replicate n 'k')
+    let doc := page1 "[0 0 612 792]" "q 10 10 m Q" (pageExtra := s!"/X /{kw} /Y {kw}")
+    let content := s!"q /{kw} {kw} 10 10 m Q".toUTF8
+    let cmap := s!"begincmap {kw} endcmap".toUTF8
+    let tail := String.ofList (List.replicate maxKeywordLen 'k')
+    prep (doc, content, cmap) fun (doc, content, cmap) =>
+      let refused := match Api.openBytes doc {} with
+        | .error (.pdf (.malformed _ _)) => true
+        | _ => false
+      let ds := Shell.Views.Objects.discover {} doc
+      let errs := ds.foldl (fun k f => match f.outcome with | .err _ => k + 1 | .ok _ => k) 0
+      let r := Content.Ops.tokenize {} content
+      let t := Font.CMap.tokenize cmap
+      (refused && ds.size == 5 && errs == 1 && r.ops.size == 3 && r.warnings == 2 &&
+          t.length == 3 && t[1]? == some (.keyword tail.toUTF8.toList),
+        ds.size + errs + r.ops.size + t.length)
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
     cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP,
-    longNumberP] ++ probes1358 ++ [writeMarksObjStmP]
+    longNumberP] ++ probes1358 ++ [writeMarksObjStmP, longTokensP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

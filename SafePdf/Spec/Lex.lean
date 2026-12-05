@@ -23,13 +23,15 @@ recurses on the rest of the input and terminates because `next` consumes at leas
    `unexpectedDelimiter` errors.
 3. Any other maximal run of regular bytes (`regularRun`) is a number if it starts with
    `+ - .` or a digit (`lexNumber`, §7.3.3; malformed → `badNumber`), else a keyword.
-   A number run longer than `maxNumberLen` (255) bytes is a `badNumber` too (task 13.61).
+   A number run longer than `maxNumberLen` (255) bytes is a `badNumber` too (task 13.61), and so
+   is a keyword run longer than `maxKeywordLen` (255) bytes (task 13.64).
 4. Literal strings (§7.3.4.2): `litBody`, with balanced parentheses, escapes, octal escapes
    (mod 256), line continuations, and CR LF / CR read as LF.
 5. Hex strings (§7.3.4.3): `hexBody` collects nibbles skipping whitespace; `packNibbles`
    pads an odd final nibble with 0.
 6. Names (§7.3.5): `decodeName` decodes `#xx` in the regular run after `/`; a bad escape is
-   `badNameEscape`, a decoded 0 byte is `nulInName`.
+   `badNameEscape`, a decoded 0 byte is `nulInName`. A run after `/` longer than `maxNameLen`
+   (255) bytes is a `badNumber`, checked first (task 13.64).
 7. Every error offset is the offset of the first byte of the offending token, relative to
    the start of the list passed to `next`.
 -/
@@ -258,6 +260,7 @@ def nextAt (off : Nat) : List UInt8 → Except LexError (Option (Token × List U
       | some (s, rest) => .ok (some (.litString s, rest))
       | none => err .unterminatedString
     else if b == 47 then
+      if maxNameLen < (regularRun bs).1.length then err .badNumber else
       match decodeName (regularRun bs).1 with
       | .ok n => .ok (some (.name ⟨n⟩, (regularRun bs).2))
       | .error k => err k
@@ -268,6 +271,7 @@ def nextAt (off : Nat) : List UInt8 → Except LexError (Option (Token × List U
         match lexNumber run with
         | some t => .ok (some (t, rest))
         | none => err .badNumber
+      else if maxKeywordLen < run.length then err .badNumber
       else .ok (some (.keyword run, rest))
 
 /-- The next token of `l` and the input after it, or `none` at end of input (whitespace and
@@ -415,8 +419,9 @@ theorem nextAt_consumes (off : Nat) (l : List UInt8) (t : Token) (rest : List UI
     have hr := regularRun_snd_length_le bs
     unfold nextAt at h
     simp only at h
-    split at h
-    · simp at h; rw [← h.2]; simp
+    by_cases c1 : (b == 91) = true
+    · simp only [c1, ↓reduceIte] at h; simp at h; rw [← h.2]; simp
+    simp only [c1, ↓reduceIte, Bool.false_eq_true] at h
     split at h
     · simp at h; rw [← h.2]; simp
     split at h
@@ -451,12 +456,16 @@ theorem nextAt_consumes (off : Nat) (l : List UInt8) (t : Token) (rest : List UI
       · cases h
     split at h
     · split at h
-      · simp at h; rw [← h.2]; simp; omega
       · cases h
+      · split at h
+        · simp at h; rw [← h.2]; simp; omega
+        · cases h
     split at h
     · split at h
       · simp at h; rw [← h.2]; simp; omega
       · cases h
+    split at h
+    · cases h
     · simp at h; rw [← h.2]; simp; omega
 
 /-- **(a)** `next` consumes input: if it returns a token, the rest is strictly shorter than
