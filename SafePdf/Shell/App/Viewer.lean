@@ -2776,7 +2776,15 @@ file and drawn by the renderer from their appearance streams (task 9.5c; after a
 the preview `State.view`, task 9.5g). A comment's icon is a canvas item (`drawMarks`): the
 popup form written for it has no appearance of its own. -/
 def drawnMarks (s : State) (p : Nat) : List Marks.Mark :=
-  (visibleMarks s p).filter (!s.marks.isSaved ·.id)
+  -- Task 13.55: the saved ids as an ordered set once, not a scan of `saved` per mark.
+  let sv := s.marks.savedSet
+  (visibleMarks s p).filter (!sv.contains ·.id)
+
+/-- The `MarkFacts` of the marks (saved ids, comment notes; task 13.55) that `drawMarks` asks
+of every mark it draws, computed once per overlay draw (`drawOverlay`) with the one-pass
+comment index (`Xfdf.CommentIndex`, which agrees with `Store.commentOf`). -/
+def markFacts (s : State) : Marks.MarkFacts :=
+  s.marks.markFacts (Xfdf.CommentIndex.ofStore s.marks).commentOf
 
 /-- Whether the renderer can paint a saved free text (task 9.r5): its appearance stream uses
 the non-embedded standard-14 Helvetica (rule A13), which the renderer paints only with a
@@ -2844,8 +2852,9 @@ def drawEditorMark (s : State) (sl : Slot) (m : Marks.Mark) (tags : String) : IO
 /-- Draws the canvas items of the marks of the page of slot `sl` (tag `mark`, task 9.4): note
 icons (`::safepdf::noteIcon`, tag `note` and `mID`), the dashed quads a note is anchored to,
 and the outline of the selected mark (tag `marksel`). Highlight fills are pixels
-(`showPhoto`). -/
-def drawMarks (s : State) (sl : Slot) : IO Unit := do
+(`showPhoto`). `f` is `markFacts s` (task 13.55: whether a mark is saved or a comment is a
+lookup, not a scan of the store per mark). -/
+def drawMarks (s : State) (f : Marks.MarkFacts) (sl : Slot) : IO Unit := do
   let bx := sl.vp.box
   for m in visibleMarks s sl.place.page do
     let tags := s!"mark m{m.id}"
@@ -2855,12 +2864,12 @@ def drawMarks (s : State) (sl : Slot) : IO Unit := do
         discard <| run [".c", "create", "rectangle", toString x0.floor, toString y0.floor,
           toString x1.ceil, toString y1.ceil, "-outline", "#c99a00", "-dash", "4 2",
           "-width", "1", "-tags", tags]
-      if let some ib := (if s.marks.isSaved m.id && !s.marks.isComment m then none
+      if let some ib := (if f.isSaved m.id && !f.isComment m then none
           else m.iconBox bx) then
         let (x0, y0, x1, y1) := sl.rect ib
         discard <| run ["::safepdf::noteIcon", ".c", toString x0.floor, toString y0.floor,
           toString x1.ceil, toString y1.ceil, m.color.hex, s!"{tags} note"]
-    if (!s.marks.isSaved m.id || (m.isFreeText && !s.paintsHelvetica)) &&
+    if (!f.isSaved m.id || (m.isFreeText && !s.paintsHelvetica)) &&
         (s.ftEdit.bind (·.id)) != some m.id then
       drawEditorMark s sl m tags
     if s.markSel == some m.id then
@@ -2994,7 +3003,8 @@ def drawOverlay (st : IO.Ref State) : IO Unit := do
   let s ← st.get
   if s.shown.isNone then return
   let slots := overlaySlots s
-  for sl in slots do drawMarks s sl
+  let facts := markFacts s
+  for sl in slots do drawMarks s facts sl
   -- X11: a stippled rectangle; Aqua (no stipples): a translucent photo (task 10.10).
   let rect (sl : Slot) (b : Box) (t : Tint) (tag : String) : IO Unit := do
     let (x0, y0, x1, y1) := sl.rect b

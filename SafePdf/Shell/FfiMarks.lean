@@ -456,12 +456,14 @@ def displayRgb (m : Mark) : Marks.Rgb :=
 /-- **The numbers of one mark** (layout read by `macos/safepdf_marks.c`): kind, page, colour
 index, display R, G, B, state (0 new, 1 saved, 2 saved and changed), is a comment, size,
 opacity, has point, x, y, has rect, rect (4), quad count, quads (4 each), stroke count, stroke
-lengths, stroke points (2 each). -/
-def markNums (h : Handle) (changed : List Nat) (m : Mark) : Array Float :=
-  let s := h.store
+lengths, stroke points (2 each). `f` is the store's `MarkFacts` and `changed` the ids of
+`Store.changedSaved`, both computed once per listing (task 13.55: lookups, not scans of the
+store per mark). -/
+def markNums (h : Handle) (f : Marks.MarkFacts) (changed : Std.TreeSet Nat compare) (m : Mark) :
+    Array Float :=
   let b (x : Bool) : Float := if x then 1 else 0
   let (r, g, bl) := displayRgb m
-  let st : Nat := if !s.isSaved m.id then 0 else if changed.contains m.id then 2 else 1
+  let st : Nat := if !f.isSaved m.id then 0 else if changed.contains m.id then 2 else 1
   let (size, op, strokes) : Nat × Nat × List (List Pt) := match m.kind with
     | .freeText _ _ z _ => (z, 100, [])
     | .ink ss w o _ => (w, o, ss)
@@ -476,7 +478,7 @@ def markNums (h : Handle) (changed : List Nat) (m : Mark) : Array Float :=
     | none => [0, 0, 0, 0]
   let qs := m.quads
   (#[natF (kindCode m.kind), natF m.page, natF (colorIdx m.color), natF r, natF g, natF bl,
-     natF st, b (s.isComment m), natF size, natF op, b pt.isSome,
+     natF st, b (f.isComment m), natF size, natF op, b pt.isSome,
      (pt.map (toF ·.x)).getD 0, (pt.map (toF ·.y)).getD 0, b rect.isSome] ++
    rectNums.toArray ++ #[natF qs.length] ++
    (qs.flatMap fun q => [toF q.llx, toF q.lly, toF q.urx, toF q.ury]).toArray ++
@@ -484,12 +486,16 @@ def markNums (h : Handle) (changed : List Nat) (m : Mark) : Array Float :=
    (strokes.flatMap (·.flatMap fun p => [toF p.x, toF p.y])).toArray)
 
 /-- **The marks of page `page`** (every page when `all` ≠ 0), oldest first: their ids, their
-numbers (`markNums`, concatenated) and their texts. -/
+numbers (`markNums`, concatenated) and their texts. The saved ids, the comment notes
+(`Store.markFacts` with the one-pass `Xfdf.CommentIndex`) and the changed saved ids are
+computed once (task 13.55: `O(n log n)` for `n` marks, was a scan of the store per mark). -/
 @[export safepdf_marks_lean_list]
 def list (h : Handle) (page : USize) (all : UInt8) : Array USize × FloatArray × Array String :=
   let ms := if all != 0 then h.store.marks.toList else h.store.onPage page.toNat
-  let changed := h.store.changedSaved.map (·.id)
-  (ms.toArray.map (satU ·.id), ⟨ms.foldl (fun acc m => acc ++ markNums h changed m) #[]⟩,
+  let f := h.store.markFacts (Xfdf.CommentIndex.ofStore h.store).commentOf
+  let changed : Std.TreeSet Nat compare :=
+    h.store.changedSaved.foldl (fun t m => t.insert m.id) ∅
+  (ms.toArray.map (satU ·.id), ⟨ms.foldl (fun acc m => acc ++ markNums h f changed m) #[]⟩,
     ms.toArray.map (·.text))
 
 /-! ## Save -/

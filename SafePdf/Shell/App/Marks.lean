@@ -48,7 +48,9 @@ the PDF and restores them from it.
   note's id (once for unique ids), no longer a `commentOf` scan per highlight of the page. The
   scan-based originals are kept as `loadSpec`, `unsavedSpec`, `changedSavedSpec`,
   `deletedSavedSpec`, `dirtySpec` and `isCommentSpec`, and `#guard`s (and the `writer` fuzz
-  target) check that both agree on varied stores.
+  target) check that both agree on varied stores. Task 13.55: code that asks `isSaved` /
+  `isComment` of every mark it draws or lists computes `Store.markFacts` (the saved ids and
+  the comment notes as ordered sets) once per draw instead.
 * **Free text and ink** (task 9.9, PDF.js's "Add text" and "Draw" editors): a free-text mark
   holds its text, the page point of its box's upper-left corner, the font size (5–100, PDF.js
   default 10) and a text colour of its own (any RGB, `Rgb`); its box is
@@ -399,6 +401,38 @@ def Store.isSaved (s : Store) (id : Nat) : Bool := s.saved.contains id
 /-- The saved ids as an ordered set (task 13.45: `isSaved` for every mark at once). -/
 def Store.savedSet (s : Store) : Std.TreeSet Nat compare :=
   s.saved.foldl (fun t i => t.insert i) ∅
+
+/-- The comment notes of the store as `(page, id)` pairs (task 13.55): `(h.page, c.id)` for
+every non-note `h` with `cm h = some c`. With `cm` = `commentOf` (or the one-pass
+`Xfdf.CommentIndex.ofStore s |>.commentOf`, which agrees with it) note `m` is a comment
+(`isCommentSpec`: some non-note of `m`'s page has `m` as its comment) iff the pair
+`(m.page, m.id)` is in the set (`MarkFacts.isComment`). One pass, `O(n log n)` plus `cm`. -/
+def Store.commentPairs (s : Store) (cm : Mark → Option Mark) :
+    Std.TreeSet (Nat × Nat) lexOrd.compare :=
+  s.marks.foldl (fun t h =>
+    if h.isNote then t
+    else match cm h with
+      | some c => t.insert (h.page, c.id)
+      | none => t) ∅
+
+/-- What drawing or listing the marks of a page asks of each mark (task 13.55: once per draw,
+instead of `isSaved`, a scan of `saved`, and `isComment`, a scan of the page, per mark). -/
+structure MarkFacts where
+  /-- `Store.savedSet`. -/
+  saved : Std.TreeSet Nat compare
+  /-- `Store.commentPairs`. -/
+  comments : Std.TreeSet (Nat × Nat) lexOrd.compare
+
+/-- The `MarkFacts` of a store, given its `commentOf` lookup `cm` (`commentPairs`). -/
+def Store.markFacts (s : Store) (cm : Mark → Option Mark) : MarkFacts :=
+  ⟨s.savedSet, s.commentPairs cm⟩
+
+/-- `Store.isSaved` from the facts. -/
+def MarkFacts.isSaved (f : MarkFacts) (id : Nat) : Bool := f.saved.contains id
+
+/-- `Store.isComment` from the facts. -/
+def MarkFacts.isComment (f : MarkFacts) (m : Mark) : Bool :=
+  m.isNote && f.comments.contains (m.page, m.id)
 
 /-- The ids of the store's marks as an ordered set (task 13.45). -/
 def Store.idSet (s : Store) : Std.TreeSet Nat compare :=
@@ -1107,6 +1141,15 @@ private def agreeStores : List Store :=
   s.pending == s.unsavedSpec.length + s.changedSavedSpec.length + s.deletedSavedSpec.length &&
   (s.marks.toList ++ ([⟨77, 0, .yellow, .note "q" (.quads [q1])⟩, ⟨1, 0, .yellow, .note "" (.quads [q2])⟩] : List Mark)).all
     fun m => s.isComment m == s.isCommentSpec m
+-- Task 13.55: `MarkFacts` (computed once per draw) answers `isSaved` and `isComment` for the
+-- marks of the store, notes that are not in it and ids that are only in `saved`.
+#guard agreeStores.all fun s =>
+  let f := s.markFacts s.commentOf
+  (s.marks.toList ++ ([⟨77, 0, .yellow, .note "q" (.quads [q1])⟩, ⟨1, 0, .yellow, .note "" (.quads [q2])⟩,
+      ⟨2, 1, .yellow, .note "c" (.quads [q1])⟩] : List Mark)).all
+    (fun m => f.isComment m == s.isComment m && f.isComment m == s.isCommentSpec m &&
+      f.isSaved m.id == s.isSaved m.id) &&
+  ((List.range 210).all fun i => f.isSaved i == s.isSaved i)
 -- `load` and `restoreAll` (a fold of `restore`), from the empty store and from stores with
 -- marks of their own; the marks forwards, backwards and twice.
 #guard agreeStores.all fun s =>
