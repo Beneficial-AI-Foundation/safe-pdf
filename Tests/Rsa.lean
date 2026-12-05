@@ -6,12 +6,12 @@ import SafePdf.Core.Crypt.Rsa
 Runs `Core.Crypt.Rsa` against three vector files under `Tests/fixtures-rsa/`:
 
 * `SigVer15.rsp` — NIST CAVP FIPS 186-3 SigVer, RSASSA-PKCS1-v1_5, moduli 1024–4096 bits,
-  SHA-224 (through the digest-level API: the file carries `Digest = SHA-224(Msg)`), SHA-256,
-  SHA-384, SHA-512. Each entry passes (`P`) or fails (`F`: message changed, public exponent
+  SHA-1 (task 14.2; legacy), SHA-224 (through the digest-level API: the file carries
+  `Digest = SHA-224(Msg)`), SHA-256, SHA-384, SHA-512. Each entry passes (`P`) or fails (`F`: message changed, public exponent
   changed, signature changed, EM format wrong — hash moved left, `00` after the padding
   removed); the verifier must agree on every entry.
 * `SigVerPSS.rsp` — the same for RSASSA-PSS (salt length from `SaltVal`, MGF1 with the
-  message hash), SHA-256/384/512.
+  message hash), SHA-1 and SHA-256/384/512.
 * `generated.txt` — OpenSSL-generated cases (`generate.py`), each with the expected
   `Rsa.Failure`: valid v1.5 and PSS signatures (2048 and 4096 bits, SHA-256/384/512, salt
   lengths 0/32/48/64, MGF1 hash ≠ message hash); wrong hash, changed message, modified
@@ -24,7 +24,8 @@ Plus key checks (`keyTooLarge`, `badKey`) and timings: one 4096-bit verification
 usual `e = 65537`, the worst case at 4096 bits (a full-size exponent), and the worst case
 the key bound allows (16384-bit modulus and exponent).
 
-The vector files are SHA-1-free (task 14.2); SHA-1 entries were dropped by `filter.py`.
+The vector files include SHA-1 (restored by task 14.2; `filter.py` no longer drops it, 90
+entries per file).
 -/
 
 namespace SafePdf.Tests.Rsa
@@ -173,10 +174,10 @@ def run : IO Nat := do
   -- NIST CAVP.
   let (f1, n1, p1) ← runCavp "SigVer15.rsp" runCavp15
   f := f + f1
-  f := f + (← check s!"SigVer15.rsp: 360 records (got {n1})" (n1 == 360))
+  f := f + (← check s!"SigVer15.rsp: 450 records (got {n1})" (n1 == 450))
   let (f2, n2, p2) ← runCavp "SigVerPSS.rsp" runCavpPss
   f := f + f2
-  f := f + (← check s!"SigVerPSS.rsp: 270 records (got {n2})" (n2 == 270))
+  f := f + (← check s!"SigVerPSS.rsp: 360 records (got {n2})" (n2 == 360))
   IO.println s!"  rsa: CAVP SigVer15 {n1} vectors ({p1} pass), SigVerPSS {n2} vectors ({p2} pass)"
   -- OpenSSL-generated, with the expected failure.
   let gs := records (← IO.FS.readFile (dir / "generated.txt"))

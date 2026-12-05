@@ -35,6 +35,8 @@ import SafePdf.Core.Crypt.Sha2
 import SafePdf.Core.Crypt.Rc4
 import SafePdf.Core.Crypt.Aes
 import SafePdf.Core.Crypt.Rsa
+import SafePdf.Core.Crypt.Sha1
+import SafePdf.Core.Crypt.Ecdsa
 import SafePdf.Core.Crypt
 import SafePdf.Core.Xref.Stream
 import SafePdf.Core.Xref.ObjStmDecode
