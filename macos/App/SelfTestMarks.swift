@@ -229,8 +229,19 @@ extension SelfTest {
               "the Highlight button without a selection turns the tool and its pop-over on")
         check(mc.pressedTool == SAFEPDF_TOOL_HIGHLIGHT.rawValue, "the Highlight button shows pressed")
         mc.setColor(Int32(SAFEPDF_COLOR_BLUE))
-        let k2 = min(sp.cellCount - 1, k + 8)
-        let a2 = centre(sp.boxes[k + 1 <= k2 ? k + 1 : k]), z2 = centre(sp.boxes[k2])
+        // The drag starts on the first cell past the highlight that is not under its comment's
+        // icon (right of the highlight's first quad): a press on a note icon drags or opens the
+        // note and selects no text (Decisions 16.4/16.5).
+        let icon = m.find(c.id)?.rect ?? c.rect
+        func onIcon(_ b: safepdf_box) -> Bool {
+            guard let r = icon else { return false }
+            let x = (b.llx + b.urx) / 2, y = (b.lly + b.ury) / 2
+            return x >= r.llx && x <= r.urx && y >= r.lly && y <= r.ury
+        }
+        let s2 = ((k + 1)..<sp.cellCount).first { !onIcon(sp.boxes[$0]) } ?? k
+        let k2 = min(sp.cellCount - 1, s2 + 8)
+        say("marks: Highlight tool drag from cell \(s2) to \(k2) (the comment's icon covers cells \(k + 1)..<\(s2))")
+        let a2 = centre(sp.boxes[s2]), z2 = centre(sp.boxes[k2])
         let before = m.list(0).filter { $0.isHighlight }.count
         mc.pointerDown(at: a2, clicks: 1, shift: false)
         mc.pointerDragged(at: z2)
@@ -242,7 +253,8 @@ extension SelfTest {
         check(mc.markSel == nil && mc.bubbleKind == nil, "Escape dismisses the bubble")
         mc.tool(Int32(SAFEPDF_TOOL_SELECT.rawValue))
         check(mc.mode == SAFEPDF_MODE_SELECT.rawValue && mc.ui.tool == 0, "Select text turns the Highlight tool off")
-        if let extra = after.last { mc.deleteMark(extra.id) }
+        // Only a highlight the tool added is removed (never the commented one checked below).
+        if after.count == before + 1, let extra = after.last, extra.id != hl.id { mc.deleteMark(extra.id) }
 
         // Escape with only a selection: the bubble goes, nothing transient was open.
         mc.pointerDown(at: a, clicks: 2, shift: false)
@@ -314,11 +326,20 @@ extension SelfTest {
                 check(false, "note glyph \(name): the path text does not parse")
                 continue
             }
-            var same = path.elementCount == segs.count
+            // NSBezierPath follows a closePath element with an implicit moveTo to the subpath's
+            // start, and elementCount counts it: such a move is no exported segment (an
+            // exported `M` after a `Z` is matched as usual).
+            var elems: [Int] = []
+            for i in 0..<path.elementCount {
+                if path.element(at: i) == .moveTo, i > 0, path.element(at: i - 1) == .closePath,
+                   elems.count >= segs.count || segs[elems.count].op != "M" { continue }
+                elems.append(i)
+            }
+            var same = elems.count == segs.count
             var inside = true
             var pts = [NSPoint](repeating: .zero, count: 3)
             for (i, sg) in segs.enumerated() where same {
-                _ = pts.withUnsafeMutableBufferPointer { path.element(at: i, associatedPoints: $0.baseAddress) }
+                _ = pts.withUnsafeMutableBufferPointer { path.element(at: elems[i], associatedPoints: $0.baseAddress) }
                 // move / line: the point; curve: control 1, control 2, end; close: none
                 let want: [NSPoint] = stride(from: 0, to: sg.nums.count, by: 2).map {
                     NSPoint(x: sg.nums[$0], y: sg.nums[$0 + 1])
@@ -328,6 +349,7 @@ extension SelfTest {
                     if p.x < 0 || p.y < 0 || p.x > g.side || p.y > g.side { inside = false }
                 }
             }
+            if !same { say("marks: note glyph \(name): \(path.elementCount) path elements, \(elems.count) matched") }
             check(same && inside, "note glyph \(name): \(segs.count) segments parsed as exported, inside the box")
         }
         check(g.texts[0].hasSuffix("Z") && g.texts[1].hasSuffix("Z") && !g.texts[2].contains("Z"),
