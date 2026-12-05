@@ -252,12 +252,12 @@ def nextAt (off : Nat) : List UInt8 → Except LexError (Option (Token × List U
       | c :: cs =>
         if c == 60 then .ok (some (.dictOpen, cs))
         else match hexBody bs with
-          | .ok (ns, rest) => .ok (some (.hexString (packNibbles ns), rest))
+          | .ok (ns, rest) => .ok (some (.hexString (packNibbles ns).toByteArray, rest))
           | .error k => err k
       | [] => err .unterminatedHexString
     else if b == 40 then
       match litBody 0 bs with
-      | some (s, rest) => .ok (some (.litString s, rest))
+      | some (s, rest) => .ok (some (.litString s.toByteArray, rest))
       | none => err .unterminatedString
     else if b == 47 then
       if maxNameLen < (regularRun bs).1.length then err .badNumber else
@@ -596,8 +596,8 @@ private def all (s : String) : Option (List Token) :=
 #guard tok "true/x" == some (some (.keyword (bs "true"), bs "/x"))
 -- 4. literal strings
 #guard tok "(a(b)c)d" == some (some (.litString (bs "a(b)c"), bs "d"))
-#guard tok "(\\n\\r\\t\\b\\f\\(\\)\\\\)" == some (some (.litString [10, 13, 9, 8, 12, 40, 41, 92], []))
-#guard tok "(\\101\\60\\7\\0538\\400)" == some (some (.litString [65, 48, 7, 43, 56, 0], []))
+#guard tok "(\\n\\r\\t\\b\\f\\(\\)\\\\)" == some (some (.litString [10, 13, 9, 8, 12, 40, 41, 92].toByteArray, []))
+#guard tok "(\\101\\60\\7\\0538\\400)" == some (some (.litString [65, 48, 7, 43, 56, 0].toByteArray, []))
 #guard tok "(a\\\r\nb\\\rc\\\nd\\q)" == some (some (.litString (bs "abcdq"), []))
 #guard tok "(a\r\nb\rc\nd)" == some (some (.litString (bs "a\nb\nc\nd"), []))
 #guard tok "(\\))" == some (some (.litString (bs ")"), []))
@@ -606,8 +606,8 @@ private def all (s : String) : Option (List Token) :=
 #guard err "(abc\\" == some ⟨0, .unterminatedString⟩
 -- 5. hex strings
 #guard tok "<48 65 6C6c6F>x" == some (some (.hexString (bs "Hello"), bs "x"))
-#guard tok "<901FA>" == some (some (.hexString [0x90, 0x1F, 0xA0], []))
-#guard tok "<>" == some (some (.hexString [], []))
+#guard tok "<901FA>" == some (some (.hexString [0x90, 0x1F, 0xA0].toByteArray, []))
+#guard tok "<>" == some (some (.hexString [].toByteArray, []))
 #guard err "  <12G4>" == some ⟨2, .badHexDigit⟩
 #guard err "<12 3" == some ⟨0, .unterminatedHexString⟩
 #guard err "<" == some ⟨0, .unterminatedHexString⟩

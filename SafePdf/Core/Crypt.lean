@@ -169,7 +169,7 @@ def getName (d : Dict) (k : String) : Option Name :=
 /-- String entry. -/
 def getStr (d : Dict) (k : String) : Option ByteArray :=
   match Dict.get? d (Name.ofString k) with
-  | some (.string s) => some (bytesOf s)
+  | some (.string s) => some s
   | _ => none
 
 /-- Boolean entry. -/
@@ -383,7 +383,7 @@ def permsOk (h : Handler) (key : ByteArray) : Option Bool :=
 /-- The first string of a trailer's `/ID` array (empty if absent). -/
 def id0Of (trailer : Dict) : ByteArray :=
   match Dict.get? trailer (Name.ofString "ID") with
-  | some (.array (.string s :: _)) => bytesOf s
+  | some (.array (.string s :: _)) => s
   | _ => ByteArray.empty
 
 /-! ## Decryption state and per-object keys -/
@@ -464,7 +464,7 @@ def decryptObj (f : List UInt8 → Except Error (List UInt8)) : PdfObject → Ex
   | .name n => .ok (.name n)
   | .ref n g => .ok (.ref n g)
   | .string s =>
-    match f s with
+    match f s.data.toList with
     | .ok s' => .ok (.string s')
     | .error e => .error e
   | .array xs =>

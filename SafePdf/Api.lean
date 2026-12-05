@@ -693,7 +693,7 @@ structure Annotation where
 
 /-- A string value as text. -/
 def strOf : SafePdf.PdfObject → Option String
-  | .string s => some (textString s)
+  | .string s => some (textString s.data.toList)
   | _ => none
 
 /-- A number as an exact rational. -/

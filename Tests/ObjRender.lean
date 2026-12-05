@@ -52,7 +52,7 @@ def renderObj (lvl : Nat) (pre : String) : PdfObject → List String
   | .bool b => [ind lvl ++ pre ++ s!"bool {b}"]
   | .int i => [ind lvl ++ pre ++ s!"int {i}"]
   | .real d => [ind lvl ++ pre ++ "real " ++ renderDecimal d]
-  | .string s => [ind lvl ++ pre ++ s!"string ({s.length}) <{hexBytes s}>"]
+  | .string s => [ind lvl ++ pre ++ s!"string ({s.size}) <{hexBytes s.data.toList}>"]
   | .name n => [ind lvl ++ pre ++ "name " ++ renderName n]
   | .ref n g => [ind lvl ++ pre ++ s!"ref {n} {g} R"]
   | .array xs => (ind lvl ++ pre ++ s!"array ({xs.length})") :: renderList (lvl + 1) xs

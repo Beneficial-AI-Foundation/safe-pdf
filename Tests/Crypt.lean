@@ -121,7 +121,7 @@ def strOf (b : Except Error IndirectBody) (k : String) : Except String (List UIn
   match b with
   | .ok (.obj (.dict d)) =>
     match Dict.get? d (Name.ofString k) with
-    | some (.string s) => .ok s
+    | some (.string s) => .ok s.data.toList
     | _ => .error s!"no string /{k}"
   | .ok _ => .error "not a dictionary"
   | .error e => .error (errS e)

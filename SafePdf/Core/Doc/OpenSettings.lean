@@ -312,7 +312,7 @@ def titleOf (doc : Doc) (limits : Limits) : Option (List UInt8) × List Issue :=
   | .dict info =>
     match getL doc limits info "Title" with
     | .null => (none, [])
-    | .string s => if s.length ≤ maxTitleBytes then (some s, []) else (none, [.titleTooLong])
+    | .string s => if s.size ≤ maxTitleBytes then (some s.data.toList, []) else (none, [.titleTooLong])
     | _ => (none, [.badValue "Title"])
   | _ => (none, [.badValue "Info"])
 
@@ -418,7 +418,7 @@ theorem titleOf_le (doc : Doc) (limits : Limits) (s : List UInt8)
   · split at h
     · cases h
     · split at h
-      · cases h; assumption
+      · cases h; rename_i hs; simpa [ByteArray.size_data] using hs
       · cases h
     · cases h
   · cases h

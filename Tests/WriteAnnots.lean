@@ -465,7 +465,7 @@ def runEdits (ctx : String) (orig : System.FilePath) (out1 : ByteArray) (enc : B
         get "safepdf-mark-5" 1, get "safepdf-mark-2-popup" 0)
     | return (← check s!"{ctx}: first write's annotations" false)
   let created := match Dict.get? n3 (nm "CreationDate") with
-    | some (.string bs) => String.fromUTF8? ⟨bs.toArray⟩ |>.getD ""
+    | some (.string bs) => String.fromUTF8? bs |>.getD ""
     | _ => ""
   let find (i : Nat) : Mark := (marks.find? (·.id == i)).getD default
   let green : Rat × Rat × Rat := (83 / 255, 1, 188 / 255)

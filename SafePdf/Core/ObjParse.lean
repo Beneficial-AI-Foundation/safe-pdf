@@ -1354,7 +1354,7 @@ private def opens (n : Nat) : ByteArray := ⟨Array.replicate n 91⟩
 #guard po "[1 0 R 2 0 3 4 R]" == .inr (.array [.ref 1 0, .int 2, .int 0, .ref 3 4], 17)
 -- G2/G3: scalars and keywords
 #guard po "[true false null 1.50 (a) <41> /N]" ==
-  .inr (.array [.bool true, .bool false, .null, .real ⟨15, 1⟩, .string [97], .string [65],
+  .inr (.array [.bool true, .bool false, .null, .real ⟨15, 1⟩, .string [97].toByteArray, .string [65].toByteArray,
     .name (nm "N")], 34)
 #guard po "obj" == .inl "malformed@0"
 #guard po "  ]" == .inl "malformed@2"
