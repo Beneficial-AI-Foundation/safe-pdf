@@ -728,6 +728,23 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Font.CMap.tokenize_length_le
 #print axioms SafePdf.Core.Font.CMap.CMap.codes_flatten
 #print axioms SafePdf.Core.Font.CMap.CMap.decode_flatten
+-- Task 13.39: linear CMap parsing, range and codespace indexes equal to the list definitions
+#print axioms SafePdf.Core.Font.CMap.parseTokens_eq
+#print axioms SafePdf.Core.Font.CMap.parse_indexed
+#print axioms SafePdf.Core.Font.CMap.foldl_acc
+#print axioms SafePdf.Core.Font.CMap.STree.build_query
+#print axioms SafePdf.Core.Font.CMap.lookup_isSome_iff
+#print axioms SafePdf.Core.Font.CMap.cell_covers
+#print axioms SafePdf.Core.Font.CMap.RangeIndex.find_build
+#print axioms SafePdf.Core.Font.CMap.CsIndex.has_build
+#print axioms SafePdf.Core.Font.CMap.CodeRange.matchesF_eq
+#print axioms SafePdf.Core.Font.CMap.CMap.lookup_eq_list
+#print axioms SafePdf.Core.Font.CMap.CMap.codeLen_eq_list
+#print axioms SafePdf.Core.Font.CMap.CMap.codes_eq_list
+#print axioms SafePdf.Core.Font.CMap.CMap.decode_eq_list
+#print axioms SafePdf.Core.Font.CMap.parse_lookup
+#print axioms SafePdf.Core.Font.CMap.parse_codeLen
+#print axioms SafePdf.Core.Font.CMap.parse_decode
 #print axioms SafePdf.Core.Text.SplitKind.codes_flatten
 #print axioms SafePdf.Core.Text.extract_from_items
 #print axioms SafePdf.Core.Text.runGlyphs_codes
