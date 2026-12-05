@@ -60,7 +60,8 @@ inline image), 2,000 stacked clips, 10,000 full-page fills, and one file per sup
 of the scaling suite (`Tests/Scaling.lean`): page-tree kids, revisions (each adding an object),
 `/Font`, `/XObject`, `/ExtGState` and `/ColorSpace` lookups, catalog `/Dests` and `/Names /Dests`
 destinations, object-stream annotations, a flat outline, distinct fonts, and unclosed brackets in
-content streams (13.29). They skip the per-object entry points above and run, through the public
+content streams (13.29), and 4,097 annotations alternating between two over-share object streams
+(13.53). They skip the per-object entry points above and run, through the public
 API, the stages
 * `open`: `Api.openBytes` (summary: pages, repaired);
 * `interpret`: every page's content through `Core.Content.runBytes` (`interpretDoc`);
@@ -98,6 +99,7 @@ running, load 5–8), as `stage min-ms/budget-ms`:
 | `objstm-annots.pdf` | open 6.1/2000 · interpret 0.18/2000 · text 22.3/2000 · render 18.1/2000 · links 18.1/2000 (13.37, all members in one stream, one run) |
 | `objstm-pages.pdf` | open 18.9/2000 · interpret 0.66/2000 · text 17.6/2000 · render 78.6/2000 (13.37, one run) |
 | `objstm-cache.pdf` | open 0.38/2000 · interpret 0.25/2000 · text 488.6/4000 · render 981.3/4000 (13.43, 2026-12-05; a single run's text, which also decodes the 32 kept containers, takes 1.0 s) |
+| `objstm-redecode.pdf` | open 1.7/2000 · interpret 0.01/2000 · text 336.3/2000 · render 326.9/2000 · links 336.9/2000 (13.53, 2026-12-05, min of 3; before 13.53 inspector text 663 s, raster 647 s, pages 632 s: one decode of a 40 MiB container per annotation) |
 | `flat-outline.pdf` | open 7.7/2000 · interpret 0.07/2000 · text 2.6/2000 · render 4.9/2000 · outline 249.0/2000 |
 | `unclosed-brackets.pdf` | open 0.19/2000 · interpret 245.2/2000 · text 229.4/2000 · render 222.2/2000 |
 
@@ -149,6 +151,20 @@ stays within the same budgets for every file and view (`summary`, `objects`, `pa
   fetches through the document's container cache (`Doc.getObjectC`, task 13.25), so each
   container is decoded once per document: `objstm-annots.pdf` (all 5,000 members in one
   stream) and `objstm-pages.pdf` (7,500 pages in one stream) are budgeted at 2 s.
+* *Fixed by 13.53.* Annotations in object streams over their share of the document's cache
+  (`objstm-redecode.pdf`: two containers of 40 MiB decoded, each over its 32 MiB share of
+  `Limits.maxCachedObjStmBytes`, annotations alternating between them): 13.43 dropped such a
+  container from the cache, so every annotation fetch decoded 40 MiB again — inspector `text`
+  663 s, `raster` 647 s, `pages` (links) 632 s (0.15 s per fetch). Each call (`Text.docSource`,
+  `Api.pageAnnotations`, `Nav.pageLinks`, `Nav.outline`) now runs on `Doc.withWindow`, a copy of
+  the document with a fresh call window that keeps each container within its share of
+  `Limits.maxDecodedTotalBytes` (512 MiB here) for the call: text, render and links decode each
+  container once per call (0.33 s each; inspector `text`, `raster`, `pages` 0.64–0.66 s; the
+  writer's `firstNew` pass and the viewer's `Save.scan` likewise, found by the writer fuzzer). A
+  container whose cost exceeds its window share `maxDecodedTotalBytes / N` (`N` containers in
+  the file, so more than 1 GiB decoded among them at the defaults, e.g. eight containers of
+  130 MiB) is still decoded at each fetch (row for a follow-up: a per-call budget threaded
+  through `Content.Source` and navigation).
 * `Api.pageLinks` with string-named destinations (`dests-name-tree.pdf`): one name-tree walk
   per link; 4,096 links into trees of 7,500 / 15,000 / 30,000 names take 10 / 21 / 42 s. The
   13.31 node cache serves `Core.Doc.Nav.pageLinks` (the scaling probe), not this path.
@@ -725,6 +741,12 @@ def longFiles : List (String × List StageRow) := [
        ⟨"interpret", .okEq "pages=64 forms=0 ops=320 items=64 warnings=0 truncated=false", 2000⟩,
        ⟨"text", .okEq "pages=64 glyphs=128", 4000⟩,
        ⟨"render", .okEq "pages=64", 4000⟩]),
+    ("objstm-redecode.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=5", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩,
+       ⟨"links", .okEq "links=4096 toPage=4096", 2000⟩]),
     ("flat-outline.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
@@ -847,6 +869,56 @@ def runCacheCap (bytes : ByteArray) : IO Nat := do
       IO.println s!"  FAIL objstm-cache.pdf / cache: a font fetch through the cache failed"
       bad := bad + 1
     IO.println s!"  objstm-cache.pdf / cache: kept, over, failed = {counts}, holds {held} of {cap} bytes (uncapped {unc}), {fmtMs (t1 - t0)}; {bad} failures"
+    return bad
+
+/-- **A call decodes an over-share container once** (task 13.53) on `objstm-redecode.pdf`,
+opened with the default limits: two containers of 40 MiB decoded, each over its 32 MiB share of
+`Limits.maxCachedObjStmBytes`, so the document's cache keeps neither (forced through the debug
+accessor), while a call window (`Core.Doc.Doc.withWindow`; each container's share of
+`maxDecodedTotalBytes` is 512 MiB) keeps both, at most `maxDecodedTotalBytes` in all. The first 4,096
+annotation members (objects 6 to 4101, alternating between the two containers) fetched through
+one windowed document are link dictionaries, the first and the last equal to their fetch
+through the document, within `callBoundNs`. Returns the number of failures. -/
+def runWindow (bytes : ByteArray) : IO Nat := do
+  match Api.openBytes bytes with
+  | .error e =>
+    IO.println s!"  FAIL objstm-redecode.pdf / window: does not open ({errS (apiErr e)})"
+    return 1
+  | .ok d =>
+    let objs := d.doc.objs
+    let lim := objs.limits
+    let counts := objs.slotCounts
+    let t0 ← IO.monoNanosNow
+    let w := d.doc.withWindow
+    let links := (List.range 4096).all fun i =>
+      match w.getObjectC lim (6 + i) 0 with
+      | .ok (.obj (.dict _)) => true
+      | _ => false
+    let t1 ← IO.monoNanosNow
+    let held := Core.Doc.objStmHeld
+      (Core.Doc.ObjStmWin.over d.doc.file lim objs.tbl).tbl.get
+    let same := [6, 4101].all fun n =>
+      match w.getObjectC lim n 0, d.doc.getObjectC lim n 0 with
+      | .ok (.obj a), .ok (.obj b) => a == b
+      | _, _ => false
+    let bound := callBoundNs * (← timeScale)
+    let mut bad := 0
+    if counts != (0, 2, 0) then
+      IO.println s!"  FAIL objstm-redecode.pdf / window: kept, over, failed = {counts}, expected (0, 2, 0)"
+      bad := bad + 1
+    if !links then
+      IO.println s!"  FAIL objstm-redecode.pdf / window: an annotation fetch through the window failed"
+      bad := bad + 1
+    if !(80000000 < held && held ≤ lim.maxDecodedTotalBytes) then
+      IO.println s!"  FAIL objstm-redecode.pdf / window: holds {held} bytes, expected (80000000, {lim.maxDecodedTotalBytes}]"
+      bad := bad + 1
+    if !same then
+      IO.println s!"  FAIL objstm-redecode.pdf / window: a fetch through the window differs"
+      bad := bad + 1
+    if t1 - t0 > bound then
+      IO.println s!"  FAIL objstm-redecode.pdf / window: 4,096 fetches took {fmtMs (t1 - t0)} (bound {fmtMs bound})"
+      bad := bad + 1
+    IO.println s!"  objstm-redecode.pdf / window: document cache kept, over, failed = {counts}; 4,096 fetches through one window {fmtMs (t1 - t0)}, window holds {held} of {lim.maxDecodedTotalBytes} bytes; {bad} failures"
     return bad
 
 /-! ## Mutations -/
@@ -1026,6 +1098,7 @@ def run : IO Nat := do
     | some rows =>
       failures := failures + (← runLong name rows bytes)
       if name == "objstm-cache.pdf" then failures := failures + (← runCacheCap bytes)
+      if name == "objstm-redecode.pdf" then failures := failures + (← runWindow bytes)
     | none => failures := failures + (← runFile name bytes)
   -- mutations of the cyclic files
   for (name, minCycles) in [("xref-prev-cycle.pdf", 4), ("xref-prev-self.pdf", 1)] do

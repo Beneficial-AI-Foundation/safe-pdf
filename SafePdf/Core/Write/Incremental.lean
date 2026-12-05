@@ -335,10 +335,21 @@ reference in the newest trailer, and every reference in every object it fetches.
 refer to an object that it does not define (a dangling `99 0 R`, read as `null`); numbering
 new objects from `/Size` alone could give such a reference a target. One pass over the
 section, one (cached) fetch per entry; the bound is `firstNew_getObject` and friends in
-`Spec.Write`. -/
+`Spec.Write`. The pass runs on the document with a fresh object-stream call window
+(`Doc.Doc.withWindow`, task 13.53: a container over its share of the document's cache was
+decoded once per member); `firstNew_eq_W`. -/
 def firstNew (doc : Doc.Doc) : Nat :=
+  let doc := doc.withWindow
   doc.file.xref.entries.foldl (fun acc x => max acc (entryRefMax doc x))
     (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict))
+
+/-- `firstNew` is the pass on the document itself (the call window changes nothing,
+`Doc.Doc.withWindow_eq`). -/
+theorem firstNew_eq_W (doc : Doc.Doc) :
+    firstNew doc = doc.file.xref.entries.foldl (fun acc x => max acc (entryRefMax doc x))
+      (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict)) := by
+  unfold firstNew
+  rw [Doc.Doc.withWindow_eq]
 
 /-- A max-fold is at least its start. -/
 theorem le_foldl_max {α : Type} (f : α → Nat) :
@@ -364,7 +375,7 @@ theorem le_foldl_max_of_mem {α : Type} (f : α → Nat) :
 theorem size_le_firstNew (doc : Doc.Doc) : doc.file.trailer.size ≤ firstNew doc := by
   have := le_foldl_max (entryRefMax doc) doc.file.xref.entries
     (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict))
-  unfold firstNew
+  rw [firstNew_eq_W]
   omega
 
 /-- Every reference of the newest trailer is below `firstNew`. -/
@@ -374,13 +385,14 @@ theorem trailer_lt_firstNew (doc : Doc.Doc) :
   have h1 := lt_dictRefMax _ m hm
   have := le_foldl_max (entryRefMax doc) doc.file.xref.entries
     (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict))
-  unfold firstNew
+  rw [firstNew_eq_W]
   omega
 
 /-- An entry's contribution is at most `firstNew`. -/
 theorem entryRefMax_le_firstNew (doc : Doc.Doc) {x : Nat × XrefEntry}
-    (hx : x ∈ doc.file.xref.entries) : entryRefMax doc x ≤ firstNew doc :=
-  le_foldl_max_of_mem (entryRefMax doc) _ _ hx
+    (hx : x ∈ doc.file.xref.entries) : entryRefMax doc x ≤ firstNew doc := by
+  rw [firstNew_eq_W]
+  exact le_foldl_max_of_mem (entryRefMax doc) _ _ hx
 
 /-! ## The plan -/
 

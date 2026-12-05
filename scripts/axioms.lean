@@ -1762,3 +1762,19 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Font.CMap.CMap.lookupList_eq_spec
 #print axioms SafePdf.Core.Font.CMap.CMap.lookup_eq_spec
 #print axioms SafePdf.Core.Font.CMap.parse_lookup_spec
+
+-- Task 13.53: the call window of over-share object-stream containers (SafePdf/Core/Doc.lean,
+-- SafePdf/Core/Doc/Nav.lean, SafePdf/Api.lean)
+#print axioms SafePdf.Core.Doc.windowTable_held_le
+#print axioms SafePdf.Core.Doc.windowTable_get
+#print axioms SafePdf.Core.Doc.ObjStmWin.over_held_le
+#print axioms SafePdf.Core.Doc.ObjStmWin.dec_eq
+#print axioms SafePdf.Core.Doc.ObjStmIdx.winDec_eq
+#print axioms SafePdf.Core.Doc.ObjStmIdx.withWindow_eq
+#print axioms SafePdf.Core.Doc.Doc.withWindow_eq
+#print axioms SafePdf.Core.Doc.Doc.withWindow_held_le
+#print axioms SafePdf.Core.Doc.Nav.pageLinksW_withWindow
+#print axioms SafePdf.Core.Doc.Nav.outlineW_withWindow
+#print axioms SafePdf.Core.Doc.Nav.outline_eq_outlineW
+#print axioms SafePdf.Api.Document.withWindow_eq
+#print axioms SafePdf.Core.Write.Incremental.firstNew_eq_W

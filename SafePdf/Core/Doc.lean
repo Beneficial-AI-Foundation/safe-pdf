@@ -112,6 +112,11 @@ return exactly what they return (`ofSession_eq`, `openDocS_eq`).
 * Sessions (task 4.5): `Sim` and the `…B_sim` lemmas, `ofSession_le`, `ofSession_eq`,
   `openDocS_eq`, `decodeStreamS_le`, `decodeStreamS_charge`, `decodeContentsS_total` (section
   "Sessions").
+* Object-stream cache (tasks 13.25, 13.43, 13.53): `Doc.getObjectC_eq`, `Doc.resolveC_eq`
+  (the cached fetch is the uncached one), `Doc.objs_held_le` (the document's cache holds at most
+  `maxCachedObjStmBytes`), `Doc.withWindow_eq` (a call window changes nothing),
+  `ObjStmWin.over_held_le`, `Doc.withWindow_held_le` (a call's window holds at most
+  `maxDecodedTotalBytes`).
 -/
 
 set_option autoImplicit false
@@ -688,6 +693,109 @@ theorem objStmTable_get (file : OpenDoc) (limits : Limits) (c : Nat) (t : Thunk 
     subst ht
     exact ⟨_, thunk_get_mk _⟩
 
+/-! ### The call window (task 13.53)
+
+A container over its share of the document's cache was decoded again at every fetch, so `n`
+fetches from it cost `n` decodes of the whole container (13.25's quadratic, back for that
+container). A **window** is a second table of slots made for one call (a page's text, a render,
+an annotation listing): it gives each of the `N` containers an equal share of the call's
+decode budget `Limits.maxDecodedTotalBytes / N` (16 times the document share at the defaults)
+and keeps a decode that fits it for as long as the call holds the window, so every later fetch
+of the call from that container reuses it. The window is made by `Doc.withWindow` at the start
+of a call (`Text.docSource`, `Api.pageAnnotations`, `Nav.pageLinks`, `Nav.outline`) and freed
+with it; the document itself holds an empty window. It is kept in a `Squash`, so a document
+with a window **is** the document (`Doc.withWindow_eq`): every result and every theorem about a
+document holds unchanged for the windowed one. Its slots hold at most the call's decode budget
+(`ObjStmWin.held_le`, `ObjStmWin.over_held_le`). -/
+
+/-- The slots of a call window over the containers `keys` (task 13.53): each a lazily decoded
+slot under the equal share `limits.maxDecodedTotalBytes / N` of the `N` keys. -/
+def windowTable (file : OpenDoc) (limits : Limits)
+    (keys : Std.TreeMap Nat (Thunk ObjStmSlot) compare) :
+    Std.TreeMap Nat (Thunk ObjStmSlot) compare :=
+  let share := limits.maxDecodedTotalBytes / keys.size
+  keys.map fun c _ => Thunk.mk fun _ => admitSlot share (containerOf file limits c)
+
+/-- **A window table holds at most the call's decode budget**, counting every container as
+decoded. -/
+theorem windowTable_held_le (file : OpenDoc) (limits : Limits)
+    (keys : Std.TreeMap Nat (Thunk ObjStmSlot) compare) :
+    objStmHeld (windowTable file limits keys) ≤ limits.maxDecodedTotalBytes := by
+  unfold objStmHeld windowTable
+  simp only [Std.TreeMap.toList_map, List.map_map]
+  refine Nat.le_trans (sum_map_le_length_mul _
+    (limits.maxDecodedTotalBytes / keys.size) _ ?_) ?_
+  · intro a _
+    simp only [Function.comp_def, thunk_get_mk]
+    exact slotCost_admitSlot_le _ _
+  · rw [Std.TreeMap.length_toList]
+    exact Nat.mul_div_le _ _
+
+/-- Every slot of a window table is made from the container stage. -/
+theorem windowTable_get (file : OpenDoc) (limits : Limits)
+    (keys : Std.TreeMap Nat (Thunk ObjStmSlot) compare) (c : Nat) (t : Thunk ObjStmSlot)
+    (ht : (windowTable file limits keys)[c]? = some t) :
+    ∃ s, t.get = admitSlot s (containerOf file limits c) := by
+  unfold windowTable at ht
+  simp only [Std.TreeMap.getElem?_map] at ht
+  cases hk : keys[c]? with
+  | none => simp [hk] at ht
+  | some u =>
+    simp only [hk, Option.map_some, Option.some.injEq] at ht
+    subst ht
+    exact ⟨_, thunk_get_mk _⟩
+
+/-- **A call window** (task 13.53) over the containers of `file`, for fetches under `limits`:
+slots tied to `containerOf` (`h`) that hold at most the call's decode budget
+`limits.maxDecodedTotalBytes` (`held_le`). -/
+structure ObjStmWin (file : OpenDoc) (limits : Limits) where
+  /-- The window's slots, built on the first fetch through the window. -/
+  tbl : Thunk (Std.TreeMap Nat (Thunk ObjStmSlot) compare)
+  /-- Every slot is made from the container stage. -/
+  h : ∀ c t, tbl.get[c]? = some t → ∃ s, t.get = admitSlot s (containerOf file limits c)
+  /-- The slots hold at most the call's decode budget, counting every container as decoded. -/
+  held_le : objStmHeld tbl.get ≤ limits.maxDecodedTotalBytes
+
+/-- The window of one call over the containers `keys` (the keys of the document's table): its
+slots are made on the first fetch through it (`windowTable`). -/
+def ObjStmWin.over (file : OpenDoc) (limits : Limits)
+    (keys : Thunk (Std.TreeMap Nat (Thunk ObjStmSlot) compare)) : ObjStmWin file limits :=
+  ⟨Thunk.mk fun _ => windowTable file limits keys.get,
+    fun c t ht => windowTable_get file limits keys.get c t (by rwa [thunk_get_mk] at ht),
+    by rw [thunk_get_mk]; exact windowTable_held_le file limits keys.get⟩
+
+/-- The empty window (the one a document holds between calls): a window over no container, so
+a fetch from a container over its document share decodes it again. -/
+def ObjStmWin.empty (file : OpenDoc) (limits : Limits) : ObjStmWin file limits :=
+  ObjStmWin.over file limits (Thunk.mk fun _ => ∅)
+
+/-- **A call window holds at most the call's decode budget** (task 13.53): the bytes the
+slots of `ObjStmWin.over` keep for one call — counting every container as decoded, decoded
+data plus `objStmEntryCost` per header entry — are at most `limits.maxDecodedTotalBytes`. -/
+theorem ObjStmWin.over_held_le (file : OpenDoc) (limits : Limits)
+    (keys : Thunk (Std.TreeMap Nat (Thunk ObjStmSlot) compare)) :
+    objStmHeld (ObjStmWin.over file limits keys).tbl.get ≤ limits.maxDecodedTotalBytes :=
+  (ObjStmWin.over file limits keys).held_le
+
+/-- The decode of container `c` through the window: its slot (kept, failed, or over its share
+and decoded again), else the container stage. -/
+def ObjStmWin.dec {file : OpenDoc} {limits : Limits} (w : ObjStmWin file limits) (c : Nat) :
+    Except Error Xref.ObjStm.ObjStmIx :=
+  match w.tbl.get[c]? with
+  | some t => slotDec t.get fun _ => containerOf file limits c
+  | none => containerOf file limits c
+
+/-- **Decoding through a window is the container stage**, for every window. -/
+theorem ObjStmWin.dec_eq {file : OpenDoc} {limits : Limits} (w : ObjStmWin file limits)
+    (c : Nat) : w.dec c = containerOf file limits c := by
+  unfold ObjStmWin.dec
+  split
+  · rename_i t ht
+    obtain ⟨s, hs⟩ := w.h c t ht
+    rw [hs]
+    exact slotDec_admitSlot s _ _ rfl
+  · rfl
+
 /-- The decoded containers of a document, for the limits it was opened with. `h` ties every
 slot to `containerOf` (the uncached container stage); `held_le` bounds the bytes the slots hold
 by `Limits.maxCachedObjStmBytes` (task 13.43). -/
@@ -700,12 +808,48 @@ structure ObjStmIdx (file : OpenDoc) where
   h : ∀ c t, tbl.get[c]? = some t → ∃ s, t.get = admitSlot s (containerOf file limits c)
   /-- The slots hold at most the cap, counting every container as decoded. -/
   held_le : objStmHeld tbl.get ≤ limits.maxCachedObjStmBytes
+  /-- The window of the current call (task 13.53): empty in a document between calls, fresh
+  in the copy a call makes with `Doc.withWindow`. A `Squash`, so it never tells two indexes
+  apart (`ObjStmIdx.withWindow_eq`). -/
+  win : Squash (ObjStmWin file limits)
 
-/-- The container table of a file, built on the first compressed fetch. -/
+/-- The container table of a file, built on the first compressed fetch, with an empty
+window. -/
 def ObjStmIdx.of (limits : Limits) (file : OpenDoc) : ObjStmIdx file :=
   ⟨limits, Thunk.mk fun _ => objStmTable file limits,
     fun c t ht => objStmTable_get file limits c t (by rwa [thunk_get_mk] at ht),
-    by rw [thunk_get_mk]; exact objStmTable_held_le file limits⟩
+    by rw [thunk_get_mk]; exact objStmTable_held_le file limits,
+    Squash.mk (ObjStmWin.empty file limits)⟩
+
+/-- The decode of container `c` through the index's window (task 13.53). The window is read
+through `Quot.lift`, which is sound because every window decodes as the container stage
+(`ObjStmWin.dec_eq`). -/
+def ObjStmIdx.winDec {file : OpenDoc} (idx : ObjStmIdx file) (c : Nat) :
+    Except Error Xref.ObjStm.ObjStmIx :=
+  Quot.lift (fun w : ObjStmWin file idx.limits => w.dec c)
+    (fun a b _ => by rw [a.dec_eq, b.dec_eq]) idx.win
+
+/-- **The window's decode is the container stage.** -/
+theorem ObjStmIdx.winDec_eq {file : OpenDoc} (idx : ObjStmIdx file) (c : Nat) :
+    idx.winDec c = containerOf file idx.limits c :=
+  Quot.inductionOn (motive := fun q =>
+      Quot.lift (fun w : ObjStmWin file idx.limits => w.dec c)
+        (fun a b _ => by rw [a.dec_eq, b.dec_eq]) q = containerOf file idx.limits c)
+    idx.win fun w => w.dec_eq c
+
+/-- The index with a fresh window for one call (task 13.53): its slots cover the containers of
+the index's table, each with its share of `limits.maxDecodedTotalBytes`. -/
+def ObjStmIdx.withWindow {file : OpenDoc} (idx : ObjStmIdx file) : ObjStmIdx file :=
+  { idx with win := Squash.mk (ObjStmWin.over file idx.limits idx.tbl) }
+
+/-- **A fresh window does not change the index** (it lives in a `Squash`). -/
+theorem ObjStmIdx.withWindow_eq {file : OpenDoc} (idx : ObjStmIdx file) :
+    idx.withWindow = idx := by
+  cases idx with
+  | mk limits tbl h held_le win =>
+    simp only [ObjStmIdx.withWindow]
+    congr 1
+    exact Subsingleton.elim _ _
 
 /-- **Debug accessor** (task 13.43, tests only): the bytes the cache holds once every container
 is decoded. Forces every container decode. -/
@@ -730,7 +874,8 @@ structure Doc where
   /-- The ordered index of the catalog's `/Dests` dictionary (task 13.24). -/
   dests : DestsIdx file catalog
   /-- The decoded object streams (task 13.25), at most `Limits.maxCachedObjStmBytes` of them
-  (task 13.43, `Doc.objs_held_le`). -/
+  (task 13.43, `Doc.objs_held_le`), and the window of the current call (task 13.53,
+  `Doc.withWindow`). -/
   objs : ObjStmIdx file
   /-- The root `/Pages` reference. -/
   pagesRef : Nat × Nat
@@ -742,13 +887,14 @@ structure Doc where
   skippedKids : Nat
 
 /-- The decoder of container `c` for fetches under `limits`: the decode through its slot
-(`slotDec`: kept, failed, or over its share and decoded again) when `limits` are the limits of
-the index, else the container stage itself. -/
+(`slotDec`: kept, failed, or over its share and then decoded through the call window
+`ObjStmIdx.winDec`, task 13.53) when `limits` are the limits of the index, else the container
+stage itself. -/
 def Doc.containerDec (doc : Doc) (limits : Limits) (c : Nat) (_off : Nat) :
     Except Error Xref.ObjStm.ObjStmIx :=
   match doc.objs.tbl.get[c]? with
   | some t =>
-    if limits = doc.objs.limits then slotDec t.get fun _ => containerOf doc.file limits c
+    if limits = doc.objs.limits then slotDec t.get fun _ => doc.objs.winDec c
     else containerOf doc.file limits c
   | none => containerOf doc.file limits c
 
@@ -790,7 +936,7 @@ theorem Doc.getObjectC_eq (doc : Doc) (limits : Limits) (num gen : Nat) :
       · rename_i hlim
         subst hlim
         obtain ⟨s, hs⟩ := doc.objs.h c t ht
-        rw [hs, slotDec_admitSlot s (fun _ => containerOf doc.file doc.objs.limits c) _ rfl]
+        rw [hs, slotDec_admitSlot s (fun _ => doc.objs.winDec c) _ (doc.objs.winDec_eq c)]
         simp only [containerOf, hc]
       · simp only [containerOf, hc]
   · simp only [hg, ↓reduceIte]
@@ -819,6 +965,31 @@ was opened with. -/
 theorem Doc.objs_held_le (doc : Doc) :
     objStmHeld doc.objs.tbl.get ≤ doc.objs.limits.maxCachedObjStmBytes :=
   doc.objs.held_le
+
+/-- **The document for one call** (task 13.53): `doc` with a fresh call window
+(`ObjStmIdx.withWindow`), so that within the call a container over its document share is
+decoded once into the window (if it fits its share of `Limits.maxDecodedTotalBytes`) instead of
+once per fetch. Equal to `doc` (`Doc.withWindow_eq`). A call makes it once, uses it for all its
+fetches, and drops it at the end, which frees the window. -/
+def Doc.withWindow (doc : Doc) : Doc :=
+  { doc with objs := doc.objs.withWindow }
+
+/-- **A call window changes nothing** (task 13.53): the windowed document is the document, so
+every function of a document gives the same result on it and every theorem carries over. -/
+theorem Doc.withWindow_eq (doc : Doc) : doc.withWindow = doc := by
+  cases doc
+  simp only [Doc.withWindow, ObjStmIdx.withWindow_eq]
+
+/-- **The bytes a call keeps decoded stay within its budget** (task 13.53): during a call on
+`doc.withWindow`, the decoded object streams held — the document's cache and the call's window,
+each counting every container as decoded (decoded data plus `objStmEntryCost` per header entry)
+— are at most `maxCachedObjStmBytes + maxDecodedTotalBytes` of the document's limits, the
+window's part at most the call's decode budget `maxDecodedTotalBytes`. -/
+theorem Doc.withWindow_held_le (doc : Doc) :
+    objStmHeld doc.objs.tbl.get +
+        objStmHeld (ObjStmWin.over doc.file doc.objs.limits doc.objs.tbl).tbl.get ≤
+      doc.objs.limits.maxCachedObjStmBytes + doc.objs.limits.maxDecodedTotalBytes :=
+  Nat.add_le_add doc.objs.held_le (ObjStmWin.over_held_le _ _ _)
 
 /-- Number of pages. -/
 def Doc.pageCount (doc : Doc) : Nat := doc.pages.size

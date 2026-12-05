@@ -905,7 +905,7 @@ def objstm_cache():
     # through, held every decoded container). The pages are plain objects, so opening decodes
     # no container. With the default 64 MiB cap (`Limits.maxCachedObjStmBytes`) each
     # container's share is 1 MiB: the 32 odd ones (1,000,000 decoded bytes) are kept, the 32
-    # even ones (3 MiB) are over their share and decoded again at each fetch. 132 MB decoded
+    # even ones (3 MiB) are over their share and kept only in a call's window (13.53). 132 MB decoded
     # in all from 145 KB. Every page draws "Hi" (a shared content stream, plain object 3).
     n = CACHE_CONTAINERS
     p = Pdf()
@@ -927,6 +927,46 @@ def objstm_cache():
         types[cn] = (1, p.offs[cn], 0)
         types[font] = (2, cn, 0)
     x = p.xref_stream(4 + 3 * n, 5 + 3 * n, types, flate=True)
+    return p.finish(x)
+
+
+REDECODE_CONTAINERS = 2
+REDECODE_SIZE = 40 << 20
+REDECODE_LINKS = 4097   # the 4,096 a page is read for (Core.Annot.maxAnnots) and one more, so
+                        # that the writer fuzzer counts a save past the cap as finding F5
+
+
+def objstm_redecode():
+    # 4,097 link annotations split over two object streams of 40 MiB decoded each (13.53):
+    # with the default 64 MiB cap (`Limits.maxCachedObjStmBytes`) each container's share of the
+    # document's container cache is 32 MiB, so neither is kept, and the annotations alternate
+    # between the two containers (annotation i in container i mod 2), so a one-container
+    # window would not help either. Before 13.53 every annotation fetch decoded its whole
+    # container again (4,096 x 40 MiB). Catalog, page tree, page, content and font are plain
+    # objects, so opening decodes no container.
+    n = REDECODE_LINKS
+    p = Pdf()
+    types = {}
+    annots = " ".join("%d 0 R" % (6 + i) for i in range(n))
+    p.add(1, plain_obj(1, "<< /Type /Catalog /Pages 2 0 R >>"))
+    p.add(2, plain_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"))
+    p.add(3, plain_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox %s /Contents 4 0 R "
+                       "/Resources << /Font << /F1 5 0 R >> >> /Annots [%s] >>" % (LETTER, annots)))
+    p.add(4, stream_obj(4, "", HELLO))
+    p.add(5, plain_obj(5, HELV))
+    for k in range(1, 6):
+        types[k] = (1, p.offs[k], 0)
+    c0 = 6 + n
+    for c in range(REDECODE_CONTAINERS):
+        cn = c0 + c
+        members = [(6 + i, "<< /Type /Annot /Subtype /Link /Rect [72 72 82 82] /Border [0 0 0] "
+                    "/Dest [3 0 R /Fit] >>") for i in range(c, n, REDECODE_CONTAINERS)]
+        p.add(cn, objstm_padded(cn, members, REDECODE_SIZE))
+        types[cn] = (1, p.offs[cn], 0)
+        for k, (num, _) in enumerate(members):
+            types[num] = (2, cn, k)
+    nx = c0 + REDECODE_CONTAINERS
+    x = p.xref_stream(nx, nx + 1, types, flate=True)
     return p.finish(x)
 
 
@@ -1009,6 +1049,7 @@ LONG_FILES = {
     "dests-name-tree.pdf": dests_name_tree,
     "objstm-annots.pdf": objstm_annots,
     "objstm-cache.pdf": objstm_cache,
+    "objstm-redecode.pdf": objstm_redecode,
     "flat-outline.pdf": flat_outline,
     "unclosed-brackets.pdf": unclosed_brackets,
 }
@@ -1044,6 +1085,7 @@ f71d9a0a8c4f924fd16c31a8378ac80e2bbb60ce7af33a42a6000a726a7e8294  4830  lookups-
 ea84aea344b6d346689ca3c216df24ae9ce99c5758be800964ebb38b99e204c9  276  objstm-n-overflow.pdf
 d3c8f9ffc428f7a205fdb080c67645f15dad5832d7bf8a1ef65a4f5a45d54c7a  527  objstm-nested.pdf
 db63fb1905e2170f4ff65fec7b8c0514031507f36cc87090edd53309ac5d22c6  75510  objstm-pages.pdf
+6c990982dc46a5a6f3fefc6d79912dffb6f98470ca481066463d5dba11914cc9  153354  objstm-redecode.pdf
 91dcdb06dec2ad7dd9841f2b59ddb33902f483fcbe89b63b253dcc7f3b3a41ea  378  objstm-self-container.pdf
 a8837412f0c666c13e097870289dd192be0c3a0499dfb6897cbf3bf4927b0d29  327120  page-tree-kids.pdf
 b02a01238508b0ca2d7277a31c4c2477704e8862c0da649773f4284c5659fb4c  593  pages-kids-cycle.pdf
