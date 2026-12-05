@@ -46,6 +46,9 @@ fixed by task 13.40) had capped `save` at 200 marks.
 Task 13.40 also checks, on every store of at most `specMarks` marks, that the indexed save plan
 (`Save.normalize`, `Save.edits` with and without additions, `Save.marksOf`, `Save.verify`)
 equals its scan-based specification (`…Spec`): a difference is a violation.
+Task 13.45 adds the store queries (`storeMismatch`: `Store.unsaved`, `changedSaved`,
+`deletedSaved`, `dirty`, `isComment` on the generated, the read-back and the edited store) and
+`Store.load` of the read-back marks (`loadMismatch`).
 -/
 
 namespace SafePdf.Fuzz.Writer
@@ -320,6 +323,33 @@ def verifyMismatch (box : Nat → Option Box) (want : List Mark) (fresh : List N
     some "Save.verify differs from Save.verifySpec"
   else none
 
+/-- Task 13.45: the first difference between the indexed store queries of `s` (`unsaved`,
+`changedSaved`, `deletedSaved`, `dirty`, `isComment` of every mark) and their scan-based
+specifications (`…Spec`); `none` when they agree or the store is too large for them. -/
+def storeMismatch (s : Store) : Option String :=
+  if s.marks.size > specMarks then none
+  else if reprStr s.unsaved != reprStr s.unsavedSpec then
+    some "Store.unsaved differs from Store.unsavedSpec"
+  else if reprStr s.changedSaved != reprStr s.changedSavedSpec then
+    some "Store.changedSaved differs from Store.changedSavedSpec"
+  else if s.deletedSaved != s.deletedSavedSpec then
+    some "Store.deletedSaved differs from Store.deletedSavedSpec"
+  else if s.dirty != s.dirtySpec then some "Store.dirty differs from Store.dirtySpec"
+  else if s.marks.any fun m => s.isComment m != s.isCommentSpec m then
+    some "Store.isComment differs from Store.isCommentSpec"
+  else none
+
+/-- Task 13.45: whether `Store.load` of the read-back marks `ms` (also of `ms` followed by its
+reverse, so that every id comes twice) differs from `Store.loadSpec`; `none` when they agree or
+the list is too long for the specification. -/
+def loadMismatch (ms : List Mark) : Option String :=
+  if ms.length > specMarks then none
+  else
+    let text (s : Store) : String := s!"{reprStr s.marks} {s.nextId} {s.saved} {reprStr s.base}"
+    if [ms, ms ++ ms.reverse].any fun l => text (Store.load l) != text (Store.loadSpec l) then
+      some "Store.load differs from Store.loadSpec"
+    else none
+
 /-- One save: the property, and the written document (for a second save). -/
 def saveOnce (orig : ByteArray) (doc : Doc.Doc) (s : Store) (date : String) (seed : ByteArray) :
     Except String (Option (ByteArray × Doc.Doc)) :=
@@ -361,6 +391,7 @@ would not read back ("is missing after the write"); that refusal is counted as k
 violation, unless `--findings`. -/
 def runSave (findings : Bool) (h : Host) (s : Store) (g : Rng) (date : String) (seed : ByteArray) :
     Outcome :=
+  if let some why := storeMismatch s then ⟨0, some why, none⟩ else
   match saveOnce h.bytes h.doc s date seed with
   | .error why =>
     let n := maxPageAnnots h.doc
@@ -369,8 +400,12 @@ def runSave (findings : Bool) (h : Host) (s : Store) (g : Rng) (date : String) (
     else ⟨0, some why, none⟩
   | .ok none => ⟨1, none, none⟩
   | .ok (some (out, doc2)) =>
-    let s2 := Store.load (Save.readMarks doc2 lim)
+    let back := Save.readMarks doc2 lim
+    let s2 := Store.load back
     let (s3, _) := gEdits g s2 doc2.pages.size
+    if let some why := (loadMismatch back).orElse fun _ =>
+        (storeMismatch s2).orElse fun _ => storeMismatch s3 then
+      ⟨0, some s!"second save: {why}", none⟩ else
     match saveOnce out doc2 s3 date seed with
     | .error why => ⟨0, some s!"second save: {why}", none⟩
     | .ok _ => ⟨0, none, none⟩
