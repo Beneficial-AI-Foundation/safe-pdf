@@ -17,9 +17,12 @@ shell code finds objects by a linear token scan: it lexes from offset 0 with
 literal string runs to the end of the input and the scan then skips one byte). A lexer error
 skips one byte; after the first unterminated literal string the scan lexes with
 `Core.Lex.nextT` and one literal-end table per file, so an unterminated `(` costs `O(1)` after the
-first (task 13.47). A failed object parse (`parseIndirectAt`, `resumeAfterError`) still scans
-an unterminated string to the end of the input, once per failed header. Every step advances at least one byte, and the loop carries fuel
-`bytes.size + 1`.
+first (task 13.47). Task 13.52: after the first unterminated string or failed object, objects are
+parsed with the same table too (`parseAt` = `Core.ObjParse.parseIndirectT`, `resumeAfterError`),
+so `1 0 obj (` repeated no longer scans to the end of the input once per header, and a
+`badNumber` error jumps over the rest of its malformed run (`Core.Lex.badEnd`). The scan before
+13.47/13.52 is kept as `scanRef`; `scan_eq` proves the two equal (same headers, objects, errors,
+in order). Every step advances at least one byte, and the loop carries fuel `bytes.size + 1`.
 
 **Indirect `/Length`.** A second pass re-parses the objects that failed with `unsupported:
 indirect /Length` through `Core.Xref.Length.parseIndirectResolved`, with the scanned headers
@@ -79,11 +82,12 @@ def findFrom (bytes : ByteArray) (pat : List UInt8) : Nat → Nat → Option Nat
 /-- The bytes of the keyword `endstream`. -/
 def endstreamKeyword : List UInt8 := [101, 110, 100, 115, 116, 114, 101, 97, 109]
 
-/-- Where to resume after a failed object whose header ended at `p3`. If the object is a
-stream (`<< … >> stream`), its data must not be lexed (binary data with unbalanced `(` makes
-every lexer attempt run to the end of the input, which is quadratic): resume after the next
-`endstream`, or at the end of the input if there is none. Otherwise resume at `p3`. -/
-def resumeAfterError (limits : Limits) (bytes : ByteArray) (p3 : Nat) : Nat :=
+/-- Where to resume after a failed object whose header ended at `p3` (reference, plain lexer;
+`resumeAfterError` is the one the scan runs, `resumeAfterError_eq`). If the object is a stream
+(`<< … >> stream`), its data must not be lexed (binary data with unbalanced `(` makes every lexer
+attempt run to the end of the input, which is quadratic): resume after the next `endstream`, or
+at the end of the input if there is none. Otherwise resume at `p3`. -/
+def resumeAfterErrorRef (limits : Limits) (bytes : ByteArray) (p3 : Nat) : Nat :=
   match SafePdf.parseObjectAt limits bytes p3 with
   | .ok (.dict _, r) =>
     match Core.Lex.next bytes r with
@@ -96,46 +100,195 @@ def resumeAfterError (limits : Limits) (bytes : ByteArray) (p3 : Nat) : Nat :=
     | _ => p3
   | _ => p3
 
-/-- Linear scan for `n g obj` headers from `pos`, with `fuel` steps (each advances at least
-one byte). Tokens are lexed with `Core.Lex.nextA` (equal to `Core.Lex.next`, `nextA_eq`), armed
-by the first unterminated literal string, with the literal-end table `tb`, so a run of
-unterminated `(` (each one a lexer error that skips one byte) is not scanned to the end of the
-input once per `(` (task 13.47). -/
-def scan (limits : Limits) (bytes : ByteArray) (tb : Thunk (Core.Lex.LitTable bytes))
-    (armed : Bool) : Nat → Nat → Array Found → Array Found
+/-- `resumeAfterErrorRef` with the literal-end table (task 13.52): the object parse and the
+token after it use `Core.ObjParse.parseObjectT` and `Core.Lex.nextT` once `armed`, so an
+unterminated `(` after a failed header is not scanned to the end of the input again. -/
+def resumeAfterError (limits : Limits) (bytes : ByteArray) (tb : Thunk (Core.Lex.LitTable bytes))
+    (armed : Bool) (p3 : Nat) : Nat :=
+  match (if armed then Core.ObjParse.parseObjectT limits bytes tb p3
+         else SafePdf.parseObjectAt limits bytes p3) with
+  | .ok (.dict _, r) =>
+    match Core.Lex.nextA bytes tb armed r with
+    | .ok (some (.keyword kw, r2)) =>
+      if kw == Core.ObjParse.kwStream then
+        match findFrom bytes endstreamKeyword (bytes.size + 1) r2 with
+        | some i => i + endstreamKeyword.length
+        | none => bytes.size
+      else p3
+    | _ => p3
+  | _ => p3
+
+/-- `resumeAfterError` is the reference, whatever the table and arming. -/
+theorem resumeAfterError_eq (limits : Limits) (bytes : ByteArray)
+    (tb : Thunk (Core.Lex.LitTable bytes)) (armed : Bool) (p3 : Nat) :
+    resumeAfterError limits bytes tb armed p3 = resumeAfterErrorRef limits bytes p3 := by
+  simp only [resumeAfterError, resumeAfterErrorRef, Core.ObjParse.parseObjectT_eq,
+    SafePdf.parseObjectAt, Core.Lex.nextA_eq, ite_self]
+
+/-- The `n g obj` header whose first token `tok` ends at `p1`: object number, generation and
+the position after `obj`, lexing with `Core.Lex.nextA` (`header_eq`). -/
+def header (bytes : ByteArray) (tb : Thunk (Core.Lex.LitTable bytes)) (armed : Bool)
+    (tok : Token) (p1 : Nat) : Option (Nat × Nat × Nat) :=
+  match tok with
+  | .int n =>
+    if n < 0 then none else
+    match Core.Lex.nextA bytes tb armed p1 with
+    | .ok (some (.int g, p2)) =>
+      if g < 0 then none else
+      match Core.Lex.nextA bytes tb armed p2 with
+      | .ok (some (.keyword kw, p3)) =>
+        if kw == objKeyword then some (n.toNat, g.toNat, p3) else none
+      | _ => none
+    | _ => none
+  | _ => none
+
+/-- `header` with the plain lexer (reference). -/
+def headerRef (bytes : ByteArray) (tok : Token) (p1 : Nat) : Option (Nat × Nat × Nat) :=
+  match tok with
+  | .int n =>
+    if n < 0 then none else
+    match Core.Lex.next bytes p1 with
+    | .ok (some (.int g, p2)) =>
+      if g < 0 then none else
+      match Core.Lex.next bytes p2 with
+      | .ok (some (.keyword kw, p3)) =>
+        if kw == objKeyword then some (n.toNat, g.toNat, p3) else none
+      | _ => none
+    | _ => none
+  | _ => none
+
+/-- `header` is the reference. -/
+theorem header_eq (bytes : ByteArray) (tb : Thunk (Core.Lex.LitTable bytes)) (armed : Bool)
+    (tok : Token) (p1 : Nat) : header bytes tb armed tok p1 = headerRef bytes tok p1 := by
+  simp only [header, headerRef, Core.Lex.nextA_eq]
+
+/-- `parseIndirectAt`, with the literal-end table once `armed` (`parseAt_eq`). -/
+def parseAt (limits : Limits) (bytes : ByteArray) (tb : Thunk (Core.Lex.LitTable bytes))
+    (armed : Bool) (start : Nat) : Except Error (IndirectObject × Nat) :=
+  if armed then Core.ObjParse.parseIndirectT limits bytes tb start
+  else SafePdf.parseIndirectAt limits bytes start
+
+/-- `parseAt` is `parseIndirectAt`. -/
+theorem parseAt_eq (limits : Limits) (bytes : ByteArray) (tb : Thunk (Core.Lex.LitTable bytes))
+    (armed : Bool) (start : Nat) :
+    parseAt limits bytes tb armed start = SafePdf.parseIndirectAt limits bytes start := by
+  simp only [parseAt, Core.ObjParse.parseIndirectT_eq, SafePdf.parseIndirectAt, ite_self]
+
+/-- The header scan before tasks 13.47 and 13.52, kept as the **reference** (`scan_eq`): plain
+`Core.Lex.next`, a lexer error skips one byte, a failed object resumes per `resumeAfterErrorRef`.
+A run of unterminated `(`, of malformed numbers (`++++…`) or of failed headers `1 0 obj (` costs
+the rest of the input per element. -/
+def scanRef (limits : Limits) (bytes : ByteArray) : Nat → Nat → Array Found → Array Found
   | 0, _, acc => acc
   | fuel + 1, pos, acc =>
-    match Core.Lex.nextA bytes tb armed pos with
-    | .error e =>
-      scan limits bytes tb (armed || e.kind == .unterminatedString) fuel
-        (max (e.offset + 1) (pos + 1)) acc
+    match Core.Lex.next bytes pos with
+    | .error e => scanRef limits bytes fuel (max (e.offset + 1) (pos + 1)) acc
     | .ok none => acc
     | .ok (some (tok, p1)) =>
       let skip := max p1 (pos + 1)
-      let header : Option (Nat × Nat × Nat) :=
-        match tok with
-        | .int n =>
-          if n < 0 then none else
-          match Core.Lex.nextA bytes tb armed p1 with
-          | .ok (some (.int g, p2)) =>
-            if g < 0 then none else
-            match Core.Lex.nextA bytes tb armed p2 with
-            | .ok (some (.keyword kw, p3)) =>
-              if kw == objKeyword then some (n.toNat, g.toNat, p3) else none
-            | _ => none
-          | _ => none
-        | _ => none
-      match header with
-      | none => scan limits bytes tb armed fuel skip acc
+      match headerRef bytes tok p1 with
+      | none => scanRef limits bytes fuel skip acc
       | some (n, g, p3) =>
         let start := Core.Lex.skipWs bytes pos false
         match SafePdf.parseIndirectAt limits bytes start with
         | .ok (io, p4) =>
+          scanRef limits bytes fuel (max p4 (pos + 1))
+            (acc.push { num := n, gen := g, offset := start, outcome := .ok io })
+        | .error e =>
+          scanRef limits bytes fuel (max (resumeAfterErrorRef limits bytes p3) (pos + 1))
+            (acc.push { num := n, gen := g, offset := start, outcome := .err e })
+
+/-- `scanRef` spends one step on each of `c` positions that are `badNumber` errors there. -/
+theorem scanRef_skip (limits : Limits) (bytes : ByteArray) :
+    ∀ (c fuel k : Nat) (acc : Array Found),
+      (∀ i, i < c → Core.Lex.next bytes (k + i) = .error ⟨k + i, .badNumber⟩) →
+        scanRef limits bytes fuel k acc =
+          if fuel ≤ c then acc else scanRef limits bytes (fuel - c) (k + c) acc
+  | 0, fuel, k, acc, _ => by
+    cases fuel with
+    | zero => rfl
+    | succ f => simp
+  | c + 1, 0, k, acc, _ => by simp [scanRef]
+  | c + 1, f + 1, k, acc, hb => by
+    have h0 := hb 0 (by omega)
+    simp only [Nat.add_zero] at h0
+    rw [scanRef, h0]
+    simp only [Nat.max_self]
+    rw [scanRef_skip limits bytes c f (k + 1) acc
+      (fun i hi => by rw [show k + 1 + i = k + (i + 1) by omega]; exact hb (i + 1) (by omega))]
+    simp only [Nat.add_le_add_iff_right, Nat.add_sub_add_right, Nat.add_right_comm k 1 c,
+      Nat.add_assoc]
+
+/-- Linear scan for `n g obj` headers from `pos`, with `fuel` steps (each advances at least
+one byte). Equal to `scanRef` (`scan_eq`). Tokens are lexed with `Core.Lex.nextA`, armed by the
+first unterminated literal string or failed object, with the literal-end table `tb`, so a run of
+unterminated `(` (each one a lexer error that skips one byte) is not scanned to the end of the
+input once per `(` (task 13.47), and once armed an object is parsed with the table too
+(`parseAt`, `resumeAfterError`), so `1 0 obj (` repeated costs `O(1)` per header (task 13.52).
+A `badNumber` error jumps over the rest of its malformed run (`Core.Lex.badEnd`, one step per
+skipped position; task 13.52). -/
+def scan (limits : Limits) (bytes : ByteArray) (tb : Thunk (Core.Lex.LitTable bytes))
+    (armed : Bool) (fuel pos : Nat) (acc : Array Found) : Array Found :=
+  match fuel with
+  | 0 => acc
+  | fuel + 1 =>
+    match Core.Lex.nextA bytes tb armed pos with
+    | .error e =>
+      let q := max (e.offset + 1) (pos + 1)
+      if e.kind == .badNumber then
+        let c := Core.Lex.badEnd bytes q - q
+        if fuel ≤ c then acc else scan limits bytes tb armed (fuel - c) (q + c) acc
+      else scan limits bytes tb (armed || e.kind == .unterminatedString) fuel q acc
+    | .ok none => acc
+    | .ok (some (tok, p1)) =>
+      let skip := max p1 (pos + 1)
+      match header bytes tb armed tok p1 with
+      | none => scan limits bytes tb armed fuel skip acc
+      | some (n, g, p3) =>
+        let start := Core.Lex.skipWs bytes pos false
+        match parseAt limits bytes tb armed start with
+        | .ok (io, p4) =>
           scan limits bytes tb armed fuel (max p4 (pos + 1))
             (acc.push { num := n, gen := g, offset := start, outcome := .ok io })
         | .error e =>
-          scan limits bytes tb armed fuel (max (resumeAfterError limits bytes p3) (pos + 1))
+          scan limits bytes tb true fuel (max (resumeAfterError limits bytes tb true p3) (pos + 1))
             (acc.push { num := n, gen := g, offset := start, outcome := .err e })
+termination_by fuel
+
+/-- **`scan` is the reference scan**, whatever the table and arming: the same headers, objects
+and errors, in the same order. -/
+theorem scan_eq (limits : Limits) (bytes : ByteArray) (tb : Thunk (Core.Lex.LitTable bytes)) :
+    ∀ (armed : Bool) (fuel pos : Nat) (acc : Array Found),
+      scan limits bytes tb armed fuel pos acc = scanRef limits bytes fuel pos acc := by
+  intro armed fuel
+  induction fuel using Nat.strongRecOn generalizing armed with
+  | _ fuel ih =>
+    intro pos acc
+    cases fuel with
+    | zero => rw [scan, scanRef]
+    | succ fuel =>
+      rw [scan, scanRef, Core.Lex.nextA_eq]
+      split
+      · rename_i e _
+        simp only
+        split
+        · have hs := scanRef_skip limits bytes
+            (Core.Lex.badEnd bytes (max (e.offset + 1) (pos + 1)) - max (e.offset + 1) (pos + 1))
+            fuel (max (e.offset + 1) (pos + 1)) acc
+            (fun i hi => Core.Lex.badEnd_bad bytes (max (e.offset + 1) (pos + 1))
+              (max (e.offset + 1) (pos + 1) + i) (by omega) (by omega))
+          rw [hs]
+          split
+          · rfl
+          · exact ih _ (by omega) _ _ _
+        · exact ih fuel (by omega) _ _ _
+      · rfl
+      · simp only [header_eq, parseAt_eq, resumeAfterError_eq]
+        split
+        · exact ih fuel (by omega) _ _ _
+        · split
+          · exact ih fuel (by omega) _ _ _
+          · exact ih fuel (by omega) _ _ _
 
 /-- A cross-reference substitute built from the scan: for each object number, the generation
 and offset of its last header in file order, sorted by object number. -/

@@ -824,10 +824,53 @@ def cmapSectionsP : Probe where
       (m.lookup [1] == some "A" && m.table.size == 1 && m.chars.length == n && !m.truncated &&
         d.length * 2 ≥ bytes.size, d.length + m.chars.length)
 
+/-! ## Probes added by 13.52
+
+Memory (not timed here; measured with `/usr/bin/time -v` on a scratch driver): the literal-end
+table of 13.47 held one `Nat` per input byte in a growing `Array`, and the first unterminated
+string, lexed with `next` before the table is armed, built the decoded list of every byte to the
+end of the input. 64 MiB of `(` through `CMap.tokenize` (and through `Objects.discover`) peaked
+at 3.2 GB resident. Task 13.52 packs the table into 32-bit words in a `ByteArray` allocated once
+(`Lex.rd32`/`Lex.wr32`) and answers that first string with an allocation-free scan
+(`Lex.nextU`): 341 MB (input 64 MiB + table 256 MiB); at the 256 MiB stream limit the table is
+1 GiB. -/
+
+/-- The first probe of task 13.52: malformed numbers. A run of `n` `+` ended by `5` (the run's
+last suffix `+5` is a number) and a run `1.2.3.3…` of `2n + 3` bytes (only its suffix `3.3` is a
+number) through `CMap.tokenize` and the `objects` view's header scan, which resumed one byte after
+each `badNumber` and so re-read the rest of the run once per byte. The CMap tokenizer charges one
+token per skipped position, so `3 × 2n` stays below `maxTokens`. -/
+def badRunsP : Probe where
+  name := "bad-number-runs"
+  entry := "CMap.tokenize, Objects.discover"
+  n0 := 1000
+  maxN := 131072
+  setup n :=
+    let b := ("begincmap " ++ gen n (fun _ => "+") ++ "5 1.2" ++ gen n (fun _ => ".3") ++
+      " endcmap").toUTF8
+    prep b fun b =>
+      let t := Font.CMap.tokenize b
+      let d := (Shell.Views.Objects.discover {} b).size
+      (t.length == 4 && t[1]? == some (.int 5) && d == 0, t.length + d + 1)
+
+/-- The second probe of task 13.52: `n` failed object headers `1 0 obj (` through the `objects`
+view. Each failed parse scanned the unterminated string to the end of the input (twice: the parse
+and the resume check); once armed, the scan parses with the literal-end table. -/
+def failedHeadersP : Probe where
+  name := "failed-headers"
+  entry := "Objects.discover"
+  n0 := 1000
+  maxN := 1000000
+  setup n :=
+    prep (gen n fun _ => "1 0 obj (").toUTF8 fun b =>
+      let d := Shell.Views.Objects.discover {} b
+      let errs := d.foldl (fun k f => match f.outcome with | .err _ => k + 1 | .ok _ => k) 0
+      (d.size == n && errs == n, d.size + errs)
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
-    cmapDuplicatesP, cmapSectionsP]
+    cmapDuplicatesP, cmapSectionsP, badRunsP, failedHeadersP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do
