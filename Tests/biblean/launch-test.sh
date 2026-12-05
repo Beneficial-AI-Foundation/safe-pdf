@@ -23,7 +23,7 @@ repo="$(cd "$here/../.." && pwd)"
 cd "$repo"
 
 if [ "${1:-}" != "--no-build" ]; then
-  lake build viewer
+  lake build viewer worker
 fi
 viewer="$repo/.lake/build/bin/viewer"
 [ -x "$viewer" ] || { echo "launch-test: $viewer not built" >&2; exit 1; }
@@ -202,7 +202,7 @@ if [ "$display" = 1 ]; then
     3< <(printf '%s\n' "$token")
   rc=$?
   check "$rc" "L25 the window run exits 0" "exit $rc: $(cat "$work/win.err")"
-  want="title: $title - page 2/2 - safe-pdf"
+  want="title: $title - page 2/2 - SafePDF"
   grep -qxF "$want" "$work/smoke/state.txt" 2>/dev/null
   check $? "L26 the window title is the item's title (not a file name)" "$(cat "$work/smoke/state.txt" 2>/dev/null)"
   [ -z "$(ls -A "$work/tmp")" ]

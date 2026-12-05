@@ -10,7 +10,8 @@
 // Save / Save paths and a failed save aborting the close; XFDF export, import (one undo step,
 // already present on a second import), a malformed file refused with the store unchanged, and
 // the export refused onto a folder. Task 11.3f: the thumbnails follow the preview (rendered from
-// it while a saved mark is deleted, from the file again after the undo).
+// it while a saved mark is deleted, from the file again after the undo). Task 13.49: Save builds
+// off the main thread and the reopen is asynchronous, so every save waits for its completion.
 // Plan.md §4 S8/C7, §6 Phases 9–12; docs/macos-design.md §3 ("Save stays in the GUI process").
 
 import AppKit
@@ -65,13 +66,16 @@ import UniformTypeIdentifiers
         return true
     }
 
-    func reopenAfterSave(_ url: URL, keep: KeptView?) -> Bool {
-        guard let d = try? Document(url: url) else { return false }
-        if keep != nil { d.layers = pdf?.layers }
-        pdf = d
-        pages.show(d, keep: keep)
-        reopens += 1
-        return true
+    /// As the window does it (task 13.49): through the asynchronous open.
+    func reopenAfterSave(_ url: URL, keep: KeptView?, done: @escaping @MainActor (Bool) -> Void) {
+        Document.open(url) { [weak self] result in
+            guard let self, case .success(let d) = result else { done(false); return }
+            if keep != nil { d.layers = self.pdf?.layers }
+            self.pdf = d
+            self.pages.show(d, keep: keep)
+            self.reopens += 1
+            done(true)
+        }
     }
 }
 
@@ -179,6 +183,7 @@ extension SelfTest {
         var result: Bool? = nil
         dialogs.answers = ["cancel"]
         saver.save { result = $0 }
+        pump(limit: 60) { result != nil } // task 13.49: the save calls back asynchronously
         check(result == false && fileBytes(copy) == original && pv.marks.dirty,
               "Cancel at the first overwrite writes nothing")
         check(dialogs.asked.last?.title == "Save" && dialogs.asked.last?.keys == ["saveas", "cancel", "overwrite"],
@@ -190,6 +195,7 @@ extension SelfTest {
         dialogs.answers = ["overwrite"]
         result = nil
         saver.save { result = $0 }
+        pump(limit: 60) { result != nil } // task 13.49: the save calls back asynchronously
         let first = fileBytes(copy)
         check(result == true, "Save into the opened file")
         check(first.count > original.count && first.prefix(original.count) == original,
@@ -220,6 +226,7 @@ extension SelfTest {
                        anchor: Int32(SAFEPDF_ANCHOR_POINT), point: notePt.map { CGPoint(x: $0.x + 20, y: $0.y) }, quads: [])
         result = nil
         saver.save { result = $0 }
+        pump(limit: 60) { result != nil } // task 13.49: the save calls back asynchronously
         let second = fileBytes(copy)
         check(result == true && dialogs.asked.count == asked, "the second Save asks nothing")
         check(second.count > first.count && second.prefix(first.count) == first, "the second save appends")
@@ -285,6 +292,7 @@ extension SelfTest {
         waitPreview(pv)
         result = nil
         saver.save { result = $0 }
+        pump(limit: 60) { result != nil } // task 13.49: the save calls back asynchronously
         let st4 = saver.lastStatus
         check(result == true && st4.contains("; note: the 1 deleted mark(s) are still in the file's earlier revision"),
               "Save after deleting a saved mark notes the retention: \(st4)")
@@ -298,11 +306,13 @@ extension SelfTest {
             saver.randomBytes = { _ in nil }
             result = nil
             saver.save { result = $0 }
+            pump(limit: 60) { result != nil } // task 13.49: the save calls back asynchronously
             saver.randomBytes = SaveController.secureRandom
             check(result == false && fileBytes(copy) == before && saver.lastStatus.contains("no fresh random bytes"),
                   "an encrypted file is not saved without fresh random bytes")
             result = nil
             saver.save { result = $0 }
+            pump(limit: 60) { result != nil } // task 13.49: the save calls back asynchronously
             check(result == true, "and is saved with them")
         }
 
@@ -320,6 +330,7 @@ extension SelfTest {
             dialogs.answers = ["cancel"]
             result = nil
             saver.save { result = $0 }
+            pump(limit: 60) { result != nil } // task 13.49: the save calls back asynchronously
             check(result == false && fileBytes(copy) == modified && dialogs.asked.last?.title == "File changed on disk"
                   && dialogs.asked.last?.keys == ["cancel", "saveas"],
                   "a file changed on disk is not overwritten (Cancel)")
@@ -329,6 +340,7 @@ extension SelfTest {
             dialogs.saveURLs = [URL(fileURLWithPath: other)]
             result = nil
             saver.save { result = $0 }
+            pump(limit: 60) { result != nil } // task 13.49: the save calls back asynchronously
             let o = fileBytes(other)
             check(result == true && o.count > opened.count && o.prefix(opened.count) == opened,
                   "Save As… after the change writes the document as opened, with the marks, to another file")
@@ -345,6 +357,7 @@ extension SelfTest {
             var go: Bool? = nil
             dialogs.answers = ["cancel"]
             saver.confirmDiscard("closing") { go = $0 }
+            pump(limit: 60) { go != nil }
             check(go == false && pv.marks.dirty && saver.lastStatus == "closing cancelled: there are unsaved marks",
                   "Cancel keeps the window open")
             check(dialogs.asked.last?.title == "Unsaved marks" && dialogs.asked.last?.keys == ["dontsave", "cancel", "save"]
@@ -353,11 +366,13 @@ extension SelfTest {
             go = nil
             dialogs.answers = ["dontsave"]
             saver.confirmDiscard("quitting") { go = $0 }
+            pump(limit: 60) { go != nil }
             check(go == true && fileBytes(cur) == disk, "Don't Save goes on and writes nothing")
             chmod(cur, 0o444)
             go = nil
             dialogs.answers = ["save"]
             saver.confirmDiscard("closing") { go = $0 }
+            pump(limit: 60) { go != nil }
             check(go == false && fileBytes(cur) == disk && saver.lastStatus.hasSuffix("; closing cancelled"),
                   "a failed Save aborts the close: \(saver.lastStatus)")
             chmod(cur, 0o644)
@@ -365,6 +380,7 @@ extension SelfTest {
             let asked7 = dialogs.asked.count
             dialogs.answers = ["save"]
             saver.confirmDiscard("closing") { go = $0 }
+            pump(limit: 60) { go != nil }
             check(go == true && !pv.marks.dirty && dialogs.asked.count == asked7 + 1,
                   "Save in the question saves without a second question and goes on")
         }

@@ -29,7 +29,11 @@ is reported (`trace mismatch`), never hidden.
 
 All listings are capped (`maxRevsListed`, `maxListed`, `maxKeys`); the work is linear in the
 size of the sections per revision (sorted merges, no quadratic lookups), plus one repair scan
-and one `Repair.scanRaw` for the attempt counters.
+and one `Repair.scanRaw` for the attempt counters. Task 13.30 removed two quadratics in the
+number of revisions: the trace's visited list (now `Core.Xref.Chain.Seen`, as in the core
+walk) and the `revisions` history, which merged every revision into a growing list although
+only the oldest `maxRevsListed` deltas are printed (now computed for those only); the merged
+section is `Core.Xref.Chain.mergeChain` (`mergeRounds`, since 13.23).
 -/
 
 namespace SafePdf.Shell.Views.Xref
@@ -101,45 +105,51 @@ structure Trace where
   error : Option TraceError
 
 /-- Follow the chain from `off` (reached via `via`). `visited` holds the offsets parsed so
-far; `acc` the sections, oldest-parsed first is last (i.e. newest first, reversed at the
-end). At most `fuel` steps. Mirrors `Core.Xref.Chain.step`/`walk`. -/
+far, mirrored by the ordered set `sn` (`Core.Xref.Chain.Seen`, task 13.30: the membership test
+and the length are `O(log n)` and `O(1)` instead of a list scan, which made a chain of `n`
+revisions `O(n²)`); `acc` the sections, oldest-parsed first is last (i.e. newest first,
+reversed at the end). At most `fuel` steps. Mirrors `Core.Xref.Chain.step`/`walk`. -/
 def traceWalk (limits : Limits) (bytes : ByteArray) :
-    Nat → Nat → Via → List Nat → List RevInfo → List RevInfo × Option TraceError
-  | 0, off, via, _, acc => (acc, some ⟨some off, via, .limitExceeded .revisions⟩)
-  | fuel + 1, off, via, visited, acc =>
+    Nat → Nat → Via → (visited : List Nat) → Core.Xref.Chain.Seen visited → List RevInfo →
+      List RevInfo × Option TraceError
+  | 0, off, via, _, _, acc => (acc, some ⟨some off, via, .limitExceeded .revisions⟩)
+  | fuel + 1, off, via, visited, sn, acc =>
     let fail (e : Error) := (acc, some (TraceError.mk (some off) via e))
     if bytes.size ≤ off then fail (.malformed off "xref /Prev offset beyond end of input")
-    else if visited.contains off then fail (.malformed off "xref /Prev cycle")
-    else if limits.maxRevisions ≤ visited.length then fail (.limitExceeded .revisions)
+    else if sn.set.contains off then fail (.malformed off "xref /Prev cycle")
+    else if limits.maxRevisions ≤ sn.len then fail (.limitExceeded .revisions)
     else
       match Core.Xref.Chain.parseSection limits bytes off with
       | .error e => fail e
       | .ok (sec, tr) =>
         let isTable := Core.Xref.matchAt bytes off Core.Xref.kwXref
         let r : RevInfo := ⟨off, via, isTable, sec, tr⟩
-        let next (acc' : List RevInfo) (visited' : List Nat) :=
+        let next (acc' : List RevInfo) (visited' : List Nat)
+            (sn' : Core.Xref.Chain.Seen visited') :=
           match tr.prev? with
           | none => (acc', none)
-          | some p => traceWalk limits bytes fuel p .prev visited' acc'
+          | some p => traceWalk limits bytes fuel p .prev visited' sn' acc'
         match Core.Xref.Chain.hybridStm bytes off tr with
-        | none => next (r :: acc) (off :: visited)
+        | none => next (r :: acc) (off :: visited) (sn.insert off)
         | some s =>
           let failS (e : Error) := (r :: acc, some (TraceError.mk (some s) .xrefStm e))
           if bytes.size ≤ s then failS (.malformed s "xref /XRefStm offset beyond end of input")
-          else if s == off || visited.contains s then failS (.malformed s "xref /XRefStm cycle")
-          else if limits.maxRevisions ≤ visited.length + 1 then failS (.limitExceeded .revisions)
+          else if s == off || sn.set.contains s then failS (.malformed s "xref /XRefStm cycle")
+          else if limits.maxRevisions ≤ sn.len + 1 then failS (.limitExceeded .revisions)
           else
             match Core.Xref.Stream.parseXrefStream limits bytes s with
             | .error e => failS e
             | .ok (sec2, tr2) =>
               next (⟨s, .xrefStm, false, sec2, tr2⟩ :: r :: acc) (s :: off :: visited)
+                ((sn.insert off).insert s)
 
 /-- Trace the strict chain of `bytes` (see the module doc). -/
 def traceChain (limits : Limits) (bytes : ByteArray) : Trace :=
   match Core.Xref.findStartxref bytes with
   | .error e => ⟨none, [], some ⟨none, .startxref, e⟩⟩
   | .ok off =>
-    let (revs, err) := traceWalk limits bytes (limits.maxRevisions + 1) off .startxref [] []
+    let (revs, err) := traceWalk limits bytes (limits.maxRevisions + 1) off .startxref []
+      Core.Xref.Chain.Seen.empty []
     ⟨some off, revs.reverse, err⟩
 
 /-! ## Counting -/
@@ -385,10 +395,14 @@ def classify : List (Nat × XrefEntry) → List (Nat × XrefEntry) → RevDelta 
     else classify xs ys (d.add n e (some f))
 termination_by xs ys => xs.length + ys.length
 
-/-- Per revision (given newest first), its delta, returned oldest first with chain indices. -/
-def history (revs : List RevInfo) : List (Nat × RevInfo × RevDelta) :=
+/-- Per revision (given newest first), its delta, returned oldest first with chain indices,
+for the `k` oldest revisions only. The delta of a revision depends only on the older ones, so
+the first `k` deltas are those of the whole history; computing only them (task 13.30) keeps
+the fold of `classify`/`mergeTwo` against the growing merged list to `k` rounds: over the whole
+chain it is `O(n · N)` when each of `n` revisions lists new objects (`N` entries). -/
+def history (k : Nat) (revs : List RevInfo) : List (Nat × RevInfo × RevDelta) :=
   let n := revs.length
-  let oldestFirst := ((List.range n).zip revs).reverse
+  let oldestFirst := (((List.range n).zip revs).reverse).take k
   let (_, out) := oldestFirst.foldl (init := (([] : List (Nat × XrefEntry)), ([] : List _)))
     fun (merged, out) (i, r) =>
       let d := classify r.sec.entries merged {}
@@ -405,7 +419,7 @@ def capJson (c : Nat × List Nat) : String :=
 
 /-- The deltas to print: at most `maxRevsListed`, the oldest ones. -/
 def historyListed (t : Trace) : List (Nat × RevInfo × RevDelta) :=
-  (history t.revs).take maxRevsListed
+  history maxRevsListed t.revs
 
 /-- Text of the `revisions` view (deterministic). -/
 def revisionsText (path : String) (t : Trace) (rep : XrefReport) : List String :=

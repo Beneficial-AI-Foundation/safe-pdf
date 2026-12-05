@@ -1,6 +1,7 @@
-import SafePdf.Api
 import SafePdf.Shell.App.BibLean.Http
 import SafePdf.Shell.App.BibLean.Text
+import SafePdf.Shell.Worker.Client
+import SafePdf.Shell.App.Save
 
 /-!
 # `viewer --biblean`: launch as bib-lean's reader (task 10.1; Plan.md §6 Phase 10)
@@ -20,8 +21,11 @@ the environment. `openFromBibLean` does the whole launch without a window:
 3. The token is read once from `/dev/fd/3` (`readToken`): exactly 64 lowercase hex digits and
    an optional `\n`; a missing descriptor or anything else is exit 3 ("no valid token on file
    descriptor 3"), as the stock viewer does (contract §5).
-4. `GET /api/attachments/{key}/file` → the bytes → `SafePdf.Api.openBytes` (a non-`200`
-   answer, e.g. `401` for a wrong token, or a file that does not open, is exit 1).
+4. `GET /api/attachments/{key}/file` → the bytes → the **document worker** (task 13.14a:
+   `openInWorker`, a session of the confined `worker` next to the executable; it answers the
+   document facts, `docFacts`: page count, CropBoxes, the saved marks) — this process does not
+   parse the PDF. A non-`200` answer (e.g. `401` for a wrong token), a file that does not open,
+   a missing worker executable or the worker deadline is exit 1.
 5. `GET /api/items/{key}` → the attachment (`item.parentItem`, `item.title`), then
    `GET /api/items/{parent}` → the parent's `fields.title`: the window title is the parent's
    title, else the attachment's, else the key (`titleOf`; control characters removed, at most
@@ -36,7 +40,8 @@ DOI and an arXiv id, and those are `POST`ed to `/detected` — like the stock vi
 an attachment **without a parent item** (a standalone PDF whose metadata is still missing;
 an item that has a parent already has its metadata, and a proposal there would only be
 noise), unless `forceDetect` (the self-test of task 10.4); then the remaining pages are
-extracted and the whole text is `POST`ed to `/fulltext`. Both posts are best effort: a
+extracted and the whole text is `POST`ed to `/fulltext` (the pages' text comes from the
+document worker, `Text.pageTextOf`). Both posts are best effort: a
 failure (connection refused, time limit, any non-2xx answer) is reported in the result and
 never turns into a failed launch. Between pages `afterOpen` checks `IO.checkCanceled`, so
 the window path (`Main.lean`) can stop it when the window closes.
@@ -187,11 +192,17 @@ structure Opened where
   page : Option Nat
   /-- The PDF bytes as served. -/
   bytes : ByteArray
-  /-- The opened document. -/
-  document : SafePdf.Api.Document
+  /-- The document worker session holding the document (task 13.14a; document id `docId`):
+  page text and the text index come from it. -/
+  worker : Shell.Worker.Session
+  /-- The document facts the worker answered at open (`docFacts`). -/
+  facts : Shell.Worker.Protocol.DocFacts
   /-- The `GET /api/items/{key}` answer (its `children` hold the stored annotations, task
   10.2), when it arrived. -/
   detail : Option JVal := none
+
+/-- The number of pages (from the worker's facts). -/
+def Opened.pageCount (o : Opened) : Nat := o.facts.pages.length
 
 /-- Why a launch failed, with the contract's exit code (§5). -/
 inductive Failure where
@@ -256,10 +267,56 @@ def itemDetail? (s : Session) (key : String) : IO (Option JVal) := do
     return if r.status == 200 then parseJson? r.body else none
   catch _ => return none
 
+/-- The document worker executable: `worker` next to the running executable (as the window's,
+`Viewer.workerExe`). -/
+def workerExe : IO System.FilePath := return (← IO.appDir) / "worker"
+
+/-- The document id of the launch's worker session. -/
+def docId : Nat := 1
+
+/-- **Save through the document worker** (task 13.14b; `annotsDemo` and the self-test, as the
+window's Save to library): the IV seed from this process (`Save.seedOf`: fresh randomness when
+the facts say the document is encrypted) and its clock's date, `saveBuild` in the launch's
+worker session, `bytes ++ update`, `strictCheck` of that in a fresh worker
+(`Worker.Session.saveBytes`): the checked bytes, the marks read back and the number of marks
+written or deleted — `Save.build`'s result, without a parse in this process. -/
+def Opened.saveBytes (o : Opened) (store : Shell.App.Marks.Store) :
+    IO (Except String (ByteArray × List Shell.App.Marks.Mark × Nat)) := do
+  match ← Shell.App.Save.seedOf o.facts.protection.methods.isSome with
+  | .error e => return .error e
+  | .ok seed => o.worker.saveBytes docId o.bytes store (← Shell.App.Save.nowDate) seed
+
+/-- **Opens `bytes` in a document worker** (task 13.14a): a session of the executable `exe`
+(empty environment, the viewer's resource fences and the default limits, the 20 s deadline),
+the bytes as document `docId`, and its facts (`docFacts`, waited for: no window exists yet);
+the session and the facts, or why not (no executable, the document did not open, the deadline,
+the worker stopped). A failed session is shut down. -/
+def openInWorker (exe : System.FilePath) (bytes : ByteArray) :
+    IO (Except String (Shell.Worker.Session × Shell.Worker.Protocol.DocFacts)) := do
+  if !(← exe.pathExists) then return .error s!"no document worker at {exe}"
+  let ses ← Shell.Worker.Session.start
+    { exe, start := { memLimitMiB := Shell.App.Budget.ceilings.workerMemMiB,
+                      cpuLimitS := Shell.App.Budget.ceilings.workerCpuS } }
+  ses.setDoc (some (docId, bytes, true))
+  let (_, t) ← ses.submit docId .docFacts 0
+  let r ← IO.wait t
+  let err (m : String) : IO (Except String (Shell.Worker.Session × Shell.Worker.Protocol.DocFacts)) := do
+    ses.shutdown
+    return .error m
+  match r with
+  | .response (.docFacts f) _ => return .ok (ses, f)
+  | .response (.error _ m) _ => err m
+  | .response _ _ => err "the document worker answered with another message"
+  | .failed .timeout => err "the document took too long (its worker was stopped)"
+  | .failed e => err s!"the document worker stopped: {e}"
+  | .cancelled => err "cancelled"
+
 /-- The whole launch (see the module documentation). `env` reads the environment (tests pass
-their own), `argPage` is a `--page` argument, `tokenPath` the token descriptor. -/
+their own), `argPage` is a `--page` argument, `tokenPath` the token descriptor, `worker` the
+document worker executable (default `workerExe`). -/
 def openFromBibLean (env : String → IO (Option String) := fun n => IO.getEnv n)
-    (argPage : Option Nat := none) (tokenPath : System.FilePath := tokenFd) :
+    (argPage : Option Nat := none) (tokenPath : System.FilePath := tokenFd)
+    (worker : Option System.FilePath := none) :
     IO (Except Failure Opened) := do
   let some server ← env "BIBLEAN_SERVER"
     | return .error (.usage "BIBLEAN_SERVER is not set (not launched by bib-lean)")
@@ -279,18 +336,22 @@ def openFromBibLean (env : String → IO (Option String) := fun n => IO.getEnv n
   unless r.status == 200 do
     let code := (errorCode? r.body).map (s!" ({·})") |>.getD ""
     return .error (.failed s!"GET {path} answered HTTP {r.status}{code}")
-  let document ← match SafePdf.Api.openBytes r.body with
-    | .ok d => pure d
+  -- Task 13.14a: the document worker opens the bytes and answers the facts.
+  let exe ← match worker with
+    | some e => pure e
+    | none => workerExe
+  let (ses, facts) ← match ← openInWorker exe r.body with
+    | .ok x => pure x
     | .error e => return .error (.failed s!"attachment {key}: cannot open the PDF: {e}")
   let att ← itemDetail? s key
   let parent ← match att.bind parentKey? with
     | some p => itemDetail? s p
     | none => pure none
   let requested := (pageOf? (← env "BIBLEAN_PAGE")).orElse fun _ => argPage
-  let page := requested.filter (· < document.pageCount)
+  let page := requested.filter (· < facts.pages.length)
   return .ok { session := s, title := titleOf key att parent, parent := att.bind parentKey?,
                requested, page,
-               bytes := r.body, document, detail := att }
+               bytes := r.body, worker := ses, facts, detail := att }
 
 /-! ## Full text and detection (task 10.3) -/
 
@@ -328,18 +389,18 @@ structure TextReport where
   /-- Whether both posts that were due succeeded (a skipped detection counts as done). -/
   ok : Bool := false
 
-/-- Extracts the text (`Text.pageTextOf`), detects identifiers on pages 1–2 and posts them
+/-- Extracts the text (`Text.pageTextOf`: through the document worker), detects identifiers on
+pages 1–2 and posts them
 to `/detected` (only for an attachment without a parent item, unless `forceDetect`), then
 posts the full text (`Text.fulltextBody`) to `/fulltext`. Stops early, returning what it
 did so far, when its task is cancelled (`IO.checkCanceled`, checked before each page). -/
 def afterOpen (o : Opened) (forceDetect : Bool := false) : IO TextReport := do
-  let d := o.document
-  let n := min d.pageCount Text.maxFulltextPages
+  let n := min o.pageCount Text.maxFulltextPages
   let mut rep : TextReport := {}
   let mut pages : Array String := #[]
   for i in [0:min n Text.detectPages] do
     if ← IO.checkCanceled then return rep
-    pages := pages.push (Text.pageTextOf d i)
+    pages := pages.push (← Text.pageTextOf o.worker docId i)
   let det := Text.detect pages.toList
   rep := { rep with detection := det, extracted := pages.size }
   let mut detOk := true
@@ -354,7 +415,7 @@ def afterOpen (o : Opened) (forceDetect : Bool := false) : IO TextReport := do
       rep := { rep with detected := msg }
   for i in [pages.size:n] do
     if ← IO.checkCanceled then return { rep with extracted := pages.size }
-    pages := pages.push (Text.pageTextOf d i)
+    pages := pages.push (← Text.pageTextOf o.worker docId i)
   let (body, np) := Text.fulltextBody pages
   let (okF, msg) ← postAttachment o.session "fulltext" body "text/plain; charset=utf-8"
   return { rep with extracted := pages.size, fulltextPages := np, fulltextBytes := body.size,

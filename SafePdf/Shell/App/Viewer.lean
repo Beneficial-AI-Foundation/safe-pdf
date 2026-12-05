@@ -14,10 +14,11 @@ import SafePdf.Shell.App.Xfdf
 import SafePdf.Shell.App.Icons
 import SafePdf.Shell.App.Budget
 import SafePdf.Core.Annot
-import SafePdf.Shell.Inspect
-import SafePdf.Shell.Views.Pages
+import SafePdf.Shell.Read
+import SafePdf.Shell.Views.Common
 import SafePdf.Shell.Fonts
 import SafePdf.Shell.Worker.Client
+import SafePdf.Shell.App.Fallback
 
 /-!
 # Native viewer (tasks 8.2a–8.2d, 9.1–9.4, 9.5c, 9.7, 9.8; Plan.md §6 Phases 8–9, §8 native app, §10 `SafePdf/Shell/`)
@@ -36,9 +37,13 @@ current page as a Tk photo image, and a status line.
 Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
 
 * **Opening.** A file named on the command line, else `tk_getOpenFile` (also Ctrl+O and the
-  Open… button). The file is read and parsed exactly as the inspector does
-  (`Inspect.load`: size check against `Limits.maxInputBytes`, `SafePdf.parseWith`), then
-  `Views.Pages.docOf` builds the page tree.
+  Open… button). The file is read through the cap (`Shell.Read.readFile`, at most
+  `Limits.maxInputBytes`, task 12.1) and, since task 13.14a, **not parsed here**: the document
+  worker opens the bytes and answers the document facts (`docFacts`: page boxes and rotations,
+  labels, open settings, layers, attachments, saved marks), which fill the window
+  (`openWith`, `checkOpen`, `finishOpen`); the open waits at most 100 ms, then the window keeps
+  running; an open past the worker deadline ends with "cannot open: the document took too
+  long". Release builds have no in-process fallback (`Fallback`, ledger Decision 13.12).
 * **Rendering.** The verified full-page renderer `Core.Raster.Glyph.renderDocPage` with a
   fresh decoded-bytes budget per page (as the inspector's `raster` view), at the zoom of the
   current `View.Mode` (fit page, fit width, or a percentage of actual size: 100 % = 72 dpi ×
@@ -168,6 +173,14 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   selected one of the mode's kind. Unsaved ones are canvas items (`drawMarks`), saved ones are
   drawn by the renderer from their appearance streams (edits through the preview). Add
   comment adds a note (`addNote`).
+* **The readers' annotation cap** (task 13.42, fuzz finding F5): an add (highlight, note,
+  text box, a new drawing, an XFDF import as a whole) that would leave its page with more
+  annotations than `Annot.maxAnnots` (4,096, what every reader here reads back) is refused
+  with a status-line message (`capCheck`, `Marks.Store.capCheck`, `Marks.Store.overCap`,
+  `Marks.capRefusal`) and changes nothing; Save would refuse it anyway. The count is what Save
+  writes for the store (`Marks.Store.slotsByPage`) plus the page's other annotations
+  (`othersOn`, task 13.59: the worker facts' `/Annots` count of the page, as the writer counts
+  it, minus our saved entries and their popups on the page, `Protocol.DocFacts.othersOn`).
 * **Delete, undo and redo** (task 10.7): Delete or Backspace removes the selected mark
   (Backspace without one scrolls back, as before); Ctrl+Z / Edit → Undo and Ctrl+Shift+Z /
   Edit → Redo (Command+Z / Command+Shift+Z on macOS) step through `Marks.History`: every edit
@@ -244,12 +257,17 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   again. Task 12.2d: renders carry the layers state (`State.oc`); the worker is started with
   the viewer's limits and font search as flags (`workerStart`: `SAFEPDF_SUBST_FONTS=0`,
   `$HOME`, `$SAFEPDF_FONT_DIR`); the selection/search text index (`pageIndex`) and the links
-  (`linksOf`) come from the worker while the pages are rendered from the opened document
-  itself (`workerForText`), asked for when a page is rendered so that pointer motion never
-  waits (`wait := false`). In-process (as in task 8.8) remain: the whole viewer when the worker
-  executable is missing (status note) or `SAFEPDF_VIEWER_WORKER=0`; the text index and links
-  while edited saved marks are previewed (`State.view`); the parse the GUI keeps for layout,
-  page labels, open settings, attachments, the layers panel and Save (`docs/viewer.md`).
+  (`linksOf`) come from the worker (`workerForText`; also while edited saved marks are
+  previewed: from the document's own session, task 13.14b), asked for when a page is rendered
+  so that pointer motion never waits (`wait := false`) and never extracts in this process. The
+  outline is asynchronous (task 13.14a; no event waits for it; a failure says "outline
+  unavailable: …"). Task 13.14b: **Save** is the worker's `saveBuild` (the update only, with an
+  IV seed and a date from this process) appended to the bytes read, written to a temporary file,
+  checked by `strictCheck` in a fresh worker, then renamed (`buildSave`, `writeBuilt`; the window
+  keeps running meanwhile, `awaitUi`); the **preview** of edited saved marks is the worker's
+  `preview` update, rendered from `bytes ++ update` by a second session (`previewWorker`). The
+  only in-process work left is the whole viewer in the development build `viewer-dev` without a
+  worker (`State.inProcess`, always said on the status line; `docs/viewer.md`).
 * **Smoke mode** (`SAFEPDF_VIEWER_SMOKE=DIR`, used by `scripts/viewer-smoke.sh`): drives the
   viewer with Tk key events (`event generate`) and writes photos and state files into `DIR`
   (see `smoke`), then exits.
@@ -342,6 +360,9 @@ structure Library where
   everything was sent (Close; `Main.lean` calls it again after the window closed). -/
   flush : IO Bool
 
+/-- How many partial pages `State.partialKeys` remembers (task 13.4d). -/
+def partialKeysMax : Nat := 256
+
 /-- What a render job gives: the result and the render time (ns), or `none` when it was
 cancelled (task 12.2c: superseded before the worker answered; nothing is shown or cached). -/
 abbrev RenderOut := Option (Except Error Clip.Image × Nat)
@@ -360,6 +381,13 @@ structure Job where
   id : Option Nat := none
   /-- Its reservation in `State.pool` (task 12.3), released when the job leaves its list. -/
   ticket : Option Budget.Ticket := none
+  /-- Task 13.4d: finishes with `task`; `true` when the image is a **partial page** (the
+  render work allowance was spent: the document worker answered `image … (complete := false)`,
+  or the in-process render's `PageRender.exceeded`). -/
+  incomplete : Task Bool := .pure false
+  /-- Task 13.14b: the render was queued in the **preview session** (`State.previewWorker`),
+  not the document's (its `id` is that session's). -/
+  preview : Bool := false
 
 /-- A text-index or links request queued for the document worker (task 12.2d): the page, the
 document generation it was asked for, the worker request id and the reply. -/
@@ -389,6 +417,67 @@ structure FtEdit where
   /-- Text colour. -/
   rgb : Marks.Rgb
 
+/-- One page as the window lays it out (task 13.14a, from the worker's `docFacts`): the
+effective CropBox (page space, origin included: `Box.ofRect page.cropBox`) and `/Rotate`. -/
+structure PageGeom where
+  /-- The effective CropBox. -/
+  box : Box
+  /-- The page's own rotation. -/
+  rotate : SafePdf.Core.Doc.Rotation
+
+/-- **The open document as the window holds it** (task 13.14a): the bytes the viewer read
+(capped, task 12.1; the worker gets the same bytes, Save keeps using them) and the facts the
+document worker sent (`Worker.Protocol.DocFacts`: page boxes and rotations, labels, open
+settings, layers, attachments, protection, the saved marks). No parse of this process. -/
+structure Opened where
+  /-- The bytes the viewer read. -/
+  bytes : ByteArray
+  /-- Per page: CropBox and rotation. -/
+  pages : Array PageGeom
+  /-- Everything the worker said about the document at open. -/
+  facts : Worker.Protocol.DocFacts
+
+/-- The `Opened` of `bytes` and the worker's `facts` (a page rotation outside 0–3 counts as 0). -/
+def Opened.ofFacts (bytes : ByteArray) (facts : Worker.Protocol.DocFacts) : Opened :=
+  { bytes, facts,
+    pages := (facts.pages.map fun p =>
+      ({ box := p.crop, rotate := (Worker.rotationOfNat? p.rotation).getD .r0 } : PageGeom)).toArray }
+
+/-- An open waiting for the document worker (task 13.14a): the session's document id, what is
+opened, the `docFacts` reply, how the open goes on (`keepView`, the layers
+state and sidebar to keep) and what runs after it succeeded (`after`: the reopen after a save
+goes to its page and reports). -/
+structure PendingOpen where
+  /-- `State.srcSerial` of this open. -/
+  serial : Nat
+  /-- The name it is opened under. -/
+  path : String
+  /-- The bytes read. -/
+  bytes : ByteArray
+  /-- The `docFacts` reply. -/
+  facts : Task Worker.Reply
+  /-- The reopen after a save: the user's view stays. -/
+  keepView : Bool
+  /-- The layers state to keep (`keepView`). -/
+  prevOC : Option SafePdf.Core.Doc.OptionalContent.State
+  /-- Whether the sidebar was shown. -/
+  wasShown : Bool
+  /-- When it started (`IO.monoMsNow`). -/
+  started : Nat
+  /-- Runs after a successful open. -/
+  after : IO Unit
+
+/-- A preview of edited saved marks asked of the document worker (task 13.14b, `updatePreview`):
+the document it is for (`State.srcSerial`), the request id in the document's session and the
+`preview` reply. -/
+structure PendingPreview where
+  /-- `State.srcSerial` when it was asked (a reply for another document is dropped). -/
+  src : Nat
+  /-- The request id (`Worker.Session.cancel` when a newer edit supersedes it). -/
+  id : Nat
+  /-- The `preview` reply. -/
+  task : Task Worker.Reply
+
 /-- The viewer's state, kept in one `IO.Ref`. -/
 structure State where
   /-- Path of the open file, if any (`inMemory`: only a display name). -/
@@ -402,11 +491,48 @@ structure State where
   to it after every change and Save sends the annotated file to it instead of writing a local
   file (`saveToLibrary`); `none` for a local file. -/
   library : Option Library := none
-  /-- The opened document (`none`: no file, or it failed to open). -/
-  doc : Option Doc := none
-  /-- The document the pages are rendered from while saved marks are edited (task 9.5g:
-  `doc` with those edits applied in memory, `Save.preview`); `none`: `doc` itself. -/
+  /-- The opened document (`none`: no file, it failed to open or is still opening): the bytes
+  read and the document worker's facts (task 13.14a: no parse of this process). -/
+  doc : Option Opened := none
+  /-- **The parse of this process** (task 13.14a): only in the in-process fallback
+  (`Fallback.allowed`, without a worker: made at open by `Ops.openDoc`). Since task
+  13.14b nothing else parses here: Save, the saved-mark preview and XFDF go through the worker
+  (only the smoke test's comparisons parse, `SmokeLocal.doc`). -/
+  parsed : Option Doc := none
+  /-- An open waiting for the document worker (task 13.14a, `checkOpen`). -/
+  opening : Option PendingOpen := none
+  /-- The outline reply still awaited, with the `gen` it is for and, on a first open, the page
+  mode that decides the sidebar (task 13.14a: the outline is asynchronous; `checkOpen` fills the
+  panel when it arrives, `applyOutline`). -/
+  outlineTask : Option (Nat × Task Worker.Reply × Option (Option Core.Doc.OpenSettings.PageMode)) := none
+  /-- An `openPoll` event is scheduled (`ensureOpenPoll`). -/
+  openPollQueued : Bool := false
+  /-- Task 13.14a: everything runs in this process — no worker session and the fallback is
+  allowed (`Fallback.allowed`: the development build `viewer-dev`). Task 13.16: the in-process
+  operations themselves, handed over by `startWorker` from `Fallback.installed` (never named
+  here, so the release program does not reach them). -/
+  inproc : Option Fallback.Ops := none
+  /-- The document the pages are rendered from while saved marks are edited, **in the in-process
+  fallback** only (task 9.5g: `doc` with those edits applied in memory, `Save.preview`);
+  `none`: `doc` itself. With the worker the preview is `preview` (task 13.14b). -/
   view : Option Doc := none
+  /-- **The preview of edited saved marks** (task 13.14b): `bytes ++ update`, the update from
+  the document worker's `preview`; the pages are rendered from it by a second worker session
+  (`previewWorker`) while text and links keep coming from the document's session. -/
+  preview : Option ByteArray := none
+  /-- The second worker session that renders `preview` (task 13.14b; started on the first
+  preview, its document dropped when the preview ends). -/
+  previewWorker : Option Worker.Session := none
+  /-- The preview session's document id, bumped with every new preview. -/
+  previewSerial : Nat := 0
+  /-- The `previewSerial` whose bytes the preview session has. -/
+  previewSrc : Option Nat := none
+  /-- A preview asked of the document worker and not answered yet (task 13.14b; `checkPreview`
+  applies it when it arrives). -/
+  previewAsk : Option PendingPreview := none
+  /-- Task 13.14b: what the window is waiting for while it keeps running (`awaitUi`: a save's
+  worker requests); meanwhile only view events are handled (`busyAllowed`). -/
+  busy : Option String := none
   /-- Document generation, bumped on every open (part of the cache key). -/
   gen : Nat := 0
   /-- Current page, 0-based. -/
@@ -423,6 +549,11 @@ structure State where
   scaling : Rat := 4 / 3
   /-- Rendered pages (task 12.3b: at most `Budget.ceilings.cacheBytes`). -/
   cache : View.Cache := { budget := Budget.ceilings.cacheBytes }
+  /-- Task 13.4d: the keys of the cached pages that are **partial** (the render work allowance
+  was spent; the image holds the pixels painted until then). They are shown with the
+  stopped-page message and never rendered again for the same key. The newest
+  `partialKeysMax` are kept (a lost entry only loses the message). -/
+  partialKeys : Array View.Key := #[]
   /-- Substitute programs for non-embedded fonts (task 7.7, `Shell.Fonts`), found at start-up
   and parsed on first use. -/
   subst : SafePdf.Core.Raster.Subst.SubstFonts := {}
@@ -454,6 +585,10 @@ structure State where
   query : Array Char := #[]
   /-- The current search hit: page and index among that page's hits. -/
   hit : Option (Nat × Nat) := none
+  /-- The last search's status text (task 13.68) with the render key of the page shown when it
+  ended: `showStatus` keeps it while the search is open and that page is current, so a later
+  redraw of the page does not replace the search result (`findStatusText`). -/
+  findNote : Option (View.Key × String) := none
   /-- Search hits are stippled fills (X11); `false` on Aqua, which has no stipples:
   translucent photo fills (`::safepdf::tint`, task 10.10). The selection is a photo fill on
   both (task 10.18). -/
@@ -517,13 +652,15 @@ structure State where
   olRows : List Sidebar.Row := []
   /-- Which outline rows are open (`Sidebar.toggle`). -/
   olOpen : Array Bool := #[]
-  /-- The document's attachments (task 9.r10, `Core.Doc.Attachments.list`). -/
+  /-- The document's attachments (task 9.r10, `Core.Doc.Attachments.list`; since task 13.14a
+  from the worker's `docFacts`). -/
   attList : Array Core.Doc.Attachments.Attachment := #[]
   /-- The file attachment annotations' icons (task 9.r10): page, rectangle, row. -/
   attIcons : List Core.Doc.Attachments.Icon := []
   /-- What decoding each attachment gave, once it was decoded (saved or probed). -/
   attStatus : Array (Option Attach.Probe) := #[]
-  /-- The document's optional content (task 9.r11b, `Core.Doc.OptionalContent.read`); `none`
+  /-- The document's optional content (task 9.r11b, `Core.Doc.OptionalContent.read`; since task
+  13.14a from the worker's `docFacts`); `none`
   without `/OCProperties` (no Layers panel). -/
   ocCfg : Option Core.Doc.OptionalContent.Config := none
   /-- The visibility state the pages, thumbnails and text are made with (task 9.r11b): the
@@ -625,6 +762,9 @@ structure State where
   before it shows placeholders and leaves them to the workers; `none`: until they are done
   (smoke mode, so its steps see the pages at once). -/
   syncWaitMs : Option Nat := some 100
+  /-- Task 13.14a: how long an open waits for the document worker's facts (and outline) before
+  the event returns (`none`: until they are there — smoke mode); then `checkOpen` finishes it. -/
+  openWaitMs : Option Nat := some 100
   /-- Render results not shown because the document, zoom or rotation changed while they ran
   (task 8.8; the smoke test checks it). -/
   staleDropped : Nat := 0
@@ -709,6 +849,10 @@ def pollMs : Nat := 15
 
 /-! ## Pure helpers -/
 
+/-- Whether everything runs in this process (task 13.14a; the development build without a
+worker): the in-process operations were handed over (`State.inproc`). -/
+def State.inProcess (s : State) : Bool := s.inproc.isSome
+
 /-- Number of pages of the open document (0 when none). -/
 def State.pageCount (s : State) : Nat :=
   match s.doc with
@@ -717,10 +861,10 @@ def State.pageCount (s : State) : Nat :=
 
 /-- View parameters of page `p` of `doc` at the layout zoom `z0` (capped per page at
 `Budget.Ceilings.pagePixels`, task 12.3b). -/
-def viewParamsAt (s : State) (doc : Doc) (p : Nat) (z0 : Rat) : Option ViewParams :=
+def viewParamsAt (s : State) (doc : Opened) (p : Nat) (z0 : Rat) : Option ViewParams :=
   doc.pages[p]?.map fun page =>
     let r := rotAdd page.rotate s.rot
-    let bx := Box.ofRect page.cropBox
+    let bx := page.box
     let (z, capped) := View.capZoom Budget.ceilings.pagePixels z0 r bx
     ⟨z, r, bx, capped, View.cropped limits.maxPageSide z r bx⟩
 
@@ -728,11 +872,11 @@ def viewParamsAt (s : State) (doc : Doc) (p : Nat) (z0 : Rat) : Option ViewParam
 or twice its width in the facing modes (`View.fitBox`, PDF.js), in the canvas less the gap
 between the pages of a spread (task 9.3). In the single-page view this is the zoom of the page
 itself, as before. -/
-def baseZoom (s : State) (doc : Doc) (basis : Nat) : Rat :=
+def baseZoom (s : State) (doc : Opened) (basis : Nat) : Rat :=
   match doc.pages[basis]? with
   | some page =>
     let r := rotAdd page.rotate s.rot
-    let (pw, ph) := View.boxSize r (Box.ofRect page.cropBox)
+    let (pw, ph) := View.boxSize r page.box
     let (fw, fh) := View.fitBox s.spread pw ph
     s.zoomSel.zoomWith (View.fitCanvasW s.spread s.canvasW) s.canvasH s.scaling fw fh
       (decide (pw ≤ ph))
@@ -748,7 +892,7 @@ def layoutRowsOf (s : State) (n : Nat) : List (List Nat) :=
 /-- Lays out the pages of `doc` (task 9.3): zoom from the current page (`baseZoom`), page
 images of `Clip.pageSize` pixels placed by `View.layoutRows` (centred vertically in the page
 scroll mode). Returns the slots in page order and the scroll region's size. -/
-def computeLayout (s : State) (doc : Doc) : Array Slot × Nat × Nat :=
+def computeLayout (s : State) (doc : Opened) : Array Slot × Nat × Nat :=
   let n := doc.pages.size
   let rows := layoutRowsOf s n
   let z0 := baseZoom s doc s.page
@@ -2280,7 +2424,7 @@ def timeoutText (deadlineMs : Nat) : String :=
 /-- A render job's outcome from the worker's reply. The image is checked against its size
 before Tk sees it (`Shim.photoPut` reads `4·w·h` bytes). -/
 def outOfReply (deadlineMs : Nat) : Worker.Reply → RenderOut
-  | .response (.image w h data) ns =>
+  | .response (.image w h data _) ns =>
     if data.size == 4 * w * h then some (.ok ⟨w, h, data⟩, ns)
     else some (.error (workerErr
       s!"the document worker sent a malformed image ({w}x{h}, {data.size} bytes)"), ns)
@@ -2290,28 +2434,103 @@ def outOfReply (deadlineMs : Nat) : Worker.Reply → RenderOut
   | .failed e => some (.error (workerErr s!"the document worker stopped: {failText e}"), 0)
   | .cancelled => none
 
-/-- The worker session and document id to render `doc`'s pages with (task 12.2c): a session
-exists and the bytes fit the protocol. Since task 12.2d the worker renders under the layers
-state of the request and with the viewer's own font search (`workerStart`), so neither keeps a
-render in this process. Sends the bytes (`State.view`'s when saved marks are previewed) to the
-session when the document changed (`srcSerial`). -/
-def workerFor (st : IO.Ref State) (doc : Doc) : IO (Option (Worker.Session × Nat)) := do
+/-- Task 13.4d: whether a render's reply is a **partial page** (an image the worker marked
+`complete := false` whose size checks out; a malformed image is an error, not a page). -/
+def incompleteOfReply : Worker.Reply → Bool
+  | .response (.image w h data false) _ => data.size == 4 * w * h
+  | _ => false
+
+/-- The status text of a partial page (task 13.4d), also the page's overlay text. -/
+def partialText : String := "page drawn partly: render work limit reached"
+
+/-- Whether pages are rendered from a preview of edited saved marks (`State.view` in the
+in-process fallback, `State.preview` with the worker; task 13.14b). -/
+def State.previewing (s : State) : Bool := s.view.isSome || s.preview.isSome
+
+/-- The worker session a render job was queued in (task 13.14b: the preview session for
+`preview` jobs). -/
+def State.sessionOf (s : State) (preview : Bool) : Option Worker.Session :=
+  if preview then s.previewWorker else s.worker
+
+/-- The document's worker session and id (task 12.2c), for its **text index, links,
+attachments, Save and preview** (task 13.14b: never the preview's bytes — the text and links of
+the opened document keep coming from its own session while a preview is shown): a session
+exists and the bytes fit the protocol. Sends `doc`'s bytes to the session when the document
+changed (`srcSerial`). -/
+def workerForText (st : IO.Ref State) (doc : Opened) : IO (Option (Worker.Session × Nat)) := do
   let s ← st.get
   let some ses := s.worker | return none
-  let d := s.view.getD doc
-  if d.file.bytes.size > limits.maxInputBytes then return none
+  if doc.bytes.size > limits.maxInputBytes then return none
   if s.workerSrc != some s.srcSerial then
-    ses.setDoc (some (s.srcSerial, d.file.bytes, true))
+    ses.setDoc (some (s.srcSerial, doc.bytes, true))
     st.modify ({ · with workerSrc := some s.srcSerial })
   return some (ses, s.srcSerial)
 
-/-- The worker session for the open document's text index and links (task 12.2d): as
-`workerFor`, but only while the pages are rendered from `doc` itself (`State.view` none) —
-the text index and the links are read from `doc`, never from a preview of edited saved marks
-(those are read in this process, as before). -/
-def workerForText (st : IO.Ref State) (doc : Doc) : IO (Option (Worker.Session × Nat)) := do
-  if (← st.get).view.isSome then return none
-  workerFor st doc
+/-- The preview session (task 13.14b): started on first use with the document session's
+configuration and test settings; `none` without a document session. -/
+def previewSession (st : IO.Ref State) : IO (Option Worker.Session) := do
+  let s ← st.get
+  if let some p := s.previewWorker then return some p
+  let some ses := s.worker | return none
+  let p ← Worker.Session.start ses.cfg
+  p.setEnv (← ses.env.get)
+  st.modify ({ · with previewWorker := some p })
+  return some p
+
+/-- No preview any more (task 13.14b): the pending `preview` request is cancelled and the
+preview session's worker stopped. -/
+def previewStop (st : IO.Ref State) : IO Unit := do
+  let s ← st.get
+  if let some pa := s.previewAsk then
+    if let some ses := s.worker then ses.cancel pa.id
+  st.modify ({ · with preview := none, previewAsk := none, previewSrc := none })
+  if let some p := s.previewWorker then p.setDoc none
+
+/-- The worker session and document id to render `doc`'s pages with (task 12.2c): a session
+exists and the bytes fit the protocol. Since task 12.2d the worker renders under the layers
+state of the request and with the viewer's own font search (`workerStart`), so neither keeps a
+render in this process. Task 13.14b: while edited saved marks are previewed (`State.preview`)
+the **preview session** renders the preview's bytes (sent when they changed,
+`previewSerial`); otherwise the document's session (`workerForText`). -/
+def workerFor (st : IO.Ref State) (doc : Opened) : IO (Option (Worker.Session × Nat)) := do
+  let s ← st.get
+  let some pb := s.preview | workerForText st doc
+  if pb.size > limits.maxInputBytes then return none
+  let some ps ← previewSession st | return none
+  let s ← st.get
+  if s.previewSrc != some s.previewSerial then
+    ps.setDoc (some (s.previewSerial, pb, true))
+    st.modify ({ · with previewSrc := some s.previewSerial })
+  return some (ps, s.previewSerial)
+
+/-- **Asks the document worker** `req` for the open document (task 13.14a: the attachments'
+bytes) at priority 0 and waits for the answer (bounded by the worker deadline, like selection
+and copy): the response, or the error text (a worker error's own message). -/
+def askWorker (st : IO.Ref State) (req : Worker.Protocol.Request) :
+    IO (Except String Worker.Protocol.Response) := do
+  let some doc := (← st.get).doc | return .error "no document"
+  let some (ses, src) ← workerForText st doc | return .error "no document worker"
+  let (_, t) ← ses.submit src req 0
+  match ← IO.wait t with
+  | .response (.error _ m) _ => return .error m
+  | .response r _ => return .ok r
+  | .failed .timeout => return .error "the document took too long (its worker was stopped)"
+  | .failed e => return .error s!"the document worker stopped: {failText e}"
+  | .cancelled => return .error "the request was cancelled"
+
+/-- **The decoded bytes of attachment `i`** (task 13.13a's `attachment i`, task 13.14a): from
+the document worker, or decoded here (`Core.Doc.Attachments.decode` under `lim`) in the
+in-process fallback only. -/
+def attachmentBytes (st : IO.Ref State) (i : Nat) (lim : Limits) : IO (Except String ByteArray) := do
+  let s ← st.get
+  if let (some here, some ops) := (s.parsed, s.inproc) then
+    if s.worker.isNone then
+      let some a := s.attList[i]? | return .error s!"no attachment {i}"
+      return ← IO.lazyPure fun _ => ops.attachment lim here a
+  match ← askWorker st (.attachment i) with
+  | .ok (.attachment b) => return .ok b
+  | .ok _ => return .error "the document worker answered with another message"
+  | .error m => return .error m
 
 /-! ## The reservation pool (task 12.3, `Budget`) -/
 
@@ -2382,10 +2601,10 @@ def withOutput {α : Type} (st : IO.Ref State) (bytes : Nat) (refused : String �
     try k finally releaseTicket st (some t)
 
 /-- The pixel size of the render `key` of `doc` (the renderer crops at `Limits.maxPageSide`). -/
-def keyPixels (doc : Doc) (key : View.Key) : Nat × Nat :=
+def keyPixels (doc : Opened) (key : View.Key) : Nat × Nat :=
   match doc.pages[key.page]? with
   | some page =>
-    let (w, h) := View.pixelSize key.zoom (rotAdd page.rotate key.rot) (Box.ofRect page.cropBox)
+    let (w, h) := View.pixelSize key.zoom (rotAdd page.rotate key.rot) page.box
     (min w limits.maxPageSide, min h limits.maxPageSide)
   | none => (0, 0)
 
@@ -2473,7 +2692,9 @@ selected nor found. Task 12.2d: with a document worker (`workerForText`) the wor
 (`Worker.Protocol.Request.pageIndex`, the same calls under the same layers state) and this
 process only waits for the reply — with `wait := false` (pointer motion) it does not wait and
 gives `pendingText` until the reply is there. A request that failed (the worker stopped, the
-deadline passed) is cached as an error: the page's text is then never parsed in this process. -/
+deadline passed) is cached as an error: the page's text is then never parsed in this process.
+Task 13.14a: pointer motion never extracts in this process — only a waiting call in the
+in-process fallback (`State.parsed`, the development build without a worker) does. -/
 def pageIndex (st : IO.Ref State) (p : Nat) (wait : Bool := true) :
     IO (Except String Select.PageIndex) := do
   let s ← st.get
@@ -2481,7 +2702,7 @@ def pageIndex (st : IO.Ref State) (p : Nat) (wait : Bool := true) :
   match s.texts[p]? with
   | some (some r) => return r
   | _ =>
-    let some page := doc.pages[p]? | return .error "page index out of range"
+    if p ≥ doc.pages.size then return .error "page index out of range"
     if let some (ses, src) ← workerForText st doc then
       let some j ← sideJob st ses src false p (if wait then 0 else 1)
         | return .error "the page text request was not made"
@@ -2495,11 +2716,10 @@ def pageIndex (st : IO.Ref State) (p : Nat) (wait : Bool := true) :
           if s.gen == j.gen then { s with texts := s.texts.modify p (fun _ => some r),
                                           workerTexts := s.workerTexts + 1 } else s
         return r
-    let r ← IO.lazyPure fun _ =>
-      match (SafePdf.Core.Annot.extractDocPageAnnots limits doc page
-          (SafePdf.Core.Filter.Budget.init limits) (oc := s.oc)).1 with
-      | .ok pt => .ok (Select.PageIndex.ofText pt)
-      | .error e => .error (renderError e)
+    let (some here, some ops) := (s.parsed, s.inproc)
+      | return .error "no document worker for the page text"
+    if !wait then return .error pendingText
+    let r ← IO.lazyPure fun _ => ops.pageText limits here p s.oc
     let gen := s.gen
     st.modify fun s =>
       if s.gen == gen then { s with texts := s.texts.modify p (fun _ => some r) } else s
@@ -2510,7 +2730,7 @@ def shownBox (s : State) : Option Box := do
   let doc ← s.doc
   let page ← doc.pages[s.page]?
   if s.shown.isNone || !(0 < s.shownZoom) then none
-  some (Box.ofRect page.cropBox)
+  some page.box
 
 /-- Canvas rectangle `(x0, y0, x1, y1)` of a page-space box on the shown image. -/
 def canvasRect (s : State) (bx : Box) (b : Box) : Rat × Rat × Rat × Rat :=
@@ -2568,7 +2788,31 @@ file and drawn by the renderer from their appearance streams (task 9.5c; after a
 the preview `State.view`, task 9.5g). A comment's icon is a canvas item (`drawMarks`): the
 popup form written for it has no appearance of its own. -/
 def drawnMarks (s : State) (p : Nat) : List Marks.Mark :=
-  (visibleMarks s p).filter (!s.marks.isSaved ·.id)
+  -- Task 13.55: the saved ids as an ordered set once, not a scan of `saved` per mark.
+  let sv := s.marks.savedSet
+  (visibleMarks s p).filter (!sv.contains ·.id)
+
+/-- The `MarkFacts` of the marks (saved ids, comment notes; task 13.55) that `drawMarks` asks
+of every mark it draws, computed once per overlay draw (`drawOverlay`) with the one-pass
+comment index (`Xfdf.CommentIndex`, which agrees with `Store.commentOf`). -/
+def markFacts (s : State) : Marks.MarkFacts :=
+  s.marks.markFacts (Xfdf.CommentIndex.ofStore s.marks).commentOf
+
+/-- Tasks 13.42, 13.59: the annotations of page `p` of the open file that the store does not
+write (other programs' annotations), for the add-time cap check: the worker's open-time facts
+(`docFacts`) give the page's `/Annots` count as the writer counts it (rule A16), minus the
+scanned entries of ours on that page and their popups (`Protocol.DocFacts.othersOn`); this
+process does not parse the document (reach guard, task 13.16). 0 without an open document. -/
+def othersOn (s : State) (p : Nat) : Nat :=
+  match s.doc with
+  | some d => d.facts.othersOn p
+  | none => 0
+
+/-- **The add-time cap check** (task 13.42, fuzz finding F5): `none` when the store `marks`
+(the store after adding `what` on page `p`) stays within the readers' cap `Annot.maxAnnots` on
+that page (`Marks.Store.capCheck`: `overCap` with `othersOn`), else the status-line refusal. -/
+def capCheck (s : State) (marks : Marks.Store) (what : String) (p : Nat) : Option String :=
+  marks.capCheck (Xfdf.CommentIndex.ofStore marks).commentOf (othersOn s) what p
 
 /-- Whether the renderer can paint a saved free text (task 9.r5): its appearance stream uses
 the non-embedded standard-14 Helvetica (rule A13), which the renderer paints only with a
@@ -2636,8 +2880,9 @@ def drawEditorMark (s : State) (sl : Slot) (m : Marks.Mark) (tags : String) : IO
 /-- Draws the canvas items of the marks of the page of slot `sl` (tag `mark`, task 9.4): note
 icons (`::safepdf::noteIcon`, tag `note` and `mID`), the dashed quads a note is anchored to,
 and the outline of the selected mark (tag `marksel`). Highlight fills are pixels
-(`showPhoto`). -/
-def drawMarks (s : State) (sl : Slot) : IO Unit := do
+(`showPhoto`). `f` is `markFacts s` (task 13.55: whether a mark is saved or a comment is a
+lookup, not a scan of the store per mark). -/
+def drawMarks (s : State) (f : Marks.MarkFacts) (sl : Slot) : IO Unit := do
   let bx := sl.vp.box
   for m in visibleMarks s sl.place.page do
     let tags := s!"mark m{m.id}"
@@ -2647,12 +2892,12 @@ def drawMarks (s : State) (sl : Slot) : IO Unit := do
         discard <| run [".c", "create", "rectangle", toString x0.floor, toString y0.floor,
           toString x1.ceil, toString y1.ceil, "-outline", "#c99a00", "-dash", "4 2",
           "-width", "1", "-tags", tags]
-      if let some ib := (if s.marks.isSaved m.id && !s.marks.isComment m then none
+      if let some ib := (if f.isSaved m.id && !f.isComment m then none
           else m.iconBox bx) then
         let (x0, y0, x1, y1) := sl.rect ib
         discard <| run ["::safepdf::noteIcon", ".c", toString x0.floor, toString y0.floor,
           toString x1.ceil, toString y1.ceil, m.color.hex, s!"{tags} note"]
-    if (!s.marks.isSaved m.id || (m.isFreeText && !s.paintsHelvetica)) &&
+    if (!f.isSaved m.id || (m.isFreeText && !s.paintsHelvetica)) &&
         (s.ftEdit.bind (·.id)) != some m.id then
       drawEditorMark s sl m tags
     if s.markSel == some m.id then
@@ -2786,7 +3031,8 @@ def drawOverlay (st : IO.Ref State) : IO Unit := do
   let s ← st.get
   if s.shown.isNone then return
   let slots := overlaySlots s
-  for sl in slots do drawMarks s sl
+  let facts := markFacts s
+  for sl in slots do drawMarks s facts sl
   -- X11: a stippled rectangle; Aqua (no stipples): a translucent photo (task 10.10).
   let rect (sl : Slot) (b : Box) (t : Tint) (tag : String) : IO Unit := do
     let (x0, y0, x1, y1) := sl.rect b
@@ -2829,19 +3075,8 @@ def drawOverlay (st : IO.Ref State) : IO Unit := do
 
 /-! ## Rendering -/
 
-/-- Renders page `p` of `doc` at `zoom` and user rotation `rot` with a fresh budget (the
-inspector's `raster` view does the same), under the optional content state `oc` (task 9.r11b;
-`none`: the document's default). -/
-def renderPage (doc : Doc) (p : Nat) (zoom : Rat) (rot : SafePdf.Core.Doc.Rotation)
-    (subst : SafePdf.Core.Raster.Subst.SubstFonts := {})
-    (oc : Option Core.Doc.OptionalContent.State := none) :
-    IO (Except Error Clip.Image) := do
-  match doc.pages[p]? with
-  | some page =>
-    IO.lazyPure fun _ =>
-      (SafePdf.Core.Raster.Glyph.renderDocPage limits doc page zoom rot
-        (SafePdf.Core.Filter.Budget.init limits) (subst := subst) (oc := oc)).1
-  | none => return .error (.malformed 0 "page index out of range")
+/- Task 13.16: the in-process page render (`renderPageP` before) is `Fallback.InProcess.render`,
+reached only through `State.inproc` (the development build) and the smoke comparisons. -/
 
 /-- The cache key of the page in slot `sl`. -/
 def keyOf (s : State) (sl : Slot) : View.Key :=
@@ -2855,32 +3090,40 @@ def cached (st : IO.Ref State) (key : View.Key) : IO (Option (Except Error Clip.
 
 
 /-- Starts rendering `key`: queued for the document worker with priority `prio` when it can
-render it (`workerFor`), else on a dedicated thread in this process (task 8.8: the task only
-runs the pure renderer on the document (`State.view`, else `doc`) and the substitute fonts; it
-never touches Tk or the state). Returns the task and the worker request id. -/
-def renderTask (st : IO.Ref State) (doc : Doc) (key : View.Key) (prio : Nat) :
-    IO (Task RenderOut × Option Nat) := do
+render it (`workerFor`), else — only in the in-process fallback (`State.parsed`, task 13.14a:
+the development build without a worker) — on a dedicated thread in this process (task 8.8: the
+task only runs the pure renderer on the document (`State.view`, else the local parse) and the
+substitute fonts; it never touches Tk or the state). Without either the page shows an error.
+Returns the task and the worker request id. -/
+def renderTask (st : IO.Ref State) (doc : Opened) (key : View.Key) (prio : Nat) :
+    IO (Task RenderOut × Task Bool × Option Nat) := do
   if let some (ses, src) ← workerFor st doc then
     let (id, t) ← ses.submit src
       (.render key.page key.zoom (Worker.rotationToNat key.rot) (← st.get).oc) prio
-    return (t.map (sync := true) (outOfReply ses.cfg.deadlineMs), some id)
+    return (t.map (sync := true) (outOfReply ses.cfg.deadlineMs),
+      t.map (sync := true) incompleteOfReply, some id)
   let s ← st.get
-  let d := s.view.getD doc
+  let (some here, some ops) := (s.parsed, s.inproc)
+    | return (.pure (some (.error (workerErr "no document worker"), 0)), .pure false, none)
+  let d := s.view.getD here
   let subst := s.subst
   let oc := s.oc
   let task ← IO.asTask (prio := .dedicated) do
     let t0 ← IO.monoNanosNow
-    let r ← renderPage d key.page key.zoom key.rot subst oc
+    let r ← ops.render limits d key.page key.zoom key.rot subst oc
     let t1 ← IO.monoNanosNow
     return (r, t1 - t0)
-  let out : Except IO.Error (Except Error Clip.Image × Nat) → RenderOut
-    | .ok v => some v
+  let out : Except IO.Error (Except Error SafePdf.Core.Raster.Glyph.PageRender × Nat) → RenderOut
+    | .ok (r, ns) => some (r.map (·.image), ns)
     | .error e => some (.error (.malformed 0 s!"render failed: {e}"), 0)
-  return (task.map (sync := true) out, none)
+  let inc : Except IO.Error (Except Error SafePdf.Core.Raster.Glyph.PageRender × Nat) → Bool
+    | .ok (.ok r, _) => r.exceeded
+    | _ => false
+  return (task.map (sync := true) out, task.map (sync := true) inc, none)
 
 /-- Starts rendering `key` (`renderTask`, priority `prio`: 0 for the page that must be shown
 now), unless a render of it is already running. -/
-def submit (st : IO.Ref State) (doc : Doc) (key : View.Key) (prio : Nat := 1) : IO Unit := do
+def submit (st : IO.Ref State) (doc : Opened) (key : View.Key) (prio : Nat := 1) : IO Unit := do
   let s ← st.get
   if s.jobs.any (·.key == key) then return
   -- Task 12.3: the image's bytes are reserved before dispatch; without room the page waits
@@ -2895,8 +3138,10 @@ def submit (st : IO.Ref State) (doc : Doc) (key : View.Key) (prio : Nat := 1) : 
       st.modify fun s => { s with cache := s.cache.insert key (.error (.limitExceeded .imagePixels)) }
       return
   let start ← IO.monoNanosNow
-  let (task, id) ← renderTask st doc key prio
-  st.modify fun s => { s with jobs := s.jobs.push ⟨key, start, task, id, some ticket⟩ }
+  let preview := (← st.get).preview.isSome
+  let (task, incomplete, id) ← renderTask st doc key prio
+  st.modify fun s => { s with jobs := s.jobs.push { key, start, task, id, ticket := some ticket,
+                                                    incomplete, preview } }
   -- Task 12.2d: with the worker, a page in view also gets its links asked for (after the
   -- renders of its priority), so that pointer motion finds them without waiting; the current
   -- page (priority 0) its text index too.
@@ -2916,10 +3161,9 @@ def State.running (s : State) (key : View.Key) : Bool :=
 neighbour that became the current page). -/
 def raiseJob (st : IO.Ref State) (key : View.Key) (prio : Nat) : IO Unit := do
   let s ← st.get
-  let some ses := s.worker | return
   for j in s.jobs do
     if j.key == key then
-      if let some id := j.id then ses.raise id prio
+      if let (some id, some ses) := (j.id, s.sessionOf j.preview) then ses.raise id prio
 
 /-- Takes the finished job `j` out of `jobs` and returns its result and render time; the
 result goes into the cache when it is for the open document. A cancelled worker render
@@ -2935,6 +3179,14 @@ def finish (st : IO.Ref State) (j : Job) : IO RenderOut := do
   | some (r, ns) =>
     if j.key.gen == (← st.get).gen then
       let w := if j.id.isSome then 1 else 0
+      -- Task 13.4d: a partial page is a successful page with the flag set (no retry).
+      if let .ok _ := r then
+        if j.incomplete.get then
+          st.modify fun s =>
+            let ks := (s.partialKeys.filter (· != j.key)).push j.key
+            { s with partialKeys :=
+                if ks.size > partialKeysMax then ks.extract (ks.size - partialKeysMax) ks.size
+                else ks }
       st.modify fun s => { s with cache := s.cache.insert j.key r, renderNs := s.renderNs + ns,
                                   renders := s.renders + 1, workerRenders := s.workerRenders + w,
                                   workerNs := s.workerNs + w * ns }
@@ -2946,15 +3198,14 @@ generation or rotation. Queued ones are dropped; a running one is killed after
 `Worker.SessionConfig.preemptMs`. -/
 def cancelStale (st : IO.Ref State) : IO Unit := do
   let s ← st.get
-  let some ses := s.worker | return
   for j in s.jobs do
-    if let some id := j.id then
+    if let (some id, some ses) := (j.id, s.sessionOf j.preview) then
       let stale := j.key.gen != s.gen || (match slotOf s j.key.page with
         | some sl => keyOf s sl != j.key
         | none => false)
       if stale then ses.cancel id
   for j in s.thJobs do
-    if let some id := j.id then
+    if let (some id, some ses) := (j.id, s.sessionOf j.preview) then
       if j.key.gen != s.gen || j.key.rot != s.rot then ses.cancel id
 
 /-! ## Live photos (task 12.3b, `Budget.Pool.admitPhoto`) -/
@@ -3028,7 +3279,7 @@ def clearPages (st : IO.Ref State) : IO Unit := do
   for (p, _) in (← st.get).photos do
     try discard <| run ["image", "delete", photoOf p] catch _ => pure ()
     discard <| photoUnreserve st (photoOf p)
-  discard <| run [".c", "delete", "pageframe", "pimg", "perr", "pwait"]
+  discard <| run [".c", "delete", "pageframe", "pimg", "perr", "pwait", "ppart"]
   st.modify ({ · with photos := #[], photoDeferred := [] })
 
 /-- Draws the layout on the canvas (task 9.3): a white page frame with a 1 px grey border per
@@ -3095,6 +3346,13 @@ def showPhoto (st : IO.Ref State) (sl : Slot) (res : Except Error Clip.Image) : 
       discard <| run [".c", "lower", "pageframe"]
     Shim.photoPut (photoOf p) img.w.toUInt32 img.h.toUInt32
       (Marks.composite sl.vp.zoom sl.vp.rot sl.vp.box img.w img.h img.data (drawnMarks s p))
+    -- Task 13.4d: a partial page carries a small note in its top-left corner (tags `ppart eN`,
+    -- removed with the photo); the status line says the same (`showStatus`).
+    discard <| run [".c", "delete", s!"e{p}"]
+    if s.partialKeys.contains (keyOf s sl) then
+      discard <| run [".c", "create", "text", toString (sl.place.x + 6), toString (sl.place.y + 4),
+        "-anchor", "nw", "-text", partialText, "-fill", "#9a3412", "-font", "::safepdf::fBar",
+        "-tags", s!"ppart e{p}"]
     st.modify fun s => { s with photos := (s.photos.filter (·.1 != p)).push (p, .ok img) }
   | .error e =>
     dropPhoto st p
@@ -3127,9 +3385,32 @@ def setMirror (st : IO.Ref State) (sl : Slot) : IO Unit :=
     { s with shown := some k, imgX := sl.place.x, imgY := sl.place.y, shownZoom := sl.vp.zoom,
              shownRot := sl.vp.rot }
 
+/-- The status line `full` of the page with render key `key` under the last search's note
+(task 13.68, `State.findNote`, already dropped by `showStatus` when it belongs to another page
+or generation or the search is closed). A redraw that changes nothing the status reports
+beyond how the image was obtained (the same key, `quiet`: no notes, no error) keeps the search
+text alone, as the search left it; otherwise the full status with the search text appended.
+So a render finishing late, or the page coming back from the cache, never hides the search
+result. -/
+def findStatusText (note : Option (View.Key × String)) (key : View.Key) (quiet : Bool)
+    (full : String) : String :=
+  match note with
+  | some (k, t) => if quiet && k == key then t else s!"{full}; {t}"
+  | none => full
+
+-- The same page redrawn: the search text alone; zoomed (another key) or with a note: appended.
+#guard findStatusText (some (default, "\"q\": hit 1/2 on page 1")) default true "F, from cache" ==
+  "\"q\": hit 1/2 on page 1"
+#guard findStatusText (some ({ (default : View.Key) with zoom := 2 }, "\"q\": not found")) default
+  true "F, 200%" == "F, 200%; \"q\": not found"
+#guard findStatusText (some (default, "\"q\": not found")) default false "F; cropped" ==
+  "F; cropped; \"q\": not found"
+#guard findStatusText none default true "F" == "F"
+
 /-- The status line for the current page: file, page, zoom, rotation, image size, `how` it
 was obtained (render time, "from cache", "rendering…"), notes (zoom limited, cropped), the
-view mode (task 9.3); or the page's render error. -/
+view mode (task 9.3); or the page's render error. An open search's result is kept
+(`findStatusText`, task 13.68). -/
 def showStatus (st : IO.Ref State) (how : String) : IO Unit := do
   let s ← st.get
   let some path := s.path | return
@@ -3137,8 +3418,15 @@ def showStatus (st : IO.Ref State) (how : String) : IO Unit := do
   let vp := sl.vp
   let page := Links.pageText s.labels s.page s.pageCount
   let r : Option (Except String Clip.Image) := (s.photos.find? (·.1 == s.page)).map (·.2)
+  let key := keyOf s sl
+  -- Task 13.68: a search note of another page or generation is dropped.
+  if let some (k, _) := s.findNote then
+    if s.query.isEmpty || k.gen != s.gen || k.page != s.page then
+      st.modify ({ · with findNote := none })
+  let s ← st.get
   match r with
-  | some (.error e) => setStatus s!"{path}: {page}: cannot render: {e}"
+  | some (.error e) =>
+    setStatus (findStatusText s.findNote key false s!"{path}: {page}: cannot render: {e}")
   | r =>
     let (w, h) := match r with
       | some (.ok img) => (img.w, img.h)
@@ -3147,11 +3435,12 @@ def showStatus (st : IO.Ref State) (how : String) : IO Unit := do
     let pct := match s.zoomSel.mode with
       | some (.scale p) => if vp.capped then View.zoomPct vp.zoom s.scaling else p
       | _ => View.zoomPct vp.zoom s.scaling
-    let notes := (if vp.capped then
+    let notes := (if s.partialKeys.contains (keyOf s sl) then s!"; {partialText}" else "") ++
+      (if vp.capped then
         s!"; zoom limited to {Budget.ceilings.pagePixels / 1048576} Mpx per page" else "") ++
       (if vp.cropped then s!"; cropped to {limits.maxPageSide} px per side" else "")
-    setStatus s!"{path}: {page}, {pct}% ({modeName s.zoomSel}), \
-      rotation {View.rotDeg s.rot}, {w}x{h} px, {how}{notes}{modeNote s}{s.openNote}"
+    setStatus <| findStatusText s.findNote key notes.isEmpty s!"{path}: {page}, {pct}% \
+      ({modeName s.zoomSel}), rotation {View.rotDeg s.rot}, {w}x{h} px, {how}{notes}{modeNote s}{s.openNote}"
 
 /-- Shows the current page in the toolbar's page field (`Toolbar.entryText`: the number, or
 the label when the document has labels) and the "of N" label next to it (task 9.7). -/
@@ -3343,13 +3632,13 @@ def thumbJobs : Nat := 2
 def thumbPhoto (p : Nat) : String := s!"::safepdf::th{p}"
 
 /-- Rotated size of page `p` of `doc` in page units (`/Rotate` plus the user rotation). -/
-def pageSizeRot (s : State) (doc : Doc) (p : Nat) : Rat × Rat :=
+def pageSizeRot (s : State) (doc : Opened) (p : Nat) : Rat × Rat :=
   match doc.pages[p]? with
-  | some page => View.boxSize (rotAdd page.rotate s.rot) (Box.ofRect page.cropBox)
+  | some page => View.boxSize (rotAdd page.rotate s.rot) page.box
   | none => (0, 0)
 
 /-- The zoom of page `p`'s thumbnail: `Sidebar.thumbW` pixels across its rotated width. -/
-def thumbZoom (s : State) (doc : Doc) (p : Nat) : Rat :=
+def thumbZoom (s : State) (doc : Opened) (p : Nat) : Rat :=
   let (pw, _) := pageSizeRot s doc p
   if pw ≤ 0 then 1 else (Sidebar.thumbW : Rat) / pw
 
@@ -3445,11 +3734,13 @@ def thumbFocus (st : IO.Ref State) (p : Nat) : IO Unit := do
 
 /-- Starts rendering the thumbnail `key` (as `submit`; priority 2 for the document worker,
 after every page render). -/
-def thumbSubmit (st : IO.Ref State) (doc : Doc) (key : View.Key)
+def thumbSubmit (st : IO.Ref State) (doc : Opened) (key : View.Key)
     (ticket : Option Budget.Ticket := none) : IO Unit := do
   let start ← IO.monoNanosNow
-  let (task, id) ← renderTask st doc key 2
-  st.modify fun s => { s with thJobs := s.thJobs.push ⟨key, start, task, id, ticket⟩ }
+  let preview := (← st.get).preview.isSome
+  let (task, incomplete, id) ← renderTask st doc key 2
+  st.modify fun s => { s with thJobs := s.thJobs.push { key, start, task, id, ticket, incomplete,
+                                                        preview } }
 
 /-- **Lazy thumbnail rendering** (task 9.r9): for the visible band of the panel
 (`thumbBand`), the visible thumbnails and `Sidebar.thumbMargin` more on each side
@@ -3842,14 +4133,15 @@ viewer's limits with the per-stream cap lowered to `Attach.probeLimit`, so that 
 decodes more than 16 MB (a larger file is decoded only when saved). -/
 def attProbe (st : IO.Ref State) (i : Nat) : IO Unit := do
   let s ← st.get
-  let (some doc, some a) := (s.doc, s.attList[i]?) | return
+  let (some _, some a) := (s.doc, s.attList[i]?) | return
   if ((s.attStatus[i]?).getD none).isSome || a.stream.isNone then return
   let lim := { limits with maxDecodedStreamBytes := min limits.maxDecodedStreamBytes Attach.probeLimit }
-  let r ← IO.lazyPure fun _ => (Core.Doc.Attachments.decode doc lim a).map ByteArray.size
+  -- Task 13.14a: the worker decodes under the viewer's limits; above the probe limit is large.
+  let r ← attachmentBytes st i lim
   attRecord st i <| match r with
-    | .ok n => .decoded n
-    | .error (.limitExceeded .decodedStreamBytes) => .large
-    | .error e => .failed (renderError e)
+    | .ok b => if b.size > Attach.probeLimit then .large else .decoded b.size
+    | .error m =>
+      if m == renderError (.limitExceeded .decodedStreamBytes) then .large else .failed m
 
 /-- The status line text of attachment `i`. -/
 def attText (s : State) (i : Nat) : Option String :=
@@ -3952,14 +4244,13 @@ def layerClick (st : IO.Ref State) (k : String) : IO Unit := do
     return
   applyLayers st
 
-/-- Reads the optional content of the newly opened `doc` (task 9.r11b) and fills the layers
-panel: the state is the document's default (`Config.initial`), except on the reopen after a
-save where the previous state `keep` stays (when the groups are the same). -/
-def loadLayers (st : IO.Ref State) (doc : Doc) (keep : Option Core.Doc.OptionalContent.State) :
+/-- Takes the optional content of the newly opened document (task 9.r11b; since task 13.14a
+the worker's `docFacts`, `LayersFacts.toConfig`) and fills the layers panel: the state is the
+document's default (`Config.initial`), except on the reopen after a save where the previous
+state `keep` stays (when the groups are the same). -/
+def loadLayers (st : IO.Ref State) (doc : Opened) (keep : Option Core.Doc.OptionalContent.State) :
     IO Unit := do
-  let cfg ← IO.lazyPure fun _ =>
-    (Core.Doc.OptionalContent.read (Core.Content.Run.resolve (Core.Text.docSource limits doc))
-      limits (Core.Filter.Budget.init limits) doc.catalog).1
+  let cfg := doc.facts.layers.map (·.toConfig)
   let oc := cfg.map fun c =>
     let d := c.initial
     match keep with
@@ -4071,10 +4362,10 @@ def resetOpenView (st : IO.Ref State) : IO Unit := do
 /-- `/FitWindow` (task 9.r8): sizes the window so that the canvas shows page `p` at the zoom
 choice's percentage (100 % for the fit choices), both pages of a spread side by side, at most
 90 % of the screen. -/
-def fitWindow (st : IO.Ref State) (doc : Doc) (p : Nat) : IO Unit := do
+def fitWindow (st : IO.Ref State) (doc : Opened) (p : Nat) : IO Unit := do
   let s ← st.get
   let some page := doc.pages[p]? | return
-  let (pw, ph) := View.boxSize (rotAdd page.rotate s.rot) (Box.ofRect page.cropBox)
+  let (pw, ph) := View.boxSize (rotAdd page.rotate s.rot) page.box
   let (fw, fh) := View.fitBox s.spread pw ph
   let pct := match s.zoomSel with | .pct q => q | _ => 100
   let z := View.pctZoom pct s.scaling
@@ -4100,16 +4391,17 @@ def hiddenNote : String := "the document hides parts of the window (Escape shows
 /-- The status note while the document is shown in full screen. -/
 def fullScreenNote : String := "full screen (Escape leaves)"
 
-/-- **Applies the document's open settings** (task 9.r8, `Core.Doc.OpenSettings.read`) to the
+/-- **Applies the document's open settings** (task 9.r8, `Core.Doc.OpenSettings.read`; since
+task 13.14a read by the worker: `docFacts`, `OpenFacts.toSettings`) to the
 state `resetOpenView` left: `/PageLayout` → view mode, `/Direction /R2L` → right-to-left
 spreads, `/OpenAction` (a destination or a GoTo action only, never anything else) → page, zoom
 and position, `/DisplayDocTitle` → the window title from `/Title`, the hiding preferences,
 `/FullScreen`. Returns the page mode (for the outline), the viewer preferences (FitWindow and
 CenterWindow are applied by `openWith` once the outline is laid out) and the notes for the
 status line (what was not honoured). -/
-def applyOpenSettings (st : IO.Ref State) (doc : Doc) :
+def applyOpenSettings (st : IO.Ref State) (doc : Opened) :
     IO (Option Core.Doc.OpenSettings.PageMode × Core.Doc.OpenSettings.Prefs × List String) := do
-  let o ← IO.lazyPure fun _ => Core.Doc.OpenSettings.read doc limits
+  let o := doc.facts.openSettings.toSettings doc.pages.size
   let pr := o.prefs
   if let some l := o.layout then
     let (sc, sp) := View.modesOf l
@@ -4177,57 +4469,271 @@ def entryOfItem (it : Worker.Protocol.OutlineItem) : Links.Entry :=
     isOpen := match it.count with | some c => decide (0 < c) | none => false,
     action := actionOfTarget it.target }
 
-/-- Hands a newly opened document to the worker session (task 12.2c): a new `srcSerial`, the
-bytes the viewer read (a new worker process for them) and a request for the outline. Returns
-the outline reply's task (`none` without a session, or when the bytes do not fit the
-protocol). -/
-def workerOpen (st : IO.Ref State) (bytes : ByteArray) : IO (Option (Task Worker.Reply)) := do
-  st.modify fun s => { s with srcSerial := s.srcSerial + 1, workerSrc := none }
-  let s ← st.get
-  let some ses := s.worker | return none
-  if bytes.size > limits.maxInputBytes then
-    ses.setDoc none
-    return none
-  ses.setDoc (some (s.srcSerial, bytes, true))
-  st.modify ({ · with workerSrc := some s.srcSerial })
-  let (_, t) ← ses.submit s.srcSerial .outline 0
-  return some t
-
-/-- No document any more (a failed open, Close): the worker is stopped. -/
+/-- No document any more (a failed open, Close): the worker is stopped, and an open or outline
+still awaited is dropped. -/
 def workerStop (st : IO.Ref State) : IO Unit := do
-  st.modify fun s => { s with srcSerial := s.srcSerial + 1, workerSrc := none }
+  previewStop st
+  st.modify fun s => { s with srcSerial := s.srcSerial + 1, workerSrc := none, opening := none,
+                              outlineTask := none }
   if let some ses := (← st.get).worker then ses.setDoc none
 
-/-- The outline of the open document: from the worker's reply `t?` (waits for it, at most the
-worker deadline), else read in this process (`Links.outlineEntries`) — without a session, or
-with a note when the worker gave no outline. -/
-def outlineFor (doc : Doc) (t? : Option (Task Worker.Reply)) :
-    IO (Array Links.Entry × Option String) := do
-  let here : IO (Array Links.Entry) :=
-    IO.lazyPure fun _ => (Links.outlineEntries doc limits).toArray
-  let some t := t? | return (← here, none)
-  match ← IO.wait t with
-  | .response (.outline items) _ =>
-    return ((Links.clampDepths 0 (items.map entryOfItem)).toArray, none)
-  | .response (.error _ m) _ =>
-    return (← here, some s!"outline read in this process (the document worker: {m})")
-  | .response _ _ =>
-    return (← here, some "outline read in this process (the document worker answered with another message)")
-  | .failed e =>
-    return (← here, some s!"outline read in this process (the document worker: {failText e})")
-  | .cancelled => return (← here, none)
+/-- The deadline as text (`20 s`, or milliseconds when not whole seconds). -/
+def deadlineText (deadlineMs : Nat) : String :=
+  if deadlineMs % 1000 == 0 then s!"{deadlineMs / 1000} s" else s!"{deadlineMs} ms"
 
-/-- Opens the document `load` gives under the name `path`: builds the page tree, shows page 1.
-A failure (`load`'s message, e.g. `cannot read: …`) ends up in the status line with an empty
-page. Shared by `openFile` and `openBytes`.
+/-- **The outline of the worker's reply** (task 13.14a): the entries, or the note `outline
+unavailable: …` — no outline is read in this process after a worker failure (ledger Decision
+13.12); `none` when the request was cancelled (another document). -/
+def outlineOfReply : Worker.Reply → Option (Except String (Array Links.Entry))
+  | .response (.outline items) _ => some (.ok (Links.clampDepths 0 (items.map entryOfItem)).toArray)
+  | .response (.error _ m) _ => some (.error s!"outline unavailable: {m}")
+  | .response _ _ => some (.error "outline unavailable: the document worker answered with another message")
+  | .failed .timeout => some (.error "outline unavailable: the document took too long")
+  | .failed e => some (.error s!"outline unavailable: the document worker stopped: {failText e}")
+  | .cancelled => none
+
+/-- **Why an open through the worker failed** (task 13.14a): `cannot open: the document took
+too long (…)` after the deadline (the worker was killed; the next open starts a fresh one), the
+worker's own message for a document it could not open, and a hint when the worker ended before
+answering (a worker that cannot confine itself exits before it reads a request). -/
+def openFailText (deadlineMs : Nat) : Worker.Reply → String
+  | .failed .timeout =>
+    s!"cannot open: the document took too long (no answer within {deadlineText deadlineMs}; \
+      its worker was stopped)"
+  | .failed (.exited d) =>
+    if d.startsWith "end of output" then
+      s!"cannot open: the document worker stopped before it answered ({d}; a worker that \
+        cannot confine itself on this system stops at once)"
+    else s!"cannot open: {d}"
+  | .failed e => s!"cannot open: the document worker stopped: {failText e}"
+  | .response (.error _ m) _ => s!"cannot open: {m}"
+  | .response _ _ => "cannot open: the document worker answered with another message"
+  | .cancelled => "cannot open: cancelled"
+
+/-- Waits for `t` at most `ms` milliseconds (`none`: until it is done). -/
+def waitTask {α : Type} (t : Task α) (ms : Option Nat) : IO Unit := do
+  match ms with
+  | none => discard <| IO.wait t
+  | some ms =>
+    let deadline := (← IO.monoMsNow) + ms
+    while !(← IO.hasFinished t) && (← IO.monoMsNow) < deadline do IO.sleep 1
+
+/-- Schedules an `openPoll` event (`checkOpen`) while an open, an outline or a preview (task
+13.14b) is awaited. -/
+def ensureOpenPoll (st : IO.Ref State) : IO Unit := do
+  let s ← st.get
+  if (s.opening.isSome || s.outlineTask.isSome || s.previewAsk.isSome) && !s.openPollQueued then
+    st.modify ({ · with openPollQueued := true })
+    discard <| run ["after", toString pollMs, "::safepdf::emit openPoll"]
+
+/-- **Shows the outline that arrived after the open** (task 13.14a, `checkOpen`): fills the
+panel and its button; on a first open (`mode`: the document's page mode) whose sidebar is still
+closed, opens the sidebar as the page mode says now that the outline is known
+(`Sidebar.onLoad`). A failure only adds its note (`outline unavailable: …`) to the status line. -/
+def applyOutline (st : IO.Ref State) (r : Except String (Array Links.Entry))
+    (mode : Option (Option Core.Doc.OpenSettings.PageMode)) : IO Unit := do
+  match r with
+  | .error note =>
+    st.modify fun s => { s with openNote := s.openNote ++ "; " ++ note }
+    setStatus s!"{← run [".status", "cget", "-text"]}; {note}"
+  | .ok es =>
+    st.modify ({ · with outline := es })
+    fillOutline st
+    syncPanelButtons st
+    let s ← st.get
+    if let some m := mode then
+      if !s.outlineShown && !es.isEmpty then
+        if let some p := Sidebar.onLoad m (contentOf s) then
+          showSidebar st (some p)
+          refresh st
+
+/-- **Fills the window from an opened document** (task 13.14a; before it the `.ok` branch of
+`openWith`): the saved marks (`Marks.Store.load` of the facts' marks: restored with their ids,
+saved), page labels, the attachments list, the layers, the outline when it is there
+(`outline`; else `outlineT` is awaited by `checkOpen`), the open settings (not on the reopen
+after a save, `keepView`), the sidebar, `/FitWindow` and `/CenterWindow`, then the first
+layout; `after` runs last. Nothing here parses: everything comes from `doc.facts`. -/
+def finishOpen (st : IO.Ref State) (path : String) (doc : Opened) (keepView : Bool)
+    (prevOC : Option Core.Doc.OptionalContent.State) (wasShown : Bool)
+    (outline : Option (Except String (Array Links.Entry))) (outlineT : Option (Task Worker.Reply))
+    (after : IO Unit) : IO Unit := do
+  let n := doc.pages.size
+  -- Our marks already in the file (task 9.5c): restored with their ids, saved.
+  let marks := Marks.Store.load doc.facts.marks
+  st.modify ({ · with doc := some doc, texts := Array.replicate n none,
+                      marks, markHist := Marks.History.start marks.marks })
+  st.modify ({ · with labels := (doc.facts.pages.map (·.label)).toArray,
+                      links := Array.replicate n none })
+  -- Task 9.r10: the attachments, listed without decoding any.
+  let att := doc.facts.attachments
+  st.modify ({ · with attList := att.entries.toArray, attIcons := att.icons,
+                      attStatus := Array.replicate att.entries.length none })
+  fillAttachments st
+  -- Task 9.r11b: the layers, in the document's default state (kept on the reopen after a
+  -- save).
+  loadLayers st doc prevOC
+  -- Task 13.14a: the outline when it is already there; else it arrives through `checkOpen`.
+  let olNote : List String ← match outline with
+    | some (.ok es) => st.modify ({ · with outline := es }); pure []
+    | some (.error m) => pure [m]
+    | none => pure []
+  fillOutline st
+  -- Task 9.r8: the document's open settings, on every open except the reopen after a save
+  -- (`keepView`: the user's view stays, outline included).
+  let (mode, prefs, notes) ← if keepView then pure (none, {}, [])
+    else applyOpenSettings st doc
+  if outline.isNone then
+    if let some t := outlineT then
+      st.modify fun s => { s with outlineTask := some (s.gen, t, if keepView then none else some mode) }
+  -- Before anything lays the window out: a `<Configure>` refresh shows the status line.
+  let wNote := (← st.get).workerNote
+  let notes := notes ++ olNote ++ (if wNote.isEmpty then [] else [wNote])
+  st.modify ({ · with openNote := String.join (notes.map ("; " ++ ·)) })
+  -- Task 9.r9: the panel buttons for this document, the sidebar as the page mode says.
+  let s1 ← st.get
+  let content := contentOf s1
+  syncPanelButtons st
+  showSidebar st (if keepView then (if wasShown then some (Sidebar.pick s1.panel content)
+      else none)
+    else Sidebar.onLoad mode content)
+  let readCanvas : IO Unit := do
+    discard <| run ["update", "idletasks"]
+    if let (some w, some h) := ((← run ["winfo", "width", ".c"]).toNat?,
+        (← run ["winfo", "height", ".c"]).toNat?) then
+      if w ≥ 2 && h ≥ 2 then st.modify ({ · with canvasW := w, canvasH := h })
+  -- Lay the window out again so that the first render uses the canvas size beside the
+  -- outline panel.
+  readCanvas
+  if !(← st.get).fullScreen then
+    if prefs.fitWindow then
+      fitWindow st doc (← st.get).page
+      readCanvas
+    if prefs.centerWindow then centerWindow
+  if n == 0 then
+    refresh st
+    setStatus s!"{path}: the document has no pages"
+  else
+    refresh st
+    if marks.marks.size > 0 then
+      setStatus s!"{← run [".status", "cget", "-text"]}; {marks.marks.size} saved marks \
+        restored from the file"
+  after
+  ensureOpenPoll st
+
+/-- **Shows the pages from a new preview** (task 13.14b; task 9.5g before): `pb` the preview's
+bytes (`none`: the document itself again) — a new generation, the render cache and the photos
+dropped, the preview session given the new bytes (`previewSerial`) or its worker stopped. -/
+def applyPreview (st : IO.Ref State) (pb : Option ByteArray) : IO Unit := do
+  st.modify fun s => { s with preview := pb, view := none, gen := s.gen + 1,
+                              cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache),
+                              shown := none, previewSerial := s.previewSerial + 1 }
+  if pb.isNone then
+    st.modify ({ · with previewSrc := none })
+    if let some p := (← st.get).previewWorker then p.setDoc none
+  for (p, _) in (← st.get).photos do dropPhoto st p
+  refresh st
+
+/-- **Takes the document worker's preview** when it arrived (task 13.14b; `updatePreview` and the
+`openPoll` event): `bytes ++ update` becomes the preview (`applyPreview`; no update: the
+document itself), an error goes to the status line (the pages stay as they are; Save would
+report the same error); a reply for another document is dropped. Returns whether the pages
+changed. -/
+def checkPreview (st : IO.Ref State) : IO Bool := do
+  let s ← st.get
+  let some pa := s.previewAsk | return false
+  if !(← IO.hasFinished pa.task) then
+    ensureOpenPoll st
+    return false
+  st.modify ({ · with previewAsk := none })
+  let reply ← IO.wait pa.task
+  let s ← st.get
+  let some o := s.doc | return false
+  if s.srcSerial != pa.src then return false
+  let deadline := (s.worker.map (·.cfg.deadlineMs)).getD workerDeadlineMs
+  match reply with
+  | .response (.preview none) _ =>
+    applyPreview st none
+    return true
+  | .response (.preview (some u)) _ =>
+    let pb := o.bytes ++ u
+    if pb.size > limits.maxInputBytes then
+      setStatus s!"cannot show the change of a saved mark: {renderError (.limitExceeded .inputBytes)}"
+      return false
+    applyPreview st (some pb)
+    return true
+  | .cancelled => return false
+  | r =>
+    setStatus s!"cannot show the change of a saved mark: {r.text deadline}"
+    return false
+
+/-- **Takes the answers of an open and of the outline** (task 13.14a; the `openPoll` event and
+`openWith`): a `docFacts` answer fills the window (`finishOpen`) and asks for the outline
+(only now: a request queued behind a failed open would start another worker for the dead
+document), waited for at most `outlineWait` (`none`: until it is there; the `openPoll` event
+waits not at all); any other end of the open — the deadline (`cannot open: the document took
+too long …`), a document the worker could not open, a worker that stopped — leaves no document
+and says why (`openFailText`); the next open starts a fresh worker. An answer for an open that
+was superseded (another file, Close) is dropped. An outline that arrived is shown
+(`applyOutline`). -/
+def checkOpen (st : IO.Ref State) (outlineWait : Option Nat := some 0) : IO Unit := do
+  st.modify ({ · with openPollQueued := false })
+  let s ← st.get
+  if let some po := s.opening then
+    if ← IO.hasFinished po.facts then
+      st.modify ({ · with opening := none })
+      let reply ← IO.wait po.facts
+      if (← st.get).srcSerial == po.serial then
+        match reply with
+        | .response (.docFacts f) _ =>
+          let outlineT ← match s.worker with
+            | some ses => some <$> (Prod.snd <$> ses.submit po.serial .outline 0)
+            | none => pure none
+          let outline ← match outlineT with
+            | some t =>
+              waitTask t outlineWait
+              if ← IO.hasFinished t then pure (outlineOfReply (← IO.wait t)) else pure none
+            | none => pure none
+          finishOpen st po.path (Opened.ofFacts po.bytes f) po.keepView po.prevOC po.wasShown
+            outline outlineT po.after
+        | r =>
+          let deadline := (s.worker.map (·.cfg.deadlineMs)).getD workerDeadlineMs
+          workerStop st
+          refresh st
+          setStatus s!"{po.path}: {openFailText deadline r}"
+  let s ← st.get
+  if let some (g, t, mode) := s.outlineTask then
+    if ← IO.hasFinished t then
+      st.modify ({ · with outlineTask := none })
+      if g == s.gen then
+        if let some r := outlineOfReply (← IO.wait t) then applyOutline st r mode
+  -- Task 13.14b: a preview of edited saved marks that arrived.
+  discard <| checkPreview st
+  ensureOpenPoll st
+
+/-- Opens the document whose bytes `load` reads, under the name `path` (task 13.14a: **no parse
+in this process**). A failure (`load`'s message, e.g. `cannot read: …`) ends up in the status
+line with an empty page. Shared by `openFile` and `openBytes`.
+
+The bytes go to the document worker (a new `srcSerial`, a fresh worker process), which is asked
+for the document facts (`docFacts`, priority 0; then the outline, `checkOpen`). The event waits for
+the facts at most `State.openWaitMs` (100 ms, as `showNow` waits for a render; smoke mode: until
+they are there), then the window keeps running: `checkOpen` (the `openPoll` event) fills it from
+the facts when they arrive (`finishOpen`), or says why the open failed — after the worker
+deadline `cannot open: the document took too long`, and the next file opens in a fresh worker.
+The outline is shown when it arrives (asynchronous; no event waits for it beyond the same
+budget). Without a worker session a release build refuses the open with the reason
+(`State.workerNote`: no worker executable); only the in-process fallback (`State.inProcess`,
+the development build `viewer-dev`) parses here (`Fallback.Ops.openDoc`, task 13.16: through
+`State.inproc`).
 
 Task 9.r8: every open starts from the default view (`resetOpenView`: the start-up view mode,
 Automatic Zoom, page 1, full window UI) and applies the document's open settings
 (`applyOpenSettings`), so nothing carries over from the previous file. With `keepView` (the
 reopen after Save / Save to library) the user's view mode, zoom, outline and window stay as
-they were and the document's settings are not applied again. -/
-def openWith (st : IO.Ref State) (path : String) (load : IO (Except String Doc))
-    (keepView : Bool := false) : IO Unit := do
+they were and the document's settings are not applied again. `after` runs once the document is
+shown (the reopen after a save goes to its page and reports there). -/
+def openWith (st : IO.Ref State) (path : String) (load : IO (Except String ByteArray))
+    (keepView : Bool := false) (after : IO Unit := pure ()) : IO Unit := do
   let wasShown := (← st.get).outlineShown
   -- Task 9.r11b: the reopen after a save keeps the layers' state.
   let curOC := (← st.get).oc
@@ -4236,8 +4742,9 @@ def openWith (st : IO.Ref State) (path : String) (load : IO (Except String Doc))
   clearThumbs st
   let t0 ← IO.monoNanosNow
   st.modify ({ · with thRendered := 0, thFirstNs := none, thOpenNs := t0 })
-  st.modify fun s => { s with path := some path, doc := none, view := none, page := 0,
-                              shown := none }
+  previewStop st
+  st.modify fun s => { s with path := some path, doc := none, parsed := none, view := none,
+                              page := 0, shown := none, opening := none, outlineTask := none }
   st.modify fun s => { s with gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := some .top,
                               texts := #[], sel := none, pressPt := none, hit := none,
                               labels := #[], outline := #[], links := #[], hover := none,
@@ -4255,68 +4762,43 @@ def openWith (st : IO.Ref State) (path : String) (load : IO (Except String Doc))
   fillOutline st
   showOutline st false
   st.modify ({ · with toggleShown := none })
-  match ← load with
-  | .error msg =>
+  let fail (msg : String) : IO Unit := do
     workerStop st
     refresh st
     setStatus s!"{path}: {msg}"
-  | .ok doc =>
-    -- Task 12.2c: the worker opens the same bytes meanwhile and reads the outline.
-    let outlineT ← workerOpen st doc.file.bytes
-    -- Our marks already in the file (task 9.5c): restored with their ids, saved.
-    let marks ← IO.lazyPure fun _ => Marks.Store.load (Save.readMarks doc limits)
-    st.modify ({ · with doc := some doc, texts := Array.replicate doc.pages.size none,
-                        marks, markHist := Marks.History.start marks.marks })
-    let labels ← IO.lazyPure fun _ => Links.labels doc limits
-    st.modify ({ · with labels, links := Array.replicate doc.pages.size none })
-    -- Task 9.r10: the attachments, listed without decoding any.
-    let att ← IO.lazyPure fun _ => Core.Doc.Attachments.list doc limits
-    st.modify ({ · with attList := att.entries.toArray, attIcons := att.icons,
-                        attStatus := Array.replicate att.entries.length none })
-    fillAttachments st
-    -- Task 9.r11b: the layers, in the document's default state (kept on the reopen after a
-    -- save).
-    loadLayers st doc prevOC
-    -- Task 12.2c: the outline, from the worker (waited for here, after the work above).
-    let (outline, olNote) ← outlineFor doc outlineT
-    st.modify ({ · with outline })
-    fillOutline st
-    -- Task 9.r8: the document's open settings, on every open except the reopen after a save
-    -- (`keepView`: the user's view stays, outline included).
-    let (mode, prefs, notes) ← if keepView then pure (none, {}, [])
-      else applyOpenSettings st doc
-    -- Before anything lays the window out: a `<Configure>` refresh shows the status line.
-    let wNote := (← st.get).workerNote
-    let notes := notes ++ olNote.toList ++ (if wNote.isEmpty then [] else [wNote])
-    st.modify ({ · with openNote := String.join (notes.map ("; " ++ ·)) })
-    -- Task 9.r9: the panel buttons for this document, the sidebar as the page mode says.
-    let s1 ← st.get
-    let content := contentOf s1
-    syncPanelButtons st
-    showSidebar st (if keepView then (if wasShown then some (Sidebar.pick s1.panel content)
-        else none)
-      else Sidebar.onLoad mode content)
-    let readCanvas : IO Unit := do
-      discard <| run ["update", "idletasks"]
-      if let (some w, some h) := ((← run ["winfo", "width", ".c"]).toNat?,
-          (← run ["winfo", "height", ".c"]).toNat?) then
-        if w ≥ 2 && h ≥ 2 then st.modify ({ · with canvasW := w, canvasH := h })
-    -- Lay the window out again so that the first render uses the canvas size beside the
-    -- outline panel.
-    readCanvas
-    if !(← st.get).fullScreen then
-      if prefs.fitWindow then
-        fitWindow st doc (← st.get).page
-        readCanvas
-      if prefs.centerWindow then centerWindow
-    if doc.pages.size == 0 then
-      refresh st
-      setStatus s!"{path}: the document has no pages"
-    else
-      refresh st
-      if marks.marks.size > 0 then
-        setStatus s!"{← run [".status", "cget", "-text"]}; {marks.marks.size} saved marks \
-          restored from the file"
+  match ← load with
+  | .error msg => fail msg
+  | .ok bytes =>
+    if bytes.size > limits.maxInputBytes then
+      fail s!"cannot open: {renderError (.limitExceeded .inputBytes)}"
+      return
+    let s ← st.get
+    if let some ops := s.inproc then
+      -- The in-process fallback (the development build without a worker): parsed here.
+      workerStop st
+      match ← IO.lazyPure fun _ => ops.openDoc limits bytes with
+      | .error m => fail s!"cannot open: {m}"
+      | .ok (d, facts) =>
+        st.modify ({ · with parsed := some d })
+        let outline ← IO.lazyPure fun _ => ops.outline limits d
+        finishOpen st path (Opened.ofFacts bytes facts) keepView prevOC wasShown
+          (some (.ok outline)) none after
+      return
+    let some ses := s.worker
+      | fail s!"cannot open: {s.workerNote}"
+    st.modify fun s => { s with srcSerial := s.srcSerial + 1 }
+    let serial := (← st.get).srcSerial
+    ses.setDoc (some (serial, bytes, true))
+    st.modify ({ · with workerSrc := some serial })
+    let (_, facts) ← ses.submit serial .docFacts 0
+    let started ← IO.monoMsNow
+    st.modify ({ · with opening := some { serial, path, bytes, facts, keepView, prevOC,
+                                          wasShown, started, after } })
+    setStatus s!"opening {baseName path}…"
+    let budget := s.openWaitMs
+    waitTask facts budget
+    let used := (← IO.monoMsNow) - started
+    checkOpen st (budget.map fun ms => ms - min ms used)
 
 /-- The label of File → Save and the toolbar Save button's tooltip: "Save to library" while
 the document belongs to a library (task 10.1b; bib-lean's own reader saves to the library
@@ -4328,32 +4810,32 @@ def setSaveLabels (library : Bool) : IO Unit := do
   discard <| run ["set", "::safepdf::btn(tip,.bar.save)",
     ← keyText (if library then "Save to library (Ctrl+S)" else "Save (Ctrl+S)")]
 
-/-- Opens the file `path` (`Inspect.load`: size check against `Limits.maxInputBytes`, then
-`SafePdf.parseWith`). A local file: a library the window had (task 10.1b) is let go, its
-pending posts still go out on their own thread. -/
-def openFile (st : IO.Ref State) (path : String) (keepView : Bool := false) : IO Unit := do
+/-- Opens the file `path`: its bytes read through the cap (`Shell.Read.readFile`: at most
+`Limits.maxInputBytes`, task 12.1), then `openWith` (task 13.14a: the document worker parses
+them). A local file: a library the window had (task 10.1b) is let go, its pending posts still
+go out on their own thread. -/
+def openFile (st : IO.Ref State) (path : String) (keepView : Bool := false)
+    (after : IO Unit := pure ()) : IO Unit := do
   if (← st.get).library.isSome then setSaveLabels false
   st.modify ({ · with inMemory := false, titleOverride := none, library := none })
-  openWith st path (keepView := keepView) do
-    match ← Inspect.load {} path with
-    | .error msg => return .error s!"cannot read: {msg}"
-    | .ok input =>
-      match Views.Pages.docOf limits input.result with
+  openWith st path (keepView := keepView) (after := after) do
+    try
+      let p : System.FilePath := path
+      if (← p.metadata).type == .dir then return .error "cannot read: is a directory"
+      match ← Read.readFile p limits.maxInputBytes .inputBytes with
       | .error e => return .error s!"cannot open: {renderError e}"
-      | .ok doc => return .ok doc
+      | .ok bytes => return .ok bytes
+    catch e => return .error s!"cannot read: {e}"
 
 /-- **Opens a document from memory** (task 10.1b: bib-lean's reader mode fetches the file over
-HTTP and never writes it to disk): `bytes` through `SafePdf.Api.openBytes` (the viewer's
-limits, the lenient path allowed as for files), shown under the name `name` (the title uses
-`titleOverride` when set). `State.library` and `titleOverride` are kept, so a library reopens
-its saved bytes with this. -/
-def openBytes (st : IO.Ref State) (name : String) (bytes : ByteArray) (keepView : Bool := false) :
-    IO Unit := do
+HTTP and never writes it to disk): `bytes` through `openWith` (task 13.14a: parsed by the
+document worker, the lenient path allowed as for files), shown under the name `name` (the title
+uses `titleOverride` when set). `State.library` and `titleOverride` are kept, so a library
+reopens its saved bytes with this. `after` runs once the document is shown. -/
+def openBytes (st : IO.Ref State) (name : String) (bytes : ByteArray) (keepView : Bool := false)
+    (after : IO Unit := pure ()) : IO Unit := do
   st.modify ({ · with inMemory := true })
-  openWith st name (keepView := keepView) do
-    match SafePdf.Api.openBytes bytes { limits } with
-    | .ok d => return .ok d.doc
-    | .error e => return .error s!"cannot open: {e.message}"
+  openWith st name (keepView := keepView) (after := after) (pure (.ok bytes))
 
 /-- Moves to page `p` (clamped to the document), scrolled to `where`, and refreshes. -/
 def goTo (st : IO.Ref State) (p : Nat) (whereTo : ScrollTo := .top) : IO Unit := do
@@ -4509,28 +4991,49 @@ def setViewMode (st : IO.Ref State) (what key : String) : IO Unit := do
 /-! ## Saving (task 9.5c) -/
 
 /-- After an edit of the marks (task 9.5g): when saved marks changed, renders the pages again
-from the preview (`Save.preview`: the document as the next save writes those edits); else
-from the document itself. On a preview error the pages stay as they are and the status line
-says why (Save would report the same error). Returns whether the preview changed. -/
+from the preview (the document as the next save writes those edits); else from the document
+itself. Task 13.14b: the document worker makes the preview (`preview`, priority 0, a newer
+edit cancels an older request) and answers its update; the window waits for it at most
+`State.openWaitMs` (smoke mode: until it is there), then `checkPreview` (the `openPoll` event)
+shows it when it arrives: `bytes ++ update`, rendered by the second worker session
+(`workerFor`), while text and links keep coming from the document's session. Only the
+in-process fallback (`State.inProcess`) previews on its parse (`Save.preview`). On a preview
+error the pages stay as they are and the status line says why (Save would report the same
+error). Returns whether the pages changed now. -/
 def updatePreview (st : IO.Ref State) : IO Bool := do
   let s ← st.get
-  let some doc := s.doc | return false
-  let had := s.view.isSome
+  let some o := s.doc | return false
+  let had := s.previewing || s.previewAsk.isSome
   let edited := !s.marks.changedSaved.isEmpty || !s.marks.deletedSaved.isEmpty
   if !edited && !had then return false
   let date ← Save.nowDate
-  let mut v : Option Doc := none
-  if edited then
-    match ← IO.lazyPure fun _ => Save.preview limits doc s.marks date with
-    | .ok v' => v := v'
-    | .error e =>
-      setStatus s!"cannot show the change of a saved mark: {e}"
-      return false
-  st.modify fun s => { s with view := v, gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache),
-                              shown := none, srcSerial := s.srcSerial + 1 }
-  for (p, _) in (← st.get).photos do dropPhoto st p
-  refresh st
-  return true
+  if let some ops := s.inproc then
+    -- The in-process fallback (the development build without a worker): its own parse.
+    let some doc := s.parsed | return false
+    let mut v : Option Doc := none
+    if edited then
+      match ← IO.lazyPure fun _ => ops.preview limits doc s.marks date with
+      | .ok v' => v := v'
+      | .error e =>
+        setStatus s!"cannot show the change of a saved mark: {e}"
+        return false
+    st.modify fun s => { s with view := v, gen := s.gen + 1,
+                                cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache),
+                                shown := none }
+    for (p, _) in (← st.get).photos do dropPhoto st p
+    refresh st
+    return true
+  if let some pa := s.previewAsk then
+    if let some ses := s.worker then ses.cancel pa.id
+    st.modify ({ · with previewAsk := none })
+  if !edited then
+    applyPreview st none
+    return true
+  let some (ses, src) ← workerForText st o | return false
+  let (id, task) ← ses.submit src (.preview s.marks date) 0
+  st.modify ({ · with previewAsk := some { src, id, task } })
+  waitTask task s.openWaitMs
+  checkPreview st
 
 /-- Asks `msg` in a Tk message box of `type` (`yesno`, `yesnocancel`) titled `title`
 (`::safepdf::ask`; smoke mode answers with `::safepdf::autoAnswer`). Returns `yes`, `no` or
@@ -4588,52 +5091,158 @@ def afterWrite (st : IO.Ref State) (page : Nat) (o : Save.Outcome) : IO Unit := 
   let own := (← st.get).ownFiles
   st.modify ({ · with ownFiles := o.path :: own.filter (· != o.path) })
   -- Task 9.r8: the reopen keeps the user's view (the document's open settings are not
-  -- applied again).
-  openFile st o.path (keepView := true)
-  goTo st page
-  setStatus (Save.savedStatus o.path o.marks o.appended o.total o.notes deleted)
+  -- applied again). Task 13.14a: the reopen goes through the worker; once it is shown it goes
+  -- to the page and reports.
+  openFile st o.path (keepView := true) (after := do
+    goTo st page
+    setStatus (Save.savedStatus o.path o.marks o.appended o.total o.notes deleted))
 
-/-- Writes the document with its unsaved marks to another file `target` (Save As…;
-`Save.write`: the incremental update, checked by a strict reopen before anything is written,
-then an atomic rename keeping the permissions of a file it replaces) and opens the written
-file on the same page. Errors (an encrypted or repaired document, a failed check, a write
-error) go to the status line; returns whether the file was written. -/
+/-! ### Save through the document worker (task 13.14b) -/
+
+/-- The protection state Save checks (`Save.Protection`) from the worker's facts (as
+`Worker.Serve.toProtection`; this module never asks the worker's own modules). -/
+def protectionOfFacts (p : Worker.Protocol.ProtectionFacts) : Save.Protection :=
+  { methods := p.methods
+    sig := match p.sig with
+      | .unsigned => .unsigned
+      | .signed => .signed
+      | .certified n => .certified n }
+
+/-- **Waits for a worker reply while the window keeps running** (task 13.14b: a save's
+`saveBuild` and `strictCheck`): Tk events are processed (`update`) every few milliseconds until
+`t` is done, so the window redraws, renders arrive and a stalled worker ends at the session
+deadline with the window responsive; meanwhile `State.busy` holds `what` and only view events
+are handled (`safeHandle`, `busyAllowed`), so no second save, open or edit starts in between. -/
+def awaitUi (st : IO.Ref State) (what : String) (t : Task Worker.Reply) : IO Worker.Reply := do
+  if !(← IO.hasFinished t) then
+    let prev := (← st.get).busy
+    st.modify ({ · with busy := some what })
+    try
+      while !(← IO.hasFinished t) do
+        discard <| run ["update"]
+        IO.sleep 2
+    finally
+      st.modify ({ · with busy := prev })
+  IO.wait t
+
+/-- **A Save's bytes before their last check** (task 13.14b): `bytes ++ update` (the update from
+the document worker's `saveBuild`), the marks written or deleted, the protection notes, and the
+strict check still to run on them (`check`: `strictCheck` in a fresh worker, giving the number of
+marks read back; already done in the in-process fallback). -/
+structure Built where
+  /-- The bytes read followed by the update. -/
+  bytes : ByteArray
+  /-- Marks written or deleted. -/
+  marks : Nat
+  /-- The protection notes (`Save.notes`; none when nothing was written). -/
+  notes : List String
+  /-- The strict reopen and read-back of `bytes`: the marks in them, or the refusal. -/
+  check : IO (Except String Nat)
+
+/-- **Builds a Save of the store** (task 13.14b): the IV seed from this process (`Save.seedOf`,
+fresh randomness when the facts say the document is encrypted) and the date from its clock,
+`saveBuild` in the document's worker (the plan, the protection policy, the writer, its own
+strict check; a refusal is its message), then `bytes ++ update` from the bytes this process
+read — the C7 prefix by construction. Waits with `awaitUi` (`what` the save's description).
+The in-process fallback (`State.inProcess`) builds on its parse (`Save.buildNow`). -/
+def buildSave (st : IO.Ref State) (o : Opened) (store : Marks.Store) (what : String) :
+    IO (Except String Built) := do
+  let s ← st.get
+  if let some ops := s.inproc then
+    let some doc := s.parsed | return .error "the document is not open"
+    match ← ops.build limits doc store with
+    | .error e => return .error e
+    | .ok (bytes, got, n, notes) =>
+      return .ok { bytes, marks := n, notes, check := pure (.ok got) }
+  let some (ses, src) ← workerForText st o | return .error "no document worker"
+  match ← Save.seedOf o.facts.protection.methods.isSome with
+  | .error e => return .error e
+  | .ok seed =>
+    match ← ses.saveBuild src store (← Save.nowDate) seed (awaitUi st what) with
+    | .error e => return .error e
+    | .ok u =>
+      let out := o.bytes ++ u.update
+      let n := u.written.length + u.gone.length
+      return .ok { bytes := out, marks := n,
+                   notes := if n == 0 then [] else Save.notes (protectionOfFacts o.facts.protection),
+                   check := do
+                     match ← ses.strictCheck out store u.written u.gone (awaitUi st what) with
+                     | .ok got => return .ok got.length
+                     | .error e => return .error e }
+
+/-- **Writes a built Save to `path`** (task 13.14b; `Save.writeAtomic`): the temporary file
+first, then the strict check of the bytes (`Built.check`: `strictCheck` in a fresh worker), then
+the permissions of a replaced file (`keepPermissions`), then the rename — so nothing replaces a
+byte of `path` before the bytes were validated. Returns the marks read back; throws the refusal
+or the write error (the temporary file is removed). -/
+def writeBuilt (b : Built) (path : String) : IO Nat := do
+  let total ← IO.mkRef 0
+  Save.writeAtomic path b.bytes fun tmp => do
+    match ← b.check with
+    | .ok n => total.set n
+    | .error e => throw (IO.userError e)
+    keepPermissions path tmp
+  total.get
+
+/-- The outcome of a save of `b` to `path` from the document `o` with `total` marks read back. -/
+def outcomeOf (o : Opened) (b : Built) (path : String) (total : Nat) : Save.Outcome :=
+  { path, marks := b.marks, appended := b.bytes.size - o.bytes.size, size := b.bytes.size,
+    total, notes := b.notes }
+
+/-- The expected output of a Save of `store` from `o` (`Save.outputEstimate`: the bytes read
+plus `Save.updateEstimate`), reserved in the work pool first (task 12.3b). -/
+def outputEstimateOf (o : Opened) (store : Marks.Store) : Nat :=
+  o.bytes.size + Save.updateEstimate store
+
+/-- Writes the document with its unsaved marks to another file `target` (Save As…): the update
+from the document worker (`buildSave`), `bytes ++ update` written to a temporary file, checked
+by a strict reopen in a fresh worker, then renamed over `target` keeping the permissions of a
+file it replaces (`writeBuilt`), and the written file opened on the same page. Errors (an
+encrypted or repaired document, a refusal, a failed check, a stalled worker, a write error) go
+to the status line; returns whether the file was written. -/
 def saveTo (st : IO.Ref State) (target : String) : IO Bool := do
   let s ← st.get
-  let some doc := s.doc | return false
+  let some o := s.doc | return false
+  let name := baseName target
   -- Task 12.3b: the output (original bytes plus the update) is reserved in the work pool.
-  withOutput st (Save.outputEstimate doc s.marks)
-    (fun m => do setStatus s!"cannot save to {baseName target}: {m}"; return false) do
+  withOutput st (outputEstimateOf o s.marks)
+    (fun m => do setStatus s!"cannot save to {name}: {m}"; return false) do
   setStatus s!"saving to {target}..."
-  match ← Save.write limits doc s.marks target (keepPermissions target) with
+  match ← buildSave st o s.marks s!"saving to {name}" with
   | .error e =>
-    setStatus s!"cannot save to {baseName target}: {e}"
+    setStatus s!"cannot save to {name}: {e}"
     return false
-  | .ok o =>
-    afterWrite st s.page o
-    return true
+  | .ok b =>
+    try
+      let total ← writeBuilt b target
+      afterWrite st s.page (outcomeOf o b target total)
+      return true
+    catch e =>
+      setStatus s!"cannot save to {name}: {Save.oneLine (toString e)}"
+      return false
 
-/-- **Save into the opened file** `path` (task 9.r2, Decision 2026-11-23): builds and checks
-the bytes first (`Save.build`: original bytes a prefix, strict reopen, read-back — an
-encrypted or repaired document is refused here, before any question); refuses a read-only
-file or folder (`Save.writeProblem`); refuses when the file on disk no longer holds the bytes
-the document was opened from (`Save.diskState`, checked before the question and again just
+/-- **Save into the opened file** `path` (task 9.r2, Decision 2026-11-23): builds the update
+first (`buildSave`: the document worker's `saveBuild` — an encrypted or repaired document, a
+certified one, a page over the annotation cap is refused here, before any question); refuses a
+read-only file or folder (`Save.writeProblem`); refuses when the file on disk no longer holds the
+bytes the document was opened from (`Save.diskState`, checked before the question and again just
 before writing) and then offers Save As…; with `ask` asks Overwrite / Save As… / Cancel; then
-writes atomically (`Save.writeAtomic` to the resolved path, so a symbolic link stays one,
-permissions kept) and reopens in place. Returns `some saved`, or `none` when the user chose
-Save As…. -/
+writes `bytes ++ update` to a temporary file, checks it by a strict reopen in a fresh worker and
+renames it over the resolved path (`writeBuilt`: a symbolic link stays one, permissions kept)
+and reopens in place. Returns `some saved`, or `none` when the user chose Save As…. -/
 def overwriteInto (st : IO.Ref State) (path : String) (ask : Bool) : IO (Option Bool) := do
   let s ← st.get
-  let some doc := s.doc | return some false
+  let some o := s.doc | return some false
   let name := baseName path
   -- Task 12.3b: the output (original bytes plus the update) is reserved in the work pool.
-  withOutput st (Save.outputEstimate doc s.marks)
+  withOutput st (outputEstimateOf o s.marks)
     (fun m => do setStatus s!"cannot save to {name}: {m}"; return some false) do
-  match ← Save.buildNow limits doc s.marks with
+  setStatus s!"saving to {path}..."
+  match ← buildSave st o s.marks s!"saving to {name}" with
   | .error e =>
     setStatus s!"cannot save to {name}: {e}"
     return some false
-  | .ok (bytes, got, n) =>
+  | .ok b =>
     let real ← try pure (← IO.FS.realPath path).toString catch _ => pure path
     let dir := match (real : System.FilePath).parent with
       | some d => if d.toString.isEmpty then "." else d.toString
@@ -4644,7 +5253,7 @@ def overwriteInto (st : IO.Ref State) (path : String) (ask : Bool) : IO (Option 
       if let some p := Save.writeProblem name fw dw then
         setStatus s!"cannot save: {p}"
         return some false
-    let disk : IO Save.DiskState := Save.diskStateAt doc.file.bytes real
+    let disk : IO Save.DiskState := Save.diskStateAt o.bytes real
     let changed (ds : Save.DiskState) : IO (Option Bool) := do
       let a ← choose "File changed on disk" (Save.changedQuestion name ds) "saveas"
         (Save.changedButtons (← isAqua))
@@ -4665,40 +5274,46 @@ def overwriteInto (st : IO.Ref State) (path : String) (ask : Bool) : IO (Option 
     if d1 != .same then return ← changed d1
     setStatus s!"saving to {path}..."
     try
-      Save.writeAtomic real bytes (keepPermissions real)
+      let total ← writeBuilt b real
+      afterWrite st s.page (outcomeOf o b path total)
+      return some true
     catch e =>
       setStatus s!"cannot save to {name}: {Save.oneLine (toString e)}"
       return some false
-    afterWrite st s.page { path, marks := n, appended := bytes.size - doc.file.bytes.size,
-                           size := bytes.size, total := got.length,
-                           notes := Save.notesFor limits doc n }
-    return some true
 
-/-- **Save to library** (task 10.1b, Save in bib-lean's reader mode): `Save.build`'s bytes (the
-incremental update, checked by a strict reopen and read-back) go to the library
-(`Library.onSaved`: bib-lean's `PUT`, which keeps the previous file) instead of a local file —
-nothing is written to disk; then the window reopens those bytes from memory on the same page
-(the marks become saved, drawn by the renderer) and reports the marks
-(`Library.onMarksChanged`, posted after the file). Errors go to the status line. -/
-def saveToLibrary (st : IO.Ref State) (lib : Library) (name : String) (doc : Doc) : IO Bool := do
+/-- **Save to library** (task 10.1b, Save in bib-lean's reader mode): the Save's bytes (task
+13.14b: the update from the document worker's `saveBuild` appended to the bytes read, checked by
+a strict reopen and read-back in a fresh worker) go to the library (`Library.onSaved`:
+bib-lean's `PUT`, which keeps the previous file) instead of a local file — nothing is written
+to disk; then the window reopens those bytes from memory on the same page (the marks become
+saved, drawn by the renderer) and reports the marks (`Library.onMarksChanged`, posted after the
+file). Errors go to the status line. -/
+def saveToLibrary (st : IO.Ref State) (lib : Library) (name : String) : IO Bool := do
   let s ← st.get
+  let some o := s.doc | return false
   -- Task 12.3b: the output (original bytes plus the update) is reserved in the work pool.
-  withOutput st (Save.outputEstimate doc s.marks)
+  withOutput st (outputEstimateOf o s.marks)
     (fun m => do setStatus s!"cannot save to the library: {m}"; return false) do
   setStatus "saving to the library..."
-  match ← Save.buildNow limits doc s.marks with
+  let r ← match ← buildSave st o s.marks "saving to the library" with
+    | .error e => pure (Except.error e)
+    | .ok b => pure ((← b.check).map (b, ·))
+  match r with
   | .error e =>
     setStatus s!"cannot save to the library: {e}"
     return false
-  | .ok (bytes, got, n) =>
-    lib.onSaved bytes
-    openBytes st name bytes (keepView := true)
-    goTo st s.page
-    marksChanged st
-    let appended := bytes.size - doc.file.bytes.size
-    setStatus s!"saved {n} new, changed or deleted mark(s) to the library ({appended} bytes \
-      appended; {got.length} marks in its file){Save.notesText (Save.notesFor limits doc n)}\
+  | .ok (b, total) =>
+    lib.onSaved b.bytes
+    let appended := b.bytes.size - o.bytes.size
+    let msg := s!"saved {b.marks} new, changed or deleted mark(s) to the library ({appended} bytes \
+      appended; {total} marks in its file){Save.notesText b.notes}\
       {retentionNote s.marks.deletedSaved.length}"
+    -- Task 13.14a: the reopen goes through the worker; once it is shown it goes to the page,
+    -- reports the marks and the outcome.
+    openBytes st name b.bytes (keepView := true) (after := do
+      goTo st s.page
+      marksChanged st
+      setStatus msg)
     return true
 
 /-- The directory of `path` for a file dialog (`.` when it has none). -/
@@ -4775,12 +5390,18 @@ def saveAsOnce (st : IO.Ref State) : IO (Option Bool) := do
   -- A library's document (task 10.1b): a local copy; the window stays on the library's
   -- document and its marks stay unsaved there (Save sends them to the library).
   if s.library.isSome then
-    let some doc := s.doc | return some false
-    let r ← withOutput st (Save.outputEstimate doc s.marks) (fun m => pure (.error m))
-      (Save.write limits doc s.marks chosen (keepPermissions chosen))
+    let some od := s.doc | return some false
+    let name := baseName chosen
+    let r : Except String Save.Outcome ←
+      withOutput st (outputEstimateOf od s.marks) (fun m => pure (.error m)) do
+      match ← buildSave st od s.marks s!"saving to {name}" with
+      | .error e => pure (.error e)
+      | .ok b =>
+        try pure (.ok (outcomeOf od b chosen (← writeBuilt b chosen)))
+        catch e => pure (.error (Save.oneLine (toString e)))
     match r with
     | .error e =>
-      setStatus s!"cannot save to {baseName chosen}: {e}"
+      setStatus s!"cannot save to {name}: {e}"
       return some false
     | .ok o =>
       setStatus s!"saved a local copy with {o.total} mark(s) to {o.path}; the library's file \
@@ -4811,14 +5432,14 @@ session (`confirmed`: the unsaved-changes prompt already said so). Returns wheth
 are saved afterwards. -/
 def save (st : IO.Ref State) (confirmed : Bool := false) : IO Bool := do
   let s ← st.get
-  let (some path, some doc) := (s.path, s.doc) | return false
+  let (some path, some _) := (s.path, s.doc) | return false
   match Save.route s.marks.dirty s.library.isSome s.inMemory (confirmed || (← isOwn st path)) with
   | .nothing =>
     setStatus "no unsaved marks: nothing to save"
     return true
   | .library =>
     match s.library with
-    | some lib => saveToLibrary st lib path doc
+    | some lib => saveToLibrary st lib path
     | none => return false
   | .saveAs => saveAs st
   | .overwrite q =>
@@ -4880,6 +5501,11 @@ def importXfdf (st : IO.Ref State) (path : Option String := none) : IO Unit := d
   | .ok rep =>
     let s ← st.get
     let (marks, ids, dups) := Xfdf.importItems s.marks rep.items
+    -- task 13.42: the whole import is refused when a page it adds to would pass the cap
+    if let some (q, n) := marks.overCap (Xfdf.CommentIndex.ofStore marks).commentOf
+        (othersOn s) (marks.pagesOf ids) then
+      setStatus s!"{baseName path}: nothing imported: {Marks.capReason q n}"
+      return
     st.modify ({ · with marks })
     if !ids.isEmpty then
       marksChanged st
@@ -4893,7 +5519,7 @@ not; `Xfdf.toXfdf`, dated now, `<f href>` the PDF's file name) to `path` (else a
 9.r6), keeping the permissions of a file it replaces. Errors go to the status line. -/
 def exportXfdf (st : IO.Ref State) (path : Option String := none) : IO Unit := do
   let s ← st.get
-  let (some pdf, some doc) := (s.path, s.doc) | return
+  let (some pdf, some opened) := (s.path, s.doc) | return
   let path ← match path with
     | some p => pure p
     | none =>
@@ -4907,7 +5533,9 @@ def exportXfdf (st : IO.Ref State) (path : Option String := none) : IO Unit := d
   -- Task 12.3b: the text (and its UTF-8 bytes) is reserved in the work pool first.
   withOutput st (2 * Xfdf.exportEstimate s.marks)
     (fun m => setStatus s!"cannot export to {baseName path}: {m}") do
-  let xml := Xfdf.toXfdf s.marks (Save.pageBox doc) (← Save.nowDate) (some (baseName pdf))
+  -- Task 13.14a: the page boxes from the worker's facts (`Save.pageBox` of the parse before).
+  let xml := Xfdf.toXfdf s.marks (fun i => (opened.pages[i]?).map (·.box)) (← Save.nowDate)
+    (some (baseName pdf))
   try
     Save.writeAtomic path xml.toUTF8 (keepPermissions path)
     setStatus s!"exported {s.marks.marks.size} mark(s) to {baseName path}"
@@ -4923,17 +5551,18 @@ replacing a file), refuses a folder, the opened PDF, a read-only file and an unw
 atomically (`Save.writeAtomic`). The attachment is never opened, launched or executed. -/
 def saveAttachment (st : IO.Ref State) (i : Nat) : IO Unit := do
   let s ← st.get
-  let (some doc, some a) := (s.doc, s.attList[i]?) | return
+  let (some _, some a) := (s.doc, s.attList[i]?) | return
   if let some p := a.problem then
     setStatus s!"cannot save attachment {a.name}: {p.message}"
     return
-  let bytes ← match ← IO.lazyPure fun _ => Core.Doc.Attachments.decode doc limits a with
+  -- Task 13.14a: decoded by the document worker (`attachment i`).
+  let bytes ← match ← attachmentBytes st i limits with
     | .ok b =>
       attRecord st i (.decoded b.size)
       pure b
     | .error e =>
-      attRecord st i (.failed (renderError e))
-      setStatus s!"cannot save attachment {a.name}: {renderError e}"
+      attRecord st i (.failed e)
+      setStatus s!"cannot save attachment {a.name}: {e}"
       return
   let dir ← dialogDirOf s (s.path.getD "")
   let chosen ← run ["::safepdf::askAttachSave", dir, a.fileName]
@@ -4982,8 +5611,8 @@ def closeFile (st : IO.Ref State) : IO Unit := do
     unless ← l.flush do setStatus "the library did not answer in time; still trying"
     setSaveLabels false
   st.modify fun s => { s with path := none, inMemory := false, titleOverride := none,
-                              library := none, doc := none, view := none, page := 0, shown := none,
-                              gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := none,
+                              library := none, doc := none, parsed := none, view := none,
+                              page := 0, shown := none, gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := none,
                               texts := #[], sel := none, pressPt := none, query := #[],
                               hit := none, labels := #[], outline := #[], links := #[],
                               hover := none, history := {}, toggleShown := none,
@@ -5194,7 +5823,8 @@ def linkOfWire (n : Nat) (l : Worker.Protocol.ViewLink) : Links.Link :=
 document worker (`workerForText`) the worker reads them (`Request.viewLinks`; `submit` asks for
 them when the page is rendered); with `wait := false` (pointer motion) nothing waits: `#[]`
 until the reply is there. A failed request is cached as no links (never read in this
-process). -/
+process). Task 13.14a: read in this process only by a waiting call in the in-process fallback
+(`State.parsed`). -/
 def linksOf (st : IO.Ref State) (p : Nat) (wait : Bool := true) : IO (Array Links.Link) := do
   let s ← st.get
   let some doc := s.doc | return #[]
@@ -5215,7 +5845,9 @@ def linksOf (st : IO.Ref State) (p : Nat) (wait : Bool := true) : IO (Array Link
         if s.gen == j.gen then { s with links := s.links.modify p (fun _ => some ls),
                                         workerLinks := s.workerLinks + 1 } else s
       return ls
-    let ls ← IO.lazyPure fun _ => Links.pageLinks doc limits p
+    let (some here, some ops) := (s.parsed, s.inproc) | return #[]
+    if !wait then return #[]
+    let ls ← IO.lazyPure fun _ => ops.links limits here p
     let gen := s.gen
     st.modify fun s =>
       if s.gen == gen then { s with links := s.links.modify p (fun _ => some ls) } else s
@@ -5564,6 +6196,9 @@ def highlight (st : IO.Ref State) (color : Option String) : IO Unit := do
     let .ok ix ← pageIndex st p | return
     match s.marks.addHighlight p c (Select.rangeBoxes ix.cells a b) with
     | some (marks, id) =>
+      if let some why := capCheck s marks "highlight" p then
+        setStatus why
+        return
       st.modify ({ · with marks, markSel := some id, sel := none })
       marksChanged st
       repaint st
@@ -5650,6 +6285,9 @@ def addNote (st : IO.Ref State) (pos : Option (Int × Int)) : IO Unit := do
       page := pg
   let some anc := anchor | return
   let (marks, id) := s.marks.addNote page color "" anc
+  if let some why := capCheck s marks "note" page then
+    setStatus why
+    return
   st.modify ({ · with marks, markSel := some id, sel := none })
   marksChanged st
   repaint st
@@ -5954,6 +6592,10 @@ def commitFt (st : IO.Ref State) : IO Bool := do
       setStatus "empty text box discarded"
     else
       let (marks, id) := s.marks.add fe.page .yellow (.freeText t fe.pos fe.size fe.rgb)
+      if let some why := capCheck s marks "text box" fe.page then
+        drawOverlay st
+        setStatus why
+        return true
       st.modify ({ · with marks, markSel := some id })
       marksChanged st
       drawOverlay st
@@ -6097,6 +6739,11 @@ def inkEnd (st : IO.Ref State) : IO Unit := do
       let (ms, id) := s.marks.add pg .yellow
         (.ink [stroke] s.ui.inkThick s.ui.inkOpacity s.ui.inkColor)
       (ms, id, 1)
+  if joins.isNone then
+    if let some why := capCheck s marks "drawing" pg then
+      drawOverlay st
+      setStatus why
+      return
   st.modify ({ · with marks, inkSession := some id, markSel := some id })
   marksChanged st
   drawOverlay st
@@ -6406,11 +7053,19 @@ def nextHit (st : IO.Ref State) (forward : Bool) : IO SearchEnd := do
         return .hit p (Select.firstHitOn forward c) c (Select.wrappedTo forward s.page p)
   return .none
 
+/-- Shows a search's result `msg` in the status line and keeps it as `State.findNote` with the
+current page's render key (task 13.68), so that a later redraw of that page keeps it
+(`showStatus`, `findStatusText`). -/
+def setFindStatus (st : IO.Ref State) (msg : String) : IO Unit := do
+  let s ← st.get
+  st.modify ({ · with findNote := (slotOf s s.page).map fun sl => (keyOf s sl, msg) })
+  setStatus msg
+
 /-- Handles `find next|prev QUERY` and `find close`. -/
 def find (st : IO.Ref State) (args : List String) : IO Unit := do
   match args with
   | ["close"] =>
-    st.modify ({ · with query := #[], hit := none })
+    st.modify ({ · with query := #[], hit := none, findNote := none })
     drawOverlay st
   | [dir, query] =>
     let s ← st.get
@@ -6418,26 +7073,27 @@ def find (st : IO.Ref State) (args : List String) : IO Unit := do
     let q := Select.normQuery query
     let qs := String.ofList q.toList
     if q.isEmpty then
-      st.modify ({ · with query := #[], hit := none })
+      st.modify ({ · with query := #[], hit := none, findNote := none })
       drawOverlay st
       setStatus "search: empty query"
       return
     if q != s.query then st.modify ({ · with query := q, hit := none })
+    st.modify ({ · with findNote := none })
     match ← nextHit st (dir != "prev") with
     | .none =>
       st.modify ({ · with hit := none })
       drawOverlay st
-      setStatus s!"\"{qs}\": not found"
+      setFindStatus st s!"\"{qs}\": not found"
     | .stopped n =>
       drawOverlay st
-      setStatus s!"\"{qs}\": not found in the {n} pages searched so far (this search's work \
+      setFindStatus st s!"\"{qs}\": not found in the {n} pages searched so far (this search's work \
         allowance is used up); search again to go on"
     | .hit p k c wrapped =>
       st.modify ({ · with hit := some (p, k) })
       if p != s.page then goTo st p
       drawOverlay st
       scrollToHit st
-      setStatus s!"\"{qs}\": hit {k + 1}/{c} on page {p + 1}{if wrapped then " (wrapped)" else ""}"
+      setFindStatus st s!"\"{qs}\": hit {k + 1}/{c} on page {p + 1}{if wrapped then " (wrapped)" else ""}"
   | _ => setStatus s!"internal: bad find {args}"
 
 /-! ## Smoke mode -/
@@ -7337,6 +7993,16 @@ def smokeNoteAt (st : IO.Ref State) (x y : Rat) (text : String) : IO Unit := do
 /-- The note text of the save smoke steps (Tcl metacharacters and non-ASCII). -/
 def smokeNoteText : String := "Saved note [exit 7] $HOME {x\" ü ✓"
 
+/-! ### The smoke test's in-process comparisons (task 13.16)
+
+**Smoke mode only** (`SAFEPDF_VIEWER_SMOKE`): the only code of the release program that parses,
+interprets or renders a document in this process, kept to compare the worker's answers with this
+process's and to read a saved file back. 13.16's reach guard (`scripts/envscan.lean --reach`)
+lists this namespace as an exception and checks that it is reachable only through the smoke
+dispatcher `smoke`. -/
+
+namespace SmokeLocal
+
 /-- Our marks in the PDF file `path`, read back through the strict parser: (count, distinct
 ids), or the error. -/
 def fileMarks (path : String) : IO String := do
@@ -7348,6 +8014,35 @@ def fileMarks (path : String) : IO String := do
       return s!"{ms.length} {(ms.map (·.id)).eraseDups.length}"
     | .error e => return s!"error {e.message}"
   catch e => return s!"error {e}"
+
+/-- **A parse of the open document in this process, for the smoke test's comparisons only**
+(task 13.14b; before it `localDoc`, which Save and the preview used): the in-process fallback's
+parse, else the open document's bytes parsed here (`SafePdf.Api.openBytes`, the worker's own
+call). -/
+def doc (st : IO.Ref State) : IO (Option Doc) := do
+  let s ← st.get
+  if let some d := s.parsed then return some d
+  let some o := s.doc | return none
+  match ← IO.lazyPure fun _ => SafePdf.Api.openBytes o.bytes { limits } with
+  | .ok d => return some d.doc
+  | .error _ => return none
+
+/-- Page `p` of `d` rendered in this process (`Fallback.InProcess.render`, the worker's call),
+its image. -/
+def render (d : Doc) (p : Nat) (zoom : Rat) (rot : SafePdf.Core.Doc.Rotation)
+    (subst : SafePdf.Core.Raster.Subst.SubstFonts)
+    (oc : Option Core.Doc.OptionalContent.State) : IO (Except Error Clip.Image) := do
+  return (← Fallback.InProcess.render limits d p zoom rot subst oc).map (·.image)
+
+/-- Page `p`'s full text and number of links read in this process (`none`/0 when it fails). -/
+def textAndLinks (d : Doc) (p : Nat) (oc : Option Core.Doc.OptionalContent.State) :
+    Option String × Nat :=
+  let text := match Fallback.InProcess.pageText limits d p oc with
+    | .ok ix => some (Select.fullText ix.cells)
+    | .error _ => none
+  (text, (Links.pageLinks d limits p).size)
+
+end SmokeLocal
 
 /-- Smoke steps of the save flow (`SAFEPDF_VIEWER_SMOKE_MODE=save`, tasks 9.5c, 9.r2) on a copy
 of the text PDF of `smokeText` (substitute fonts off): nothing unsaved at first; a highlight on
@@ -7437,7 +8132,7 @@ def smokeSave (st : IO.Ref State) (dir : String) : IO Unit := do
   sendEvent ".c" "<Control-Key-s>"
   let s2 ← st.get
   out := out.push s!"second-save: {s2.path == some orig} {s2.marks.marks.size} {s2.marks.dirty} {(← k.lastAsk).isEmpty}"
-  out := out.push s!"file-marks: {← fileMarks orig}"
+  out := out.push s!"file-marks: {← SmokeLocal.fileMarks orig}"
   -- 7. Save As (no new marks: a copy).
   discard <| run ["set", "::safepdf::autoPath", file "saveas.pdf"]
   discard <| run [".menubar.file", "invoke", Menu.Cmd.saveAs.label]
@@ -7464,7 +8159,7 @@ def smokeSave (st : IO.Ref State) (dir : String) : IO Unit := do
   -- 10. Close answered Don't Save: closed, the file untouched.
   discard <| run ["set", "::safepdf::autoAnswer", "dontsave"]
   sendEvent ".c" "<Control-Key-w>"
-  out := out.push s!"close-discard: {(← st.get).doc.isNone} {(← k.lastAsk).startsWith "1 mark(s) on saveas.pdf"} {← fileMarks sa} {(← IO.FS.readBinFile sa).data == saBytes.data}"
+  out := out.push s!"close-discard: {(← st.get).doc.isNone} {(← k.lastAsk).startsWith "1 mark(s) on saveas.pdf"} {← SmokeLocal.fileMarks sa} {(← IO.FS.readBinFile sa).data == saBytes.data}"
   IO.FS.writeFile (file "save.txt") ("\n".intercalate out.toList ++ "\n")
   discard <| run ["destroy", "."]
 
@@ -7513,7 +8208,7 @@ def smokeReopen (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run ["set", "::safepdf::autoAnswer", "yes"]
   discard <| run [".menubar.file", "invoke", Menu.Cmd.saveAs.label]
   discard <| run ["set", "::safepdf::autoPath", ""]
-  out := out.push s!"overwrite-yes: {decide ((← k.size path) > size0)} {(← st.get).marks.dirty} {(← st.get).marks.marks.size} {← fileMarks path}"
+  out := out.push s!"overwrite-yes: {decide ((← k.size path) > size0)} {(← st.get).marks.dirty} {(← st.get).marks.marks.size} {← SmokeLocal.fileMarks path}"
   -- One more note; Quit answered Cancel keeps the window, Save saves (no further question:
   -- this session wrote the file) and quits.
   smokeNoteAt st 100 100 "before quit"
@@ -7569,7 +8264,7 @@ def smokeEdit (st : IO.Ref State) (dir : String) : IO Unit := do
   k.clickAt wpos
   let selAll := (← st.get).markSel
   sendKey "Delete"
-  out := out.push s!"del-all: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {← k.star} {(← st.get).view.isSome} {(selAll.bind (← st.get).marks.find?).isNone}"
+  out := out.push s!"del-all: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {← k.star} {(← st.get).previewing} {(selAll.bind (← st.get).marks.find?).isNone}"
   -- 2. The world highlight: recoloured green, then a comment.
   discard <| run ["after", "600"]
   k.clickAt wpos
@@ -7600,12 +8295,12 @@ def smokeEdit (st : IO.Ref State) (dir : String) : IO Unit := do
   sendEvent ".c" "<Control-Key-s>"
   let s2 ← st.get
   let m2 := s2.marks.marks.toList
-  out := out.push s!"saved: {s2.path == some path} {m2.length} {s2.marks.dirty} {← k.star} {s2.view.isNone}"
+  out := out.push s!"saved: {s2.path == some path} {m2.length} {s2.marks.dirty} {← k.star} {!s2.previewing}"
   out := out.push s!"after-world: {((s2.marks.find? wid).map (·.color.name))} {← k.px (ctr world)}"
   out := out.push s!"after-safe: {(sid.bind s2.marks.find?).isNone} {decide ((← tinted safe) = 0)}"
   out := out.push s!"after-comment: {(cid.bind s2.marks.find?).map (·.text) == some "Comment ✓ [x]"} {((s2.marks.find? wid).bind s2.marks.commentOf).map (·.id) == cid} {decide ((← tagCount "note") > 0)}"
   out := out.push s!"after-note: {(note.bind fun n => s2.marks.find? n.id).map (·.text) == some "Edited note"}"
-  out := out.push s!"file-marks1: {← fileMarks path}"
+  out := out.push s!"file-marks1: {← SmokeLocal.fileMarks path}"
   IO.FS.writeBinFile (file "edit1.pdf") (← IO.FS.readBinFile path)
   -- 6. A third revision: back to blue, the comment deleted.
   discard <| run ["after", "600"]
@@ -7615,7 +8310,7 @@ def smokeEdit (st : IO.Ref State) (dir : String) : IO Unit := do
   sendEvent ".c" "<Control-Key-s>"
   let s3 ← st.get
   out := out.push s!"third: {s3.marks.marks.size} {s3.marks.dirty} {((s3.marks.find? wid).map (·.color.name))} {(cid.bind s3.marks.find?).isNone} {← k.px (ctr world)}"
-  out := out.push s!"file-marks2: {← fileMarks path}"
+  out := out.push s!"file-marks2: {← SmokeLocal.fileMarks path}"
   IO.FS.writeFile (file "edit.txt") ("\n".intercalate out.toList ++ "\n")
   discard <| run ["destroy", "."]
 
@@ -8155,28 +8850,35 @@ def median (xs : List Nat) : Nat :=
   ys.getD (ys.length / 2) 0
 
 /-- Times the render of page `p` at its current zoom and rotation three times in this process
-(`renderPage`) and three times through the document worker (request to answer, the image
+(`SmokeLocal.render`) and three times through the document worker (request to answer, the image
 sent over the pipe and decoded), and returns the medians (task 12.2c's measurement; blocks the
 event loop: smoke mode only). -/
 def measureRender (st : IO.Ref State) (p : Nat) : IO String := do
+  let some doc ← SmokeLocal.doc st | return "no document"
+  let some opened := (← st.get).doc | return "no document"
   let s ← st.get
-  let some doc := s.doc | return "no document"
   let some sl := slotOf s p | return "no slot"
   let key := keyOf s sl
   let mut here : List Nat := []
   for _ in [0:3] do
     let t0 ← IO.monoNanosNow
-    let r ← renderPage doc p key.zoom key.rot s.subst s.oc
+    let r ← SmokeLocal.render doc p key.zoom key.rot s.subst s.oc
     let ok := match r with | .ok _ => true | .error _ => false
     let t1 ← IO.monoNanosNow
     if ok then here := (t1 - t0) :: here
-  let some (ses, src) ← workerFor st doc | return "no worker"
+  let some (ses, src) ← workerFor st opened | return "no worker"
   let mut viaWorker : List Nat := []
   for _ in [0:3] do
     let (_, t) ← ses.submit src (.render p key.zoom (Worker.rotationToNat key.rot) (← st.get).oc) 0
     if let .response (.image ..) ns ← IO.wait t then viaWorker := ns :: viaWorker
   return s!"page {p + 1} {sl.place.w}x{sl.place.h} px: in-process {formatMs (median here)} ms, \
     worker {formatMs (median viaWorker)} ms (medians of {here.length} and {viaWorker.length})"
+
+/-- Smoke runs only (task 13.c5): `SAFEPDF_TIME_SCALE`, a whole number ≥ 1 (default 1;
+`scripts/sanitize.sh` sets it for the slower sanitizer build), which multiplies the step
+bounds of the worker smoke cases and the m9 wait for the imported highlight. -/
+def smokeTimeScale : IO Nat := do
+  return max 1 (((← IO.getEnv "SAFEPDF_TIME_SCALE").bind String.toNat?).getD 1)
 
 /-- What page `p` shows: `image WxH`, `error: …` or `none`. -/
 def photoKind (s : State) (p : Nat) : String :=
@@ -8225,7 +8927,8 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
   let status : IO String := run [".status", "cget", "-text"]
   let phase ← Shim.eval "expr {[info exists ::safepdf::wkPhase] ? $::safepdf::wkPhase : {}}"
   let setPhase (p : String) : IO Unit := discard <| run ["set", "::safepdf::wkPhase", p]
-  let waiting : Bool := !s.jobs.isEmpty && s.smokeStep < 200
+  let scale ← smokeTimeScale
+  let waiting : Bool := (!s.jobs.isEmpty || s.opening.isSome) && s.smokeStep < 200 * scale
   match phase with
   | "" =>
     append s!"open: page {s.page + 1} {photoKind s s.page} worker-renders {s.workerRenders} \
@@ -8238,16 +8941,11 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
     let ls ← linksOf st s.page
     let t1 ← IO.monoNanosNow
     let s1 ← st.get
-    let here := match s1.doc with
-      | some d => match d.pages[s.page]? with
-        | some pg => match (SafePdf.Core.Annot.extractDocPageAnnots limits d pg
-            (SafePdf.Core.Filter.Budget.init limits) (oc := s1.oc)).1 with
-          | .ok pt => some (Select.fullText (Select.PageIndex.ofText pt).cells)
-          | .error _ => none
-        | none => none
-      | none => none
+    let loc ← SmokeLocal.doc st
+    let (here, hereLinks) := match loc with
+      | some d => SmokeLocal.textAndLinks d s.page s1.oc
+      | none => (none, 0)
     let wtext := match ix with | .ok i => some (Select.fullText i.cells) | .error _ => none
-    let hereLinks := (s1.doc.map fun d => (Links.pageLinks d limits s.page).size).getD 0
     append s!"text: worker-texts {s1.workerTexts} worker-links {s1.workerLinks} \
       same-text {decide (wtext.isSome && wtext == here)} chars {(wtext.map (·.length)).getD 0} \
       links {ls.size} same-links {decide (ls.size == hereLinks)} \
@@ -8313,6 +9011,284 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
     append s!"next-status: {← status}"
     append s!"measure-b: {← measureRender st s.page}"
     append s!"cancelled: {s.cancelledRenders} stale {s.staleDropped}"
+    finish
+
+/-- Smoke steps of the open through the document worker (`SAFEPDF_VIEWER_SMOKE_MODE=open`, task
+13.14a; run with `SAFEPDF_WORKER_DEADLINE_MS`, e.g. 4000, and `stall.pdf`, `next.pdf`,
+`wide.pdf`, `long.pdf` in the output directory). Every open here returns at once
+(`openWaitMs := some 0`) while a 10 ms Tcl heartbeat records its largest gap: (stall) workers
+that sleep ten minutes before `openDoc`/`docFacts` (`Worker.TestHooks`,
+`SAFEPDF_WORKER_TEST_STALL_ON=openDoc,docFacts`): the open ends after
+the deadline with `cannot open: the document took too long` and no document; (next) the next
+file opens in a fresh worker, its outline arrives asynchronously; (wide, long) the
+wide-dictionary and long-path adversarial files open. Results in `open.txt`. -/
+def smokeOpen (st : IO.Ref State) (dir : String) : IO Unit := do
+  let file : System.FilePath := (dir : System.FilePath) / "open.txt"
+  let append (l : String) : IO Unit := do
+    let old ← try IO.FS.readFile file catch _ => pure ""
+    IO.FS.writeFile file (old ++ l ++ "\n")
+  let s ← st.get
+  st.modify ({ · with smokeStep := s.smokeStep + 1 })
+  let next (ms : Nat) : IO Unit := discard <| run ["after", toString ms, "::safepdf::emit smoke"]
+  let finish : IO Unit := do
+    append "done"
+    discard <| run ["destroy", "."]
+  let some ses := s.worker | do
+    append "error: no worker session"
+    finish
+  let stats : IO String := do
+    let w ← ses.state.get
+    return s!"spawns {w.spawns} timeouts {w.timeouts}"
+  let nowMs : IO Nat := return (← IO.monoNanosNow) / 1000000
+  let hbReset : IO Unit := do
+    discard <| run ["set", "::safepdf::hbMax", "0"]
+    discard <| Shim.eval "set ::safepdf::hbLast [clock milliseconds]"
+  let status : IO String := run [".status", "cget", "-text"]
+  let phase ← Shim.eval "expr {[info exists ::safepdf::opPhase] ? $::safepdf::opPhase : {}}"
+  let setPhase (p : String) : IO Unit := discard <| run ["set", "::safepdf::opPhase", p]
+  -- An open (or its outline, or its first renders) still running: look again later.
+  let scale ← smokeTimeScale
+  let busy : Bool := (s.opening.isSome || s.outlineTask.isSome || !s.jobs.isEmpty) &&
+    s.smokeStep < 400 * scale
+  -- Opens `name` from the output directory without waiting, the heartbeat reset.
+  let startOpen (name : String) (p : String) : IO Unit := do
+    hbReset
+    discard <| run ["set", "::safepdf::opT0", toString (← nowMs)]
+    let t0 ← nowMs
+    openFile st ((dir : System.FilePath) / name).toString
+    append s!"{p}-event-ms: {(← nowMs) - t0}"
+    setPhase p
+    next 100
+  let report (p : String) : IO Unit := do
+    let s ← st.get
+    let t0 := ((← run ["set", "::safepdf::opT0"]).toNat?).getD 0
+    append s!"{p}: doc {s.doc.isSome} pages {s.pageCount} {photoKind s s.page} \
+      outline {s.outline.size} elapsed-ms {(← nowMs) - t0} \
+      max-gap-ms {← run ["set", "::safepdf::hbMax"]} {← stats}"
+    append s!"{p}-status: {← status}"
+  match phase with
+  | "" =>
+    append s!"open: doc {s.doc.isSome} pages {s.pageCount} {photoKind s s.page} {← stats}"
+    discard <| Shim.eval "proc ::safepdf::hb {} {
+  set n [clock milliseconds]
+  set d [expr {$n - $::safepdf::hbLast}]
+  if {$d > $::safepdf::hbMax} { set ::safepdf::hbMax $d }
+  set ::safepdf::hbLast $n
+  after 10 ::safepdf::hb
+}"
+    hbReset
+    discard <| run ["::safepdf::hb"]
+    st.modify ({ · with openWaitMs := some 0, syncWaitMs := some 0 })
+    -- (stall) the open of a worker that never answers.
+    ses.setEnv #[("SAFEPDF_WORKER_TEST_STALL_MS", some "600000"),
+                 ("SAFEPDF_WORKER_TEST_STALL_ON", some "openDoc,docFacts")]
+    startOpen "stall.pdf" "stall"
+  | "stall" =>
+    if busy then next 100; return
+    report "stall"
+    -- (next) the next file, in a fresh worker; its outline arrives on its own.
+    ses.setEnv #[]
+    startOpen "next.pdf" "next"
+  | "next" =>
+    if busy then next 100; return
+    report "next"
+    startOpen "wide.pdf" "wide"
+  | "wide" =>
+    if busy then next 100; return
+    report "wide"
+    startOpen "long.pdf" "long"
+  | _ =>
+    if busy then next 100; return
+    report "long"
+    finish
+
+/-- Smoke step of the fallback switch (`SAFEPDF_VIEWER_SMOKE_MODE=fallback`, task 13.14a): the
+opened document, whether a worker session exists and everything runs in this process, the
+renders done here and by the worker, and the status line. Results in `fallback.txt`. -/
+def smokeFallback (st : IO.Ref State) (dir : String) : IO Unit := do
+  settle st
+  let s ← st.get
+  let status ← run [".status", "cget", "-text"]
+  IO.FS.writeFile ((dir : System.FilePath) / "fallback.txt")
+    s!"state: doc {s.doc.isSome} worker {s.worker.isSome} in-process {s.inProcess} \
+      parsed {s.parsed.isSome} pages {s.pageCount} {photoKind s s.page} \
+      worker-renders {s.workerRenders}\nstatus: {status}\ndone\n"
+  discard <| run ["destroy", "."]
+
+/-- Smoke steps of Save and the preview through the document worker
+(`SAFEPDF_VIEWER_SMOKE_MODE=savewk`, task 13.14b; run with `SAFEPDF_WORKER_DEADLINE_MS`, e.g.
+4000, on `doc.pdf` of the output directory, with `doc.orig.pdf` (its pristine copy),
+`cap.pdf`/`cap.orig.pdf`, `a.pdf` and `b.pdf` next to it). A 10 ms Tcl heartbeat records its
+largest gap while each step runs. (stall-build) a highlight on page 1, then Save (into the opened
+file) with workers that sleep ten minutes before `saveBuild` (`Worker.TestHooks`,
+`SAFEPDF_WORKER_TEST_STALL_ON=saveBuild`, a fresh document worker): after the deadline the status
+says why, the file is byte-identical to `doc.orig.pdf`, no temporary file is left and the marks
+are still unsaved; (stall-check) the same with `strictCheck` stalled (the fresh worker of the
+check); (saved) without a stall the save succeeds and the file is reopened; (preview) the saved
+highlight recoloured: the document worker's `preview`, rendered by the second session (its
+spawns), while the page text still comes from the document's session (no new worker there), the
+pixel colour under the highlight before and after; (refused) `cap.pdf` (a page over the
+4,096-annotation cap) with a highlight: Save is refused with the message and the file is
+untouched; (open-b) `a.pdf` opened by workers that sleep before `openDoc`/`docFacts`, then
+`b.pdf` opened while A's open is stalled: B opens well before A's deadline. Results in
+`savewk.txt`. -/
+def smokeSaveWk (st : IO.Ref State) (dir : String) : IO Unit := do
+  let file (n : String) : String := ((dir : System.FilePath) / n).toString
+  let out : System.FilePath := file "savewk.txt"
+  let append (l : String) : IO Unit := do
+    let old ← try IO.FS.readFile out catch _ => pure ""
+    IO.FS.writeFile out (old ++ l ++ "\n")
+  let s ← st.get
+  st.modify ({ · with smokeStep := s.smokeStep + 1 })
+  let next (ms : Nat) : IO Unit := discard <| run ["after", toString ms, "::safepdf::emit smoke"]
+  let finish : IO Unit := do
+    append "done"
+    discard <| run ["destroy", "."]
+  let some ses := s.worker | do
+    append "error: no worker session"
+    finish
+  let stats (w : Worker.Session) : IO String := do
+    let x ← w.state.get
+    return s!"spawns {x.spawns} timeouts {x.timeouts}"
+  let spawnsOf (w : Option Worker.Session) : IO Nat := do
+    match w with
+    | some w => return (← w.state.get).spawns
+    | none => return 0
+  let nowMs : IO Nat := return (← IO.monoNanosNow) / 1000000
+  let hbReset : IO Unit := do
+    discard <| run ["set", "::safepdf::hbMax", "0"]
+    discard <| Shim.eval "set ::safepdf::hbLast [clock milliseconds]"
+  let hbMax : IO String := run ["set", "::safepdf::hbMax"]
+  let status : IO String := run [".status", "cget", "-text"]
+  let same (a b : String) : IO Bool := do
+    try return (← IO.FS.readBinFile (file a)).data == (← IO.FS.readBinFile (file b)).data
+    catch _ => return false
+  let tmps : IO Nat := do
+    let es ← (dir : System.FilePath).readDir
+    return (es.filter fun e => e.fileName.endsWith ".tmp" && (e.fileName.splitOn ".safepdf-").length == 2).size
+  let phase ← Shim.eval "expr {[info exists ::safepdf::swPhase] ? $::safepdf::swPhase : {}}"
+  let setPhase (p : String) : IO Unit := discard <| run ["set", "::safepdf::swPhase", p]
+  -- A highlight on page 1 near the CropBox's upper-left corner (no text needed).
+  let addMark : IO (Option Nat) := do
+    let s ← st.get
+    let some o := s.doc | return none
+    let some pg := o.pages[0]? | return none
+    let b := pg.box
+    let q : Box := ⟨b.llx + 72, b.ury - 120, b.llx + 252, b.ury - 96⟩
+    let some (marks, id) := s.marks.addHighlight 0 .yellow [q] | return none
+    st.modify ({ · with marks })
+    marksChanged st
+    repaint st
+    return some id
+  -- The pixel under the middle of mark `id`'s first quad (`R G B`).
+  let pxOf (id : Nat) : IO String := do
+    settle st
+    let s ← st.get
+    let some m := s.marks.find? id | return "<no mark>"
+    let some q := m.quads.head? | return "<no quad>"
+    (saveKit st).px ⟨(q.llx + q.urx) / 2, (q.lly + q.ury) / 2⟩
+  -- Save into the opened file (no question), timed, with the heartbeat.
+  let timedSave (tag name orig : String) : IO Unit := do
+    hbReset
+    let t0 ← nowMs
+    let ok ← save st (confirmed := true)
+    let el := (← nowMs) - t0
+    append s!"{tag}: ok {ok} elapsed-ms {el} max-gap-ms {← hbMax} \
+      same-file {← same name orig} tmp-files {← tmps} dirty {(← st.get).marks.dirty} {← stats ses}"
+    append s!"{tag}-status: {← status}"
+  let scale ← smokeTimeScale
+  let busy : Bool := ((← st.get).opening.isSome || (← st.get).outlineTask.isSome) &&
+    s.smokeStep < 400 * scale
+  match phase with
+  | "" =>
+    append s!"open: doc {s.doc.isSome} pages {s.pageCount} {photoKind s s.page} {← stats ses}"
+    discard <| Shim.eval "proc ::safepdf::hb {} {
+  set n [clock milliseconds]
+  set d [expr {$n - $::safepdf::hbLast}]
+  if {$d > $::safepdf::hbMax} { set ::safepdf::hbMax $d }
+  set ::safepdf::hbLast $n
+  after 10 ::safepdf::hb
+}"
+    hbReset
+    discard <| run ["::safepdf::hb"]
+    let some _ ← addMark | do append "error: no highlight added"; finish
+    -- (stall-build) a document worker that never answers `saveBuild` (a fresh one: new id).
+    ses.setEnv #[("SAFEPDF_WORKER_TEST_STALL_MS", some "600000"),
+                 ("SAFEPDF_WORKER_TEST_STALL_ON", some "saveBuild")]
+    st.modify fun s => { s with srcSerial := s.srcSerial + 1 }
+    timedSave "stall-build" "doc.pdf" "doc.orig.pdf"
+    -- (stall-check) the fresh worker of the strict check never answers.
+    ses.setEnv #[("SAFEPDF_WORKER_TEST_STALL_MS", some "600000"),
+                 ("SAFEPDF_WORKER_TEST_STALL_ON", some "strictCheck")]
+    timedSave "stall-check" "doc.pdf" "doc.orig.pdf"
+    -- (saved) no stall: the save goes through and the file is reopened.
+    ses.setEnv #[]
+    st.modify fun s => { s with srcSerial := s.srcSerial + 1 }
+    timedSave "saved" "doc.pdf" "doc.orig.pdf"
+    setPhase "saved"
+    next 300
+  | "saved" =>
+    if busy then next 100; return
+    let s ← st.get
+    append s!"reopened: doc {s.doc.isSome} marks {s.marks.marks.size} saved {s.marks.saved.length} \
+      dirty {s.marks.dirty} {← stats ses}"
+    -- (preview) the saved highlight recoloured.
+    let some m := s.marks.marks[0]? | do append "error: no saved mark"; finish
+    let before ← pxOf m.id
+    let mainBefore ← spawnsOf s.worker
+    st.modify fun s => { s with marks := s.marks.recolor m.id .blue }
+    marksChanged st
+    let changed ← updatePreview st
+    let s2 ← st.get
+    let isPre := match s2.preview, s2.doc with
+      | some pb, some o => Save.isPrefix o.bytes pb && pb.size > o.bytes.size
+      | _, _ => false
+    let after ← pxOf m.id
+    -- The page text still comes from the document's own session.
+    let ix ← pageIndex st 0
+    let s3 ← st.get
+    append s!"preview: changed {changed} previewing {s3.preview.isSome} prefix {isPre} \
+      preview-spawns {← spawnsOf s3.previewWorker} main-spawns {mainBefore} {← spawnsOf s3.worker} \
+      text {match ix with | .ok _ => "ok" | .error e => e}"
+    append s!"preview-px: before {before} after {after}"
+    append s!"preview-status: {← status}"
+    -- (refused) a page over the 4,096-annotation cap.
+    openFile st (file "cap.pdf")
+    setPhase "refused"
+    next 300
+  | "refused" =>
+    if busy then next 100; return
+    let s ← st.get
+    append s!"cap: doc {s.doc.isSome} pages {s.pageCount} previewing {s.previewing}"
+    -- Task 13.59: the add-time check counts the page's other annotations from the facts, so the
+    -- viewer refuses the add that Save refuses below (`addMark` adds without the check).
+    let probe := (s.marks.addHighlight 0 .yellow [⟨72, 600, 252, 624⟩]).bind fun (m, _) =>
+      capCheck s m "highlight" 0
+    append s!"cap-check: others {othersOn s 0} refused {probe.isSome} {probe.getD ""}"
+    let some _ ← addMark | do append "error: no highlight on cap.pdf"; finish
+    timedSave "refused" "cap.pdf" "cap.orig.pdf"
+    -- (open-b) an open that stalls, then the next file.
+    st.modify ({ · with openWaitMs := some 0 })
+    ses.setEnv #[("SAFEPDF_WORKER_TEST_STALL_MS", some "600000"),
+                 ("SAFEPDF_WORKER_TEST_STALL_ON", some "openDoc,docFacts")]
+    openFile st (file "a.pdf")
+    setPhase "open-a"
+    next 500
+  | "open-a" =>
+    let s ← st.get
+    append s!"open-a: opening {s.opening.isSome} {← stats ses}"
+    ses.setEnv #[]
+    discard <| run ["set", "::safepdf::swT0", toString (← nowMs)]
+    openFile st (file "b.pdf")
+    setPhase "open-b"
+    next 20
+  | _ =>
+    if busy then next 20; return
+    let s ← st.get
+    let t0 := ((← run ["set", "::safepdf::swT0"]).toNat?).getD 0
+    append s!"open-b: doc {s.doc.isSome} pages {s.pageCount} elapsed-ms {(← nowMs) - t0} \
+      {← stats ses}"
+    append s!"open-b-status: {← status}"
     finish
 
 /-- Tcl probes of the outline-toggle check of `smokeR4` (task 9.r4): `r4sample WHY` appends
@@ -8902,7 +9878,7 @@ def smokeEditors (st : IO.Ref State) (dir : String) : IO Unit := do
   sendEvent ".c" "<Control-Key-s>"
   let s1 ← st.get
   let path := s1.path.getD ""
-  out := out.push s!"saved: {s1.marks.marks.size} {s1.marks.saved.length} {s1.marks.dirty} {← fileMarks path}"
+  out := out.push s!"saved: {s1.marks.marks.size} {s1.marks.saved.length} {s1.marks.dirty} {← SmokeLocal.fileMarks path}"
   let ft1 ← firstOf isFt
   let ink1 ← firstOf isInk
   out := out.push s!"after-save-text: {editorDesc ft1}"
@@ -8932,7 +9908,7 @@ def smokeEditors (st : IO.Ref State) (dir : String) : IO Unit := do
   let dx2 := match ft1.map (·.kind), ftSaved.map (·.kind) with
     | some (.freeText _ p _ _), some (.freeText _ q _ _) => q.x - p.x
     | _, _ => 0
-  out := out.push s!"moved-saved: {decide (dx2 > 48 && dx2 < 52)} {(← st.get).marks.dirty} {← fileMarks path}"
+  out := out.push s!"moved-saved: {decide (dx2 > 48 && dx2 < 52)} {(← st.get).marks.dirty} {← SmokeLocal.fileMarks path}"
   -- 7. Delete each: the text box with Delete, the drawing with its bubble's Delete.
   discard <| run ["after", "600"]
   let some tb2 := ftSaved.bind (·.box) | throw (IO.userError "moved text box lost")
@@ -8952,9 +9928,9 @@ def smokeEditors (st : IO.Ref State) (dir : String) : IO Unit := do
       let w := (toString (r.x0 + (x0 + x1) / 2 - vx).floor, toString ((r.y0 + r.y1) / 2 - vy).floor)
       press w; release w
       discard <| run ["update"]
-  out := out.push s!"deleted: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {(← st.get).view.isSome}"
+  out := out.push s!"deleted: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {(← st.get).previewing}"
   sendEvent ".c" "<Control-Key-s>"
-  out := out.push s!"deleted-saved: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {← fileMarks path}"
+  out := out.push s!"deleted-saved: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {← SmokeLocal.fileMarks path}"
   out := out.push s!"after-delete-pixels: {← inked tb2} {← k.px mid}"
   IO.FS.writeFile (file "editors.txt") ("\n".intercalate out.toList ++ "\n")
   discard <| run ["destroy", "."]
@@ -9290,7 +10266,7 @@ def smokeM9 (st : IO.Ref State) (dir : String) : IO Unit := do
   sendEvent ".c" "<Control-Key-s>"
   discard <| run ["set", "::safepdf::autoAnswer", ""]
   settle st
-  out := out.push s!"saved: {(← st.get).path == some target} {(← st.get).marks.dirty} {← fileMarks target}"
+  out := out.push s!"saved: {(← st.get).path == some target} {(← st.get).marks.dirty} {← SmokeLocal.fileMarks target}"
   out := out.push s!"saved-status: {← k.status}"
   discard <| run [".menubar.file", "invoke", Menu.Cmd.close.label]
   out := out.push s!"closed: {(← st.get).doc.isNone} {(← st.get).marks.marks.size} {← run ["wm", "title", "."]}"
@@ -9310,16 +10286,48 @@ def smokeM9 (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run [".menubar.file", "invoke", Menu.Cmd.exportXfdf.label]
   discard <| run ["set", "::safepdf::autoPath", ""]
   out := out.push s!"export: {← k.status}"
+  let d0 ← IO.monoMsNow
   for m in saved do deleteMark st m.id
   settle st
   out := out.push s!"removed: {(← st.get).marks.marks.size} {← m9Pixels st saved}"
+  -- Task 13.c7: no pixels left can also mean no page at all; what the page shows, and how long
+  -- the four deletions (each a new preview, rendered by a fresh preview worker) took.
+  out := out.push s!"removed-page: {(← IO.monoMsNow) - d0} ms; page {photoKind (← st.get) (← st.get).page}; \
+    previewing {(← st.get).previewing}"
+  let i0 ← IO.monoMsNow
   discard <| run ["set", "::safepdf::autoPath", file "m9.xfdf"]
   discard <| run [".menubar.file", "invoke", Menu.Cmd.importXfdf.label]
   discard <| run ["set", "::safepdf::autoPath", ""]
   settle st
+  let importMs := (← IO.monoMsNow) - i0
   out := out.push s!"import: {← k.status}"
   out := out.push s!"marks-imported: {← m9Marks st}"
-  out := out.push s!"imported-hl: {← m9Pixels st ((← st.get).marks.marks.toList.filter (!·.isNote))}"
+  -- Task 13.c5: the imported highlight is sampled once the page shows it, waited for by
+  -- condition (each round settles the renders again and lets Tk run), at most 10 s × the
+  -- time scale; the wait and what the page shows are reported.
+  let hlOf (r : String) : Nat :=
+    ((r.splitOn " ").findSome? (fun t => (t.dropPrefix? "hl=").bind (·.toString.toNat?))).getD 0
+  let importedMarks := (← st.get).marks.marks.toList.filter (!·.isNote)
+  let imported : IO String := m9Pixels st importedMarks
+  let w0 ← IO.monoMsNow
+  let wEnd := w0 + 10000 * (← smokeTimeScale)
+  let mut hl ← imported
+  while hlOf hl < 5 && (← IO.monoMsNow) < wEnd do
+    IO.sleep 50
+    discard <| run ["update"]
+    settle st
+    hl ← imported
+  out := out.push s!"imported-hl: {hl}"
+  out := out.push s!"imported-wait: {(← IO.monoMsNow) - w0} ms; page {photoKind (← st.get) (← st.get).page}; \
+    status {← k.status}"
+  -- Task 13.c7: which session renders the page, and each session's worker history.
+  let sesDesc (o : Option Worker.Session) : IO String := do
+    let some x := o | return "none"
+    let ss ← x.state.get
+    return s!"{ss.spawns} spawns, {ss.timeouts} timeouts, {ss.kills} kills, doc {ss.doc.map (·.1)}"
+  out := out.push s!"imported-sessions: import and settle {importMs} ms; previewing \
+    {(← st.get).previewing}; document session \
+    {← sesDesc (← st.get).worker}; preview session {← sesDesc (← st.get).previewWorker}"
   out := out.push s!"imported-canvas: {← tagCount "note"} {← tagCount "ft"} {← tagCount "ink"}"
   IO.FS.writeFile (file "m9.txt") ("\n".intercalate out.toList ++ "\n")
   discard <| run ["destroy", "."]
@@ -10507,7 +11515,7 @@ def smokeUndo (st : IO.Ref State) (dir : String) : IO Unit := do
   undoKey
   syncMenus st
   let s2 ← st.get
-  out := out.push s!"saved-undo: {← count} {s2.marks.dirty} {← k.star} {← shade} {← k.menuState .save} {(sid.bind s2.marks.find?).isSome} {s2.view.isNone}"
+  out := out.push s!"saved-undo: {← count} {s2.marks.dirty} {← k.star} {← shade} {← k.menuState .save} {(sid.bind s2.marks.find?).isSome} {!s2.previewing}"
   -- 7. Recoloured green and saved: the file holds both marks, the highlight green.
   clicks 1
   discard <| run [".menubar.edit.hl", "invoke", Marks.Color.green.label]
@@ -10515,7 +11523,7 @@ def smokeUndo (st : IO.Ref State) (dir : String) : IO Unit := do
   syncMenus st
   let s3 ← st.get
   out := out.push s!"resaved: {s3.marks.marks.size} {s3.marks.dirty} {((sid.bind s3.marks.find?).map (·.color.name))} {← k.px ⟨(world.llx + world.urx) / 2, (world.lly + world.ury) / 2⟩} {← states}"
-  out := out.push s!"file-marks: {← fileMarks path}"
+  out := out.push s!"file-marks: {← SmokeLocal.fileMarks path}"
   -- 8. With the highlight selected, Backspace and Delete typed into the find bar's entry and
   -- into a note popup's text edit the text there; the marks and the page stay.
   clicks 1
@@ -10673,6 +11681,22 @@ def smokeTint (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run ["set", "::safepdf::query", "safe"]
   sendEvent ".find.e" "<Key-Return>"
   discard <| run ["update"]
+  -- Task 13.68: wait by condition (at most 5 s times `SAFEPDF_TIME_SCALE`) until the search
+  -- status shows and no render, poll, deferred resize (the find bar's `<Configure>`, 100 ms
+  -- later) or redraw of the page is pending, three checks 10 ms apart in a row; a redraw that
+  -- lands meanwhile (late under load) must keep the search result in the status line.
+  let scale ← smokeTimeScale
+  let mut calm := 0
+  for _ in [0:500 * scale] do
+    discard <| run ["update"]
+    let s ← st.get
+    let shown := ((← run [".status", "cget", "-text"]).splitOn "hit ").length > 1
+    let resizing := (← Shim.eval "expr {![catch {after info $::safepdf::resizeId}]}") == "1"
+    calm := if shown && !resizing && s.jobs.isEmpty && !s.renderQueued && !s.pollQueued
+      then calm + 1 else 0
+    if calm ≥ 3 then break
+    IO.sleep 10
+  out := out.push s!"hit-settled: {decide (calm ≥ 3)} canvas={(← st.get).canvasW}x{(← st.get).canvasH}"
   out := out.push s!"hit: kind={← kindOf "hit"} items={← tagCount "hit"} photos={← tintImages} status={← run [".status", "cget", "-text"]}"
   out := out.push s!"hit-ink: {← probe inkPt}"
   out := out.push s!"hit-paper: {← probe (centre other)}"
@@ -10782,6 +11806,16 @@ def smoke (st : IO.Ref State) : IO Unit := do
     try smokeWorker st dir
     catch e =>
       IO.FS.writeFile ((dir : System.FilePath) / "worker.txt") s!"error: {e}\n"
+      discard <| run ["destroy", "."]
+    return
+  if s.smokeMode == "open" || s.smokeMode == "fallback" || s.smokeMode == "savewk" then
+    let name := s!"{s.smokeMode}.txt"
+    try
+      if s.smokeMode == "open" then smokeOpen st dir
+      else if s.smokeMode == "savewk" then smokeSaveWk st dir
+      else smokeFallback st dir
+    catch e =>
+      IO.FS.writeFile ((dir : System.FilePath) / name) s!"error: {e}\n"
       discard <| run ["destroy", "."]
     return
   if s.smokeMode == "nav" then smokeNav st dir; return
@@ -11062,6 +12096,7 @@ def handle (st : IO.Ref State) (args : Array String) : IO Unit := do
     else showOutline st false
   | ["panel", k] => panelClick st k
   | ["attSave", k] => if let some i := k.toNat? then saveAttachment st i
+  | ["openPoll"] => checkOpen st
   | ["attProbe", k] => if let some i := k.toNat? then attProbe st i
   | ["attSelect", k] =>
     if let some i := k.toNat? then if let some t := attText s i then setStatus t
@@ -11131,9 +12166,28 @@ def guarded (act : IO Unit) : IO Unit := do
   catch e =>
     try setStatus s!"error: {e}" catch _ => IO.eprintln s!"viewer: {e}"
 
+/-- The events handled while the window waits for a worker (task 13.14b, `State.busy`): view
+events only — renders arriving, scrolling, zooming, resizing, pointer motion — never a command
+that opens, saves, closes or edits. -/
+def busyAllowed : List String :=
+  ["poll", "renderMore", "prefetch", "viewChanged", "resize", "hover", "wheel", "thView",
+   "openPoll", "next", "prev", "prevEnd", "first", "last", "zoom", "rotate"]
+
 /-- `handle`, with every exception shown in the status line instead of escaping into Tk;
-then the menubar and toolbar enabled states are brought up to date (`syncMenus`). -/
+then the menubar and toolbar enabled states are brought up to date (`syncMenus`). Task 13.14b:
+while the window waits for a worker (`State.busy`, `awaitUi`) only `busyAllowed` events are
+handled; a smoke step is put off, any other event dropped with a status note. -/
 def safeHandle (st : IO.Ref State) (args : Array String) : IO Unit := do
+  if let some what := (← st.get).busy then
+    match args.toList with
+    | ["smoke"] =>
+      guarded (discard <| run ["after", "100", "::safepdf::emit smoke"])
+      return
+    | k :: _ =>
+      if !busyAllowed.contains k then
+        guarded (setStatus s!"{what}...: wait until it has finished")
+        return
+    | [] => return
   guarded (handle st args)
   guarded (syncMenus st)
 
@@ -11152,22 +12206,45 @@ def workerStart : IO Worker.Protocol.StartConfig := do
   return { limits, noSubst, home, fontDirs := ← Fonts.userDirs,
            memLimitMiB := Budget.ceilings.workerMemMiB, cpuLimitS := Budget.ceilings.workerCpuS }
 
-/-- Starts the document worker session (task 12.2c), or says why pages render in this process:
-`SAFEPDF_VIEWER_WORKER=0`, or no worker executable (a development build of only the viewer;
-the viewer keeps working, with the reason in the status line). In smoke mode
-`SAFEPDF_WORKER_DEADLINE_MS` sets the deadline (`smokeWorker` sets the test hook's variable of
-the workers it starts, `Worker.TestHooks`). -/
-def startWorker (smoke : Bool) : IO (Option Worker.Session × String) := do
-  if (← IO.getEnv "SAFEPDF_VIEWER_WORKER") == some "0" then
-    return (none, "pages render in this process (SAFEPDF_VIEWER_WORKER=0)")
-  let exe ← workerExe
+/-- **Starts the document worker session** (task 12.2c), or says why there is none. Task 13.14a
+(ledger Decision 13.12, `Fallback`): a release build always uses the worker —
+`SAFEPDF_VIEWER_WORKER=0` is ignored there (said on the status line) and a missing worker
+executable means no session, so every open is refused with that reason (as the macOS app
+does). Only where `Fallback.allowed` (the development build `viewer-dev`) do
+`SAFEPDF_VIEWER_WORKER=0` and a missing executable give the in-process fallback, and the status
+line always says so. Returns the session, the status note and whether everything runs in this
+process. In smoke mode `SAFEPDF_WORKER_DEADLINE_MS` sets the deadline and
+`SAFEPDF_VIEWER_WORKER_EXE` another worker executable (to test a missing one; `smokeWorker`
+sets the test hook's variable of the workers it starts, `Worker.TestHooks`); task 13.c7: every
+worker stopped for the deadline is logged on stderr and `SAFEPDF_WORKER_ABORT_FIRST_MS` (set by
+`scripts/sanitize.sh`) stops it with `SIGABRT` first (`SessionConfig.abortFirstMs`). -/
+def startWorker (smoke : Bool) : IO (Option Worker.Session × String × Option Fallback.Ops) := do
+  let fallback ← Fallback.installed.get
+  let off := (← IO.getEnv "SAFEPDF_VIEWER_WORKER") == some "0"
+  if off && fallback.isSome then
+    return (none, "development build: pages render in this process (SAFEPDF_VIEWER_WORKER=0)", fallback)
+  let exe ← match ← (if smoke then IO.getEnv "SAFEPDF_VIEWER_WORKER_EXE" else pure none) with
+    | some e => pure (e : System.FilePath)
+    | none => workerExe
   if !(← exe.pathExists) then
-    return (none, s!"no document worker at {exe}: pages render in this process")
+    if fallback.isSome then
+      return (none, s!"development build: no document worker at {exe}, pages render in this process", fallback)
+    return (none, s!"no document worker at {exe} (this viewer opens documents only through it)", none)
   let deadlineMs ← if smoke then
       pure (((← IO.getEnv "SAFEPDF_WORKER_DEADLINE_MS").bind String.toNat?).getD workerDeadlineMs)
     else pure workerDeadlineMs
-  let ses ← Worker.Session.start { exe, limits, deadlineMs, start := ← workerStart }
-  return (some ses, "")
+  -- Task 13.c7, smoke mode only: a worker stopped for the deadline is logged on stderr, and
+  -- under scripts/sanitize.sh (`SAFEPDF_WORKER_ABORT_FIRST_MS`) gets SIGABRT first, so the
+  -- sanitizer build's worker writes its stack to its log (`Worker.Client.stopOverdue`).
+  let abortFirstMs ← if smoke then
+      pure (((← IO.getEnv "SAFEPDF_WORKER_ABORT_FIRST_MS").bind String.toNat?).getD 0)
+    else pure 0
+  let ses ← Worker.Session.start { exe, limits, deadlineMs, start := ← workerStart,
+                                   abortFirstMs, logStops := smoke }
+  let note := if off then
+      "SAFEPDF_VIEWER_WORKER=0 ignored: only a development build renders in this process"
+    else ""
+  return (some ses, note, none)
 
 /-- Parses a window size `WxH` (`SAFEPDF_VIEWER_GEOMETRY`), each side 200–10000 pixels. -/
 def parseGeometry (g : String) : Option (Nat × Nat) :=
@@ -11263,8 +12340,11 @@ def mainWith (args : List String) (init : IO.Ref State → IO Unit) : IO UInt32 
   -- mode until they are done (the steps look at the pages at once), except in the `async` test.
   let syncWaitMs := if smokeDir.isNone || smokeMode == "async" then
     some (if smokeMode == "async" then 0 else 100) else none
-  let (worker, workerNote) ← startWorker smokeDir.isSome
-  let st ← IO.mkRef ({ smokeDir, smokeMode, subst, syncWaitMs, worker, workerNote } : State)
+  let (worker, workerNote, inproc) ← startWorker smokeDir.isSome
+  -- Task 13.14a: an open waits for the worker's facts at most 100 ms (smoke mode: until done).
+  let openWaitMs := if smokeDir.isNone then some 100 else none
+  let st ← IO.mkRef ({ smokeDir, smokeMode, subst, syncWaitMs, worker, workerNote, inproc,
+                       openWaitMs } : State)
   Shim.setEmitHandler (safeHandle st)
   try
     discard <| Shim.eval setupScript
@@ -11311,8 +12391,10 @@ def mainWith (args : List String) (init : IO.Ref State → IO Unit) : IO UInt32 
   guarded (syncMenus st)
   if smokeDir.isSome then discard <| run ["after", "300", "::safepdf::emit smoke"]
   Shim.mainLoop
-  -- Task 12.2c: the worker is killed with the window (waited for at most 2 s).
+  -- Task 12.2c: the worker is killed with the window (waited for at most 2 s); task 13.14b:
+  -- the preview session's too.
   if let some w := (← st.get).worker then w.shutdown
+  if let some w := (← st.get).previewWorker then w.shutdown
   return 0
 
 /-- Runs the viewer (`mainWith` without an `init`): opens the file named in `args`, else asks

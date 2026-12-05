@@ -9,13 +9,14 @@ asks of a viewer, so the contract can be checked with `biblean open KEY --reader
 viewer --biblean --self-test'` (`scripts/biblean-contract.sh`) and with our stub server,
 without a display. Unverified shell code; it reuses the launch (`Launch.openFromBibLean`),
 the annotation conversion (`Annots`), the detection (`Text`) and the Phase 9 writer
-(`Save.build`) exactly as the window does.
+(`Save.build`, run by the document worker since task 13.14b: `Launch.Opened.saveBytes`) exactly
+as the window does.
 
 **The sequence** (`run`):
 
 1. **Launch** (`Launch.openFromBibLean`): the token from file descriptor 3, `BIBLEAN_SERVER`,
    `BIBLEAN_ATTACHMENT`, `BIBLEAN_PAGE` / `--page N`; `GET /api/attachments/{key}/file` into
-   `Api.openBytes`, `GET /api/items/{key}` (stored annotations, parent, title).
+   the document worker (`Launch.openInWorker`, task 13.14a), `GET /api/items/{key}` (stored annotations, parent, title).
 2. **Two deterministic marks on page 1** (`addSelfTestMarks`): a yellow highlight over the first
    word of page 1 (`Select.wordAt` on the page's glyph cells; on a page without text, the
    fixed box `fallbackQuad` near the CropBox's upper-left corner) and a yellow note with the
@@ -35,7 +36,8 @@ the annotation conversion (`Annots`), the detection (`Text`) and the Phase 9 wri
    (`200` expected).
 5. **`PUT /api/attachments/{key}/file`** with the re-saved file: `Save.build` (the incremental
    update of Plan S8/C7, checked by reopening it strictly and reading the marks back) of the
-   store's unsaved marks; the answer must be `200`. When every mark is already in the file the
+   store's unsaved marks — since task 13.14b the worker's `saveBuild` update appended to the
+   bytes read and checked by `strictCheck` in a fresh worker (`Launch.Opened.saveBytes`); the answer must be `200`. When every mark is already in the file the
    step is skipped (`put: skipped …`): bib-lean would only store an identical revision.
 
 **Output** (stdout; one `name: value` line per step, then the verdict line
@@ -172,7 +174,7 @@ def run (argPage : Option Nat) : IO UInt32 := do
     | .ok o => pure o
   let fmt (x : Option Nat) : String := (x.map toString).getD "none"
   let envPage ← IO.getEnv "BIBLEAN_PAGE"
-  IO.println s!"key: {o.session.key}\npages: {o.document.pageCount}\nbytes: {o.bytes.size}\n\
+  IO.println s!"key: {o.session.key}\npages: {o.pageCount}\nbytes: {o.bytes.size}\n\
     sha256: {hexOf (SafePdf.Core.Crypt.Sha2.sha256 o.bytes)}\n\
     page-env: {if envPage.isNone then "unset" else fmt (Launch.pageOf? envPage)}\n\
     page-arg: {fmt argPage}\npage: {fmt o.page}"
@@ -180,19 +182,20 @@ def run (argPage : Option Nat) : IO UInt32 := do
   let failed (step msg : String) : IO Unit := do
     IO.println s!"{step}: {msg}"
     failures.modify (·.push step)
-  let d := o.document
-  if d.pageCount == 0 then
+  if o.pageCount == 0 then
     IO.println "viewer self-test: FAILED (the document has no pages)"
+    o.worker.shutdown
     return 1
   -- 2. The marks.
   let y ← Annots.Sync.create o
-  let s0 ← y.load (Store.load (Save.readMarks d.doc d.limits))
+  -- Task 13.14a: the marks read back from the file come with the worker's facts.
+  let s0 ← y.load (Store.load o.facts.marks)
   let pi ← y.pageInfo 0
   let (s, added) := addSelfTestMarks pi s0
   IO.println s!"marks: {added} added, {s.marks.size} in all, {s.unsaved.length} not yet in the file"
   -- 3. The annotation set.
   let mut infos : Array Annots.PageInfo := #[]
-  for i in [0:d.pageCount] do
+  for i in [0:o.pageCount] do
     let pi ← if s.marks.any (·.page == i) then y.pageInfo i else pure default
     infos := infos.push pi
   let body := Annots.bodyOf (fun i => infos.getD i default) s (← y.state.get).passthrough
@@ -209,8 +212,8 @@ def run (argPage : Option Nat) : IO UInt32 := do
     | none => failed "annotations" s!"{statusText st ans}, no keys in the answer"
   -- 4. Detection (pages 1–2) and the full text.
   let mut pages : Array String := #[]
-  for i in [0:min d.pageCount BibLean.Text.maxFulltextPages] do
-    pages := pages.push (BibLean.Text.pageTextOf d i)
+  for i in [0:min o.pageCount BibLean.Text.maxFulltextPages] do
+    pages := pages.push (← BibLean.Text.pageTextOf o.worker Launch.docId i)
   match BibLean.Text.detectedBody (BibLean.Text.detect pages.toList) with
   | none => IO.println "detected: none found"
   | some db =>
@@ -231,7 +234,9 @@ def run (argPage : Option Nat) : IO UInt32 := do
   if s.unsaved.isEmpty then
     IO.println "put: skipped (every mark is already in the file)"
   else
-    match ← Save.buildNow d.limits d.doc s with
+    -- Task 13.14b: Save through the document worker (`saveBuild`, then `strictCheck` in a
+    -- fresh worker), as the window's Save to library.
+    match ← o.saveBytes s with
     | .error e => failed "put" s!"cannot re-save: {e}"
     | .ok (bytes, got, _) =>
       if bytes.size > Annots.maxPutBytes then
@@ -245,6 +250,9 @@ def run (argPage : Option Nat) : IO UInt32 := do
               {got.length} marks in the file)"
           else failed "put" (statusText st ans)
   let fs ← failures.get
+  -- Task 13.14a: the document worker session ends here (its dispatcher is a dedicated task
+  -- the runtime would wait for).
+  o.worker.shutdown
   if fs.isEmpty then
     IO.println "viewer self-test: ok"
     return 0

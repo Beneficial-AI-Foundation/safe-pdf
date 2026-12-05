@@ -118,14 +118,14 @@ def thumbScale (w h : USize) : UInt32 := (thumbScaleFor (w.toNat * h.toNat * 4))
 /-- **The thumbnail of page `i`** of an open document with the user's extra rotation of `q`
 quarter turns, as the Tk viewer computes it (`pageSizeRot`, `Sidebar.thumbSize`, `thumbZoom`):
 the page's crop box with `/Rotate` plus the user rotation, its size in points, the thumbnail's
-size in pixels at 1x and its zoom `thumbW / width` (1 for a degenerate page). Out: width,
-height, zoom numerator, zoom denominator (eight bytes each); empty when `i` is out of range or
-`q` above 3. -/
+size in pixels at 1x and its zoom `thumbW / width` (1 for a degenerate page). The crop box and
+`/Rotate` are the worker's open-time facts (task 13.15). Out: width, height, zoom numerator, zoom
+denominator (eight bytes each); empty when `i` is out of range or `q` above 3. -/
 @[export safepdf_lean_doc_thumb]
 def docThumb (d : V2.Handle) (i : USize) (q : UInt8) : ByteArray :=
-  match d.api.page i.toNat, V2.rotOfQuarters q.toNat with
-  | .ok p, some r =>
-    let (pw, ph) := View.boxSize (Raster.Geom.rotAdd p.rotate r) (Raster.Geom.Box.ofRect p.cropBox)
+  match d.pages[i.toNat]?, V2.rotOfQuarters q.toNat with
+  | some ⟨crop, some rot, _⟩, some r =>
+    let (pw, ph) := View.boxSize (Raster.Geom.rotAdd rot r) crop
     let (w, h) := Sidebar.thumbSize pw ph
     let z : Rat := if pw ≤ 0 then 1 else (Sidebar.thumbW : Rat) / pw
     [w, h, z.num.toNat, z.den].foldl Flat.putU64 .empty

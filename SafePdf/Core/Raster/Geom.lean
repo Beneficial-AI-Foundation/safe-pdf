@@ -92,6 +92,186 @@ structure Aff where
   f : Rat
   deriving DecidableEq, Repr, Inhabited
 
+/-! ## Small rationals in 64 bits (task 13.20)
+
+Core's `Rat.mul` and `Rat.add` normalise with `Nat.gcd`, and the compiled `lean_nat_gcd` goes
+through GMP even for small arguments (task 13.19), so every product of glyph matrices
+(`Aff.mul`, once or twice per Type 3 glyph) cost several GMP round trips. `qmulW` and
+`qaddW` compute the same normalised rationals in 64 bits when numerators and denominators are
+at most `2³¹ − 1` in absolute value (`Content.fits31`; products then stay below `2⁶²`, sums
+below `2⁶³`), with the gcd by Euclid's algorithm on `UInt64` (`gcdQ`), and are the core
+operation otherwise (`qmulW_eq`, `qaddW_eq`). `Aff.mul` is compiled as `Aff.mulW` through
+them (`Aff.mul_eq_mulW`, a `@[csimp]` lemma). -/
+
+/-- `Nat.gcd` by Euclid's algorithm on `UInt64` with fuel; `0` when the fuel runs out
+(`gcdQ_eq`; 96 steps suffice for 64-bit inputs). -/
+def gcdQ : Nat → UInt64 → UInt64 → UInt64
+  | 0, _, _ => 0
+  | f + 1, a, b => if b = 0 then a else gcdQ f b (a % b)
+
+/-- `gcdQ` computes `Nat.gcd` whenever it returns a non-zero value. -/
+theorem gcdQ_eq : ∀ (f : Nat) (a b : UInt64), gcdQ f a b ≠ 0 →
+    (gcdQ f a b).toNat = Nat.gcd a.toNat b.toNat
+  | 0, _, _, h => absurd rfl h
+  | f + 1, a, b, h => by
+    simp only [gcdQ] at h ⊢
+    split
+    · next hb => subst hb; simp
+    · next hb =>
+      simp only [hb, ↓reduceIte] at h
+      rw [gcdQ_eq f b (a % b) h, UInt64.toNat_mod, Nat.gcd_comm a.toNat b.toNat,
+        Nat.gcd_rec b.toNat a.toNat, Nat.gcd_comm]
+
+/-- `n / d` as a normalised `Rat`, the gcd taken in 64 bits (`ratQ_eq`: it is `mkRat n d`). -/
+def ratQ (n d : UInt64) : Rat :=
+  if h : gcdQ 96 n d ≠ 0 ∧ d.toNat ≠ 0 then
+    { num := ((n / gcdQ 96 n d).toNat : Int), den := (d / gcdQ 96 n d).toNat
+      den_nz := by
+        rw [UInt64.toNat_div, gcdQ_eq 96 n d h.1]
+        exact Nat.ne_of_gt (Nat.div_pos (Nat.gcd_le_right _ (Nat.pos_of_ne_zero h.2))
+          (Nat.gcd_pos_of_pos_right _ (Nat.pos_of_ne_zero h.2)))
+      reduced := by
+        rw [Int.natAbs_natCast, UInt64.toNat_div, UInt64.toNat_div, gcdQ_eq 96 n d h.1]
+        exact Nat.coprime_div_gcd_div_gcd (Nat.gcd_pos_of_pos_right _ (Nat.pos_of_ne_zero h.2)) }
+  else mkRat (n.toNat : Int) d.toNat
+
+/-- `ratQ` is `mkRat`. -/
+theorem ratQ_eq (n d : UInt64) : ratQ n d = mkRat (n.toNat : Int) d.toNat := by
+  unfold ratQ
+  split
+  · next h =>
+    have hg := gcdQ_eq 96 n d h.1
+    simp only [Rat.mkRat_def, h.2, ↓reduceDIte, Rat.normalize_eq, UInt64.toNat_div, hg,
+      Int.natAbs_natCast]
+    congr 1
+  · rfl
+
+/-- `±n / d` as a normalised `Rat` (`sratQ_eq`). -/
+@[inline] def sratQ (neg : Bool) (n d : UInt64) : Rat := if neg then -ratQ n d else ratQ n d
+
+/-- `sratQ` is `mkRat` of the signed numerator. -/
+theorem sratQ_eq (neg : Bool) (n d : UInt64) :
+    sratQ neg n d = mkRat (if neg then -(n.toNat : Int) else (n.toNat : Int)) d.toNat := by
+  unfold sratQ
+  cases neg
+  · simp only [Bool.false_eq_true, ↓reduceIte, ratQ_eq]
+  · simp only [↓reduceIte, ratQ_eq, Rat.neg_mkRat]
+
+/-- `|x|` of a 64-bit integer as an unsigned value (exact unless `x = −2⁶³`). -/
+@[inline] def absQ64 (x : Int64) : UInt64 := if x < 0 then (-x).toUInt64 else x.toUInt64
+
+/-- `absQ64 x = |x|` for `x ≠ −2⁶³`. -/
+theorem absQ64_toNat (x : Int64) (hx : x.toInt.natAbs < 2 ^ 63) :
+    (absQ64 x).toNat = x.toInt.natAbs := by
+  unfold absQ64
+  split
+  · next h =>
+    have hlt : x.toInt < 0 := Int64.lt_iff_toInt_lt.mp h
+    have hn : (-x).toInt = -x.toInt := by
+      rw [Int64.toInt_neg]; apply Int.bmod_eq_of_le <;> omega
+    have h0 : 0 ≤ -x := by apply Int64.le_iff_toInt_le.mpr; rw [hn]; simp; omega
+    rw [Int64.toNat_toUInt64_of_le h0, Int64.toNatClampNeg, hn]; omega
+  · next h =>
+    have hge : 0 ≤ x := by
+      apply Int64.le_iff_toInt_le.mpr
+      have : ¬ x.toInt < (0 : Int64).toInt := fun h' => h (Int64.lt_iff_toInt_lt.mpr h')
+      simp at this ⊢; omega
+    have : 0 ≤ x.toInt := by have := Int64.le_iff_toInt_le.mp hge; simpa using this
+    rw [Int64.toNat_toUInt64_of_le hge, Int64.toNatClampNeg]; omega
+
+/-- Numerator and denominator of `q` within `±(2³¹ − 1)` (unboxed in compiled code). -/
+@[inline] def small31 (q : Rat) : Bool := Content.fits31 q.num && q.den ≤ 2147483647
+
+/-- A rational with 64-bit numerator `n` (`|n| < 2⁶³`) and denominator `d > 0`, normalised:
+`sratQ` of the sign and absolute value of `n` is `mkRat n.toInt d.toNat`. -/
+theorem sratQ_abs (n : Int64) (d : UInt64) (hn : n.toInt.natAbs < 2 ^ 63) :
+    sratQ (decide (n < 0)) (absQ64 n) d = mkRat n.toInt d.toNat := by
+  rw [sratQ_eq, absQ64_toNat n hn]
+  congr 1
+  have e : decide (n < 0) = decide (n.toInt < 0) := by
+    simp only [Int64.lt_iff_toInt_lt, Int64.toInt_zero]
+  rw [e]
+  split
+  · next h => simp only [decide_eq_true_eq] at h; omega
+  · next h => simp only [decide_eq_true_eq] at h; omega
+
+/-- A 64-bit copy of a `small31` numerator is exact. -/
+theorem small31_num {q : Rat} (h : small31 q = true) :
+    q.num.toInt64.toInt = q.num ∧ q.num.natAbs ≤ 2147483647 := by
+  simp only [small31, Bool.and_eq_true, decide_eq_true_eq] at h
+  have h1 := Content.fits31_iff.mp h.1
+  exact ⟨Content.toInt64_toInt (by omega) (by omega), h1⟩
+
+/-- A 64-bit copy of a `small31` denominator is exact. -/
+theorem small31_den {q : Rat} (h : small31 q = true) :
+    (q.den : Int).toInt64.toInt = q.den ∧ q.den.toUInt64.toNat = q.den ∧ q.den ≤ 2147483647 := by
+  simp only [small31, Bool.and_eq_true, decide_eq_true_eq] at h
+  have h2 := h.2
+  refine ⟨Content.toInt64_toInt (by omega) (by omega), ?_, h2⟩
+  simp only [Nat.toUInt64, UInt64.toNat_ofNat']; omega
+
+/-- `a * b` in 64 bits when both are `small31` (`qmulW_eq`), else `Rat.mul`. -/
+def qmulW (a b : Rat) : Rat :=
+  if small31 a && small31 b then
+    let n := a.num.toInt64 * b.num.toInt64
+    sratQ (decide (n < 0)) (absQ64 n) (a.den.toUInt64 * b.den.toUInt64)
+  else a * b
+
+/-- `qmulW` is `Rat.mul`. -/
+theorem qmulW_eq (a b : Rat) : qmulW a b = a * b := by
+  unfold qmulW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨na, ba⟩ := small31_num h.1
+    obtain ⟨nb, bb⟩ := small31_num h.2
+    obtain ⟨-, da, da'⟩ := small31_den h.1
+    obtain ⟨-, db, db'⟩ := small31_den h.2
+    have mb := Content.mul_bound31 ba bb
+    have hn : (a.num.toInt64 * b.num.toInt64).toInt = a.num * b.num := by
+      rw [Int64.toInt_mul, na, nb]; exact Content.bmod64 (by omega) (by omega)
+    have hd : (a.den.toUInt64 * b.den.toUInt64).toNat = a.den * b.den := by
+      rw [UInt64.toNat_mul, da, db, Nat.mod_eq_of_lt]
+      have := Nat.mul_le_mul da' db'
+      omega
+    dsimp only
+    rw [sratQ_abs _ _ (by rw [hn]; omega), hn, hd, Rat.mul_def']
+  · rfl
+
+/-- `a + b` in 64 bits when both are `small31` (`qaddW_eq`), else `Rat.add`. -/
+def qaddW (a b : Rat) : Rat :=
+  if small31 a && small31 b then
+    let n := a.num.toInt64 * (b.den : Int).toInt64 + b.num.toInt64 * (a.den : Int).toInt64
+    sratQ (decide (n < 0)) (absQ64 n) (a.den.toUInt64 * b.den.toUInt64)
+  else a + b
+
+/-- `qaddW` is `Rat.add`. -/
+theorem qaddW_eq (a b : Rat) : qaddW a b = a + b := by
+  unfold qaddW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨na, ba⟩ := small31_num h.1
+    obtain ⟨nb, bb⟩ := small31_num h.2
+    obtain ⟨ia, da, da'⟩ := small31_den h.1
+    obtain ⟨ib, db, db'⟩ := small31_den h.2
+    have m1 := Content.mul_bound31 ba (show ((b.den : Int)).natAbs ≤ 2147483647 by omega)
+    have m2 := Content.mul_bound31 bb (show ((a.den : Int)).natAbs ≤ 2147483647 by omega)
+    have p1 : (a.num.toInt64 * (b.den : Int).toInt64).toInt = a.num * b.den := by
+      rw [Int64.toInt_mul, na, ib]; exact Content.bmod64 (by omega) (by omega)
+    have p2 : (b.num.toInt64 * (a.den : Int).toInt64).toInt = b.num * a.den := by
+      rw [Int64.toInt_mul, nb, ia]; exact Content.bmod64 (by omega) (by omega)
+    have hn : (a.num.toInt64 * (b.den : Int).toInt64 + b.num.toInt64 * (a.den : Int).toInt64).toInt =
+        a.num * b.den + b.num * a.den := by
+      rw [Int64.toInt_add, p1, p2]; exact Content.bmod64 (by omega) (by omega)
+    have hd : (a.den.toUInt64 * b.den.toUInt64).toNat = a.den * b.den := by
+      rw [UInt64.toNat_mul, da, db, Nat.mod_eq_of_lt]
+      have := Nat.mul_le_mul da' db'
+      omega
+    dsimp only
+    rw [sratQ_abs _ _ (by rw [hn]; omega), hn, hd, Rat.add_def']
+  · rfl
+
 namespace Aff
 
 /-- Two matrices are equal when their six entries are. -/
@@ -114,6 +294,22 @@ def mul (m n : Aff) : Aff where
   d := m.c * n.b + m.d * n.d
   e := m.e * n.a + m.f * n.c + n.e
   f := m.e * n.b + m.f * n.d + n.f
+
+/-- `mul` through the 64-bit rational operations `qmulW`, `qaddW` (task 13.20; equal to `mul`,
+`mul_eq_mulW`). -/
+def mulW (m n : Aff) : Aff where
+  a := qaddW (qmulW m.a n.a) (qmulW m.b n.c)
+  b := qaddW (qmulW m.a n.b) (qmulW m.b n.d)
+  c := qaddW (qmulW m.c n.a) (qmulW m.d n.c)
+  d := qaddW (qmulW m.c n.b) (qmulW m.d n.d)
+  e := qaddW (qaddW (qmulW m.e n.a) (qmulW m.f n.c)) n.e
+  f := qaddW (qaddW (qmulW m.e n.b) (qmulW m.f n.d)) n.f
+
+/-- **The compiler runs `Aff.mul` as `Aff.mulW`**: they are equal (declared before the `Mul`
+instance so that the instance's code uses `mulW` too). -/
+@[csimp] theorem mul_eq_mulW : @mul = @mulW := by
+  funext m n
+  simp only [mul, mulW, qmulW_eq, qaddW_eq]
 
 instance : Mul Aff := ⟨mul⟩
 
