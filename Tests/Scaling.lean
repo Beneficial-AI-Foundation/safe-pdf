@@ -2,6 +2,7 @@ import SafePdf
 import SafePdf.Core.Write.Annots
 import SafePdf.Shell.App.Xfdf
 import SafePdf.Shell.App.Save
+import SafePdf.Shell.App.BibLean.Annots
 import SafePdf.Shell.App.Select
 import SafePdf.Shell.Worker.Protocol
 import SafePdf.Shell.Views.Objects
@@ -912,10 +913,68 @@ def failedHeadersP : Probe where
       let errs := d.foldl (fun k f => match f.outcome with | .err _ => k + 1 | .ok _ => k) 0
       (d.size == n && errs == n, d.size + errs)
 
+/-! ## Probe added by 13.55 -/
+
+open SafePdf.Shell.App in
+/-- `n` marks on page 0 (ids `i + 1`, every box distinct): in groups of four a highlight, its
+comment (a note on the same quads), a note at a point and free text. -/
+def pageMarksOf (n : Nat) : List Marks.Mark := (List.range n).map fun i =>
+  let x : Rat := ((i / 4 % 50 * 12 : Nat) : Rat)
+  let y : Rat := ((i / 200 * 12 : Nat) : Rat)
+  let b : Raster.Geom.Box := ⟨x, y, x + 10, y + 10⟩
+  match i % 4 with
+  | 0 => ⟨i + 1, 0, .yellow, .highlight [b]⟩
+  | 1 => ⟨i + 1, 0, .green, .note s!"comment {i}" (.quads [b])⟩
+  | 2 => ⟨i + 1, 0, .blue, .note s!"note {i}" (.point ⟨x, y⟩)⟩
+  | _ => ⟨i + 1, 0, .yellow, .freeText s!"text {i}" ⟨x, y⟩ 10 (0, 0, 255)⟩
+
+open SafePdf.Shell.App in
+/-- The probe of task 13.55: drawing and listing a page of `n` marks. The first half of the
+marks is saved (every third of them recoloured, so saved and changed), the second half new.
+Timed: what the Tk viewer's `drawOverlay`/`drawMarks` and the macOS `FfiMarks.list` compute
+before the per-mark output — the facts once (`Store.markFacts` with `Xfdf.CommentIndex`, and the
+changed ids as a set) and then, for every mark of the page, whether it is saved, a comment and
+changed (they asked `Store.isSaved`, a scan of `saved`, and `Store.isComment`, a scan of the
+page, per mark) — and bib-lean's send and load of the same page (`Annots.bodyOf`, whose
+`neutralOfMark` scanned the store per mark, and `Annots.mergeStored` of the sent elements, which
+ran `find?`, `restore` and `noteOn` per element). Checked: the counts, the facts against
+`Store.isSaved`/`isComment` on the first 64 marks, and the merge giving back `n` marks. -/
+def marksPageP : Probe where
+  name := "marks-page"
+  entry := "markFacts (drawMarks, FfiMarks.list) + Annots.bodyOf + mergeStored"
+  n0 := 1000
+  maxN := 262144
+  setup n :=
+    let ms := pageMarksOf n
+    let half := ms.take (n / 2)
+    let changedMs := half.filter (·.id % 3 == 0)
+    let s := ((Marks.Store.load half).restoreAll (changedMs.map ({ · with color := .red }))).restoreAll
+      (ms.drop (n / 2))
+    let info (_ : Nat) : BibLean.Annots.PageInfo := ⟨⟨0, 0, 612, 792⟩, #[]⟩
+    let stored := match BibLean.Http.parseJson (BibLean.Annots.bodyOf info s #[]).toUTF8 with
+      | .ok (.arr xs) => xs
+      | _ => #[]
+    let expSaved := half.length
+    let expComments := (ms.filter fun m => m.isNote && m.quads.length == 1).length
+    let expChanged := changedMs.length
+    prep (s, stored) fun (s, stored) =>
+      let f := s.markFacts (Xfdf.CommentIndex.ofStore s).commentOf
+      let changed : Std.TreeSet Nat compare := s.changedSaved.foldl (fun t m => t.insert m.id) ∅
+      let (sv, cm, ch) := (s.onPage 0).foldl (fun (a, b, c) m =>
+        (a + (if f.isSaved m.id then 1 else 0), b + (if f.isComment m then 1 else 0),
+          c + (if f.isSaved m.id && changed.contains m.id then 1 else 0))) (0, 0, 0)
+      let agree := (s.marks.toList.take 64).all fun m =>
+        f.isSaved m.id == s.isSaved m.id && f.isComment m == s.isComment m
+      let body := BibLean.Annots.bodyOf info s #[]
+      let (s2, other) := BibLean.Annots.mergeStored stored {}
+      (sv == expSaved && cm == expComments && ch == expChanged && agree &&
+          s2.marks.size == n && other.isEmpty && stored.size == 3 * n / 4,
+        sv + cm + ch + body.length + s2.marks.size)
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
-    cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP]
+    cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do
