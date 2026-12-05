@@ -64,7 +64,7 @@ simply looks pre-glass there.
 | Status line (bottom strip) | no status bar (modern apps have none): page/zoom live in the subtitle; render notes, open-settings notes, "zoom limited to 10 Mpx", errors appear as a **transient glass pill** overlay (bottom centre, fades out); persistent flags (`repaired`, encryption) as a small titlebar accessory; the full-screen identity line stays as its own overlay (12.5 requires it) |
 | Selection fill `#3874f2` at 35 % | the user's **accent colour** at 35 % over the same `Select.selBands` geometry (falls back to the Tk blue for the default accent); I-beam/hand/crosshair via `NSCursor` from `Toolbar.cursorFor` |
 | Selection bubble (Tk window) | a floating glass bar (`NSGlassEffectView`, `NSVisualEffectView` before 26) with SF Symbol buttons; same contents and rules |
-| Highlight pop-over, note popup | `NSPopover` anchored to the button / the mark; ⌘Return / Escape / ⌘. as today |
+| Highlight pop-over, note popup | `NSPopover` anchored to the button / the mark; the note editor's modes as Tk since Phase 16 (read-only first, Return saves, ⌘Return newline, Escape / ⌘. discard or close; below) |
 | Right-click menu | `NSMenu` context menu, same items |
 | Menubar built from `Menu.lean` | real `NSMenu` menubar **built from the same exported table** (labels, key equivalents, enabled rules); a proper application menu (About SafePDF, Hide, Quit); File/Edit/View/Go plus the standard Window and Help menus |
 | Dialogs (Tk message boxes, file dialogs) | `NSOpenPanel`/`NSSavePanel` (UTType `pdf`), `NSAlert` as **document-modal sheets** (Save / Don't Save / Cancel, external link, first overwrite) |
@@ -188,6 +188,30 @@ distance; immediate with "Reduce motion").
   mode, as 10.16 established for Tk); the viewer corpus session re-run natively.
 * **11.6 — Feel pass with the human** (§5's checklist); fix what feels off; record the
   verdict in the ledger.
+
+Phase 16 (notes UX, issue #32; task 16.5, Decisions 16.1 and 16.4/16.5), the same behaviour as
+the Tk viewer through the C API:
+
+* **The icon**: the rounded sticky note of 16.1(b), 14 × 14 page units (a rounded square in the
+  note's colour, the upper-right corner folded, outlined `#3b3b44`, two text lines). `NoteIcon`
+  draws it from the path texts of `safepdf_marks_note_glyph` (`Core.Write.Annots.noteGlyph`, the
+  one geometry of the saved appearance and the Tk icon), scaled with the zoom.
+* **The drag**: a press on a note's icon box seals the history; past
+  `TextController.clickSlop` the icon follows the pointer (a note on text keeps its dashed quads,
+  a dashed leader line runs from the first quad to the icon); the release moves the note by the
+  distance dragged (`safepdf_marks_move_note`: a point note its point, a note on text — a
+  highlight's comment too — only its icon), one undo step, status "note moved (⌘Z puts it
+  back)". Less movement is a click: the editor opens read-only. Save writes the moved icon box as
+  a note's `/Rect` and, for a highlight's comment, as its popup's `/Rect`
+  (`docs/deviations-from-spec.md` D-004).
+* **The editor's modes** (`safepdf_marks_note_event`, the mode kept in the store): an
+  `NSPopover` that opens read-only (Edit, Delete); a just-created note opens in edit (Save,
+  Cancel). Double click in the text or Edit → edit; in edit Return or Save saves and goes back
+  to read-only (the popover stays), ⌘Return inserts a newline, Escape / ⌘. / Cancel discard the
+  edits; read-only, Escape closes. A click away (the popover's transient close) saves an edit
+  and closes; a note left blank is deleted.
+* **Not as Tk**: a double click on a note's *icon* does not open it in edit (Tk does): the
+  second press closes the transient popover again (recorded by 16.6 for a follow-up).
 
 ## 5. Acceptance
 
