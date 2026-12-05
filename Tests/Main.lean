@@ -50,6 +50,7 @@ import Tests.Der
 import Tests.Sha1
 import Tests.Ecdsa
 import Tests.X509
+import Tests.Cms
 import Tests.SigCoverage
 import Tests.WorkerConfinement
 import Tests.Scaling
@@ -124,6 +125,7 @@ def suites : List Suite :=
     { name := "sha1", run := SafePdf.Tests.Sha1.run },
     { name := "ecdsa", run := SafePdf.Tests.Ecdsa.run },
     { name := "x509", run := SafePdf.Tests.X509.run },
+    { name := "cms", run := SafePdf.Tests.Cms.run },
     { name := "sig-coverage", run := SafePdf.Tests.SigCoverage.run },
     { name := "scaling", run := SafePdf.Tests.Scaling.run } ]
 

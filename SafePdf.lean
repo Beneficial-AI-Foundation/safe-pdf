@@ -100,6 +100,7 @@ import SafePdf.Spec.Der
 import SafePdf.Core.Der
 import SafePdf.Core.Sig.Coverage
 import SafePdf.Core.Sig.X509
+import SafePdf.Core.Sig.Cms
 import SafePdf.Spec.PrefixStableRev
 import SafePdf.Spec.SigCoverage
 import SafePdf.Core.Annot
