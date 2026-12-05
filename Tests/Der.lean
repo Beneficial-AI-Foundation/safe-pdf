@@ -27,7 +27,12 @@ Tests of `SafePdf.Core.Der` against hand-made encodings, real certificates and a
   (`24c59d8b…4639`, recovered from the signature with `openssl pkeyutl -verifyrecover`);
 * **spec agreement** (sanity check of `parseIn_spec`, which is proven): on every truncation of
   the CMS fixture and on single-byte mutations of the EC certificate, `Core.Der.parse` and
-  `Spec.Der.decodeExact` accept the same inputs with the same values.
+  `Spec.Der.decodeExact` accept the same inputs with the same values;
+* **typed values** (task 14.16; sanity checks of the proven round trips and accessor
+  equations): INTEGER and OBJECT IDENTIFIER encoder vectors, `decInt ∘ encInt` on 20 801
+  integers, every valid INTEGER / OBJECT IDENTIFIER / BIT STRING content of one or two bytes
+  re-encoded, UTCTime/GeneralizedTime vectors, and on every primitive node of the three
+  fixtures the accessors equal the spec decoders and the typed value's fields.
 -/
 
 namespace SafePdf.Tests.Der
@@ -201,6 +206,147 @@ def path (n : Node) : List Nat → Option Node
   | [] => some n
   | i :: is => (n.child? i).bind (path · is)
 
+/-! ## Typed values (task 14.16) -/
+
+/-- The primitive nodes of a tree, in order. -/
+partial def prims (n : Node) : List Node :=
+  match n with
+  | .prim .. => [n]
+  | .cons _ _ _ _ ks => ks.flatMap prims
+
+/-- All byte lists of length `k` (`256 ^ k` of them; small `k` only). -/
+def allBytes : Nat → List (List UInt8)
+  | 0 => [[]]
+  | k + 1 => (List.range 256).flatMap fun b => (allBytes k).map (b.toUInt8 :: ·)
+
+/-- The accessor/spec agreement checks on a primitive node of `b`: whether they hold, and the
+node's typed kind ("" when it has no typed value). -/
+def nodeTyped (b : ByteArray) (n : Node) : Bool × String :=
+  let w := win b n.cstart n.stop
+  -- the accessors equal the spec decoders on the content window
+  let acc := n.natVal b == Spec.Der.beNat w && n.intVal b == Spec.Der.decInt w &&
+    n.oidArcs b == Spec.Der.decOid w && (n.bitBytes b).data.toList == (Spec.Der.decBits w).2 &&
+    n.contentEq b ⟨w.toArray⟩ &&
+    (n.len == 0 || (n.boolVal b == Spec.Der.decBool w &&
+      n.bitUnused b == (Spec.Der.decBits w).1))
+  match Spec.Der.Value.ofTlv (n.toTlv b) with
+  | none => (acc, "")
+  | some v =>
+    let back := Spec.Der.encode v.toTlv == Spec.Der.encode (n.toTlv b) && v.ok
+    let field := match v with
+      | .int z => (n.intVal b == z && (decide (z < 0) || (n.natVal b : Int) == z), "INTEGER")
+      | .oid a => (n.oidArcs b == a &&
+          n.contentEq b ⟨(Spec.Der.encOid a).toArray⟩, "OBJECT IDENTIFIER")
+      | .bool x => (n.boolVal b == x, "BOOLEAN")
+      | .bits u r => (n.bitUnused b == u && (n.bitBytes b).data.toList == r, "BIT STRING")
+      | .utcTime t => (Spec.Der.encUtc t == w && Spec.Der.utcOk t, "UTCTime")
+      | .genTime t => (Spec.Der.encGen t == w && Spec.Der.genOk t, "GeneralizedTime")
+    (acc && back && field.1, field.2)
+
+/-- The typed-value suite: spec encoder/decoder vectors, exhaustive round trips on short
+contents, and accessor agreement on every primitive node of the fixtures. -/
+def typedSuite : IO Nat := do
+  let mut f := 0
+  -- INTEGER vectors (value, minimal two's complement)
+  let ints : List (Int × List UInt8) :=
+    [(0, [0]), (127, [0x7F]), (128, [0, 0x80]), (255, [0, 0xFF]), (256, [1, 0]), (-1, [0xFF]),
+     (-128, [0x80]), (-129, [0xFF, 0x7F]), (-256, [0xFF, 0x00]), (-32768, [0x80, 0]),
+     (-32769, [0xFF, 0x7F, 0xFF]), (2 ^ 64, [1, 0, 0, 0, 0, 0, 0, 0, 0]),
+     (-(2 ^ 63), [0x80, 0, 0, 0, 0, 0, 0, 0])]
+  for (z, c) in ints do
+    f := f + (← check s!"encInt {z}"
+      (Spec.Der.encInt z == c && Spec.Der.decInt c == z && Spec.Der.contentOk 0x02 c))
+  let mut bad := 0
+  for i in [0:20001] do
+    let z : Int := (i : Int) * 7 - 70000
+    let c := Spec.Der.encInt z
+    if !(Spec.Der.decInt c == z && Spec.Der.contentOk 0x02 c) then bad := bad + 1
+  for k in [0:200] do
+    for z in [(2 : Int) ^ k, 2 ^ k - 1, -(2 ^ k), -(2 ^ k) - 1] do
+      let c := Spec.Der.encInt z
+      if !(Spec.Der.decInt c == z && Spec.Der.contentOk 0x02 c) then bad := bad + 1
+  f := f + (← check s!"decInt ∘ encInt = id on 20 801 integers ({bad} bad)" (bad == 0))
+  -- exhaustive: every content of 1 and 2 bytes
+  let short := allBytes 1 ++ allBytes 2
+  let mut badI := 0
+  let mut badO := 0
+  let mut badB := 0
+  let mut nI := 0
+  let mut nO := 0
+  let mut nB := 0
+  for c in short do
+    if Spec.Der.contentOk 0x02 c then
+      nI := nI + 1
+      let core := (nodeOf (tlv 0x02 c)).map (·.intVal (bs (tlv 0x02 c)))
+      if !(Spec.Der.encInt (Spec.Der.decInt c) == c && core == some (Spec.Der.decInt c)) then
+        badI := badI + 1
+    if Spec.Der.contentOk 0x06 c then
+      nO := nO + 1
+      let core := (nodeOf (tlv 0x06 c)).map (·.oidArcs (bs (tlv 0x06 c)))
+      if !(Spec.Der.encOid (Spec.Der.decOid c) == c && Spec.Der.oidArcsOk (Spec.Der.decOid c) &&
+          core == some (Spec.Der.decOid c)) then
+        badO := badO + 1
+    if Spec.Der.contentOk 0x03 c then
+      nB := nB + 1
+      if !(Spec.Der.encBits (Spec.Der.decBits c) == c && Spec.Der.bitsOk (Spec.Der.decBits c))
+        then badB := badB + 1
+  f := f + (← check s!"INTEGER: all {nI} valid contents of 1-2 bytes round-trip ({badI} bad)"
+    (badI == 0 && nI == 256 + 65536 - 2 * 128))
+  f := f + (← check s!"OID: all {nO} valid contents of 1-2 bytes round-trip ({badO} bad)"
+    (badO == 0 && nO == 128 + 127 * 128 + 128 * 128))
+  f := f + (← check s!"BIT STRING: all {nB} valid contents of 1-2 bytes round-trip ({badB} bad)"
+    (badB == 0 && nB > 0))
+  -- OBJECT IDENTIFIER vectors
+  let oids : List (List Nat × List UInt8) :=
+    [([1, 2, 840, 113549, 1, 1, 11], [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]),
+     ([2, 999, 3], [0x88, 0x37, 0x03]), ([0, 0], [0]), ([1, 39], [0x4F]), ([2, 47], [0x7F]),
+     ([2, 48], [0x81, 0x00]), ([1, 3, 6, 1, 4, 1, 311, 2, 1, 21],
+      [0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x15]),
+     ([2, 5, 29, 15, 2 ^ 70], [0x55, 0x1D, 0x0F, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x00])]
+  for (a, c) in oids do
+    f := f + (← check s!"encOid {a}"
+      (Spec.Der.encOid a == c && Spec.Der.decOid c == a && Spec.Der.contentOk 0x06 c))
+  f := f + (← check "oidArcsOk rejects [3, 1], [0, 40], [1]"
+    (!Spec.Der.oidArcsOk [3, 1] && !Spec.Der.oidArcsOk [0, 40] && !Spec.Der.oidArcsOk [1]))
+  -- BOOLEAN
+  f := f + (← check "BOOLEAN round trips"
+    (Spec.Der.encBool true == [0xFF] && Spec.Der.encBool false == [0] &&
+      Spec.Der.decBool [0xFF] && !Spec.Der.decBool [0]))
+  -- times
+  let t : Spec.Der.TimeFields := ⟨2025, 1, 2, 12, 34, 56⟩
+  f := f + (← check "encUtc / decUtc"
+    (Spec.Der.encUtc t == asc "250102123456Z" && Spec.Der.decUtc (asc "250102123456Z") == t))
+  f := f + (← check "UTCTime years 1950 and 2049"
+    ((Spec.Der.decUtc (asc "500101000000Z")).year == 1950 &&
+      (Spec.Der.decUtc (asc "491231235959Z")).year == 2049))
+  f := f + (← check "encGen / decGen"
+    (Spec.Der.encGen t == asc "20250102123456Z" &&
+      Spec.Der.decGen (asc "20250102123456Z") == t &&
+      Spec.Der.encGen ⟨7, 1, 1, 0, 0, 0⟩ == asc "00070101000000Z"))
+  f := f + (← check "GeneralizedTime with a fraction has no typed value"
+    ((Spec.Der.Value.ofTlv (.prim 0x18 (asc "20250101120000.5Z"))).isNone &&
+      (Spec.Der.Value.ofTlv (.prim 0x18 (asc "20250101120000Z"))) ==
+        some (.genTime ⟨2025, 1, 1, 12, 0, 0⟩)))
+  f := f + (← check "Value.ofTlv rejects bad content and other tags"
+    ((Spec.Der.Value.ofTlv (.prim 0x02 [0, 1])).isNone &&
+      (Spec.Der.Value.ofTlv (.prim 0x04 [1])).isNone &&
+      (Spec.Der.Value.ofTlv (.cons 0x30 [])).isNone))
+  -- the accessors on every primitive node of the fixtures
+  for file in ["cert-rsa.der", "cert-ec.der", "cms-signed.der"] do
+    let b ← IO.FS.readBinFile (dir / file)
+    match parse lim b with
+    | .error _ => f := f + (← check s!"{file} parses" false)
+    | .ok root =>
+      let ps := prims root
+      let rs := ps.map (nodeTyped b)
+      let badN := (rs.filter (!·.1)).length
+      let kinds := ["INTEGER", "OBJECT IDENTIFIER", "BOOLEAN", "BIT STRING", "UTCTime"].map
+        fun k => (rs.filter (·.2 == k)).length
+      f := f + (← check s!"{file}: accessors = spec decoders on {ps.length} primitive nodes, typed {kinds} ({badN} bad)"
+        (badN == 0 && (kinds.take 2).all (· > 0)))
+  return f
+
 /-- The suite. -/
 def run : IO Nat := do
   let mut f := 0
@@ -359,6 +505,7 @@ def run : IO Nat := do
       if (parse lim b).toOption.isSome then acc := acc + 1
   f := f + (← check s!"spec agrees on {7 * ec.size} mutations of cert-ec.der ({dis2} disagree, {acc} accepted)"
     (dis2 == 0))
+  f := f + (← typedSuite)
   return f
 
 end SafePdf.Tests.Der
