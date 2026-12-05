@@ -163,7 +163,7 @@ structure TreeSpec (K : Type) where
 def nameTree : TreeSpec (List UInt8) where
   entries := "Names"
   keyOf := fun
-    | .string s => some s.data.toList
+    | .string s => some (byteList s)
     | .name n => some n.bytes
     | _ => none
   le := bytesLe
@@ -958,7 +958,7 @@ def resolveDest (doc : Doc) (limits : Limits) (o : PdfObject) : Target doc.pages
     | some d => .dest d
     | none => .none
   | .name nm => named true nm.bytes
-  | .string s => named false s.data.toList
+  | .string s => named false (byteList s)
   | _ => .none
 
 /-- Resolve an action (rule N5): `GoTo` resolves its `/D`; `URI` keeps its string; other types
@@ -971,7 +971,7 @@ def resolveAction (doc : Doc) (limits : Limits) (a : PdfObject) : Target doc.pag
       if s = Name.ofString "GoTo" then resolveDest doc limits ((raw ad "D").getD .null)
       else if s = Name.ofString "URI" then
         match getL doc limits ad "URI" with
-        | .string u => if u.size ≤ maxUriBytes then .uri u.data.toList else .action s.bytes
+        | .string u => if u.size ≤ maxUriBytes then .uri (byteList u) else .action s.bytes
         | _ => .action s.bytes
       else .action s.bytes
     | _ => .none
@@ -1035,7 +1035,7 @@ def resolveDestC (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (o : 
       | some d => .dest d
       | none => .none, c)
   | .name nm => named true nm.bytes
-  | .string s => named false s.data.toList
+  | .string s => named false (byteList s)
   | _ => (.none, c)
 
 /-- **`resolveDestC` is `resolveDest`**, for every cache. -/
@@ -1058,7 +1058,7 @@ theorem resolveDestC_eq (doc : Doc) (limits : Limits) (c : DestsCache doc limits
   unfold resolveDestC resolveDest
   cases res doc limits o with
   | name nm => exact hn true nm.bytes
-  | string s => exact hn false s.data.toList
+  | string s => exact hn false (byteList s)
   | array xs => rfl
   | _ => rfl
 
@@ -1072,7 +1072,7 @@ def resolveActionC (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (a 
       if s = Name.ofString "GoTo" then resolveDestC doc limits c ((raw ad "D").getD .null)
       else if s = Name.ofString "URI" then
         match getL doc limits ad "URI" with
-        | .string u => (if u.size ≤ maxUriBytes then .uri u.data.toList else .action s.bytes, c)
+        | .string u => (if u.size ≤ maxUriBytes then .uri (byteList u) else .action s.bytes, c)
         | _ => (.action s.bytes, c)
       else (.action s.bytes, c)
     | _ => (.none, c)
@@ -1164,7 +1164,7 @@ def outlineItemT (doc : Doc) (limits : Limits) (n g dp : Nat) (nd : Dict)
   num := n
   gen := g
   title := match getL doc limits nd "Title" with
-    | .string s => s.data.toList
+    | .string s => byteList s
     | _ => []
   target := t
   depth := dp
@@ -1583,7 +1583,7 @@ def rangeOf (doc : Doc) (limits : Limits) (k : Int) (v : PdfObject) : Option Lab
     | .dict ld =>
       some { start := k.toNat, style := styleOf (getL doc limits ld "S"),
              pfx := (match getL doc limits ld "P" with
-               | .string s => s.data.toList
+               | .string s => byteList s
                | _ => []),
              first := (match getL doc limits ld "St" with
                | .int s => if 1 ≤ s then s.toNat else 1

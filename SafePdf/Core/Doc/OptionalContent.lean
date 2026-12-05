@@ -230,7 +230,7 @@ def orderNode (rec : Nat → σ → List PdfObject → List Order × Nat × σ) 
   match ys with
   | .string l :: rest =>
     let r := rec n s rest
-    (Order.node (some l.data.toList) r.1, r.2.1, r.2.2)
+    (Order.node (some (byteList l)) r.1, r.2.1, r.2.2)
   | _ =>
     let r := rec n s ys
     (Order.node none r.1, r.2.1, r.2.2)
@@ -317,7 +317,7 @@ def groupOf (s : σ) (k : Key) : Group × σ :=
   match R s (.ref k.1 k.2) with
   | (.dict d, s) =>
     let (name, s) := match get R s d "Name" with
-      | (.string b, s) => (b.data.toList, s)
+      | (.string b, s) => (byteList b, s)
       | (_, s) => ([], s)
     let (vs, s) := match get R s d "Usage" with
       | (.dict u, s) =>
@@ -347,7 +347,7 @@ def read (lim : Limits) (s : σ) (cat : Dict) : Option Config × σ :=
       | (.dict d, s) => (d, s)
       | (_, s) => ([], s)
     let (name, s) := match get R s d "Name" with
-      | (.string b, s) => (b.data.toList, s)
+      | (.string b, s) => (byteList b, s)
       | (_, s) => ([], s)
     let (base, s) := match get R s d "BaseState" with
       | (.name n, s) =>

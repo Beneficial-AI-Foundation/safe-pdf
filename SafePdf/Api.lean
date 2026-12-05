@@ -693,7 +693,7 @@ structure Annotation where
 
 /-- A string value as text. -/
 def strOf : SafePdf.PdfObject → Option String
-  | .string s => some (textString s.data.toList)
+  | .string s => some (textString (byteList s))
   | _ => none
 
 /-- A number as an exact rational. -/
@@ -917,7 +917,7 @@ private def tinyDoc (_ : Unit) : Except Error Document := openBytes (tiny ())
 #guard match tinyDoc () with
   | .ok d => match renderPage d 0 1, renderPage d 0 1 .r90 with
     | .ok a, .ok b => a.w == 200 && a.h == 100 && a.data.size == 80000 && b.w == 100 &&
-        b.h == 200 && a.data.toList.any (· < 128)
+        b.h == 200 && (byteList a.data).any (· < 128)
     | _, _ => false
   | .error _ => false
 #guard match tinyDoc () with

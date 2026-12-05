@@ -77,7 +77,11 @@ read, `regularFor_eq`) before decoding it; `tokenOfF` refuses an over-long keywo
 suffix, so `badEnd` jumps over the run of a long keyword or name at once. Proven: `regularFor_eq`,
 `nameRun_length`, `classifyRun_len`, `tokenOf_len`, `next_len`, `lexAll_len` (every lexed keyword
 has at most `maxKeywordLen` bytes and every name at most `maxNameLen`, `LenBounded`). Literal and
-hex strings stay unbounded here: their payload is a `List UInt8` in `Token` and `PdfObject`.
+hex strings stay unbounded (real files carry large strings): since task 13.67b their payload is a
+`ByteArray` in `Token` and `PdfObject`, and the compiled lexer decodes a string into an array
+pre-sized from an allocation-free scan (`tokenOfS`, reached from `tokenOfF`; `litStrB_eq`,
+`hexStrB_eq`, `tokenOfS_eq`), one byte per decoded byte: a 64 MiB literal string in a page
+dictionary costs about 205 MB for the whole run of `inspect` instead of 1.67 GB.
 -/
 
 namespace SafePdf.Core.Lex
@@ -506,15 +510,23 @@ decreasing_by
     | (have := lt_escapeAt bytes (pos + 1) bytes[pos + 1]; omega)
     | (split <;> omega)
 
-/-- Position of the first `>` from `pos` (a capacity hint for `hexStrB`; task 13.67a
-prototype). -/
+/-- Position of the first `>` from `pos`: a capacity hint for `hexStrB` (task 13.67b), read
+without allocating. -/
 def hexEnd (bytes : ByteArray) (pos : Nat) : Option Nat :=
   if h : pos < bytes.size then
     if bytes[pos] == 62 then some pos else hexEnd bytes (pos + 1)
   else none
 termination_by bytes.size - pos
 
-/-! ## Packed string payloads (task 13.67a prototype) -/
+/-! ## Packed string payloads (task 13.67b)
+
+`Token.litString`/`hexString` carry a `ByteArray`. `tokenOf` (the reference, proved against the
+spec lexer) decodes into a `List UInt8` and packs it; the compiled lexer (`tokenOfF`, through
+`tokenOfS`) decodes straight into a byte array pre-sized from an allocation-free scan (`litEnd`,
+`hexEnd`), so a decoded string costs one byte per byte instead of a list cell (24 bytes) plus its
+reversed copy. A doubling `push` without the hint would peak at about three times the final
+size. The capacity is only a runtime hint: `ByteArray.emptyWithCapacity c` is definitionally
+`ByteArray.empty`. -/
 
 /-- Push an optional byte onto a packed accumulator. -/
 def pushOptB (o : Option UInt8) (acc : ByteArray) : ByteArray :=
@@ -564,15 +576,6 @@ def hexStrB (bytes : ByteArray) (pos : Nat) (hi : Option UInt8) (acc : ByteArray
   else .error .unterminatedHexString
 termination_by bytes.size - pos
 
-/-- A packed array is the packing of its byte list. -/
-theorem toByteArray_data_toList (a : ByteArray) : a.data.toList.toByteArray = a := by
-  apply ByteArray.ext; simp
-
-/-- The byte list of a push. -/
-theorem data_toList_push (a : ByteArray) (x : UInt8) :
-    (a.push x).data.toList = a.data.toList ++ [x] := by
-  simp [ByteArray.push]
-
 /-- `pushOptB` against `pushOpt` on the reversed list. -/
 theorem pushOptB_rev (o : Option UInt8) (acc : ByteArray) :
     (pushOptB o acc).data.toList.reverse = pushOpt o acc.data.toList.reverse := by
@@ -582,9 +585,11 @@ theorem pushOptB_rev (o : Option UInt8) (acc : ByteArray) :
 theorem litStrB_eq (bytes : ByteArray) (pos depth : Nat) (acc : ByteArray) :
     litStrB bytes pos depth acc =
       (litStr bytes pos depth acc.data.toList.reverse).map (fun r => (r.1.toByteArray, r.2)) := by
+  -- the rewrite rules as hypotheses: each case uses a different subset (`simp_all` picks them
+  -- up), so a `simp_all [..]` list would trip the unused-argument linter
+  have := @pushOptB_rev; have := @data_toList_push; have := @toByteArray_data_toList
   fun_induction litStrB bytes pos depth acc <;> (conv => rhs; rw [litStr]) <;>
-    (try simp_all +zetaDelta [pushOptB_rev, data_toList_push, toByteArray_data_toList]) <;>
-    (repeat' split) <;> first | omega | simp_all +zetaDelta [pushOptB_rev, data_toList_push]
+    (try simp_all +zetaDelta) <;> (repeat' split) <;> first | omega | simp_all +zetaDelta
 
 /-- **`hexStrB` is `hexStr`**, packed. -/
 theorem hexStrB_eq (bytes : ByteArray) (pos : Nat) (hi : Option UInt8) (acc : ByteArray) :
@@ -598,7 +603,7 @@ theorem hexStrB_eq (bytes : ByteArray) (pos : Nat) (hi : Option UInt8) (acc : By
   all_goals rw [← pushOptB_rev, List.reverse_reverse, toByteArray_data_toList]
 
 /-- The string branches of `tokenOf` with packed accumulators, pre-sized from an
-allocation-free scan (task 13.67a prototype). -/
+allocation-free scan (task 13.67b; `tokenOfS_eq`). -/
 def tokenOfS (bytes : ByteArray) (p : Nat) (b : UInt8) : Except LexError (Option (Token × Nat)) :=
   if b == 40 then
     let cap := match litEnd bytes (p + 1) 1 with | some e => e - p | none => 0
@@ -2152,6 +2157,34 @@ private def tokK (s : String) : Bool :=
 #guard badEnd ("/" ++ ks 1000).toUTF8 1 = 1 + 1000 - maxKeywordLen
 #guard [ks 300, "/" ++ ks 300 ++ " x", ks 256 ++ sevens 10, sevens 10 ++ ks 300].all badOk
 #guard [sevens 300, "+" ++ sevens 300, "1." ++ sevens 300 ++ ".", sevens 256 ++ "a"].all badOk
+
+-- Task 13.67b: the packed, pre-sized string scanners (`tokenOfS`, the compiled path) against the
+-- list scanners they are proved equal to (`litStr`, `hexStr`, run directly here: `tokenOf`
+-- itself compiles to `tokenOfS`): escapes, nesting, CR LF, odd hex digit counts, unterminated
+-- and bad input
+private def litS (s : String) : Bool :=
+  let b := s.toUTF8
+  match tokenOfS b 0 40, litStr b 1 1 [] with
+  | .ok (some (.litString x, q)), some (l, q') => x == l.toByteArray && q == q'
+  | .error e, none => e == ⟨0, .unterminatedString⟩
+  | _, _ => false
+private def hexS (s : String) : Bool :=
+  let b := s.toUTF8
+  match tokenOfS b 0 60, hexStr b 1 none [] with
+  | .ok (some (.hexString x, q)), .ok (l, q') => x == l.toByteArray && q == q'
+  | .error e, .error k => e == ⟨0, k⟩
+  | _, _ => false
+#guard ["()", "(a)", "(a(b)c)", "(a\\)b)", "(\\n\\r\\t\\b\\f\\(\\)\\\\)", "(\\101\\0053\\7\\777)",
+  "(a\\\r\nb\\\rc\\\nd\\q)", "(a\r\nb\rc\nd)", "(a\r", "(\r\n)", "((()))x", "(ab(c)", "(a\\",
+  "(" ++ ks 1000 ++ ")", "(" ++ ks 1000].all litS
+#guard ["<>", "<41>", "<7>", "<48 65\n6C6c6F>", "<901FA>", "<4g>", "<41", "<", "< 4 1 2 >x",
+  "<" ++ sevens 1001 ++ ">", "<" ++ sevens 1000].all hexS
+#guard (match tokenOfS "(ab\\051)".toUTF8 0 40 with
+  | .ok (some (.litString x, 8)) => x.size == 3 && byteList x == [97, 98, 41]
+  | _ => false)
+#guard (match tokenOfS "<123>".toUTF8 0 60 with
+  | .ok (some (.hexString x, 5)) => byteList x == [0x12, 0x30]
+  | _ => false)
 
 end Tests
 

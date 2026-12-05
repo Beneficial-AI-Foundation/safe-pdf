@@ -52,7 +52,7 @@ def renderObj (lvl : Nat) (pre : String) : PdfObject → List String
   | .bool b => [ind lvl ++ pre ++ s!"bool {b}"]
   | .int i => [ind lvl ++ pre ++ s!"int {i}"]
   | .real d => [ind lvl ++ pre ++ "real " ++ renderDecimal d]
-  | .string s => [ind lvl ++ pre ++ s!"string ({s.size}) <{hexBytes s.data.toList}>"]
+  | .string s => [ind lvl ++ pre ++ s!"string ({s.size}) <{hexBytes (byteList s)}>"]
   | .name n => [ind lvl ++ pre ++ "name " ++ renderName n]
   | .ref n g => [ind lvl ++ pre ++ s!"ref {n} {g} R"]
   | .array xs => (ind lvl ++ pre ++ s!"array ({xs.length})") :: renderList (lvl + 1) xs
@@ -78,7 +78,7 @@ def renderIndirect (io : IndirectObject) : List String :=
   match io.body with
   | .obj o => s!"object {io.num} {io.gen}" :: renderObj 1 "" o
   | .stream s =>
-    let shown := s.data.toList.take maxDataShown
+    let shown := (byteList s.data).take maxDataShown
     let more := if s.data.size > maxDataShown then " …" else ""
     (s!"stream {io.num} {io.gen}" :: renderObj 1 "dict: " (.dict s.dict)) ++
       [ind 1 ++ s!"data ({s.data.size}) <{hexBytes shown}>{more}"]

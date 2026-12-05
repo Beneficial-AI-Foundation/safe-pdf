@@ -111,8 +111,8 @@ emits `litString`). -/
 def tokBytes : Token → List UInt8
   | .int i => intBytes i
   | .real d => realBytes d
-  | .litString s => 60 :: (hexBytes s.data.toList ++ [62])
-  | .hexString s => 60 :: (hexBytes s.data.toList ++ [62])
+  | .litString s => 60 :: (hexBytes (byteList s) ++ [62])
+  | .hexString s => 60 :: (hexBytes (byteList s) ++ [62])
   | .name n => nameBytes n
   | .arrayOpen => [91]
   | .arrayClose => [93]

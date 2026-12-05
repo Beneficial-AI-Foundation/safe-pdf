@@ -937,7 +937,7 @@ def CSInfo.toObj : CSInfo → PdfObject
   | .dev d _ => .name (devName d)
   | .pattern => .name (nm "Pattern")
   | .indexed b hival lut =>
-    .array [.name (nm "Indexed"), .name (devName b), .int hival, .string lut.data.toList.toByteArray]
+    .array [.name (nm "Indexed"), .name (devName b), .int hival, .string lut]
   | .separation a fn =>
     let f : PdfObject := match fn with
       | some e => .dict [(nm "FunctionType", .int 2), (nm "Domain", .array [.int 0, .int 1]),

@@ -214,7 +214,7 @@ def lastName? (o : List PdfObject) : Option Name :=
 /-- The last operand, if a string. -/
 def lastString? (o : List PdfObject) : Option (List UInt8) :=
   match o.getLast? with
-  | some (.string s) => some s.toList
+  | some (.string s) => some (byteList s)
   | _ => none
 
 /-! ## Output of one simple operator -/
@@ -394,7 +394,7 @@ def showText (cfg : Config) (c : Core) (parts : List TextPart) (w : Nat) : Out :
 
 /-- A `TJ` array element. -/
 def textPart? : PdfObject → Option TextPart
-  | .string s => some (.str s.toList)
+  | .string s => some (.str (byteList s))
   | o => (num? o).map .adjust
 
 /-! ## Marked content (§14.6, task 6.8d) -/
@@ -405,7 +405,7 @@ def actualTextOf (o : List PdfObject) : Option (List UInt8) :=
   match lastN 2 o with
   | some [.name _, .dict d] =>
     match d.lookup (Name.ofString "ActualText") with
-    | some (.string s) => some s.toList
+    | some (.string s) => some (byteList s)
     | _ => none
   | _ => none
 
@@ -627,7 +627,7 @@ def simple (cfg : Config) (c : Core) (op : Op) : Out :=
       match num? aw, num? ac with
       | some aw, some ac =>
         let c1 := setText c { c.gs.text with wordSpacing := aw, charSpacing := ac }
-        showText cfg (nextLine c1) [.str s.toList] 0
+        showText cfg (nextLine c1) [.str (byteList s)] 0
       | _, _ => bad c
     | _ => bad c
   | [100, 48] => ok c -- d0 (Type 3 glyph metrics)

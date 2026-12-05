@@ -244,3 +244,34 @@ valid, because the scanners are unchanged.
   `simp_all +zetaDelta`. `rw [f]` rewrites the IH's occurrence first: use `conv => rhs; rw [f]`.
 * A list literal `[1, 2]` does not pick up a `Coe (List UInt8) ByteArray` (it elaborates as
   `List Nat`). Write `[1, 2].toByteArray`.
+
+## Done in 13.67b
+
+Option 1 is implemented on the phase branch (the prototype merged and finished). Changes beyond
+the prototype:
+
+* `byteList` (`Core/Object.lean`) is the one list view of a payload: it is `a.data.toList` for
+  specs and proofs, and `@[csimp] byteList_eq_impl` compiles it as a direct loop from the end
+  (no boxed `Array`, no reversed copy). Every compiled consumer (`Nav`, `OptionalContent`,
+  `OpenSettings`, `Attachments`, `Annot`, `CMap`, `Interp`, `Print.tokBytes`, `Api`, `Save`,
+  the `objects` view, the `Repr` instances) reads payloads through it; no compiled
+  `s.data.toList` is left. `SimpleStep.dquote` states its shown string as `byteList s`.
+  `toByteArray_data_toList`, `data_toList_push` moved to `Core/Object.lean`.
+* Decryption and encryption work on packed strings: `Crypt.decryptObj`/`decryptList`/
+  `decryptDict` (and their `_depth` theorems) take `f : ByteArray → Except Error ByteArray`, and
+  `Write.Encrypt.StringEnc` is `Nat → ByteArray → Except Error ByteArray`, which removes two
+  list copies per string. `CSInfo.toObj` and `asciiStr` lost their list round trips.
+* `Tests/Scaling.lean`: probe `long-string-payload` (a literal and a hex string of `n` bytes in a
+  page dictionary and in a content stream).
+
+Peak RSS of `inspect FILE VIEW` (binaries run directly), 64 MiB token:
+
+| file | view | before | after |
+|---|---|---|---|
+| literal in page dict | `pages` / `text` / `raster` | 1,670,048 / 1,670,944 / 1,670,960 KB | 205,648 / 205,632 / 208,208 KB |
+| hex in page dict | `pages` / `text` / `raster` | 884,496 / 885,040 / 890,192 KB | 205,648 / 205,776 / 208,192 KB |
+| literal in content stream | `text` / `raster` | 1,757,344 / 1,771,488 KB | 1,726,816 / 1,740,624 KB (13.67c) |
+| hex in content stream | `text` / `raster` | 969,584 / 983,872 KB | 906,064 / 920,128 KB (13.67c) |
+
+Still list-based (13.67c): `TextPart.str` and font decoding, `Api.textString`, the printer's
+`hexBytes`, the `objects` view's pretty-printer.

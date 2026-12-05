@@ -262,14 +262,14 @@ def boxesOf : List Rat → List Box
 /-- The text of a text-string value (empty when it is not a string). -/
 def textOf (o : PdfObject) : String :=
   match o with
-  | .string bs => Api.textString bs.data.toList
+  | .string bs => Api.textString (byteList bs)
   | _ => ""
 
 /-- The mark of one annotation dictionary `ad` on page `page`, when it is one of ours. -/
 def markOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (ad : Dict) : Option Mark := do
   let get := Doc.Nav.getL doc limits ad
   let nmStr ← match get "NM" with
-    | .string bs => some (Api.textString bs.data.toList)
+    | .string bs => some (Api.textString (byteList bs))
     | _ => none
   let id ← Marks.idOfNm nmStr
   let nums (o : PdfObject) : List Rat := match o with
@@ -292,7 +292,7 @@ def markOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (ad : Dict) : Option M
       let r ← Doc.rectOf (get "Rect")
       let b := Box.ofRect r
       let da := match get "DA" with
-        | .string bs => Annot.parseDA bs.data.toList
+        | .string bs => Annot.parseDA (byteList bs)
         | _ => {}
       some ⟨id, page, .yellow, .freeText (textOf (get "Contents")) ⟨b.llx, b.ury⟩
         (max 1 (roundNat da.size)) (rgbOf da.color)⟩

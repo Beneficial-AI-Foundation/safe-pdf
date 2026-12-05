@@ -1975,3 +1975,14 @@ import SafePdf.Spec.WriteCap
 #print axioms SafePdf.Core.Write.Annots.lookupB_eq
 #print axioms SafePdf.Core.Write.Annots.buildEditsAt_eq_fast
 #print axioms SafePdf.Core.Doc.ObjStmIdx.overDec_eq
+#print axioms SafePdf.byteListGo_eq
+#print axioms SafePdf.byteList_eq_impl
+#print axioms SafePdf.toByteArray_data_toList
+#print axioms SafePdf.data_toList_push
+#print axioms SafePdf.byteList_toByteArray
+#print axioms SafePdf.toByteArray_byteList
+#print axioms SafePdf.length_byteList
+#print axioms SafePdf.Core.Lex.pushOptB_rev
+#print axioms SafePdf.Core.Lex.litStrB_eq
+#print axioms SafePdf.Core.Lex.hexStrB_eq
+#print axioms SafePdf.Core.Lex.tokenOfS_eq

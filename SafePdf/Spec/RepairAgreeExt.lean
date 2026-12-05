@@ -1166,7 +1166,7 @@ def bothCrypt (bytes : ByteArray) : Bool :=
 #guard (match strictOpen Limits.default encStaleBytes with
   | .ok d => d.crypt.isSome && (match d.getObject Limits.default 1 0 with
     | .ok (.obj (.dict x)) =>
-      Dict.get? x (Name.ofString "Lang") == some (.string ("en-US".toUTF8.toList).toByteArray)
+      Dict.get? x (Name.ofString "Lang") == some (.string "en-US".toUTF8)
     | _ => false)
   | .error _ => false)
 #guard checkEnc Limits.default encStaleBytes = false

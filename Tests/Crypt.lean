@@ -121,7 +121,7 @@ def strOf (b : Except Error IndirectBody) (k : String) : Except String (List UIn
   match b with
   | .ok (.obj (.dict d)) =>
     match Dict.get? d (Name.ofString k) with
-    | some (.string s) => .ok s.data.toList
+    | some (.string s) => .ok (byteList s)
     | _ => .error s!"no string /{k}"
   | .ok _ => .error "not a dictionary"
   | .error e => .error (errS e)
@@ -140,7 +140,7 @@ def decoded (b : Except Error IndirectBody) : Except String (List UInt8) :=
 /-- The raw data of a stream body. -/
 def rawData (b : Except Error IndirectBody) : Except String (List UInt8) :=
   match b with
-  | .ok (.stream s) => .ok s.data.toList
+  | .ok (.stream s) => .ok (byteList s.data)
   | .ok _ => .error "not a stream"
   | .error e => .error (errS e)
 

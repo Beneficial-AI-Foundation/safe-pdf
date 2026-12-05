@@ -312,7 +312,7 @@ def titleOf (doc : Doc) (limits : Limits) : Option (List UInt8) × List Issue :=
   | .dict info =>
     match getL doc limits info "Title" with
     | .null => (none, [])
-    | .string s => if s.size ≤ maxTitleBytes then (some s.data.toList, []) else (none, [.titleTooLong])
+    | .string s => if s.size ≤ maxTitleBytes then (some (byteList s), []) else (none, [.titleTooLong])
     | _ => (none, [.badValue "Title"])
   | _ => (none, [.badValue "Info"])
 

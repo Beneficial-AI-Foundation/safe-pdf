@@ -415,17 +415,17 @@ theorem lex_hex (s : ByteArray) (rest : List UInt8) :
       skipWs (tokBytes (.hexString s) ++ rest) = tokBytes (.hexString s) ++ rest := by
   refine ⟨fun off => ?_, skipWs_head _ _ (by decide) (by decide)⟩
   simp only [tokBytes, List.cons_append, List.append_assoc, List.nil_append]
-  obtain ⟨c, cs, hc, hc60⟩ : ∃ c cs, hexBytes s.data.toList ++ 62 :: rest = c :: cs ∧
+  obtain ⟨c, cs, hc, hc60⟩ : ∃ c cs, hexBytes (byteList s) ++ 62 :: rest = c :: cs ∧
       (c == 60) = false := by
-    cases s.data.toList with
+    cases byteList s with
     | nil => exact ⟨62, rest, rfl, by decide⟩
     | cons b bs =>
       obtain ⟨-, -, rh, -, -, -⟩ := hexDigit_facts b
       obtain ⟨-, -, -, -, -, -, h60, -, -, -, -⟩ := regular_facts _ rh
       exact ⟨_, _, by simp [hexBytes, hexPair]; rfl, h60⟩
-  have hb := hexBody_print s.data.toList rest
+  have hb := hexBody_print (byteList s) rest
   rw [hc] at hb ⊢
-  simp [nextAt, hc60, hb, packNibbles_nibbles, Core.Lex.toByteArray_data_toList]
+  simp [nextAt, hc60, hb, packNibbles_nibbles, toByteArray_byteList]
 
 /-- A keyword (a regular run not starting like a number) of at most `maxKeywordLen` bytes (task
 13.64) lexes back. -/

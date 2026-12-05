@@ -28,15 +28,18 @@ ISO 32000-2 §7.3 defines nine basic object types plus the indirect reference `n
   `Decimal` are unbounded, but the lexer refuses a longer number token, so every parsed number
   has fewer than `maxNumberLen` digits (`Decimal.normalize_le`: normalizing never raises the
   scale or the mantissa).
-* **Strings and names are `List UInt8`.** Proofs about lexing/printing (1.2–1.8) are
-  structural over lists; `ByteArray` would force every lemma through `.data.toList`. Direct
-  strings and names are short in practice; the large payloads (stream data) are `ByteArray`.
-  Consequence for 1.3/1.5: the efficient tokenizer scans the input `ByteArray` by index but
-  accumulates string/name payloads into a `List UInt8` (or an `Array` converted once at the
-  end); the equivalence proof relates the two via `ByteArray.toList`/`.data.toList`.
-  Strings are the *decoded* bytes (escapes and hex resolved); whether the source used a
-  literal `( )` or hex `< >` string is not kept. Names are decoded too (after `#xx`), without
-  the leading `/`.
+* **Strings are `ByteArray`, names are `List UInt8`** (strings packed since task 13.67b).
+  Proofs about lexing/printing (1.2–1.8) are structural over lists; a string payload is read
+  there as its byte list `byteList s` (`= s.data.toList`), and the spec lexer packs its list
+  result with `List.toByteArray` (`toByteArray_data_toList` goes back). Strings can be large
+  (signature `/Contents`, `Indexed` lookup tables, JavaScript), and a `List UInt8` costs about
+  25 bytes of heap per byte, so the efficient tokenizer (`Core.Lex.tokenOfS`) decodes a string
+  straight into a pre-sized `ByteArray` (1 byte per byte). Compiled code that wants a list
+  calls `byteList`, which runs as a direct loop (`byteList_eq_impl`): `ByteArray.data` would
+  first box every byte into an 8-byte `Array` cell. Names are short (at most `maxNameLen`
+  bytes) and stay lists. Strings are the *decoded* bytes (escapes and hex resolved); whether
+  the source used a literal `( )` or hex `< >` string is not kept. Names are decoded too (after
+  `#xx`), without the leading `/`.
 * **Dictionaries are ordered association lists** `List (Name × PdfObject)` (`Dict`), keeping
   source order so printing is deterministic. Duplicate keys (undefined in ISO 32000-2 §7.3.7)
   get one rule (S6): the *strict* parser rejects a dictionary with a duplicate key with
@@ -56,10 +59,12 @@ ISO 32000-2 §7.3 defines nine basic object types plus the indirect reference `n
   All are defined by structural (mutual, nested) recursion.
 * **Equality.** `deriving DecidableEq` fails on this nested inductive in Lean v4.36 (even
   through `List` alone), so `PdfObject.instDecidableEq` is built from a structural Boolean
-  `PdfObject.beq` with proofs `eq_of_beq` and `beq_self`. It reduces in the kernel, so
-  `decide` works on closed objects. `Inhabited` is derived; `Repr` of `PdfObject` is hand-written
-  (the derived one is `partial`); `Stream` has a hand-written `Repr` (core has none for
-  `ByteArray`) that prints only the data length.
+  `PdfObject.beq` with proofs `eq_of_beq` and `beq_self` (strings compare with `ByteArray`'s
+  lawful `==`). It reduces in the kernel, so `decide` works on closed objects without strings
+  (`List.toByteArray` is a well-founded loop: check string literals with `#guard`).
+  `Inhabited` is derived; `Repr` of `PdfObject` is hand-written (the derived one is
+  `partial`); `ByteArray` gets a `Repr` here (core has none) that prints the byte list, and
+  `Stream` has a hand-written `Repr` that prints only the data length.
 
 Everything is pure and total.
 -/
@@ -212,8 +217,71 @@ ISO 32000-1 Annex C gives 127 bytes as an implementation limit; the longest name
 and the test fixtures has 38 bytes. -/
 def maxNameLen : Nat := 255
 
-/-- `Repr` of a byte array as its byte list (task 13.67a prototype). -/
-instance : Repr ByteArray := ⟨fun b p => reprPrec b.data.toList p⟩
+/-! ## Byte arrays as lists (task 13.67b)
+
+String payloads are `ByteArray`s. Specs and proofs read one as its byte list `byteList a`,
+which is `a.data.toList`. In compiled code `ByteArray.data` boxes every byte into an 8-byte
+`Array` cell before the list is built (about 32 bytes of heap per byte), so the compiler runs
+`byteListImpl` instead (`@[csimp] byteList_eq_impl`): one cons cell per byte, built from the
+end, with no reversed copy (`ByteArray.toList` builds one and reads with `get!`). -/
+
+/-- **The bytes of a packed array as a list**: `a.data.toList` (the spec view of a string
+payload). Compiled as `byteListImpl` (`byteList_eq_impl`). -/
+def byteList (a : ByteArray) : List UInt8 := a.data.toList
+
+/-- Cons the bytes `a[0], …, a[i-1]` onto `acc`, last byte first (no reversal). -/
+def byteListGo (a : ByteArray) : (i : Nat) → i ≤ a.size → List UInt8 → List UInt8
+  | 0, _, acc => acc
+  | i + 1, h, acc => byteListGo a i (by omega) (a[i] :: acc)
+
+/-- `byteList` as a direct loop over the array (`byteList_eq_impl`). -/
+def byteListImpl (a : ByteArray) : List UInt8 := byteListGo a a.size (Nat.le_refl _) []
+
+/-- `byteListGo` conses the first `i` bytes. -/
+theorem byteListGo_eq (a : ByteArray) : ∀ (i : Nat) (h : i ≤ a.size) (acc : List UInt8),
+    byteListGo a i h acc = a.data.toList.take i ++ acc
+  | 0, _, acc => by simp [byteListGo]
+  | i + 1, h, acc => by
+    rw [byteListGo, byteListGo_eq a i _ _]
+    have hi : i < a.data.toList.length := by simp; exact h
+    rw [List.take_add_one, List.getElem?_eq_getElem hi]
+    simp
+    rfl
+
+/-- **The compiler runs `byteListImpl` for `byteList`.** -/
+@[csimp] theorem byteList_eq_impl : @byteList = @byteListImpl := by
+  funext a
+  simp only [byteListImpl, byteListGo_eq, byteList, List.append_nil]
+  exact (List.take_of_length_le (by simp)).symm
+
+/-- A packed array is the packing of its byte list. -/
+theorem toByteArray_data_toList (a : ByteArray) : a.data.toList.toByteArray = a := by
+  apply ByteArray.ext; simp
+
+/-- The byte list of a push. -/
+theorem data_toList_push (a : ByteArray) (x : UInt8) :
+    (a.push x).data.toList = a.data.toList ++ [x] := by
+  simp [ByteArray.push]
+
+/-- `byteList` undoes `List.toByteArray`. -/
+@[simp] theorem byteList_toByteArray (l : List UInt8) : byteList l.toByteArray = l := by
+  simp [byteList]
+
+/-- `List.toByteArray` undoes `byteList`. -/
+@[simp] theorem toByteArray_byteList (a : ByteArray) : (byteList a).toByteArray = a :=
+  toByteArray_data_toList a
+
+/-- `byteList` has the array's length. -/
+@[simp] theorem length_byteList (a : ByteArray) : (byteList a).length = a.size := by
+  simp [byteList]
+
+/-- `Repr` of a byte array as its byte list (core Lean 4.36 has none). -/
+instance : Repr ByteArray := ⟨fun b p => reprPrec (byteList b) p⟩
+
+-- The compiled `byteList` agrees with its definition.
+#guard byteList ⟨#[]⟩ == []
+#guard byteList ⟨#[1, 2, 255]⟩ == [1, 2, 255]
+#guard byteListImpl ⟨#[7, 0, 9]⟩ == [7, 0, 9]
 
 /-! ## Direct objects -/
 
@@ -269,7 +337,7 @@ def reprAux : PdfObject → Nat → Std.Format
       ("SafePdf.PdfObject.real" ++ Std.Format.line ++ reprArg r))) prec
   | .string s, prec =>
     Repr.addAppParen (Std.Format.group (Std.Format.nest (if prec >= 1024 then 1 else 2)
-      ("SafePdf.PdfObject.string" ++ Std.Format.line ++ reprArg s.data.toList))) prec
+      ("SafePdf.PdfObject.string" ++ Std.Format.line ++ reprArg (byteList s)))) prec
   | .name n, prec =>
     Repr.addAppParen (Std.Format.group (Std.Format.nest (if prec >= 1024 then 1 else 2)
       ("SafePdf.PdfObject.name" ++ Std.Format.line ++ reprArg n))) prec

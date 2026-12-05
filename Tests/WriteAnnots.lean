@@ -291,7 +291,7 @@ def readBack (out : ByteArray) : IO Nat := do
         f := f + (← check "/P is the page" (Dict.get? h1 (nm "P") == pageRef 0 &&
           Dict.get? n3 (nm "P") == pageRef 0 && Dict.get? h5 (nm "P") == pageRef 1))
         f := f + (← check "/M is the caller's date" (Dict.get? h1 (nm "M") ==
-          some (.string date.toUTF8.toList.toByteArray)))
+          some (.string date.toUTF8)))
         f := f + (← check "no /CA at full opacity" (Dict.get? h1 (nm "CA") == none))
         f := f + (← check "/CA at half opacity"
           (Dict.get? h5 (nm "CA") == some (.real ⟨5, 1⟩)))

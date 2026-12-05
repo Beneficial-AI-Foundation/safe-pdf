@@ -485,8 +485,8 @@ inductive SimpleStep (cfg : Config) : Core → Op → Core → List DisplayItem 
       (h : Interp.lastN 3 o = some [aw, ac, .string s]) (hw : Interp.num? aw = some w)
       (hc : Interp.num? ac = some cs) (hf : c.gs.text.font = some f) :
       SimpleStep cfg c ⟨o, [34], off, dat⟩
-        (afterShow cfg (nextLine (withSpacing c w cs)) f [.str s.toList])
-        [.glyphRun (runOf (nextLine (withSpacing c w cs)) f [.str s.toList]) c.gs.clip]
+        (afterShow cfg (nextLine (withSpacing c w cs)) f [.str (byteList s)])
+        [.glyphRun (runOf (nextLine (withSpacing c w cs)) f [.str (byteList s)]) c.gs.clip]
   /-- `(s) '` without a font: the `T*` part only (showing is skipped). -/
   | quoteNoFont {c : Core} {o : List PdfObject} {off : Nat} {dat : ByteArray} {s : List UInt8}
       (h : Interp.lastString? o = some s) (hf : c.gs.text.font = none) :

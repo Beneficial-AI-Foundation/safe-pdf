@@ -455,7 +455,7 @@ def colorObj (c : Rat × Rat × Rat) : PdfObject :=
   .array [unitNum c.1, unitNum c.2.1, unitNum c.2.2]
 
 /-- A string object of ASCII text. -/
-def asciiStr (s : String) : PdfObject := .string s.toUTF8.toList.toByteArray
+def asciiStr (s : String) : PdfObject := .string s.toUTF8
 
 /-- The bytes of a string (UTF-8; ASCII for the constants used here). -/
 def ascii' (s : String) : List UInt8 := s.toUTF8.toList
