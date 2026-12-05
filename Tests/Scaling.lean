@@ -1192,6 +1192,57 @@ def saveMarksPagesP : Probe :=
       | .error _ => (false, 0)
     else (false, 0)
 
+/-! ## Probe added by 13.c4 -/
+
+/-- A one-page document whose content stream's `/Length` is a reference to the stream object
+itself (as `Tests/adversarial/length-self-ref.pdf`, the host of the 13.c4 fuzz case; it opens
+strictly, only the content stream fails). -/
+def lengthSelfRefDoc : ByteArray :=
+  mkPdf #[
+    "<< /Type /Catalog /Pages 2 0 R >>".toUTF8,
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".toUTF8,
+    ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R " ++
+      "/Resources << /Font << /F1 5 0 R >> >> >>").toUTF8,
+    "<< /Length 4 0 R >>\nstream\nBT /F1 24 Tf 72 700 Td (Hello) Tj ET\nendstream".toUTF8,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".toUTF8]
+
+/-- The unit of the long free text: one Latin-1 letter, two characters outside Windows-1252
+(one outside the BMP) and a space. -/
+def longTextUnit : String := "ü✓漢😀 "
+
+/-- Most nanoseconds `Save.build` may spend per character of the long free text (on top of
+the ratio test). Task 13.c4: every character outside Latin-1 searched the Adobe Glyph List up
+to 32 times (`Annot.win1252Spec`), about 110 µs per such character, so a 426,666-character
+text took 50–80 s; with the table (`Annot.win1252`) a character costs about 5 µs. The ratio
+test cannot see a linear constant, hence this bound. -/
+def longTextNsPerChar : Nat := 30000
+
+open SafePdf.Shell.App in
+/-- The probe of task 13.c4: `Save.build` of one free-text mark of `n` units `longTextUnit`
+on the `/Length` self-reference host. The timed action also fails (`ok` false) when one run
+spends more than `longTextNsPerChar` per character. -/
+def saveLongTextP : Probe where
+  name := "save-long-text"
+  entry := "Save.build"
+  n0 := 256
+  maxN := 262144
+  setup n := match Api.openBytes lengthSelfRefDoc {} with
+    | .error _ => pure (pure (false, 0))
+    | .ok d => do
+      let text := String.join (List.replicate n longTextUnit)
+      let chars := text.length
+      let s := (({} : Marks.Store).add 0 .yellow (.freeText text ⟨72, 700⟩ 12 (0, 0, 255))).1
+      let act ← prep (d, s) fun (d, s) =>
+        match Save.build d.limits d.doc s "D:20260101000000Z" ByteArray.empty with
+        | .ok (out, got, k) =>
+          (got.length == 1 && k == 1 && out.size > d.doc.file.bytes.size + text.utf8ByteSize, out.size)
+        | .error _ => (false, 0)
+      return do
+        let t0 ← IO.monoNanosNow
+        let (ok, v) ← act
+        let t1 ← IO.monoNanosNow
+        return (ok && t1 - t0 ≤ longTextNsPerChar * chars, v)
+
 
 /-! ## Probe added by 13.67b
 
@@ -1240,7 +1291,8 @@ def longStringP : Probe where
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
     cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP,
-    longNumberP] ++ probes1358 ++ [writeMarksObjStmP, longTokensP] ++ [saveMarksPagesP, longStringP]
+    longNumberP] ++ probes1358 ++ [writeMarksObjStmP, longTokensP] ++ [saveMarksPagesP, longStringP,
+    saveLongTextP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

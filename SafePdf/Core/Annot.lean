@@ -1501,8 +1501,11 @@ def textOf (bs : List UInt8) : List Char :=
   | 0xEF :: 0xBB :: 0xBF :: rest => utf8Chars rest
   | _ => bs.map pdfDocChar
 
-/-- `fz_windows_1252_from_unicode`: the Windows-1252 code of a character, if any. -/
-def win1252 (u : Char) : Option Nat :=
+/-- `fz_windows_1252_from_unicode`, as derived from the glyph names: the Windows-1252 code of a
+character, if any (codes 0x80–0x9F through `Font.winAnsiNames` and the Adobe Glyph List). The
+reference for `win1252`; it scans the glyph list up to 32 times per character outside
+Latin-1, about 100 µs (task 13.c4). -/
+def win1252Spec (u : Char) : Option Nat :=
   let n := u.toNat
   if n < 128 then some n
   else if 0xA0 ≤ n ∧ n ≤ 0xFF then some n
@@ -1511,6 +1514,38 @@ def win1252 (u : Char) : Option Nat :=
       match Font.winAnsiNames[c]? with
       | some g => Font.glyphToUnicode g == some (String.singleton u)
       | none => false
+
+/-- The character of each Windows-1252 code 0x80–0x9F (`none`: unassigned), the table
+`win1252Spec` derives from the glyph names (checked entry by entry below). -/
+def win1252High : Array (Option Char) := #[
+  some '\u20AC', none, some '\u201A', some '\u0192', some '\u201E', some '\u2026', some '\u2020',
+  some '\u2021', some '\u02C6', some '\u2030', some '\u0160', some '\u2039', some '\u0152', none,
+  some '\u017D', none, none, some '\u2018', some '\u2019', some '\u201C', some '\u201D',
+  some '\u2022', some '\u2013', some '\u2014', some '\u02DC', some '\u2122', some '\u0161',
+  some '\u203A', some '\u0153', none, some '\u017E', some '\u0178']
+
+/-- `fz_windows_1252_from_unicode`: the Windows-1252 code of a character, if any. Equal to
+`win1252Spec` on every character (task 13.c4): both take the first of the codes 0x80–0x9F
+that passes their test (here the first index of `win1252High` holding `u`, plus 0x80), and the
+`#guard` after this definition checks, for each of the 32 codes, that
+`win1252High` holds exactly what `win1252Spec`'s test accepts (`none` for the five codes it
+skips; otherwise the glyph name's text is `win1252High`'s character as a one-character
+string, or nothing when the entry is `none`), so the two tests agree for every `u`. -/
+def win1252 (u : Char) : Option Nat :=
+  let n := u.toNat
+  if n < 128 then some n
+  else if 0xA0 ≤ n ∧ n ≤ 0xFF then some n
+  else (win1252High.findIdx? (· == some u)).map (· + 128)
+
+#guard (List.range 32).all fun i =>
+  let c := i + 128
+  let t := (win1252High[i]?).getD none
+  if ([0x81, 0x8D, 0x8F, 0x90, 0x9D] : List Nat).contains c then t == none
+  else win1252High.size == 32 &&
+    (match Font.winAnsiNames[c]? with
+     | some g => Font.glyphToUnicode g
+     | none => none) ==
+      t.map String.singleton
 
 /-- The code written for a character (`REPLACEMENT` 0xB7 outside Windows-1252). -/
 def code1252 (u : Char) : Nat := (win1252 u).getD 0xB7
@@ -2643,6 +2678,8 @@ def extractDocPageAnnots (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
   strtof "x".toList == (0, false)
 #guard textOf [0xFE, 0xFF, 0, 65, 0x20, 0xAC] == ['A', '€'] && textOf [65, 66] == ['A', 'B']
 #guard win1252 '€' == some 0x80 && win1252 'é' == some 0xE9 && win1252 'Ω' == none
+#guard ['€', 'é', 'Ω', 'Ÿ', '™', '✓', '漢', '😀', '\u0081', '\u0090', 'ˆ', '˜', '•'].all fun u =>
+  win1252 u == win1252Spec u
 #guard breakLine (fun _ => 1 / 2) 10 12 "ab cd".toList 0 0 none == (3, 10)
 #guard (layoutLines (fun _ => 1 / 2) 10 100 5 "a\nb".toList).map (·.1) == [['a'], ['b']]
 #guard litStr ['(', 'é'] == "(\\(\\351)"
