@@ -303,6 +303,17 @@ def kindOf (resolve : PdfObject → PdfObject) (ops : Array Content.Op) : Bool �
     else (false, boxOf (ratsOf resolve (some (.array (o.operands.drop 2)))))
   | none => (false, .empty)
 
+/-- The frame a charproc (object `n`, font resources `res`, owner `owner`) runs in: the
+charproc on the nesting path, identity base, with the category cache of `res` over `src`
+resolved in state `s` (task 13.35). -/
+def glyphFrame {σ : Type} (src : Source σ) (s : σ) (res : Dict) (owner n : Nat) : Frame :=
+  Content.Frame.mkC src s res [n] owner 0 Matrix.identity
+
+/-- A charproc frame's category cache is valid (`Frame.mkC_valid`). -/
+theorem glyphFrame_valid {σ : Type} (src : Source σ) (s : σ) (res : Dict) (owner n : Nat) :
+    (glyphFrame src s res owner n).cats.Valid src res :=
+  Content.Frame.mkC_valid src s res [n] owner 0 Matrix.identity
+
 /-- **Run one charproc** (object `n g`) under the budget: `ops` capped at
 `min bud.ops maxGlyphOps`, forms at `bud.forms`; the budget is charged what ran. -/
 def runGlyph {σ ω : Type} (env : Env σ ω) (s : σ) (obs : ω) (bud : Tiling.Budget)
@@ -320,7 +331,7 @@ def runGlyph {σ ω : Type} (env : Env σ ω) (s : σ) (obs : ω) (bud : Tiling.
                    maxForms := bud.forms }
       let t := Content.Ops.tokenize { lim with maxOpsPerPage := cap } bytes
       let (colored, d1) := kindOf (fun o => (Content.Run.resolve src s o).1) t.ops
-      let r := Content.Run.runOps env' lim.maxXObjectDepth (Content.Frame.mk' res [n] owner 0 Matrix.identity)
+      let r := Content.Run.runOps env' lim.maxXObjectDepth (glyphFrame src s res owner n)
         (St.init s obs) t.ops
       (some { items := r.items, colored, bbox := glyphBox r.items d1 fbb,
               images := imageGlyph lim colored r.items }, r.s, r.obs,

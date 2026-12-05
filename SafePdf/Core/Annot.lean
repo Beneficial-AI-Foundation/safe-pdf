@@ -2351,7 +2351,7 @@ def runOne {σ ω : Type} (env : Env σ ω) (fuel : Nat) (fr : Frame) (st : St �
         | .done _ w s' => ⟨m, items, warnings + w, unsupported, ops, forms, truncated, s', obs⟩
         | .form job s' =>
           let w := job.w + job.tokW
-          match Run.runOps env fuel (job.frame fr)
+          match Run.runOps env fuel (job.frameC env.src s' fr)
               ⟨job.machine, pushAll items job.pre, warnings + w, unsupported, ops + 1,
                 forms + 1, truncated, s', obs⟩ job.ops with
           | ⟨_, items2, w2, u2, ops2, forms2, tr2, s2, obs2⟩ =>
@@ -2387,9 +2387,9 @@ theorem runOne_good {σ ω : Type} (env : Env σ ω) (fuel : Nat) (fr : Frame) (
             simp only [size_pushAll, Run.FormJob.machine, Run.formMachine, pendBit,
               Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Paint.maxItems] at h hcl ⊢
             omega
-          have h2 := Run.runOps_good env fuel _ (job.frame fr) _ job.ops h1
+          have h2 := Run.runOps_good env fuel _ (job.frameC env.src s' fr) _ job.ops h1
           revert h2
-          rcases Run.runOps env fuel (job.frame fr)
+          rcases Run.runOps env fuel (job.frameC env.src s' fr)
               ⟨job.machine, pushAll items job.pre, warnings + (job.w + job.tokW), unsupported,
                 ops + 1, forms + 1, truncated, s', obs⟩ job.ops with
             ⟨m2, items2, w2, u2, ops2, forms2, tr2, s2, obs2⟩
@@ -2411,15 +2411,25 @@ def budgetEnv {σ ω : Type} (env : Env σ ω) (bud : Budget) : Env σ ω :=
   { env with cfg := { env.cfg with limits := { env.cfg.limits with maxOpsPerPage := bud.ops } },
              maxForms := bud.forms }
 
-/-- The page frame: the page's resources, nothing visited, owner 0, identity base. -/
-def pageFrame (pageRes : Dict) : Frame := Frame.mk' pageRes [] 0 0 Matrix.identity
+/-- The page frame: the page's resources, nothing visited, owner 0, identity base, with the
+category cache of the page's resources over `src` resolved in state `s` (task 13.35: a
+category given by reference is resolved once for all appearances, not once per lookup). -/
+def pageFrame {σ : Type} (src : Source σ) (s : σ) (pageRes : Dict) : Frame :=
+  Frame.mkC src s pageRes [] 0 0 Matrix.identity
+
+/-- The page frame's category cache is valid (`Frame.mkC_valid`), so its lookups are
+`Run.resEntry` for a pure source (`Run.resEntryF_eq`). -/
+theorem pageFrame_valid {σ : Type} (src : Source σ) (s : σ) (pageRes : Dict) :
+    (pageFrame src s pageRes).cats.Valid src pageRes :=
+  Frame.mkC_valid src s pageRes [] 0 0 Matrix.identity
 
 /-- **Run the appearances** `ds` in order from a fresh runner state, all under the shared
 budget `bud`, appearances without own `/Resources` resolving in `pageRes`. The items are in
 page space, to be painted after the page content. -/
 def runAppearances {σ ω : Type} (env : Env σ ω) (bud : Budget) (pageRes : Dict)
     (ds : List Drawable) (s : σ) (obs : ω) : St σ ω :=
-  ds.foldl (runOne (budgetEnv env bud) (env.cfg.limits.maxXObjectDepth - 1) (pageFrame pageRes))
+  ds.foldl (runOne (budgetEnv env bud) (env.cfg.limits.maxXObjectDepth - 1)
+    (pageFrame env.src s pageRes))
     (St.init s obs)
 
 /-- Folding `runOne` keeps `Good`. -/
@@ -2442,7 +2452,7 @@ theorem runAppearances_items_le {σ ω : Type} (env : Env σ ω) (bud : Budget) 
     (ds : List Drawable) (s : σ) (obs : ω) :
     (runAppearances env bud pageRes ds s obs).items.size ≤ Paint.maxItems * bud.ops := by
   have h := foldl_runOne_good (budgetEnv env bud) (env.cfg.limits.maxXObjectDepth - 1)
-    (pageFrame pageRes) 0 ds _ (St.init_good _ s obs)
+    (pageFrame env.src s pageRes) 0 ds _ (St.init_good _ s obs)
   unfold Good at h
   have h3 := Nat.mul_le_mul_left Paint.maxItems h.2
   unfold runAppearances

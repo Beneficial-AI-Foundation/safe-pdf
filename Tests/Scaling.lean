@@ -1009,10 +1009,31 @@ def probes1356 : List Probe := [
     paintPage ("/Pattern CS /P0 SCN 5 5 m " ++ gen n (fun i => s!"{gx i} {gy i} l ") ++ "S")
       "/Pattern << /P0 6 0 R >>" (extra := #[axialPattern]))]
 
+/-! ## Probe added by 13.35
+
+A tiling pattern cell whose `/XObject` category is given by reference (`/XObject 7 0 R`, a
+dictionary of `n` entries): the cell runs `n` `Do` operators, one lookup each. Cells,
+Type 3 charprocs and annotation appearances now run in frames built by `Frame.mkC`, so the
+category is resolved and indexed once per cell instead of once per lookup. -/
+
+/-- The tiling pattern of `patternCellP` (object 6 of `page1`): a 10 × 10 cell drawing
+`/R{i} Do` for every `i < n`, its `/XObject` category the dictionary object 7. -/
+def xobjCellPattern (n : Nat) : ByteArray :=
+  streamBody ("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 " ++
+      "/YStep 10 /Resources << /XObject 7 0 R >>")
+    (gen n fun i => s!"/R{i} Do ").toUTF8
+
+/-- `n` lookups into an indirect `/XObject` category from inside a tiling pattern cell. -/
+def patternCellP : Probe :=
+  renderP "pattern-cell-xobject-indirect" 200 50000 fun n =>
+    paintPage "/Pattern cs /P0 scn 0 0 200 200 re f" "/Pattern << /P0 6 0 R >>"
+      (extra := #[xobjCellPattern n, s!"<< {gen n fun i => s!"/R{i} 8 0 R "}>>".toUTF8,
+        streamBody "/Type /XObject /Subtype /Form /BBox [0 0 1 1]" "0 0 1 1 re f".toUTF8])
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
-    cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356
+    cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do
