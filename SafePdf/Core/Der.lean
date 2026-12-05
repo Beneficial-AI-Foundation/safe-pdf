@@ -43,9 +43,18 @@ The window `[p, e)` is seen by the spec as the list `win bytes p e`.
   bytes with the identifier byte replaced by `0x31` are exactly `Spec.Der.encode` of the
   re-tagged value, and decode back to it (`Spec.Der.decode_encode_retag`).
 
-The accessors (`Node.intVal`, `natVal`, `oidArcs`, `contentEq`, `boolVal`, `bitBytes`) read
-content in place for the X.509 and CMS layers; they are tested (`Tests/Der.lean`), not proven
-against a typed-value spec.
+The accessors (`Node.intVal`, `natVal`, `oidArcs`, `contentEq`, `boolVal`, `bitBytes`,
+`bitUnused`) read content in place for the X.509 and CMS layers. They are proven equal to the
+typed-value decoders of the spec on the node's content window (task 14.16): `Node.natVal_eq`
+(`Spec.Der.beNat`), `Node.intVal_eq` (`Spec.Der.decInt`), `Node.oidArcs_eq`
+(`Spec.Der.decOid`), `Node.boolVal_eq` (`decBool`), `Node.bitBytes_eq` / `Node.bitUnused_eq`
+(`decBits`) and `Node.contentEq_eq` (byte equality); and through the round trips, on a node
+whose typed value (`Spec.Der.Value.ofTlv`) is `v`, each accessor returns the field of `v`
+(`Node.intVal_of_value`, `natVal_of_value`, `oidArcs_of_value`, `boolVal_of_value`,
+`bitBytes_of_value`, `bitUnused_of_value`). The hypothesis some of them need, that the node
+ends inside the input, holds for every node of a decoded tree (`parsePrefixIn_inBounds`,
+`parseIn_inBounds`, `Node.InBounds.child`). `Node.dig2_eq` relates two digits read in place to
+`Spec.Der.dig2L` (for X.509's time parsing).
 
 The content checks read the window through `Spec.Der.View` (`byteView`), proven equal to the
 spec's `listView` of the window (`byteView_eq`), so the DER content rules are shared, not
@@ -1063,5 +1072,403 @@ theorem parsePrefixIn_spanned {lim : Limits} {bytes : ByteArray} {p e q : Nat} {
   rw [Nat.min_eq_left he] at hpn
   exact parseNode_spanned bytes _ p e q n he hpn
 
+/-! ## The accessors agree with the typed-value spec (task 14.16) -/
+
+open SafePdf.Spec.Der (decInt decOid decBool decBits Value)
+
+/-- Past the end of the input a window is empty. -/
+theorem win_past (bytes : ByteArray) {i j : Nat} (h : bytes.size ≤ i) : win bytes i j = [] := by
+  simp only [win]
+  rw [List.drop_eq_nil_of_le (by simpa using h)]
+  simp
+
+/-- A window with a first byte inside the input, whatever its end. -/
+theorem win_cons' (bytes : ByteArray) {i j : Nat} (h : i < j) (hi : i < bytes.size) :
+    win bytes i j = getB bytes i :: win bytes (i + 1) j := by
+  have hi' : i < bytes.data.toList.length := by simpa using hi
+  unfold win
+  rw [List.drop_eq_getElem_cons hi', show j - i = (j - (i + 1)) + 1 by omega, List.take_succ_cons,
+    getB_eq bytes hi]
+
+/-- **The byte fold is the list fold** of the window, with no bound on the window's end (both
+stop at the end of the input). -/
+theorem foldB_win_all {σ : Type} (f : σ → UInt8 → σ) (bytes : ByteArray) :
+    ∀ (n i j : Nat) (s : σ), j - i = n → foldB f s bytes i j = (win bytes i j).foldl f s := by
+  intro n
+  induction n with
+  | zero =>
+    intro i j s hn
+    rw [foldB, win_nil bytes (by omega)]
+    simp only [show ¬ (i < j ∧ i < bytes.size) by omega, ↓reduceDIte, List.foldl_nil]
+  | succ n ih =>
+    intro i j s hn
+    rw [foldB]
+    by_cases hi : i < bytes.size
+    · have hc : i < j ∧ i < bytes.size := ⟨by omega, hi⟩
+      rw [win_cons' bytes hc.1 hi]
+      simp only [hc, and_self, ↓reduceDIte, List.foldl_cons]
+      rw [ih (i + 1) j _ (by omega), getB_eq bytes hi]
+      rfl
+    · rw [win_past bytes (by omega)]
+      simp [hi]
+
+/-- `getB` at the start of a non-empty window is its first byte. -/
+theorem getB_win0 (bytes : ByteArray) {i j : Nat} (h : i < j) (hj : j ≤ bytes.size) :
+    getB bytes i = (win bytes i j).getD 0 0 := by
+  rw [getD_win _ _ _ _ hj]; simp [show 0 < j - i by omega]
+
+/-- `2 ^ (8 · k) = 256 ^ k`. -/
+theorem two_pow_eight_mul (k : Nat) : 2 ^ (8 * k) = 256 ^ k := by
+  rw [Nat.pow_mul]
+
+namespace Node
+
+/-- **`natVal` is the big-endian value of the content bytes** (`Spec.Der.beNat`). -/
+theorem natVal_eq (bytes : ByteArray) (n : Node) :
+    n.natVal bytes = beNat (win bytes n.cstart n.stop) := by
+  unfold natVal
+  rw [foldB_win_all _ bytes _ _ _ _ rfl]
+  rfl
+
+/-- **`intVal` is the INTEGER decoder** of the content bytes (`Spec.Der.decInt`), for a node
+inside the input. -/
+theorem intVal_eq (bytes : ByteArray) (n : Node) (h : n.stop ≤ bytes.size) :
+    n.intVal bytes = decInt (win bytes n.cstart n.stop) := by
+  unfold intVal decInt
+  rw [← natVal_eq, length_win _ _ _ h, getD_win _ _ _ _ h, two_pow_eight_mul]
+  simp only [stop, Nat.add_sub_cancel_left, Nat.add_zero]
+  by_cases hl : 0 < n.len
+  · simp [hl]
+  · have : ¬ (0x80 : UInt8) ≤ 0 := by decide
+    simp [hl, this]
+
+/-- **`boolVal` is the BOOLEAN decoder** of the content bytes (`Spec.Der.decBool`), for a
+non-empty node inside the input. -/
+theorem boolVal_eq (bytes : ByteArray) (n : Node) (h0 : 0 < n.len) (h : n.stop ≤ bytes.size) :
+    n.boolVal bytes = decBool (win bytes n.cstart n.stop) := by
+  unfold boolVal decBool
+  rw [getB_win0 bytes (by unfold stop; omega) h]
+
+/-- **`oidArcs` is the OBJECT IDENTIFIER decoder** of the content bytes
+(`Spec.Der.decOid`). -/
+theorem oidArcs_eq (bytes : ByteArray) (n : Node) :
+    n.oidArcs bytes = decOid (win bytes n.cstart n.stop) := by
+  unfold oidArcs decOid Spec.Der.subIds
+  rw [foldB_win_all _ bytes _ _ _ _ rfl]
+  rfl
+
+/-- **`bitBytes` is the bytes of the BIT STRING decoder** of the content bytes
+(`Spec.Der.decBits`). -/
+theorem bitBytes_eq (bytes : ByteArray) (n : Node) :
+    (n.bitBytes bytes).data.toList = (decBits (win bytes n.cstart n.stop)).2 := by
+  unfold bitBytes
+  rw [extract_toList, ← drop_win]
+  cases win bytes n.cstart n.stop <;> rfl
+
+/-- **`bitUnused` is the unused-bit count of the BIT STRING decoder** of the content bytes,
+for a non-empty node inside the input. -/
+theorem bitUnused_eq (bytes : ByteArray) (n : Node) (h0 : 0 < n.len) (h : n.stop ≤ bytes.size) :
+    n.bitUnused bytes = (decBits (win bytes n.cstart n.stop)).1 := by
+  unfold bitUnused
+  rw [getB_win0 bytes (by unfold stop; omega) h]
+  cases win bytes n.cstart n.stop <;> rfl
+
+/-- The comparison fold of `contentEq` over a list: the flag stays true exactly while the
+list matches `expected` from index `k`. -/
+theorem foldl_contentEq (expected : ByteArray) : ∀ (w : List UInt8) (a : Bool) (k : Nat),
+    k + w.length ≤ expected.size →
+    w.foldl (fun (s : Bool × Nat) b => (s.1 && getB expected s.2 == b, s.2 + 1)) (a, k) =
+      (a && w == win expected k (k + w.length), k + w.length)
+  | [], a, k, _ => by
+    simp only [List.foldl_nil, List.length_nil, Nat.add_zero]
+    rw [win_nil expected (Nat.le_refl k)]; simp
+  | b :: w, a, k, h => by
+    simp only [List.length_cons] at h
+    simp only [List.foldl_cons, List.length_cons]
+    rw [foldl_contentEq expected w _ (k + 1) (by omega),
+      win_cons expected (show k < k + (w.length + 1) by omega) (by omega)]
+    simp only [show k + 1 + w.length = k + (w.length + 1) by omega, List.cons_beq_cons,
+      Bool.and_assoc]
+    congr 2
+    rw [show (getB expected k == b) = (b == getB expected k) from by
+      cases hq : (b == getB expected k)
+      · simp only [beq_eq_false_iff_ne, ne_eq] at hq ⊢; exact fun e => hq e.symm
+      · simp only [beq_iff_eq] at hq ⊢; exact hq.symm]
+
+/-- The window of the whole input is its byte list. -/
+theorem win_all (bytes : ByteArray) : win bytes 0 bytes.size = bytes.data.toList := by
+  unfold win
+  simp only [List.drop_zero, Nat.sub_zero]
+  exact List.take_of_length_le (by simp)
+
+/-- **`contentEq` is equality of the content bytes** with `expected`, for a node inside the
+input (so OBJECT IDENTIFIERs compared in place are compared by their content). -/
+theorem contentEq_eq (bytes : ByteArray) (n : Node) (expected : ByteArray)
+    (h : n.stop ≤ bytes.size) :
+    n.contentEq bytes expected = (win bytes n.cstart n.stop == expected.data.toList) := by
+  unfold contentEq
+  have hl : (win bytes n.cstart n.stop).length = n.len := by
+    rw [length_win _ _ _ h]; simp [stop]
+  rw [foldB_win_all _ bytes _ _ _ _ rfl]
+  by_cases he : n.len = expected.size
+  · rw [foldl_contentEq expected _ true 0 (by rw [hl]; omega)]
+    simp only [he, beq_self_eq_true, Bool.true_and, Nat.zero_add]
+    rw [hl, he, win_all]
+  · have hf : (n.len == expected.size) = false := by simp [he]
+    rw [hf, Bool.false_and]
+    symm
+    rw [beq_eq_false_iff_ne]
+    intro heq
+    have := congrArg List.length heq
+    simp only [hl, Array.length_toList] at this
+    exact he this
+
+end Node
+
+/-! ### Every node of a decoded tree lies inside the input -/
+
+mutual
+/-- **A node and all its descendants end by `e`** (`stop ≤ e`), the hypothesis of the
+accessor equations above. -/
+def Node.InBounds (e : Nat) : Node → Prop
+  | .prim _ _ cs len => cs + len ≤ e
+  | .cons _ _ cs len kids => cs + len ≤ e ∧ Node.InBoundsList e kids
+/-- Every node of a list is `InBounds`. -/
+def Node.InBoundsList (e : Nat) : List Node → Prop
+  | [] => True
+  | n :: ns => Node.InBounds e n ∧ Node.InBoundsList e ns
+end
+
+/-- `InBoundsList` is "every element is `InBounds`". -/
+theorem inBoundsList_iff (e : Nat) (ns : List Node) :
+    Node.InBoundsList e ns ↔ ∀ n ∈ ns, Node.InBounds e n := by
+  induction ns with
+  | nil => simp [Node.InBoundsList]
+  | cons n ns ih => simp [Node.InBoundsList, ih]
+
+/-- An `InBounds` node ends by `e`. -/
+theorem Node.InBounds.stop_le {e : Nat} {n : Node} (h : n.InBounds e) : n.stop ≤ e := by
+  cases n with
+  | prim => exact h
+  | cons => exact h.1
+
+/-- The children of an `InBounds` node are `InBounds`. -/
+theorem Node.InBounds.child {e : Nat} {n k : Node} {i : Nat} (h : n.InBounds e)
+    (hk : n.child? i = some k) : k.InBounds e := by
+  cases n with
+  | prim => simp [Node.child?, Node.kids] at hk
+  | cons id s cs len kids =>
+    simp only [Node.child?, Node.kids] at hk
+    exact (inBoundsList_iff e kids).mp h.2 k (List.mem_of_getElem? hk)
+
+/-- What a successful `parseNode` returning a constructed node did: it had depth to spare,
+decoded the children filling the content, and the content ends inside the window. -/
+theorem parseNode_cons {bytes : ByteArray} {d p e q : Nat} {id : UInt8} {s cs len : Nat}
+    {kids : List Node} (h : parseNode bytes d p e = .ok (.cons id s cs len kids, q)) :
+    ∃ d', d = d' + 1 ∧ parseKids bytes d' cs (cs + len) [] = .ok kids ∧ cs + len ≤ e := by
+  rw [parseNode] at h
+  split at h
+  · split at h
+    · simp at h
+    · split at h
+      · simp at h
+      · split at h
+        · simp at h
+        · rename_i len' cs' hr
+          have hb := readLenB_bounds hr
+          split at h
+          · simp at h
+          · split at h
+            · split at h
+              · simp at h
+              · rename_i d' hd'
+                split at h
+                · simp at h
+                · rename_i kids' hk
+                  simp only [Except.ok.injEq, Prod.mk.injEq, Node.cons.injEq] at h
+                  obtain ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, rfl⟩ := h
+                  exact ⟨_, by omega, hk, by omega⟩
+            · split at h
+              · simp at h
+              · simp at h
+  · simp at h
+
+/-- The sibling loop returns `InBounds` nodes when single decodes do. -/
+theorem parseKids_inBounds (bytes : ByteArray) (d E : Nat)
+    (hnode : ∀ p e q n, e ≤ E → parseNode bytes d p e = .ok (n, q) → Node.InBounds E n) :
+    ∀ (m p e : Nat) (acc ks : List Node), e - p ≤ m → e ≤ E →
+      (∀ k ∈ acc, Node.InBounds E k) → parseKids bytes d p e acc = .ok ks →
+      ∀ k ∈ ks, Node.InBounds E k := by
+  intro m
+  induction m with
+  | zero =>
+    intro p e acc ks hm he hacc h
+    rw [parseKids] at h
+    simp only [show ¬ p < e by omega, ↓reduceIte, Except.ok.injEq] at h
+    subst h
+    intro k hk; exact hacc k (List.mem_reverse.mp hk)
+  | succ m ih =>
+    intro p e acc ks hm he hacc h
+    rw [parseKids] at h
+    by_cases hp : p < e
+    · simp only [hp, ↓reduceIte] at h
+      split at h
+      · simp at h
+      · rename_i nd q hpn
+        obtain ⟨_, _, _, hpq, hqe⟩ := parseNode_shape hpn
+        simp only [hpq, ↓reduceIte] at h
+        refine ih q e (nd :: acc) ks (by omega) he ?_ h
+        intro k hk
+        simp only [List.mem_cons] at hk
+        rcases hk with rfl | hk
+        · exact hnode p e q _ he hpn
+        · exact hacc k hk
+    · simp only [hp, ↓reduceIte, Except.ok.injEq] at h
+      subst h
+      intro k hk; exact hacc k (List.mem_reverse.mp hk)
+
+/-- **Every node `parseNode` returns, and all its descendants, end inside the window.** -/
+theorem parseNode_inBounds (bytes : ByteArray) : ∀ (d p e q E : Nat) (n : Node), e ≤ E →
+    parseNode bytes d p e = .ok (n, q) → Node.InBounds E n := by
+  intro d
+  induction d with
+  | zero =>
+    intro p e q E n he h
+    cases n with
+    | prim id s cs len =>
+      obtain ⟨_, hq, _, _, hqe⟩ := parseNode_shape h
+      simp only [Node.stop, Node.cstart, Node.len] at hq
+      show cs + len ≤ E; omega
+    | cons id s cs len kids =>
+      obtain ⟨d', hd, _, _⟩ := parseNode_cons h
+      omega
+  | succ d ih =>
+    intro p e q E n he h
+    cases n with
+    | prim id s cs len =>
+      obtain ⟨_, hq, _, _, hqe⟩ := parseNode_shape h
+      simp only [Node.stop, Node.cstart, Node.len] at hq
+      show cs + len ≤ E; omega
+    | cons id s cs len kids =>
+      obtain ⟨d', hd, hk, hle⟩ := parseNode_cons h
+      obtain rfl : d' = d := by omega
+      refine ⟨by omega, (inBoundsList_iff E kids).mpr ?_⟩
+      exact parseKids_inBounds bytes d' E (fun p e q n he h => ih p e q E n he h) _ cs (cs + len)
+        [] kids (Nat.le_refl _) (by omega) (by simp) hk
+
+/-- **Every node of a decoded tree lies inside the input**, so the accessor equations
+(`Node.intVal_eq`, `Node.boolVal_eq`, `Node.bitUnused_eq`, `Node.contentEq_eq`) apply to all
+of them (descend with `Node.InBounds.child`). -/
+theorem parsePrefixIn_inBounds {lim : Limits} {bytes : ByteArray} {p e q : Nat} {n : Node}
+    (he : e ≤ bytes.size) (h : parsePrefixIn lim bytes p e = .ok (n, q)) :
+    n.InBounds bytes.size := by
+  have hpn := parsePrefixIn_node h
+  rw [Nat.min_eq_left he] at hpn
+  exact parseNode_inBounds bytes _ p e q bytes.size n he hpn
+
+/-- `parseIn` returns a node inside the input. -/
+theorem parseIn_inBounds {lim : Limits} {bytes : ByteArray} {p e : Nat} {n : Node}
+    (he : e ≤ bytes.size) (h : parseIn lim bytes p e = .ok n) : n.InBounds bytes.size := by
+  unfold parseIn at h
+  split at h
+  · simp at h
+  · rename_i n' q hp
+    split at h
+    · simp at h
+    · simp only [Except.ok.injEq] at h; subst h
+      exact parsePrefixIn_inBounds he hp
+
+/-! ### The accessors read the typed values -/
+
+/-- The spec value of a primitive node is its identifier and its content window. -/
+theorem toTlv_prim (bytes : ByteArray) (id : UInt8) (s cs len : Nat) :
+    Node.toTlv bytes (.prim id s cs len) = .prim id (win bytes cs (cs + len)) := rfl
+
+/-- A node with a typed value is primitive: that value's DER value is the node's identifier
+and content window, and it is encodable. -/
+theorem value_prim {bytes : ByteArray} {n : Node} {v : Value}
+    (h : Value.ofTlv (n.toTlv bytes) = some v) :
+    v.toTlv = .prim n.id (win bytes n.cstart n.stop) ∧ v.ok = true := by
+  cases n with
+  | cons => simp [Node.toTlv, Value.ofTlv] at h
+  | prim id s cs len => exact Spec.Der.Value.toTlv_ofTlv h
+
+/-- **`intVal` reads the INTEGER**: on a node (inside the input) whose typed value is the
+INTEGER `z`, `intVal` is `z`. -/
+theorem Node.intVal_of_value {bytes : ByteArray} {n : Node} {z : Int}
+    (h : Value.ofTlv (n.toTlv bytes) = some (.int z)) (hb : n.stop ≤ bytes.size) :
+    n.intVal bytes = z := by
+  obtain ⟨e, _⟩ := value_prim h
+  simp only [Value.toTlv, Value.content, Tlv.prim.injEq] at e
+  rw [Node.intVal_eq _ _ hb, ← e.2, Spec.Der.decInt_encInt]
+
+/-- **`natVal` reads a non-negative INTEGER**: on a node whose typed value is the INTEGER
+`z ≥ 0`, `natVal` is `z`. -/
+theorem Node.natVal_of_value {bytes : ByteArray} {n : Node} {z : Int}
+    (h : Value.ofTlv (n.toTlv bytes) = some (.int z)) (hz : 0 ≤ z) :
+    (n.natVal bytes : Int) = z := by
+  obtain ⟨e, _⟩ := value_prim h
+  simp only [Value.toTlv, Value.content, Tlv.prim.injEq] at e
+  have hd := Spec.Der.decInt_encInt z
+  rw [e.2] at hd
+  rw [Node.natVal_eq]
+  unfold decInt at hd
+  have hlt := Spec.Der.beNat_lt (win bytes n.cstart n.stop)
+  split at hd <;> omega
+
+/-- **`oidArcs` reads the OBJECT IDENTIFIER**: on a node whose typed value is the OBJECT
+IDENTIFIER with arcs `a`, `oidArcs` is `a`. -/
+theorem Node.oidArcs_of_value {bytes : ByteArray} {n : Node} {a : List Nat}
+    (h : Value.ofTlv (n.toTlv bytes) = some (.oid a)) : n.oidArcs bytes = a := by
+  obtain ⟨e, hok⟩ := value_prim h
+  simp only [Value.toTlv, Value.content, Tlv.prim.injEq] at e
+  simp only [Value.ok, Bool.and_eq_true] at hok
+  rw [Node.oidArcs_eq, ← e.2, Spec.Der.decOid_encOid _ hok.1]
+
+/-- **`boolVal` reads the BOOLEAN**: on a node (inside the input) whose typed value is the
+BOOLEAN `b`, `boolVal` is `b`. -/
+theorem Node.boolVal_of_value {bytes : ByteArray} {n : Node} {b : Bool}
+    (h : Value.ofTlv (n.toTlv bytes) = some (.bool b)) (hb : n.stop ≤ bytes.size) :
+    n.boolVal bytes = b := by
+  obtain ⟨e, _⟩ := value_prim h
+  simp only [Value.toTlv, Value.content, Tlv.prim.injEq] at e
+  have hl := congrArg List.length e.2
+  rw [length_win _ _ _ hb] at hl
+  simp only [Spec.Der.encBool, List.length_singleton, Node.stop, Nat.add_sub_cancel_left] at hl
+  rw [Node.boolVal_eq _ _ (by omega) hb, ← e.2, Spec.Der.decBool_encBool]
+
+/-- **`bitBytes` reads the BIT STRING's bytes**: on a node whose typed value is the BIT STRING
+`(u, r)`, `bitBytes` is `r`. -/
+theorem Node.bitBytes_of_value {bytes : ByteArray} {n : Node} {u : Nat} {r : List UInt8}
+    (h : Value.ofTlv (n.toTlv bytes) = some (.bits u r)) :
+    (n.bitBytes bytes).data.toList = r := by
+  obtain ⟨e, hok⟩ := value_prim h
+  simp only [Value.toTlv, Value.content, Tlv.prim.injEq] at e
+  simp only [Value.ok, Bool.and_eq_true] at hok
+  rw [Node.bitBytes_eq, ← e.2, Spec.Der.decBits_encBits _ hok.1]
+
+/-- **`bitUnused` reads the BIT STRING's unused-bit count**: on a node (inside the input)
+whose typed value is the BIT STRING `(u, r)`, `bitUnused` is `u`. -/
+theorem Node.bitUnused_of_value {bytes : ByteArray} {n : Node} {u : Nat} {r : List UInt8}
+    (h : Value.ofTlv (n.toTlv bytes) = some (.bits u r)) (hb : n.stop ≤ bytes.size) :
+    n.bitUnused bytes = u := by
+  obtain ⟨e, hok⟩ := value_prim h
+  simp only [Value.toTlv, Value.content, Tlv.prim.injEq] at e
+  simp only [Value.ok, Bool.and_eq_true] at hok
+  have hl := congrArg List.length e.2
+  rw [length_win _ _ _ hb] at hl
+  simp only [Spec.Der.encBits, List.length_cons, Node.stop, Nat.add_sub_cancel_left] at hl
+  rw [Node.bitUnused_eq _ _ (by omega) hb, ← e.2, Spec.Der.decBits_encBits _ hok.1]
+
+/-- **A two-digit field read in place is the spec's `dig2L`** of the content window (the
+bridge for X.509's time parsing, `Core.Sig.X509.dig2`). -/
+theorem Node.dig2_eq (bytes : ByteArray) (n : Node) (i : Nat) (hi : i + 1 < n.len)
+    (hb : n.stop ≤ bytes.size) :
+    ((getB bytes (n.cstart + i)).toNat - 48) * 10 + ((getB bytes (n.cstart + i + 1)).toNat - 48) =
+      Spec.Der.dig2L (win bytes n.cstart n.stop) i := by
+  unfold Spec.Der.dig2L Spec.Der.dig
+  rw [getD_win _ _ _ _ hb, getD_win _ _ _ _ hb]
+  simp only [Node.stop, Nat.add_sub_cancel_left, show i < n.len by omega, hi, ↓reduceIte,
+    Nat.add_assoc]
 
 end SafePdf.Core.Der

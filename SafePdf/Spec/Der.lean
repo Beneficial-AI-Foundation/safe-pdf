@@ -56,6 +56,31 @@ headers (`splitTlv`, `splitAll`) and building the tree (`build`), structural on 
   attributes, sent as `[0] IMPLICIT`, are digested as a universal SET OF): `encode_retag`
   (only the identifier byte changes) and `decode_encode_retag` (the re-tagged bytes decode to
   the re-tagged value).
+
+## Typed values (task 14.16)
+
+`Value` is what X.509 and CMS read out of primitive content: BOOLEAN, INTEGER as an `Int`, BIT
+STRING (unused bits, bytes), OBJECT IDENTIFIER as its arcs, UTCTime and GeneralizedTime as
+calendar fields (`TimeFields`). Each type has a decoder on content bytes and an encoder, with
+both round trips (decode ∘ encode = id on encodable values; encode ∘ decode = id on content
+that passes the DER rule `contentOk`), and the encoding passes `contentOk`:
+
+* INTEGER — `decInt` (two's complement, big-endian) / `encInt` (minimal):
+  `decInt_encInt` (every `Int`), `encInt_ok`, `encInt_decInt`;
+* OBJECT IDENTIFIER — `decOid` (base-128 sub-identifiers, the first split as `40·a + b` with
+  `a ∈ {0, 1, 2}`) / `encOid` (minimal): `decOid_encOid` (for `oidArcsOk` arcs), `encOid_ok`,
+  `encOid_decOid`, `decOid_ok`;
+* BOOLEAN — `decBool` / `encBool`: `decBool_encBool`, `encBool_ok`, `encBool_decBool`;
+* BIT STRING — `decBits` / `encBits`: `decBits_encBits` (for `bitsOk` values: at most 7 unused
+  bits, none for no bytes, zero padding), `encBits_ok`, `encBits_decBits`, `decBits_ok`;
+* UTCTime `YYMMDDHHMMSSZ` (years 1950–2049) — `decUtc` / `encUtc`: `decUtc_encUtc`,
+  `encUtc_ok`, `encUtc_decUtc`; GeneralizedTime `YYYYMMDDHHMMSSZ` (the form X.509 accepts: no
+  fraction) — `decGen` / `encGen`: `decGen_encGen`, `encGen_ok`, `encGen_decGen`. Field
+  ranges (month 1–12, …) are not DER's: they stay with X.509 (`Time.ofFields?`).
+
+Together: `Value.toTlv` / `Value.ofTlv` with `Value.ofTlv_toTlv`, `Value.toTlv_ofTlv`,
+`Value.wf_toTlv` and `Value.decode_encode`. The efficient accessors of `Core.Der` are proven
+equal to these decoders on a node's content bytes (`Core.Der.Node.intVal_eq` and siblings).
 -/
 
 namespace SafePdf.Spec.Der
@@ -920,5 +945,1125 @@ theorem decode_encode_retag (t : Tlv) (d : Nat) (r : List UInt8) (hw : wf t = tr
     (hd : depth t ≤ d) : decode d (encode (retag t) ++ r) = some (retag t, r) :=
   decode_encode (retag t) d r (wf_retag t hw) (by rw [depth_retag]; exact hd)
 
+/-! ## Typed values (task 14.16)
+
+The values X.509 and CMS read out of primitive content, each with a decoder (`decInt`,
+`decOid`, `decBool`, `decBits`, `decUtc`, `decGen`), an encoder and both round trips. -/
+
+/-! ### INTEGER -/
+
+/-- The big-endian fold from any accumulator. -/
+theorem foldl_be_acc (l : List UInt8) (a : Nat) :
+    l.foldl (fun a b => a * 256 + b.toNat) a = a * 256 ^ l.length + beNat l := by
+  induction l generalizing a with
+  | nil => simp [beNat]
+  | cons b l ih =>
+    simp only [List.foldl_cons, beNat, List.length_cons]
+    rw [ih, ih (0 * 256 + b.toNat), Nat.pow_succ]
+    generalize 256 ^ l.length = P
+    simp only [Nat.zero_mul, Nat.zero_add]
+    rw [Nat.add_mul, Nat.mul_assoc a 256 P, Nat.mul_comm 256 P]
+    omega
+
+/-- `beNat` of a list with one more byte in front. -/
+theorem beNat_cons (a : UInt8) (l : List UInt8) :
+    beNat (a :: l) = a.toNat * 256 ^ l.length + beNat l := by
+  have := foldl_be_acc l (0 * 256 + a.toNat)
+  simp only [Nat.zero_mul, Nat.zero_add] at this
+  simp only [beNat, List.foldl_cons, Nat.zero_mul, Nat.zero_add]
+  exact this
+
+/-- The bytewise complement of a byte string (`255 - b`, i.e. `~~~b`). -/
+def compl (l : List UInt8) : List UInt8 := l.map (fun b => 255 - b)
+
+/-- A byte and its complement add up to 255. -/
+theorem byte_compl_toNat : ∀ b : UInt8, (255 - b).toNat + b.toNat = 255 := by decide
+/-- Complementing a byte twice gives it back. -/
+theorem byte_compl_compl : ∀ b : UInt8, 255 - (255 - b) = b := by decide
+
+/-- A byte string and its complement add up to `256 ^ length - 1`. -/
+theorem beNat_compl (l : List UInt8) : beNat (compl l) + beNat l + 1 = 256 ^ l.length := by
+  induction l using revInd with
+  | h0 => simp [compl, beNat]
+  | h1 l b ih =>
+    simp only [compl, List.map_append, List.map_cons, List.map_nil] at ih ⊢
+    rw [beNat_append, beNat_append, List.length_append, List.length_singleton, Nat.pow_succ]
+    have := byte_compl_toNat b
+    omega
+
+/-- Complementing twice gives the byte string back. -/
+theorem compl_compl (l : List UInt8) : compl (compl l) = l := by
+  simp [compl, List.map_map, Function.comp_def, byte_compl_compl]
+
+/-- The complement has the same length. -/
+theorem length_compl (l : List UInt8) : (compl l).length = l.length := by simp [compl]
+
+/-- The complement of a non-empty byte string. -/
+theorem compl_cons (a : UInt8) (l : List UInt8) : compl (a :: l) = (255 - a) :: compl l := rfl
+
+
+/-- The first byte of the complement of a non-empty byte string. -/
+theorem getD0_compl (l : List UInt8) (h : l ≠ []) : (compl l).getD 0 0 = 255 - l.getD 0 0 := by
+  cases l with
+  | nil => exact absurd rfl h
+  | cons a l => rfl
+
+/-- A number below 256 is one byte. -/
+theorem beBytes_small {v : Nat} (h : v < 256) : beBytes v = [v.toUInt8] := by
+  rw [beBytes_eq]; simp [h]
+
+/-- The DER INTEGER content of a number: minimal two's complement (one `00` in front of a
+non-negative number whose top bit is set; one `FF` in front of a negative one whose top bit is
+clear). -/
+def encInt (z : Int) : List UInt8 :=
+  if 0 ≤ z then
+    let b := beBytes z.toNat
+    if 0x80 ≤ b.getD 0 0 then 0 :: b else b
+  else
+    let b := compl (beBytes (-z - 1).toNat)
+    if b.getD 0 0 < 0x80 then 0xFF :: b else b
+
+/-- **The value of DER INTEGER content**, two's complement big-endian (0 for empty content). -/
+def decInt (c : List UInt8) : Int :=
+  if 0x80 ≤ c.getD 0 0 then (beNat c : Int) - ((256 ^ c.length : Nat) : Int) else beNat c
+
+/-- The INTEGER minimality rule by cases: non-empty, and the first nine bits not all equal. -/
+def intMin : List UInt8 → Bool
+  | [] => false
+  | [_] => true
+  | a :: b :: _ => !((a == 0 && b < 0x80) || (a == 0xFF && 0x80 ≤ b))
+
+/-- The DER content rule of an INTEGER is `intMin`. -/
+theorem contentOk_int (c : List UInt8) : contentOk 0x02 c = intMin c := by
+  match c with
+  | [] => rfl
+  | [_] => simp [contentOk, contentOkV, listView, intMin]
+  | a :: b :: r => simp [contentOk, contentOkV, listView, intMin]
+
+/-- The complement of a byte is zero exactly for `FF`. -/
+theorem byte_compl_zero : ∀ b : UInt8, (255 - b = 0) = (b = 0xFF) := by decide
+/-- A byte with the top bit set is not zero. -/
+theorem byte_ne_zero_of_hi : ∀ b : UInt8, 0x80 ≤ b → b ≠ 0 := by decide
+
+/-- **decode ∘ encode = id** for INTEGER content. -/
+theorem decInt_encInt (z : Int) : decInt (encInt z) = z := by
+  unfold encInt
+  by_cases hz : 0 ≤ z
+  · simp only [hz, ↓reduceIte]
+    have hB := beNat_beBytes z.toNat
+    by_cases hh : 0x80 ≤ (beBytes z.toNat).getD 0 0
+    · simp only [hh, ↓reduceIte, decInt, List.getD_cons_zero, beNat_cons]
+      simp [hB]; omega
+    · simp only [hh, ↓reduceIte, decInt, hB]; omega
+  · simp only [hz, ↓reduceIte]
+    have hB := beNat_beBytes (-z - 1).toNat
+    have hC := beNat_compl (beBytes (-z - 1).toNat)
+    rw [hB] at hC
+    generalize hc : compl (beBytes (-z - 1).toNat) = C at hC ⊢
+    have hl : C.length = (beBytes (-z - 1).toNat).length := by rw [← hc, length_compl]
+    by_cases hh : C.getD 0 0 < 0x80
+    · simp only [hh, ↓reduceIte, decInt, List.getD_cons_zero, beNat_cons, List.length_cons]
+      have : (0x80 : UInt8) ≤ 0xFF := by decide
+      simp only [this, ↓reduceIte, UInt8.reduceToNat, Nat.pow_succ]
+      rw [hl]; omega
+    · simp only [hh, ↓reduceIte, decInt]
+      have : (0x80 : UInt8) ≤ C.getD 0 0 := by
+        rw [UInt8.lt_iff_toNat_lt] at hh; rw [UInt8.le_iff_toNat_le]; simp at hh ⊢; omega
+      simp only [this, ↓reduceIte]
+      rw [hl]; omega
+
+/-- A `beBytes` string of two or more bytes does not start with `00`. -/
+theorem beBytes_lead (v : Nat) : ∀ a b r, beBytes v = a :: b :: r → a ≠ 0 := by
+  intro a b r h
+  by_cases hs : v < 256
+  · rw [beBytes_small hs] at h; simp at h
+  · have := beBytes_head v (by omega)
+    rw [h] at this; simpa using this
+
+/-- The non-negative branch of `encInt` is minimal. -/
+theorem intMin_pos (B : List UInt8) (h1 : B ≠ []) (h2 : ∀ a b r, B = a :: b :: r → a ≠ 0) :
+    intMin (if 0x80 ≤ B.getD 0 0 then 0 :: B else B) = true := by
+  match B, h1, h2 with
+  | [x], _, _ =>
+    by_cases hh : 0x80 ≤ x
+    · simp [hh, intMin]
+    · simp [hh, intMin]
+  | a :: b :: r, _, h2 =>
+    have hne := h2 a b r rfl
+    by_cases hh : 0x80 ≤ a
+    · simp [hh, intMin]
+    · simp only [List.getD_cons_zero, hh, ↓reduceIte, intMin]
+      have : a ≠ 0xFF := by intro h; subst h; exact hh (by decide)
+      simp [this, hne]
+
+/-- The negative branch of `encInt` is minimal on one byte. -/
+theorem intMin_neg1 : ∀ x : UInt8,
+    intMin (if (compl [x]).getD 0 0 < 0x80 then 0xFF :: compl [x] else compl [x]) = true := by
+  decide
+
+/-- The negative branch of `encInt` is minimal. -/
+theorem intMin_neg (B : List UInt8) (h1 : B ≠ []) (h2 : ∀ a b r, B = a :: b :: r → a ≠ 0) :
+    intMin (if (compl B).getD 0 0 < 0x80 then 0xFF :: compl B else compl B) = true := by
+  match B, h1, h2 with
+  | [x], _, _ => exact intMin_neg1 x
+  | a :: b :: r, _, h2 =>
+    have hne := h2 a b r rfl
+    simp only [compl_cons, List.getD_cons_zero]
+    by_cases hh : 255 - a < 0x80
+    · simp only [hh, ↓reduceIte, intMin]
+      have : ¬ (0x80 ≤ 255 - a) := by
+        rw [UInt8.lt_iff_toNat_lt] at hh; rw [UInt8.le_iff_toNat_le]; simp at hh ⊢; omega
+      simp [this]
+    · simp only [hh, ↓reduceIte, intMin]
+      have h0 : ¬ (255 - a = 0xFF) := by
+        intro h; apply hne; have := byte_compl_compl a; rw [h] at this; rw [← this]; decide
+      have h1 : ¬ (255 - a = 0) := by
+        intro h; rw [byte_compl_zero] at h; subst h; exact hh (by decide)
+      simp [h0, h1]
+
+/-- **The encoding is DER**: `encInt` content passes the INTEGER content rule. -/
+theorem encInt_ok (z : Int) : contentOk 0x02 (encInt z) = true := by
+  rw [contentOk_int]
+  unfold encInt
+  by_cases hz : 0 ≤ z
+  · simp only [hz, ↓reduceIte]
+    exact intMin_pos _ (beBytes_ne_nil _) (beBytes_lead _)
+  · simp only [hz, ↓reduceIte]
+    exact intMin_neg _ (beBytes_ne_nil _) (beBytes_lead _)
+
+/-- The complement of a byte other than `FF` is not zero. -/
+theorem byte_compl_ne_zero : ∀ b : UInt8, b ≠ 0xFF → 255 - b ≠ 0 := by decide
+/-- A byte without the top bit is below `0x80`. -/
+theorem byte_not_hi : ∀ b : UInt8, ¬ (0x80 ≤ b) → b < 0x80 := by decide
+
+/-- **encode ∘ decode = id** on DER INTEGER content: minimal content is the encoding of its
+value. -/
+theorem encInt_decInt (c : List UInt8) (h : contentOk 0x02 c = true) : encInt (decInt c) = c := by
+  rw [contentOk_int] at h
+  match c, h with
+  | a :: rest, h =>
+  by_cases ha : 0x80 ≤ a
+  · -- negative
+    have hlt := beNat_lt (a :: rest)
+    have hcm := beNat_compl (a :: rest)
+    have hd : decInt (a :: rest) = (beNat (a :: rest) : Int) - ((256 ^ (a :: rest).length : Nat) : Int) := by
+      simp [decInt, ha]
+    rw [hd]
+    unfold encInt
+    have hneg : ¬ (0 ≤ (beNat (a :: rest) : Int) - ((256 ^ (a :: rest).length : Nat) : Int)) := by
+      omega
+    simp only [hneg, ↓reduceIte]
+    have hm : (-((beNat (a :: rest) : Int) - ((256 ^ (a :: rest).length : Nat) : Int)) - 1).toNat =
+        beNat (compl (a :: rest)) := by omega
+    rw [hm]
+    by_cases hF : a = 0xFF
+    · subst hF
+      match rest, h with
+      | [], _ =>
+        rw [show beNat (compl [0xFF]) = 0 by decide, beBytes_small (by decide)]; decide
+      | b :: r, h =>
+        simp only [intMin] at h
+        have hb : b < 0x80 := by
+          simp only [Bool.not_or, Bool.and_eq_true, Bool.not_and, Bool.not_eq_true',
+            beq_self_eq_true, Bool.not_true, Bool.false_or, decide_eq_false_iff_not] at h
+          exact byte_not_hi b h.2
+        have e1 : compl ((0xFF : UInt8) :: b :: r) = 0 :: compl (b :: r) := rfl
+        rw [e1, beNat_cons]
+        simp only [UInt8.reduceToNat, Nat.zero_mul, Nat.zero_add]
+        rw [beBytes_beNat _ (by simp [compl]) (by
+          rw [getD0_compl _ (by simp)]; exact byte_compl_ne_zero b (by
+            intro h; subst h; exact absurd hb (by decide)))]
+        rw [compl_compl]
+        simp [hb]
+    · rw [beBytes_beNat _ (by simp [compl]) (by
+        rw [getD0_compl _ (by simp)]; exact byte_compl_ne_zero a hF)]
+      rw [compl_compl]
+      have : ¬ ((a :: rest).getD 0 0 < 0x80) := by
+        simp only [List.getD_cons_zero]; intro h'; exact absurd ha (by
+          rw [UInt8.lt_iff_toNat_lt] at h'; rw [UInt8.le_iff_toNat_le]; simp at h' ⊢; omega)
+      simp only [this, ↓reduceIte]
+  · -- non-negative
+    have hd : decInt (a :: rest) = (beNat (a :: rest) : Int) := by simp [decInt, ha]
+    rw [hd]
+    unfold encInt
+    simp only [Int.natCast_nonneg, ↓reduceIte, Int.toNat_natCast]
+    by_cases h0 : a = 0
+    · subst h0
+      match rest, h with
+      | [], _ =>
+        rw [show beNat [0] = 0 by decide, beBytes_small (by decide)]; decide
+      | b :: r, h =>
+        simp only [intMin] at h
+        have hb : 0x80 ≤ b := by
+          simp only [beq_self_eq_true, Bool.true_and, Bool.not_or, Bool.and_eq_true,
+            Bool.not_eq_true', decide_eq_false_iff_not] at h
+          exact Classical.byContradiction fun hc => h.1 (byte_not_hi b hc)
+        rw [beNat_cons]
+        simp only [UInt8.reduceToNat, Nat.zero_mul, Nat.zero_add]
+        rw [beBytes_beNat _ (by simp) (by simpa using byte_ne_zero_of_hi b hb)]
+        simp [hb]
+    · rw [beBytes_beNat _ (by simp) (by simpa using h0)]
+      simp [ha]
+
+/-! ### OBJECT IDENTIFIER -/
+
+/-- One step of reading OBJECT IDENTIFIER sub-identifiers (state: the finished
+sub-identifiers, last first, and the one being read): a byte below `0x80` ends the current
+sub-identifier, any other byte adds seven bits to it. -/
+def arcStep (s : List Nat × Nat) (b : UInt8) : List Nat × Nat :=
+  if b < 0x80 then ((s.2 * 128 + (b &&& 0x7f).toNat) :: s.1, 0)
+  else (s.1, s.2 * 128 + (b &&& 0x7f).toNat)
+
+/-- The sub-identifiers of OBJECT IDENTIFIER content (an unterminated last one is dropped). -/
+def subIds (c : List UInt8) : List Nat := (c.foldl arcStep ([], 0)).1.reverse
+
+/-- The arcs from the sub-identifiers: the first sub-identifier `40·a + b` is split into the
+first two arcs, `a` being 0, 1 or 2 (X.690 §8.19.4). -/
+def splitFirst : List Nat → List Nat
+  | [] => []
+  | a :: rest =>
+    if a < 40 then 0 :: a :: rest else if a < 80 then 1 :: (a - 40) :: rest
+    else 2 :: (a - 80) :: rest
+
+/-- **The arcs of OBJECT IDENTIFIER content.** -/
+def decOid (c : List UInt8) : List Nat := splitFirst (subIds c)
+
+/-- The high groups of a sub-identifier: its base-128 digits above the last one, most
+significant first, each with the continuation bit (`0x80`) set; none for 0. -/
+def b128Hi (v : Nat) : List UInt8 :=
+  if v = 0 then [] else b128Hi (v / 128) ++ [(v % 128 + 128).toUInt8]
+termination_by v
+decreasing_by omega
+
+/-- The minimal base-128 encoding of a sub-identifier: the high groups, then the last seven
+bits without the continuation bit. -/
+def b128 (v : Nat) : List UInt8 := b128Hi (v / 128) ++ [(v % 128).toUInt8]
+
+/-- The encodings of a list of sub-identifiers, concatenated. -/
+def encSubIds : List Nat → List UInt8
+  | [] => []
+  | v :: vs => b128 v ++ encSubIds vs
+
+/-- The sub-identifiers of a list of arcs: the first two arcs joined as `40·a + b`. -/
+def joinFirst : List Nat → List Nat
+  | a :: b :: rest => (40 * a + b) :: rest
+  | l => l
+
+/-- **The OBJECT IDENTIFIER content of a list of arcs.** -/
+def encOid (arcs : List Nat) : List UInt8 := encSubIds (joinFirst arcs)
+
+/-- **Encodable arcs** (X.690 §8.19.4): at least two; the first is 0, 1 or 2, and the second is
+below 40 when the first is 0 or 1. -/
+def oidArcsOk : List Nat → Bool
+  | a :: b :: _ => a ≤ 2 && (a == 2 || b < 40)
+  | _ => false
+
+/-- The value of a group of continuation bytes (the low seven bits of each, big-endian). -/
+def b128Val (h : List UInt8) : Nat := h.foldl (fun a b => a * 128 + (b &&& 0x7f).toNat) 0
+
+/-- Unfolding equation of `b128Hi`. -/
+theorem b128Hi_eq (v : Nat) :
+    b128Hi v = if v = 0 then [] else b128Hi (v / 128) ++ [(v % 128 + 128).toUInt8] := by
+  rw [b128Hi]
+
+/-- Facts about a continuation byte `x + 128`, for `x < 128`. -/
+theorem byte_hi_facts : ∀ x : Fin 128,
+    ¬ ((x.val + 128).toUInt8 < 0x80) ∧ (((x.val + 128).toUInt8 &&& 0x7f).toNat = x.val) ∧
+    ((x.val + 128).toUInt8 == 0x80) = (x.val == 0) := by decide
+
+/-- Facts about a final byte `x`, for `x < 128`. -/
+theorem byte_lo_facts : ∀ x : Fin 128,
+    x.val.toUInt8 < 0x80 ∧ ((x.val.toUInt8 &&& 0x7f).toNat = x.val) := by decide
+
+/-- A byte below `0x80` is not `0x80`. -/
+theorem byte_lt_ne80 : ∀ b : UInt8, b < 0x80 → (b == 0x80) = false := by decide
+
+/-- Reading a continuation byte adds its seven bits to the pending sub-identifier. -/
+theorem arcStep_hi (acc : List Nat) (cur : Nat) {x : Nat} (hx : x < 128) :
+    arcStep (acc, cur) (x + 128).toUInt8 = (acc, cur * 128 + x) := by
+  have f1 : ¬ ((x + 128).toUInt8 < 0x80) := (byte_hi_facts ⟨x, hx⟩).1
+  have f2 : ((x + 128).toUInt8 &&& 0x7f).toNat = x := (byte_hi_facts ⟨x, hx⟩).2.1
+  unfold arcStep; simp only [f1, ↓reduceIte, f2]
+
+/-- Reading a final byte finishes the pending sub-identifier. -/
+theorem arcStep_lo (acc : List Nat) (cur : Nat) {x : Nat} (hx : x < 128) :
+    arcStep (acc, cur) x.toUInt8 = ((cur * 128 + x) :: acc, 0) := by
+  have f1 : x.toUInt8 < 0x80 := (byte_lo_facts ⟨x, hx⟩).1
+  have f2 : (x.toUInt8 &&& 0x7f).toNat = x := (byte_lo_facts ⟨x, hx⟩).2
+  unfold arcStep; simp only [f1, ↓reduceIte, f2]
+
+/-- Reading the high groups of `v` leaves `v` pending. -/
+theorem foldl_b128Hi (acc : List Nat) (v : Nat) :
+    (b128Hi v).foldl arcStep (acc, 0) = (acc, v) := by
+  induction v using Nat.strongRecOn with
+  | _ v ih =>
+    rw [b128Hi_eq]
+    split
+    · simp_all
+    · rw [List.foldl_append, ih _ (by omega)]
+      simp only [List.foldl_cons, List.foldl_nil]
+      rw [arcStep_hi _ _ (by omega)]
+      congr 1; omega
+
+/-- Reading the encoding of one sub-identifier pushes it. -/
+theorem foldl_b128 (acc : List Nat) (v : Nat) :
+    (b128 v).foldl arcStep (acc, 0) = (v :: acc, 0) := by
+  unfold b128
+  rw [List.foldl_append, foldl_b128Hi]
+  simp only [List.foldl_cons, List.foldl_nil]
+  rw [arcStep_lo _ _ (by omega)]
+  congr 2; omega
+
+/-- Reading the encoding of sub-identifiers pushes them all. -/
+theorem foldl_encSubIds (acc : List Nat) (vs : List Nat) :
+    (encSubIds vs).foldl arcStep (acc, 0) = (vs.reverse ++ acc, 0) := by
+  induction vs generalizing acc with
+  | nil => rfl
+  | cons v vs ih => simp [encSubIds, List.foldl_append, foldl_b128, ih]
+
+/-- **Sub-identifiers round trip**, encode then read. -/
+theorem subIds_encSubIds (vs : List Nat) : subIds (encSubIds vs) = vs := by
+  simp [subIds, foldl_encSubIds]
+
+/-- The OBJECT IDENTIFIER scan over the high groups: no `0x80` group starts it, and the state
+says whether a sub-identifier starts next. -/
+theorem foldl_oidStep_b128Hi (v : Nat) :
+    (b128Hi v).foldl oidStep (true, true) = (decide (v = 0), true) := by
+  induction v using Nat.strongRecOn with
+  | _ v ih =>
+    rw [b128Hi_eq]
+    split
+    · simp_all
+    · rename_i hv
+      rw [List.foldl_append, ih _ (by omega)]
+      have f1 : ¬ ((v % 128 + 128).toUInt8 < 0x80) := (byte_hi_facts ⟨v % 128, by omega⟩).1
+      have f3 : ((v % 128 + 128).toUInt8 == 0x80) = (v % 128 == 0) :=
+        (byte_hi_facts ⟨v % 128, by omega⟩).2.2
+      simp only [List.foldl_cons, List.foldl_nil, oidStep, f1, decide_false, f3]
+      by_cases h : v / 128 = 0
+      · simp [h, hv, show v % 128 = v by omega]
+      · simp [h, hv]
+
+/-- The OBJECT IDENTIFIER scan accepts one encoded sub-identifier. -/
+theorem foldl_oidStep_b128 (v : Nat) : (b128 v).foldl oidStep (true, true) = (true, true) := by
+  unfold b128
+  rw [List.foldl_append, foldl_oidStep_b128Hi]
+  have f1 : (v % 128).toUInt8 < 0x80 := (byte_lo_facts ⟨v % 128, by omega⟩).1
+  simp only [List.foldl_cons, List.foldl_nil, oidStep, f1, decide_true]
+  simp [byte_lt_ne80 _ f1]
+
+/-- The DER content rule of an OBJECT IDENTIFIER, without the view: non-empty, the last byte
+ends a sub-identifier, no sub-identifier starts with `0x80`. -/
+theorem contentOk_oid (c : List UInt8) : contentOk 0x06 c =
+    (!c.isEmpty && decide (c.getD (c.length - 1) 0 < 0x80) && (c.foldl oidStep (true, true)).2) := by
+  cases c with
+  | nil => rfl
+  | cons a r => simp [contentOk, contentOkV, listView]
+
+/-- The OBJECT IDENTIFIER scan accepts encoded sub-identifiers. -/
+theorem foldl_encSubIds_oidStep (vs : List Nat) :
+    (encSubIds vs).foldl oidStep (true, true) = (true, true) := by
+  induction vs with
+  | nil => rfl
+  | cons v vs ih => simp [encSubIds, List.foldl_append, foldl_oidStep_b128, ih]
+
+/-- The encoding of at least one sub-identifier ends with a byte below `0x80`. -/
+theorem encSubIds_last : ∀ vs : List Nat, vs ≠ [] →
+    ∃ X x, encSubIds vs = X ++ [x] ∧ x < 0x80
+  | [], h => absurd rfl h
+  | [v], _ => ⟨b128Hi (v / 128), (v % 128).toUInt8, by simp [encSubIds, b128],
+      (byte_lo_facts ⟨v % 128, by omega⟩).1⟩
+  | v :: w :: ws, _ => by
+    obtain ⟨X, x, h1, h2⟩ := encSubIds_last (w :: ws) (by simp)
+    exact ⟨b128 v ++ X, x, by simp only [encSubIds] at h1 ⊢; rw [h1]; simp, h2⟩
+
+/-- The last byte of `X ++ [x]` is `x`. -/
+theorem getD_last_append (X : List UInt8) (x : UInt8) :
+    (X ++ [x]).getD ((X ++ [x]).length - 1) 0 = x := by
+  simp [List.getD_eq_getElem?_getD]
+
+/-- **The encoding is DER**: the sub-identifiers of at least one arc encode to content that
+passes the OBJECT IDENTIFIER rule. -/
+theorem encSubIds_ok (vs : List Nat) (h : vs ≠ []) : contentOk 0x06 (encSubIds vs) = true := by
+  rw [contentOk_oid, foldl_encSubIds_oidStep]
+  obtain ⟨X, x, h1, h2⟩ := encSubIds_last vs h
+  rw [h1, getD_last_append]
+  simp [h2]
+
+/-- A continuation byte is its low seven bits plus 128; it is not `0x80` iff they are not zero. -/
+theorem byte_hi_lo : ∀ b : UInt8, 0x80 ≤ b → ((b &&& 0x7f).toNat + 128).toUInt8 = b ∧
+    (b ≠ 0x80 → 0 < (b &&& 0x7f).toNat) := by decide
+
+/-- A byte below `0x80` is its low seven bits. -/
+theorem byte_lo_lo : ∀ b : UInt8, b < 0x80 → (b &&& 0x7f).toNat.toUInt8 = b ∧
+    (b &&& 0x7f).toNat < 128 := by decide
+
+/-- The low seven bits of a byte are below 128. -/
+theorem byte_and_lt : ∀ b : UInt8, (b &&& 0x7f).toNat < 128 := by decide
+
+/-- `b128Val` of a group with one more byte at the end. -/
+theorem b128Val_append (h : List UInt8) (b : UInt8) :
+    b128Val (h ++ [b]) = b128Val h * 128 + (b &&& 0x7f).toNat := by
+  simp [b128Val, List.foldl_append]
+
+/-- The base-128 fold never decreases its accumulator. -/
+theorem foldl_b128_ge (l : List UInt8) (a : Nat) :
+    a ≤ l.foldl (fun a b => a * 128 + (b &&& 0x7f).toNat) a := by
+  induction l generalizing a with
+  | nil => simp
+  | cons b l ih => simp only [List.foldl_cons]; exact Nat.le_trans (by omega) (ih _)
+
+/-- A group of continuation bytes not starting with `0x80` has a positive value. -/
+theorem b128Val_pos {h : List UInt8} (hne : h ≠ []) (hhi : ∀ b ∈ h, 0x80 ≤ b)
+    (h0 : h.getD 0 0 ≠ 0x80) : 0 < b128Val h := by
+  cases h with
+  | nil => exact absurd rfl hne
+  | cons a l =>
+    simp only [List.getD_cons_zero] at h0
+    have := (byte_hi_lo a (hhi a (by simp))).2 h0
+    have := foldl_b128_ge l (0 * 128 + (a &&& 0x7f).toNat)
+    simp only [b128Val, List.foldl_cons]; omega
+
+/-- A minimal group of continuation bytes is the high-group encoding of its value. -/
+theorem b128Hi_b128Val (h : List UInt8) : (∀ b ∈ h, 0x80 ≤ b) → h.getD 0 0 ≠ 0x80 →
+    b128Hi (b128Val h) = h := by
+  induction h using revInd with
+  | h0 => intro _ _; rw [b128Hi_eq]; rfl
+  | h1 h x ih =>
+    intro hhi h0
+    have hx : 0x80 ≤ x := hhi x (by simp)
+    have hhi' : ∀ b ∈ h, 0x80 ≤ b := fun b hb => hhi b (by simp [hb])
+    obtain ⟨e1, e2⟩ := byte_hi_lo x hx
+    have hpos : 0 < b128Val (h ++ [x]) := by
+      rw [b128Val_append]
+      by_cases hn : h = []
+      · subst hn; simp only [List.nil_append, List.getD_cons_zero] at h0
+        have := e2 h0; omega
+      · have := b128Val_pos hn hhi' (by rwa [getD0_append _ hn] at h0); omega
+    rw [b128Hi_eq]
+    simp only [show ¬ (b128Val (h ++ [x]) = 0) by omega, ↓reduceIte]
+    rw [b128Val_append]
+    have hlt := byte_and_lt x
+    rw [show (b128Val h * 128 + (x &&& 0x7f).toNat) / 128 = b128Val h by omega,
+      show (b128Val h * 128 + (x &&& 0x7f).toNat) % 128 = (x &&& 0x7f).toNat by omega, e1]
+    by_cases hn : h = []
+    · subst hn; rw [b128Val, List.foldl_nil, b128Hi_eq]; rfl
+    · rw [ih hhi' (by rwa [getD0_append _ hn] at h0)]
+
+/-- A minimal group ended by a byte below `0x80` is the encoding of its value. -/
+theorem b128_group (h : List UInt8) (b : UInt8) (hhi : ∀ b ∈ h, 0x80 ≤ b)
+    (h0 : h.getD 0 0 ≠ 0x80) (hb : b < 0x80) :
+    b128 (b128Val h * 128 + (b &&& 0x7f).toNat) = h ++ [b] := by
+  obtain ⟨e1, e2⟩ := byte_lo_lo b hb
+  unfold b128
+  rw [show (b128Val h * 128 + (b &&& 0x7f).toNat) / 128 = b128Val h by omega,
+    show (b128Val h * 128 + (b &&& 0x7f).toNat) % 128 = (b &&& 0x7f).toNat by omega, e1,
+    b128Hi_b128Val h hhi h0]
+
+/-- Once the OBJECT IDENTIFIER scan has failed it stays failed. -/
+theorem foldl_oidStep_false (c : List UInt8) (s : Bool) :
+    (c.foldl oidStep (s, false)).2 = false := by
+  induction c generalizing s with
+  | nil => rfl
+  | cons b c ih => simp only [List.foldl_cons, oidStep, Bool.false_and]; exact ih _
+
+/-- `encSubIds` of an append. -/
+theorem encSubIds_append (a b : List Nat) : encSubIds (a ++ b) = encSubIds a ++ encSubIds b := by
+  induction a with
+  | nil => rfl
+  | cons v a ih => simp [encSubIds, ih]
+
+/-- The last byte of a non-empty list is the last byte of its tail. -/
+theorem getD_last_cons (b : UInt8) (c : List UInt8) (h : c ≠ []) :
+    (b :: c).getD ((b :: c).length - 1) 0 = c.getD (c.length - 1) 0 := by
+  cases c with
+  | nil => exact absurd rfl h
+  | cons x c => simp
+
+/-- **The sub-identifier reader, inverted**: from a pending minimal group `h`, reading valid
+OBJECT IDENTIFIER bytes `c` and re-encoding what was read gives back `h ++ c`. -/
+theorem encSubIds_foldl : ∀ (c h : List UInt8) (acc : List Nat),
+    (∀ b ∈ h, 0x80 ≤ b) → h.getD 0 0 ≠ 0x80 → (c = [] → h = []) →
+    (c ≠ [] → c.getD (c.length - 1) 0 < 0x80) →
+    (c.foldl oidStep (h.isEmpty, true)).2 = true →
+    encSubIds (c.foldl arcStep (acc, b128Val h)).1.reverse = encSubIds acc.reverse ++ h ++ c := by
+  intro c
+  induction c with
+  | nil => intro h acc _ _ hn _ _; rw [hn rfl]; simp
+  | cons b c ih =>
+    intro h acc hhi h0 _ hlast hscan
+    simp only [List.foldl_cons] at hscan ⊢
+    have hok : (h.isEmpty && b == 0x80) = false := by
+      cases hq : (h.isEmpty && b == 0x80)
+      · rfl
+      · simp only [oidStep, hq, Bool.not_true, Bool.and_false] at hscan
+        rw [foldl_oidStep_false] at hscan; exact absurd hscan (by simp)
+    simp only [oidStep, hok, Bool.not_false, Bool.and_true] at hscan
+    by_cases hb : b < 0x80
+    · have hst : arcStep (acc, b128Val h) b = ((b128Val h * 128 + (b &&& 0x7f).toNat) :: acc,
+          b128Val []) := by simp [arcStep, hb, b128Val]
+      rw [hst]
+      have hlast' : c ≠ [] → c.getD (c.length - 1) 0 < 0x80 := fun hc => by
+        rw [← getD_last_cons b c hc]; exact hlast (by simp)
+      rw [ih [] _ (by simp) (by simp) (fun _ => rfl) hlast' (by simpa [hb] using hscan)]
+      simp only [List.reverse_cons, encSubIds_append, encSubIds, List.append_nil,
+        b128_group h b hhi h0 hb]
+      simp
+    · have hhb : 0x80 ≤ b := by
+        rw [UInt8.lt_iff_toNat_lt] at hb; rw [UInt8.le_iff_toNat_le]; simp at hb ⊢; omega
+      have hst : arcStep (acc, b128Val h) b = (acc, b128Val (h ++ [b])) := by
+        simp [arcStep, hb, b128Val_append]
+      rw [hst]
+      have hc : c ≠ [] := by
+        rintro rfl; exact hb (by simpa using hlast (by simp))
+      have hhi' : ∀ x ∈ h ++ [b], 0x80 ≤ x := by
+        intro x hx; simp only [List.mem_append, List.mem_singleton] at hx
+        rcases hx with hx | rfl
+        · exact hhi x hx
+        · exact hhb
+      have h0' : (h ++ [b]).getD 0 0 ≠ 0x80 := by
+        by_cases hn : h = []
+        · subst hn; simp only [List.isEmpty_nil, Bool.true_and, beq_eq_false_iff_ne] at hok
+          simpa using hok
+        · rwa [getD0_append _ hn]
+      rw [ih (h ++ [b]) acc hhi' h0' (fun h' => absurd h' hc)
+        (fun _ => by rw [← getD_last_cons b c hc]; exact hlast (by simp))
+        (by rw [show (h ++ [b]).isEmpty = false by cases h <;> rfl]; simpa [hb] using hscan)]
+      simp
+
+/-- **Sub-identifiers round trip**, read then encode: valid OBJECT IDENTIFIER content is the
+encoding of its sub-identifiers. -/
+theorem encSubIds_subIds (c : List UInt8) (h : contentOk 0x06 c = true) :
+    encSubIds (subIds c) = c := by
+  rw [contentOk_oid] at h
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+  obtain ⟨⟨hne, hl⟩, hs⟩ := h
+  have := encSubIds_foldl c [] [] (by simp) (by simp) (fun _ => rfl) (fun _ => hl) hs
+  simpa [subIds, b128Val, encSubIds] using this
+
+/-- Joining the first two arcs inverts splitting them. -/
+theorem joinFirst_splitFirst (l : List Nat) : joinFirst (splitFirst l) = l := by
+  match l with
+  | [] => rfl
+  | a :: rest =>
+    simp only [splitFirst]
+    split
+    · simp [joinFirst]
+    · split
+      · simp [joinFirst]; omega
+      · simp [joinFirst]; omega
+
+/-- Splitting the first sub-identifier inverts joining encodable arcs. -/
+theorem splitFirst_joinFirst (arcs : List Nat) (h : oidArcsOk arcs = true) :
+    splitFirst (joinFirst arcs) = arcs := by
+  match arcs, h with
+  | a :: b :: rest, h =>
+    simp only [oidArcsOk, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, beq_iff_eq] at h
+    obtain ⟨h1, h2⟩ := h
+    simp only [joinFirst, splitFirst]
+    rcases h2 with rfl | h2
+    · simp only [show ¬ (40 * 2 + b < 40) by omega, show ¬ (40 * 2 + b < 80) by omega,
+        ↓reduceIte]; simp
+    · have : a = 0 ∨ a = 1 ∨ a = 2 := by omega
+      rcases this with rfl | rfl | rfl
+      · simp [h2]
+      · simp only [show ¬ (40 * 1 + b < 40) by omega, show 40 * 1 + b < 80 by omega, ↓reduceIte]
+        simp
+      · simp only [show ¬ (40 * 2 + b < 40) by omega, show ¬ (40 * 2 + b < 80) by omega,
+          ↓reduceIte]; simp
+
+/-- Encodable arcs give at least one sub-identifier. -/
+theorem joinFirst_ne_nil (arcs : List Nat) (h : oidArcsOk arcs = true) : joinFirst arcs ≠ [] := by
+  match arcs, h with
+  | _ :: _ :: _, _ => simp [joinFirst]
+
+/-- **decode ∘ encode = id** for OBJECT IDENTIFIER content: encodable arcs read back. -/
+theorem decOid_encOid (arcs : List Nat) (h : oidArcsOk arcs = true) :
+    decOid (encOid arcs) = arcs := by
+  rw [decOid, encOid, subIds_encSubIds, splitFirst_joinFirst arcs h]
+
+/-- **The encoding is DER**: encodable arcs give content passing the OBJECT IDENTIFIER rule. -/
+theorem encOid_ok (arcs : List Nat) (h : oidArcsOk arcs = true) :
+    contentOk 0x06 (encOid arcs) = true :=
+  encSubIds_ok _ (joinFirst_ne_nil arcs h)
+
+/-- **encode ∘ decode = id** on OBJECT IDENTIFIER content: valid content is the encoding of
+its arcs. -/
+theorem encOid_decOid (c : List UInt8) (h : contentOk 0x06 c = true) : encOid (decOid c) = c := by
+  rw [encOid, decOid, joinFirst_splitFirst, encSubIds_subIds c h]
+
+/-- The arcs of valid OBJECT IDENTIFIER content are encodable. -/
+theorem decOid_ok (c : List UInt8) (h : contentOk 0x06 c = true) : oidArcsOk (decOid c) = true := by
+  have he := encSubIds_subIds c h
+  have hne : subIds c ≠ [] := by
+    intro h0
+    rw [h0] at he
+    rw [contentOk_oid, ← he] at h
+    simp [encSubIds] at h
+  unfold decOid
+  match subIds c, hne with
+  | a :: rest, _ =>
+    simp only [splitFirst]
+    split
+    · simp [oidArcsOk]; omega
+    · split
+      · simp [oidArcsOk]; omega
+      · simp [oidArcsOk]
+
+/-! ### BOOLEAN -/
+
+/-- **The value of BOOLEAN content** (DER: `FF` is true, `00` false). -/
+def decBool (c : List UInt8) : Bool := c.getD 0 0 == 0xFF
+
+/-- The BOOLEAN content of a value. -/
+def encBool (b : Bool) : List UInt8 := [if b then 0xFF else 0]
+
+/-- **decode ∘ encode = id** for BOOLEAN content. -/
+theorem decBool_encBool (b : Bool) : decBool (encBool b) = b := by cases b <;> rfl
+
+/-- **The encoding is DER**: `encBool` passes the BOOLEAN content rule. -/
+theorem encBool_ok (b : Bool) : contentOk 0x01 (encBool b) = true := by cases b <;> decide
+
+/-- **encode ∘ decode = id** on BOOLEAN content. -/
+theorem encBool_decBool (c : List UInt8) (h : contentOk 0x01 c = true) :
+    encBool (decBool c) = c := by
+  match c, h with
+  | [x], h =>
+    simp [contentOk, contentOkV, listView] at h
+    rcases h with rfl | rfl <;> rfl
+  | [], h => simp [contentOk, contentOkV, listView] at h
+  | _ :: _ :: _, h => simp [contentOk, contentOkV, listView] at h
+
+/-! ### BIT STRING -/
+
+/-- **The value of BIT STRING content**: the number of unused bits (the first byte) and the
+bytes holding the bits. -/
+def decBits (c : List UInt8) : Nat × List UInt8 :=
+  match c with
+  | [] => (0, [])
+  | u :: r => (u.toNat, r)
+
+/-- The BIT STRING content of a value. -/
+def encBits (v : Nat × List UInt8) : List UInt8 := v.1.toUInt8 :: v.2
+
+/-- **An encodable BIT STRING value** (X.690 §11.2): at most 7 unused bits, none when there are
+no bytes, and the unused bits of the last byte zero. -/
+def bitsOk (v : Nat × List UInt8) : Bool :=
+  v.1 ≤ 7 &&
+    (if v.2 = [] then v.1 == 0
+     else v.2.getD (v.2.length - 1) 0 &&& ((1 <<< v.1.toUInt8) - 1) == 0)
+
+/-- A byte is zero iff its number is. -/
+theorem byte_beq_zero : ∀ u : UInt8, (u == 0) = (u.toNat == 0) := by decide
+
+/-- The DER content rule of a BIT STRING is `bitsOk` of its value (for non-empty content). -/
+theorem contentOk_bits (u : UInt8) (r : List UInt8) :
+    contentOk 0x03 (u :: r) = bitsOk (u.toNat, r) := by
+  have hu : u.toNat.toUInt8 = u := by simp
+  cases r with
+  | nil => simp [contentOk, contentOkV, listView, bitsOk, UInt8.le_iff_toNat_le, byte_beq_zero]
+  | cons x r =>
+    simp [contentOk, contentOkV, listView, bitsOk, UInt8.le_iff_toNat_le, hu]
+
+/-- **decode ∘ encode = id** for BIT STRING content. -/
+theorem decBits_encBits (v : Nat × List UInt8) (h : bitsOk v = true) : decBits (encBits v) = v := by
+  have : v.1 ≤ 7 := by simp [bitsOk] at h; exact h.1
+  obtain ⟨u, r⟩ := v
+  simp only at this
+  simp [decBits, encBits]; omega
+
+/-- **The encoding is DER**: an encodable value passes the BIT STRING content rule. -/
+theorem encBits_ok (v : Nat × List UInt8) (h : bitsOk v = true) :
+    contentOk 0x03 (encBits v) = true := by
+  have hv := decBits_encBits v h
+  unfold encBits at hv ⊢
+  rw [contentOk_bits]
+  simp only [decBits] at hv
+  rw [hv]; exact h
+
+/-- **encode ∘ decode = id** on BIT STRING content. -/
+theorem encBits_decBits (c : List UInt8) (h : contentOk 0x03 c = true) :
+    encBits (decBits c) = c := by
+  match c, h with
+  | [], h => simp [contentOk, contentOkV, listView] at h
+  | u :: r, _ => simp [decBits, encBits]
+
+/-- The value of valid BIT STRING content is encodable. -/
+theorem decBits_ok (c : List UInt8) (h : contentOk 0x03 c = true) : bitsOk (decBits c) = true := by
+  match c, h with
+  | [], h => simp [contentOk, contentOkV, listView] at h
+  | u :: r, h => rw [contentOk_bits] at h; exact h
+
+/-! ### UTCTime and GeneralizedTime -/
+
+/-- The calendar fields of a UTCTime or GeneralizedTime (UTC; whole seconds). DER checks only
+the shape (digits, `Z`); the ranges are left to X.509 (`Core.Sig.X509.Time.ofFields?`). -/
+structure TimeFields where
+  /-- The year (UTCTime: 1950–2049; GeneralizedTime: 0–9999). -/
+  year : Nat
+  /-- The month field. -/
+  month : Nat
+  /-- The day field. -/
+  day : Nat
+  /-- The hour field. -/
+  hour : Nat
+  /-- The minute field. -/
+  minute : Nat
+  /-- The second field. -/
+  second : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The value of an ASCII digit byte. -/
+def dig (b : UInt8) : Nat := b.toNat - 48
+
+/-- The two-digit decimal number at index `i` (as `Core.Sig.X509.dig2` reads it). -/
+def dig2L (c : List UInt8) (i : Nat) : Nat := dig (c.getD i 0) * 10 + dig (c.getD (i + 1) 0)
+
+/-- Two decimal digits of a number below 100. -/
+def enc2 (v : Nat) : List UInt8 := [(48 + v / 10 % 10).toUInt8, (48 + v % 10).toUInt8]
+
+/-- The UTCTime year of a two-digit year (RFC 5280 §4.1.2.5.1: 50–99 are 19xx, 00–49 20xx). -/
+def utcYear (yy : Nat) : Nat := if yy < 50 then 2000 + yy else 1900 + yy
+
+/-- **The fields of UTCTime content** `YYMMDDHHMMSSZ`. -/
+def decUtc (c : List UInt8) : TimeFields :=
+  ⟨utcYear (dig2L c 0), dig2L c 2, dig2L c 4, dig2L c 6, dig2L c 8, dig2L c 10⟩
+
+/-- The UTCTime content of calendar fields. -/
+def encUtc (t : TimeFields) : List UInt8 :=
+  enc2 (t.year % 100) ++ enc2 t.month ++ enc2 t.day ++ enc2 t.hour ++ enc2 t.minute ++
+    enc2 t.second ++ [0x5A]
+
+/-- **Fields a UTCTime can carry**: year 1950–2049, every other field two digits. -/
+def utcOk (t : TimeFields) : Bool :=
+  1950 ≤ t.year && t.year < 2050 && t.month < 100 && t.day < 100 && t.hour < 100 &&
+    t.minute < 100 && t.second < 100
+
+/-- **The fields of GeneralizedTime content** `YYYYMMDDHHMMSSZ` (the form RFC 5280 §4.1.2.5.2
+and X.509 accept: no fractional seconds). -/
+def decGen (c : List UInt8) : TimeFields :=
+  ⟨dig2L c 0 * 100 + dig2L c 2, dig2L c 4, dig2L c 6, dig2L c 8, dig2L c 10, dig2L c 12⟩
+
+/-- The GeneralizedTime content (`YYYYMMDDHHMMSSZ`) of calendar fields. -/
+def encGen (t : TimeFields) : List UInt8 :=
+  enc2 (t.year / 100) ++ enc2 (t.year % 100) ++ enc2 t.month ++ enc2 t.day ++ enc2 t.hour ++
+    enc2 t.minute ++ enc2 t.second ++ [0x5A]
+
+/-- **Fields a GeneralizedTime without fraction can carry**: year below 10000, every other field
+two digits. -/
+def genOk (t : TimeFields) : Bool :=
+  t.year < 10000 && t.month < 100 && t.day < 100 && t.hour < 100 && t.minute < 100 &&
+    t.second < 100
+
+/-- A digit byte is `48` plus its value, below 10. -/
+theorem byte_digit : ∀ b : UInt8, isDigit b = true → (48 + dig b).toUInt8 = b ∧ dig b < 10 := by
+  decide
+
+/-- `48 + v` is a digit byte of value `v`, for `v < 10`. -/
+theorem digit_enc : ∀ v : Fin 10,
+    isDigit (48 + v.val).toUInt8 = true ∧ dig (48 + v.val).toUInt8 = v.val := by decide
+
+/-- `48 + v` is a digit byte, for `v < 10`. -/
+theorem isDigit_enc {v : Nat} (h : v < 10) : isDigit (48 + v).toUInt8 = true := (digit_enc ⟨v, h⟩).1
+/-- The value of the digit byte `48 + v` is `v`, for `v < 10`. -/
+theorem dig_enc {v : Nat} (h : v < 10) : dig (48 + v).toUInt8 = v := (digit_enc ⟨v, h⟩).2
+
+/-- `48 + v % 10` is a digit byte (in `simp` normal form). -/
+theorem isDigit_mod (v : Nat) : isDigit (48 + UInt8.ofNat (v % 10)) = true := by
+  have := isDigit_enc (Nat.mod_lt v (show 0 < 10 by decide)); simpa using this
+
+/-- Two digit bytes are the two-digit encoding of their value. -/
+theorem enc2_dig {x y : UInt8} (hx : isDigit x = true) (hy : isDigit y = true) :
+    enc2 (dig x * 10 + dig y) = [x, y] := by
+  obtain ⟨ex, lx⟩ := byte_digit x hx
+  obtain ⟨ey, ly⟩ := byte_digit y hy
+  unfold enc2
+  rw [show (dig x * 10 + dig y) / 10 % 10 = dig x by omega,
+    show (dig x * 10 + dig y) % 10 = dig y by omega, ex, ey]
+
+/-- The value of two digit bytes is below 100. -/
+theorem dig2_lt {x y : UInt8} (hx : isDigit x = true) (hy : isDigit y = true) :
+    dig x * 10 + dig y < 100 := by
+  have := (byte_digit x hx).2; have := (byte_digit y hy).2; omega
+
+/-- The UTCTime year gives back its two digits. -/
+theorem utcYear_mod {v : Nat} (h : v < 100) : utcYear v % 100 = v := by
+  unfold utcYear; split <;> omega
+
+/-- The UTCTime year of two digits is 1950–2049. -/
+theorem utcYear_range {v : Nat} (h : v < 100) : 1950 ≤ utcYear v ∧ utcYear v < 2050 := by
+  unfold utcYear; split <;> omega
+
+/-- A list of length `n + 1` is a byte followed by a list of length `n`. -/
+theorem cons_of_length {c : List UInt8} {n : Nat} (h : c.length = n + 1) :
+    ∃ b c', c = b :: c' ∧ c'.length = n := by
+  cases c with
+  | nil => simp at h
+  | cons b c' => exact ⟨b, c', rfl, by simpa using h⟩
+
+/-- **decode ∘ encode = id** for UTCTime content. -/
+theorem decUtc_encUtc (t : TimeFields) (h : utcOk t = true) : decUtc (encUtc t) = t := by
+  obtain ⟨y, mo, d, hh, mi, s⟩ := t
+  simp only [utcOk, Bool.and_eq_true, decide_eq_true_eq] at h
+  simp only [decUtc, encUtc, enc2, dig2L, List.cons_append, List.nil_append, List.getD_cons_succ,
+    List.getD_cons_zero]
+  rw [dig_enc (by omega), dig_enc (by omega), dig_enc (by omega), dig_enc (by omega),
+    dig_enc (by omega), dig_enc (by omega), dig_enc (by omega), dig_enc (by omega),
+    dig_enc (by omega), dig_enc (by omega), dig_enc (by omega), dig_enc (by omega)]
+  simp only [TimeFields.mk.injEq]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> (try unfold utcYear) <;> (try split) <;> omega
+
+/-- **The encoding is DER**: UTCTime fields encode to content passing the UTCTime rule. -/
+theorem encUtc_ok (t : TimeFields) : contentOk 0x17 (encUtc t) = true := by
+  simp only [encUtc, enc2, List.cons_append, List.nil_append]
+  simp [contentOk, contentOkV, listView, isDigit_mod]
+
+/-- **encode ∘ decode = id** on UTCTime content, and its fields are ones a UTCTime carries. -/
+theorem encUtc_decUtc (c : List UInt8) (h : contentOk 0x17 c = true) :
+    encUtc (decUtc c) = c ∧ utcOk (decUtc c) = true := by
+  have hlen : c.length = 13 := by
+    simp only [contentOk, contentOkV, listView] at h; simp at h; exact h.1.1
+  obtain ⟨b0, c0, rfl, l0⟩ := cons_of_length hlen
+  obtain ⟨b1, c1, rfl, l1⟩ := cons_of_length l0
+  obtain ⟨b2, c2, rfl, l2⟩ := cons_of_length l1
+  obtain ⟨b3, c3, rfl, l3⟩ := cons_of_length l2
+  obtain ⟨b4, c4, rfl, l4⟩ := cons_of_length l3
+  obtain ⟨b5, c5, rfl, l5⟩ := cons_of_length l4
+  obtain ⟨b6, c6, rfl, l6⟩ := cons_of_length l5
+  obtain ⟨b7, c7, rfl, l7⟩ := cons_of_length l6
+  obtain ⟨b8, c8, rfl, l8⟩ := cons_of_length l7
+  obtain ⟨b9, c9, rfl, l9⟩ := cons_of_length l8
+  obtain ⟨b10, c10, rfl, l10⟩ := cons_of_length l9
+  obtain ⟨b11, c11, rfl, l11⟩ := cons_of_length l10
+  obtain ⟨b12, c12, rfl, l12⟩ := cons_of_length l11
+  obtain rfl := List.eq_nil_of_length_eq_zero l12
+  simp [contentOk, contentOkV, listView] at h
+  obtain ⟨⟨h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11⟩, rfl⟩ := h
+  simp only [decUtc, encUtc, dig2L, List.getD_cons_succ, List.getD_cons_zero]
+  rw [utcYear_mod (dig2_lt h0 h1), enc2_dig h0 h1, enc2_dig h2 h3, enc2_dig h4 h5,
+    enc2_dig h6 h7, enc2_dig h8 h9, enc2_dig h10 h11]
+  refine ⟨rfl, ?_⟩
+  have := dig2_lt h0 h1; have := dig2_lt h2 h3; have := dig2_lt h4 h5
+  have := dig2_lt h6 h7; have := dig2_lt h8 h9; have := dig2_lt h10 h11
+  have := utcYear_range (dig2_lt h0 h1)
+  simp only [utcOk, Bool.and_eq_true, decide_eq_true_eq]
+  refine ⟨⟨⟨⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩, ?_⟩, ?_⟩, ?_⟩ <;> omega
+
+/-- **decode ∘ encode = id** for GeneralizedTime content. -/
+theorem decGen_encGen (t : TimeFields) (h : genOk t = true) : decGen (encGen t) = t := by
+  obtain ⟨y, mo, d, hh, mi, s⟩ := t
+  simp only [genOk, Bool.and_eq_true, decide_eq_true_eq] at h
+  simp only [decGen, encGen, enc2, dig2L, List.cons_append, List.nil_append, List.getD_cons_succ,
+    List.getD_cons_zero]
+  rw [dig_enc (by omega), dig_enc (by omega), dig_enc (by omega), dig_enc (by omega),
+    dig_enc (by omega), dig_enc (by omega), dig_enc (by omega), dig_enc (by omega),
+    dig_enc (by omega), dig_enc (by omega), dig_enc (by omega), dig_enc (by omega),
+    dig_enc (by omega), dig_enc (by omega)]
+  simp only [TimeFields.mk.injEq]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> omega
+
+/-- **The encoding is DER**: GeneralizedTime fields encode to 15 bytes of content passing the
+GeneralizedTime rule. -/
+theorem encGen_ok (t : TimeFields) :
+    contentOk 0x18 (encGen t) = true ∧ (encGen t).length = 15 := by
+  simp only [encGen, enc2, List.cons_append, List.nil_append]
+  simp [contentOk, contentOkV, listView, isDigit_mod]
+
+/-- **encode ∘ decode = id** on GeneralizedTime content without fraction (15 bytes), and its
+fields are ones such a GeneralizedTime carries. -/
+theorem encGen_decGen (c : List UInt8) (h : contentOk 0x18 c = true) (hlen : c.length = 15) :
+    encGen (decGen c) = c ∧ genOk (decGen c) = true := by
+  obtain ⟨b0, c0, rfl, l0⟩ := cons_of_length hlen
+  obtain ⟨b1, c1, rfl, l1⟩ := cons_of_length l0
+  obtain ⟨b2, c2, rfl, l2⟩ := cons_of_length l1
+  obtain ⟨b3, c3, rfl, l3⟩ := cons_of_length l2
+  obtain ⟨b4, c4, rfl, l4⟩ := cons_of_length l3
+  obtain ⟨b5, c5, rfl, l5⟩ := cons_of_length l4
+  obtain ⟨b6, c6, rfl, l6⟩ := cons_of_length l5
+  obtain ⟨b7, c7, rfl, l7⟩ := cons_of_length l6
+  obtain ⟨b8, c8, rfl, l8⟩ := cons_of_length l7
+  obtain ⟨b9, c9, rfl, l9⟩ := cons_of_length l8
+  obtain ⟨b10, c10, rfl, l10⟩ := cons_of_length l9
+  obtain ⟨b11, c11, rfl, l11⟩ := cons_of_length l10
+  obtain ⟨b12, c12, rfl, l12⟩ := cons_of_length l11
+  obtain ⟨b13, c13, rfl, l13⟩ := cons_of_length l12
+  obtain ⟨b14, c14, rfl, l14⟩ := cons_of_length l13
+  obtain rfl := List.eq_nil_of_length_eq_zero l14
+  simp [contentOk, contentOkV, listView] at h
+  obtain ⟨⟨h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13⟩, rfl⟩ := h
+  have e0 := dig2_lt h0 h1; have e1 := dig2_lt h2 h3
+  simp only [decGen, encGen, dig2L, List.getD_cons_succ, List.getD_cons_zero]
+  rw [show ((dig b0 * 10 + dig b1) * 100 + (dig b2 * 10 + dig b3)) / 100 = dig b0 * 10 + dig b1
+      by omega,
+    show ((dig b0 * 10 + dig b1) * 100 + (dig b2 * 10 + dig b3)) % 100 = dig b2 * 10 + dig b3
+      by omega,
+    enc2_dig h0 h1, enc2_dig h2 h3, enc2_dig h4 h5, enc2_dig h6 h7, enc2_dig h8 h9,
+    enc2_dig h10 h11, enc2_dig h12 h13]
+  refine ⟨rfl, ?_⟩
+  have := dig2_lt h4 h5; have := dig2_lt h6 h7; have := dig2_lt h8 h9
+  have := dig2_lt h10 h11; have := dig2_lt h12 h13
+  simp only [genOk, Bool.and_eq_true, decide_eq_true_eq]
+  refine ⟨⟨⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩, ?_⟩, ?_⟩ <;> omega
+
+/-! ### The typed values -/
+
+/-- **A typed DER value**, as X.509 and CMS read it: BOOLEAN, INTEGER (an `Int`), BIT STRING
+(unused bits and bytes), OBJECT IDENTIFIER (its arcs), UTCTime and GeneralizedTime (calendar
+fields). -/
+inductive Value where
+  /-- A BOOLEAN. -/
+  | bool (b : Bool)
+  /-- An INTEGER. -/
+  | int (z : Int)
+  /-- A BIT STRING: the number of unused bits and the bytes holding the bits. -/
+  | bits (unused : Nat) (bytes : List UInt8)
+  /-- An OBJECT IDENTIFIER: its arcs. -/
+  | oid (arcs : List Nat)
+  /-- A UTCTime. -/
+  | utcTime (t : TimeFields)
+  /-- A GeneralizedTime (without fractional seconds). -/
+  | genTime (t : TimeFields)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The universal tag (identifier byte) of a typed value. -/
+def Value.tag : Value → UInt8
+  | .bool _ => 0x01
+  | .int _ => 0x02
+  | .bits _ _ => 0x03
+  | .oid _ => 0x06
+  | .utcTime _ => 0x17
+  | .genTime _ => 0x18
+
+/-- **The content bytes of a typed value** (its encoder). -/
+def Value.content : Value → List UInt8
+  | .bool b => encBool b
+  | .int z => encInt z
+  | .bits u r => encBits (u, r)
+  | .oid a => encOid a
+  | .utcTime t => encUtc t
+  | .genTime t => encGen t
+
+/-- **The DER value of a typed value**: a primitive with its tag and content. -/
+def Value.toTlv (v : Value) : Tlv := .prim v.tag v.content
+
+/-- **An encodable typed value**: the fields fit the type (`bitsOk`, `oidArcsOk`, `utcOk`,
+`genOk`) and the content length is encodable. -/
+def Value.ok (v : Value) : Bool :=
+  (match v with
+   | .bool _ | .int _ => true
+   | .bits u r => bitsOk (u, r)
+   | .oid a => oidArcsOk a
+   | .utcTime t => utcOk t
+   | .genTime t => genOk t) && decide (v.content.length < maxLen)
+
+/-- **Decodes typed content** with identifier `id`: the DER content rule, then the decoder of
+the type; `none` for content that breaks the rule, for a GeneralizedTime with a fraction (not
+accepted by X.509), and for other identifiers. -/
+def decValue (id : UInt8) (c : List UInt8) : Option Value :=
+  if !contentOk id c then none
+  else if id == 0x01 then some (.bool (decBool c))
+  else if id == 0x02 then some (.int (decInt c))
+  else if id == 0x03 then some (.bits (decBits c).1 (decBits c).2)
+  else if id == 0x06 then some (.oid (decOid c))
+  else if id == 0x17 then some (.utcTime (decUtc c))
+  else if id == 0x18 && c.length == 15 then some (.genTime (decGen c))
+  else none
+
+/-- **The typed value of a DER value** (`none` for constructed values, other types and
+unencodable lengths). -/
+def Value.ofTlv : Tlv → Option Value
+  | .prim id c => if c.length < maxLen then decValue id c else none
+  | .cons _ _ => none
+
+/-- **decode ∘ encode = id** for typed values. -/
+theorem Value.ofTlv_toTlv (v : Value) (h : v.ok = true) : Value.ofTlv v.toTlv = some v := by
+  simp only [Value.ok, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨hf, hl⟩ := h
+  simp only [Value.ofTlv, Value.toTlv, hl, ↓reduceIte, decValue]
+  cases v with
+  | bool b => simp [Value.tag, Value.content, encBool_ok, decBool_encBool]
+  | int z => simp [Value.tag, Value.content, encInt_ok, decInt_encInt]
+  | bits u r =>
+    simp only at hf
+    simp [Value.tag, Value.content, encBits_ok _ hf, decBits_encBits _ hf]
+  | oid a =>
+    simp only at hf
+    simp [Value.tag, Value.content, encOid_ok _ hf, decOid_encOid _ hf]
+  | utcTime t =>
+    simp only at hf
+    simp [Value.tag, Value.content, encUtc_ok, decUtc_encUtc _ hf]
+  | genTime t =>
+    simp only at hf
+    simp [Value.tag, Value.content, (encGen_ok t).1, (encGen_ok t).2, decGen_encGen _ hf]
+
+/-- **encode ∘ decode = id** on typed values: whatever `Value.ofTlv` accepts is the DER value of
+an encodable typed value. -/
+theorem Value.toTlv_ofTlv {t : Tlv} {v : Value} (h : Value.ofTlv t = some v) :
+    v.toTlv = t ∧ v.ok = true := by
+  match t, h with
+  | .prim id c, h =>
+    simp only [Value.ofTlv] at h
+    split at h
+    · rename_i hl
+      unfold decValue at h
+      split at h
+      · simp at h
+      · rename_i hc
+        have hc' : contentOk id c = true := by simpa using hc
+        split at h
+        · rename_i hi; simp only [beq_iff_eq] at hi; subst hi
+          simp only [Option.some.injEq] at h; subst h
+          simp [Value.toTlv, Value.tag, Value.content, encBool_decBool c hc', Value.ok, hl]
+        split at h
+        · rename_i hi; simp only [beq_iff_eq] at hi; subst hi
+          simp only [Option.some.injEq] at h; subst h
+          simp [Value.toTlv, Value.tag, Value.content, encInt_decInt c hc', Value.ok, hl]
+        split at h
+        · rename_i hi; simp only [beq_iff_eq] at hi; subst hi
+          simp only [Option.some.injEq] at h; subst h
+          have e := encBits_decBits c hc'
+          have hb := decBits_ok c hc'
+          simp only [Value.toTlv, Value.tag, Value.content, Value.ok]
+          generalize decBits c = p at e hb ⊢
+          obtain ⟨u, r⟩ := p
+          simp only at e hb ⊢
+          simp [e, hb, hl]
+        split at h
+        · rename_i hi; simp only [beq_iff_eq] at hi; subst hi
+          simp only [Option.some.injEq] at h; subst h
+          simp [Value.toTlv, Value.tag, Value.content, encOid_decOid c hc', Value.ok, hl,
+            decOid_ok c hc']
+        split at h
+        · rename_i hi; simp only [beq_iff_eq] at hi; subst hi
+          simp only [Option.some.injEq] at h; subst h
+          obtain ⟨e1, e2⟩ := encUtc_decUtc c hc'
+          simp [Value.toTlv, Value.tag, Value.content, e1, e2, Value.ok, hl]
+        split at h
+        · rename_i hi; simp only [Bool.and_eq_true, beq_iff_eq] at hi; obtain ⟨rfl, hi⟩ := hi
+          simp only [Option.some.injEq] at h; subst h
+          obtain ⟨e1, e2⟩ := encGen_decGen c hc' hi
+          simp [Value.toTlv, Value.tag, Value.content, e1, e2, Value.ok, hl]
+        · simp at h
+    · simp at h
+
+/-- The DER value of an encodable typed value is well-formed. -/
+theorem Value.wf_toTlv (v : Value) (h : v.ok = true) : wf v.toTlv = true := by
+  have h' := h
+  simp only [Value.ok, Bool.and_eq_true, decide_eq_true_eq] at h'
+  have hr := Value.ofTlv_toTlv v h
+  simp only [Value.ofTlv, Value.toTlv, h'.2, ↓reduceIte, decValue] at hr
+  have hc : contentOk v.tag v.content = true := by
+    cases hc : contentOk v.tag v.content
+    · rw [hc] at hr; simp at hr
+    · rfl
+  have hid : idOk v.tag = true ∧ isCons v.tag = false := by cases v <;> simp only [Value.tag] <;> exact ⟨by decide, by decide⟩
+  simp [wf, Value.toTlv, hid.1, hid.2, hc, h'.2]
+
+/-- **Typed values through the DER decoder**: the encoding of an encodable typed value, followed
+by any bytes, decodes to its DER value, whose typed value is the original. -/
+theorem Value.decode_encode (v : Value) (d : Nat) (r : List UInt8) (h : v.ok = true) :
+    decode d (encode v.toTlv ++ r) = some (v.toTlv, r) ∧ Value.ofTlv v.toTlv = some v :=
+  ⟨Spec.Der.decode_encode v.toTlv d r (Value.wf_toTlv v h) (by simp [Value.toTlv, depth]),
+    Value.ofTlv_toTlv v h⟩
 
 end SafePdf.Spec.Der
