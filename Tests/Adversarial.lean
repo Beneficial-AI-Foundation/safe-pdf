@@ -77,7 +77,7 @@ running, load 5–8), as `stage min-ms/budget-ms`:
 
 | File | Stages |
 |---|---|
-| `long-path.pdf` | open 0.12/2000 · interpret 813.4/4000 · text 783.6/4000 · render 68766.5/276000 |
+| `long-path.pdf` | open 0.12/2000 · interpret 813.4/4000 · text 783.6/4000 · render 466.1/2000 (13.36, 2026-12-05) |
 | `wide-dict.pdf` | open 88.2/2000 · interpret 0.05/2000 · text 17.7/2000 · render 24.6/2000 |
 | `wide-inline-dict.pdf` | open 0.13/2000 · interpret 113.4/2000 · text 112.4/2000 · render 124.7/2000 |
 | `clip-stack.pdf` | open 0.12/2000 · interpret 8.2/2000 · text 8.5/2000 · render 695.4/3000 · partial 695.5/3000 |
@@ -100,15 +100,21 @@ running, load 5–8), as `stage min-ms/budget-ms`:
 The inspector (`inspect --view V file`, wall clock with process start, min of three, same day)
 stays within the same budgets for every file and view (`summary`, `objects`, `pages`,
 `outline`, `ops`, `text`, `raster`; all exit 0). The slowest: `long-path.pdf` raster 60.0 s
-(render work limit reported), `page-tree-kids.pdf` text 3.8 s / raster 5.6 s,
+(render work limit reported; 0.5 s since 13.36), `page-tree-kids.pdf` text 3.8 s / raster 5.6 s,
 `objstm-annots.pdf` text 5.7 s / raster 5.5 s, `distinct-fonts.pdf` text 3.8 s / raster 4.7 s,
 `dests-names.pdf` text 4.3 s / raster 3.8 s; every other view of every file is under 1.4 s.
 
 **Findings** (not fixed here; the budgets document the current behaviour, which is bounded):
-* `long-path.pdf` (render): one fill of n segments costs 1.05 s at n = 62,000, 2.48 s at
-  125,000, 8.2 s at 250,000 (already `renderWork`) and 63–69 s at 1,000,000 before
-  `limitExceeded .renderWork`: super-linear, and the render work allowance does not bound the
-  wall-clock time of this path (`clip-stack.pdf` spends the whole allowance in 0.7 s).
+* `long-path.pdf` (render), **fixed by 13.36**: one fill of n segments cost 1.05 s at
+  n = 62,000, 2.48 s at 125,000, 8.2 s at 250,000 (already `renderWork`) and 63–69 s at
+  1,000,000 before `limitExceeded .renderWork`. Causes: the active-edge filler fell back to
+  `Array.mergeSort` on almost every sample row (the zig-zag's edge copies cross each other, far
+  beyond the insertion sort's swap budget), and a fill was rasterized in full before the page
+  noticed it was over its allowance. Now a stable radix sort is the fallback and a fill whose
+  counted work exceeds what is left of the allowance is not rasterized
+  (`Fill.fillEdgesCountedR`). Inspector, 72 dpi, min of 3, before → after: 62,000 segments
+  0.99 → 0.50 s, 125,000 2.36 → 1.34 s (both complete), 250,000 9.07 → 0.12 s, 500,000
+  25.2 → 0.24 s, 1,000,000 59.9 → 0.50 s (all three `renderWork`).
 * Indirect `/Font` category dictionary (`/Resources << /Font 6 0 R >>`, `lookups-font-indirect.pdf`):
   n `Tf` lookups are quadratic in `interpret`, `text` and `render` (0.50 / 2.06 / 7.7 s at
   n = 1,000 / 2,000 / 4,000; 30,000 did not finish in 6 minutes). The direct dictionary
@@ -594,7 +600,7 @@ def longFiles : List (String × List StageRow) := [
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=1000003 items=1 warnings=0 truncated=false", 4000⟩,
        ⟨"text", .okEq "pages=1 glyphs=0", 4000⟩,
-       ⟨"render", .errLimit .renderWork, 276000⟩]),
+       ⟨"render", .errLimit .renderWork, 2000⟩]),
     ("wide-dict.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,

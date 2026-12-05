@@ -21,7 +21,8 @@ The coverage bounds, buffer shape and work bound are theorems in
 * timing of 1000 filled rectangles under one shared clip on a 612 × 792 page (printed);
 * the render work allowance (task 13.4b): 2,000 stacked clips stop inside the clip-mask
   recursion within the allowance plus one clip level and paint nothing; full-page fills stop
-  after the item that spends the allowance and the later items are not painted; an allowance
+  after the item that spends the allowance, that item's fill is not rasterized when its own work
+  exceeds what is left (13.36, as a clip level) and the later items are not painted; an allowance
   that covers the work changes nothing (same pixels, same steps as no limit); a stopped page of
   `Glyph.renderPageR` is marked `exceeded` and keeps its `4 · w · h` bytes, its open group
   composited.
@@ -220,8 +221,10 @@ def run : IO Nat := do
     failures := failures + 1
     report s!"clip stack under a covering allowance: steps {st10b.steps} vs {st10c.steps}"
   -- 10 full-page fills of 50 × 50 (gray 1, …, 10): each costs `F` steps. With allowance `3 F + 1`
-  -- the loop paints items 1-4 (the fourth starts at `3 F ≤ L` and ends at `4 F > L`), stops
-  -- there: the page shows the fourth gray, steps ≤ L + F.
+  -- the loop paints items 1-3; the fourth starts at `3 F ≤ L` with 1 step left, so its fill is
+  -- counted (`F`, ending at `4 F > L`) but not rasterized (task 13.36: `Fill.fillEdgesCountedR`,
+  -- the rule a clip level already followed); the loop stops there: the page shows the third
+  -- gray, steps = 4 F ≤ L + F.
   let fills10 : DisplayList := (Array.range 10).map fun k =>
     fillI (rectP 0 0 50 50) (.gray (comp (10 * (k + 1)))) []
   let F10 := (renderItemsCountedAt noLimit cfg10 idm 50 50 #[fills10[0]!]).steps
@@ -229,13 +232,14 @@ def run : IO Nat := do
   let stFall := renderItemsCountedAt noLimit cfg10 idm 50 50 fills10
   let imgF : Image := ⟨50, 50, stF.buf⟩
   let imgAll : Image := ⟨50, 50, stFall.buf⟩
-  if !stF.over || stF.steps != 4 * F10 || px imgF 10 10 != (compByte (comp 40), compByte (comp 40), compByte (comp 40)) ||
+  if !stF.over || stF.steps != 4 * F10 || px imgF 10 10 != (compByte (comp 30), compByte (comp 30), compByte (comp 30)) ||
       px imgAll 10 10 != (compByte (comp 100), compByte (comp 100), compByte (comp 100)) ||
       stFall.over || imgF.data.size != 4 * 50 * 50 then
     failures := failures + 1
     report s!"full-page fills: steps {stF.steps} (unit {F10}), over {stF.over}, px {px imgF 10 10}"
-  -- 11. `Glyph.renderPageR` on a tiny page: an allowance of 0 stops after the first item; the
-  -- open group is composited (the image keeps `4 · w · h` bytes) and the page is `exceeded`;
+  -- 11. `Glyph.renderPageR` on a tiny page: an allowance of 0 stops after the first item (whose
+  -- fill, with no room left, is counted but not rasterized: task 13.36); the open group is
+  -- composited (the image keeps `4 · w · h` bytes, still white) and the page is `exceeded`;
   -- the default allowance renders the same items completely.
   let items11 : DisplayList := #[.groupBegin {}, fillI (rectP 0 0 8 8) black [], fillI (rectP 0 0 8 8) black [],
     .groupEnd]
@@ -243,7 +247,7 @@ def run : IO Nat := do
   let r11a := Raster.Glyph.renderPageR (mkPage 8 8 .r0) 1 .r0 pf11 items11
   let r11b := Raster.Glyph.renderPageR (mkPage 8 8 .r0) 1 .r0 pf11 items11 { renderStepFloor := 0, renderStepFactor := 0 }
   if r11a.exceeded || r11b.exceeded != true || r11b.image.data.size != 4 * 8 * 8 ||
-      px r11a.image 3 3 != (0, 0, 0) || px r11b.image 3 3 != (0, 0, 0) then
+      px r11a.image 3 3 != (0, 0, 0) || px r11b.image 3 3 != (255, 255, 255) then
     failures := failures + 1
     report s!"renderPageR: exceeded {r11a.exceeded}/{r11b.exceeded}, px {px r11a.image 3 3}/{px r11b.image 3 3}"
   -- The work of a soft mask's items is charged to the page (task 13.4b): 2,000 stacked clips

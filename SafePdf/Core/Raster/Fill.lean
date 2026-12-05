@@ -40,7 +40,7 @@ curves).
    (`fillEdgesCountedSpec`, section 5); the filler in use (`fillEdgesCounted`, section 6, tasks
    7.2f/7.2j) computes the same bytes either from all crossings bucketed by sample row (small
    masks: glyphs) or with 64-bit active edges whose crossing order is carried across sample
-   rows (insertion sort, `mergeSort` fallback), with one reused `UInt32` accumulator; cubics
+   rows (insertion sort, radix-sort fallback), with one reused `UInt32` accumulator; cubics
    are flattened by exact forward differences (`cubicFD_eq`), and `ofContentPath` maps points
    with 64-bit integers when the matrix allows (`IAff`); the fillers and the point mapping are
    tested byte-for-byte against their references (suite `raster-fill-spec`).
@@ -64,10 +64,15 @@ curves).
   per row; every active-edge list has at most `E` edges, `rowLoop_inv`) is
   `≤ h · (S · E + w + 1)`, with `h`, `w` the mask height and width (at most the clip window's).
   The per-sample-row ordering of the crossings (≤ `E` elements; reference: `mergeSort`; fast
-  filler: insertion sort with a swap budget `8·E + 64`, then `mergeSort`, or for the bucketed
-  path an insertion sort of at most 64 crossings) is `O(E log E)` by its algorithm; that factor
+  filler: insertion sort with a swap budget `2·E + 64`, then a stable radix sort, `O(E)` per
+  sample row (task 13.36), or for the bucketed path an insertion sort of at most 64 crossings)
   is not part of the counted steps. The fast filler proves the same bound (`rowLoopF_inv`,
   `fillRows_spec`), and its counted steps equal the reference's (tested).
+* **Work allowance** (task 13.36): `fillEdgesCountedR room` computes the fast filler's counted
+  steps in one `O(E)` pass (`fastSteps`) and skips the rasterization (all-zero mask, same
+  count) when they exceed `room`; `fillEdgesCountedR_steps_le` is the bound above,
+  `fillEdgesCountedR_eq` says it is `fillEdgesCounted` whenever `room` covers that bound.
+  The page renderer passes what is left of its allowance (`Clip.renderItem`, `Clip.clipMaskK`).
 * **Forward differences** (`cubicFD_eq`, from `bezNum_d3`, `bezNum_fd0`): the flattener's
   vertices, computed by additions only, are exactly those of `cubicLoop` (`bezAt`).
 * **64-bit paths without big integers** (task 13.19): `@[csimp]` lemmas make the compiler run
@@ -1443,8 +1448,9 @@ most `2²⁰` crossings and at most 64 per sample row — every glyph, most smal
 * the active edges live in one array (`AEdge`, all fields `Int64`, so no big-integer
   arithmetic: under the fast-path guard `fastOK` every product stays below `2⁶³`) whose order
   is carried from sample row to sample row and repaired by an **insertion sort** (`sortAct`,
-  one tail-recursive loop, linear on the nearly sorted input; a swap budget of `8·n + 64` per
-  sample row falls back to `Array.mergeSort`, so the worst case stays `O(n log n)`); finished
+  one tail-recursive loop, linear on the nearly sorted input; a swap budget of `2·n + 64` per
+  sample row falls back to the stable radix sort `radixAct`, so the worst case is `O(n)`;
+  task 13.36, was `8·n + 64` and `Array.mergeSort`); finished
   edges are dropped in place (`keepLive`);
 * an edge that does not cross the current sample row stays in the array (flag `on` false,
   stale `cx`) and the sweep skips it, so the sweep sees exactly the reference's sorted
@@ -1485,12 +1491,22 @@ def AEdge.ofEdge (e : Edge) : AEdge :=
   ⟨e.x0.toInt64, e.y0.toInt64, e.y1.toInt64, (e.x1 - e.x0).toInt64, (e.y1 - e.y0).toInt64,
     e.wind.toInt64, e.x0.toInt64, false⟩
 
+/-- The crossing of the edge with sample row `ys` when `on` (`Edge.xAt` in 64 bits), else its
+stale `cx`. A separate function, so that `AEdge.atRow` has one constructor site after it
+(task 13.36: with the branches inline the compiler built the edge in each branch and only one of
+them updated it in place). -/
+@[noinline] def AEdge.crossX (ys : Int64) (on : Bool) (e : AEdge) : Int64 :=
+  if on then (if e.dx == 0 then e.x0 else e.x0 + fdiv64 ((ys - e.y0) * e.dx) e.dy) else e.cx
+
 /-- The edge's crossing with sample row `ys` (`Edge.xAt` in 64 bits), if it crosses it (a
-non-crossing edge keeps its stale `cx`, so the sort order stays nearly right). -/
-@[inline] def AEdge.atRow (ys : Int64) (e : AEdge) : AEdge :=
+non-crossing edge keeps its stale `cx`, so the sort order stays nearly right).
+
+Not inlined (task 13.36): inlined into `crossAll`, the compiler tested the edge for sharing
+before `Array.modify` had cleared its slot, so the test always failed and every crossing
+allocated a fresh edge; as a function it receives the edge unshared and updates it in place. -/
+@[noinline] def AEdge.atRow (ys : Int64) (e : AEdge) : AEdge :=
   let on := e.y0 ≤ ys && ys < e.y1
-  let cx := if on then (if e.dx == 0 then e.x0 else e.x0 + fdiv64 ((ys - e.y0) * e.dx) e.dy)
-    else e.cx
+  let cx := AEdge.crossX ys on e
   -- one constructor site, so the compiled code updates the edge in place (task 7.2j)
   { e with cx := cx, on := on }
 
@@ -1504,10 +1520,139 @@ private theorem crossAll_size (ys : Int64) : ∀ fuel i (a : Array AEdge),
   | 0, _, _ => rfl
   | fuel + 1, i, a => by simp only [crossAll]; rw [crossAll_size]; simp
 
+/-! ### Radix fallback for the crossing order (task 13.36)
+
+When the insertion sort's swap budget runs out (many edges crossing each other between two
+sample rows — e.g. a long zig-zag path, whose crossing order changes by `Θ(E²)` swaps per
+sample row) the active edges are ordered by a **stable LSD radix sort** on the crossing `cx`.
+One pass finds the range `[mn, mx]` of the crossings; edge `i` of `n` gets the packed key
+`(cx − mn)·2^ib + i` with `2^ib > n` (a small `Nat`: under the fast-path guard `fastOK`
+crossings lie within `±2³⁰`). The keys start in index order, so stable counting-sort passes
+over the digits of the crossing part only (8-bit digits, 11-bit for `n ≥ 1024`, starting at bit
+`ib`) sort them by crossing and, for equal crossings, by position; then the edges are gathered
+in key order. The number of passes depends on the crossings' span only (two for a page under
+2048 px wide at 11 bits), not on `n`. This is exactly the order of the
+former fallback (`Array.mergeSort` with `≤`, also stable), in `O(n + 2^b)` per pass instead of
+`O(n log n)` with an allocation per merge (the `mergeSort` fallback was 60 % of the wall time
+of a 125,000-segment fill). Checked against `Array.mergeSort` below. -/
+
+/-- Smallest and largest crossing of `a[i …]`, widened from `(mn, mx)`. -/
+def cxRange (a : Array AEdge) : (fuel i : Nat) → Int64 → Int64 → Int64 × Int64
+  | 0, _, mn, mx => (mn, mx)
+  | fuel + 1, i, mn, mx =>
+    if h : i < a.size then cxRange a fuel (i + 1) (min mn a[i].cx) (max mx a[i].cx)
+    else (mn, mx)
+
+/-- Append the packed keys `(cx − mn)·sc + i` of the edges `a[i …]` (`sc = 2^ib`; `cx − mn`
+as an unsigned 64-bit difference, exact for `mn ≤ cx`). A product, not `<<<`: `Nat.shiftLeft`
+goes through GMP even for small values, `Nat.mul` has a fast path. -/
+def rKeys (a : Array AEdge) (mn : Int64) (sc : Nat) : (fuel i : Nat) → Array Nat → Array Nat
+  | 0, _, ks => ks
+  | fuel + 1, i, ks =>
+    if h : i < a.size then
+      rKeys a mn sc fuel (i + 1) (ks.push ((a[i].cx.toUInt64 - mn.toUInt64).toNat * sc + i))
+    else ks
+
+/-- Count the keys `ks[i …]` per digit `(v >>> sh) &&& msk` (`c[d + 1]` counts digit `d`). -/
+def rCount (msk sh : Nat) (ks : Array Nat) : (fuel i : Nat) → Array Nat → Array Nat
+  | 0, _, c => c
+  | fuel + 1, i, c =>
+    if h : i < ks.size then
+      rCount msk sh ks fuel (i + 1) (c.modify (((ks[i] >>> sh) &&& msk) + 1) (· + 1))
+    else c
+
+/-- Running sums `c[i] += c[i − 1]` for `i = i₀ …` (digit starts; `runSums` of the counting
+sort `ySort`, which is defined further down). -/
+def rSums : (fuel i : Nat) → Nat → Array Nat → Array Nat
+  | 0, _, _, c => c
+  | fuel + 1, i, prev, c =>
+    let v := prev + c.getD i 0
+    rSums fuel (i + 1) v (c.setIfInBounds i v)
+
+/-- Place the keys `ks[i …]` at their digit's next free slot (`c[d]`), in order (stable). -/
+def rScatter (msk sh : Nat) (ks : Array Nat) :
+    (fuel i : Nat) → Array Nat → Array Nat → Array Nat
+  | 0, _, _, out => out
+  | fuel + 1, i, c, out =>
+    if h : i < ks.size then
+      let v := ks[i]
+      let d := (v >>> sh) &&& msk
+      let p := c.getD d 0
+      rScatter msk sh ks fuel (i + 1) (c.setIfInBounds d (p + 1)) (out.setIfInBounds p v)
+    else out
+
+/-- One stable counting-sort pass of the keys on the digit `(v >>> sh) &&& msk`
+(`msk = 2^b − 1`). -/
+def rPass (msk sh : Nat) (ks : Array Nat) : Array Nat :=
+  let c := rCount msk sh ks ks.size 0 (Array.replicate (msk + 2) 0)
+  rScatter msk sh ks ks.size 0 (rSums (msk + 2) 0 0 c) (Array.replicate ks.size 0)
+
+/-- The passes for the digits at `sh, sh + b, …` while the largest key `vmax` has bits at or
+above `sh`. -/
+def rPasses (b msk vmax : Nat) : (fuel sh : Nat) → Array Nat → Array Nat
+  | 0, _, ks => ks
+  | fuel + 1, sh, ks =>
+    if vmax >>> sh == 0 then ks else rPasses b msk vmax fuel (sh + b) (rPass msk sh ks)
+
+/-- Gather the edges in key order: slot `i` gets `a[ks[i] &&& im]` (`im = 2^ib − 1`). -/
+def rGather (a : Array AEdge) (im : Nat) (ks : Array Nat) :
+    (fuel i : Nat) → Array AEdge → Array AEdge
+  | 0, _, out => out
+  | fuel + 1, i, out =>
+    if h : i < ks.size then
+      rGather a im ks fuel (i + 1) (out.setIfInBounds i (a.getD (ks[i] &&& im) default))
+    else out
+
+private theorem rGather_size (a : Array AEdge) (im : Nat) (ks : Array Nat) :
+    ∀ fuel i (out : Array AEdge), (rGather a im ks fuel i out).size = out.size
+  | 0, _, _ => rfl
+  | fuel + 1, i, out => by
+    simp only [rGather]
+    split
+    · rw [rGather_size]; simp
+    · rfl
+
+/-- **Stable radix sort of the active edges by crossing** (task 13.36; see above). -/
+def radixAct (a : Array AEdge) : Array AEdge :=
+  match a[0]? with
+  | none => a
+  | some e =>
+    let n := a.size
+    let r := cxRange a n 0 e.cx e.cx
+    let mn := r.1
+    let ib := Nat.log2 n + 1
+    let sc := 2 ^ ib
+    let vmax := (r.2.toUInt64 - mn.toUInt64).toNat * sc
+    let b := if n < 1024 then 8 else 11
+    let ks := rPasses b (2 ^ b - 1) vmax 64 ib
+      (rKeys a mn sc n 0 (Array.emptyWithCapacity n))
+    rGather a (sc - 1) ks n 0 (Array.replicate n default)
+
+/-- The radix sort keeps every active edge. -/
+theorem radixAct_size (a : Array AEdge) : (radixAct a).size = a.size := by
+  simp only [radixAct]
+  split
+  · rfl
+  · rw [rGather_size]; simp
+
+-- `radixAct` is the stable sort by crossing: the same order as `Array.mergeSort` with `≤`
+-- (crossings with many ties, negative values, a span beyond 2³², 8- and 11-bit digits; `x0`
+-- tags the input order).
+#guard
+  let mk (n m : Nat) (sc : Int64) : Array AEdge := (Array.range n).map fun i =>
+    { x0 := i.toInt64, y0 := 0, y1 := 1, dx := 0, dy := 1, wind := 1,
+      cx := ((i * 7919 + 13) % m).toInt64 * sc - (m / 2).toInt64 * sc, on := true }
+  let ok (a : Array AEdge) : Bool :=
+    (radixAct a).map (fun e => (e.cx, e.x0)) ==
+      (a.mergeSort (fun x y => x.cx ≤ y.cx)).map (fun e => (e.cx, e.x0))
+  ok (mk 0 1 1) && ok (mk 1 1 1) && ok (mk 700 37 1) && ok (mk 700 1000 3) &&
+    ok (mk 500 90 50000000) && ok (mk 300 300 (-1)) && ok (mk 3000 501 7) && ok (mk 1500 3 1)
+
 /-- Insertion sort of the active edges by crossing (task 7.2j: one tail-recursive loop, no
 intermediate pairs). Element `i` is being inserted and sits at position `j`; it is swapped
 left while its left neighbour has a larger crossing, spending one unit of the swap budget
-`bud` per swap; when the budget runs out the array is finished with `Array.mergeSort`. With
+`bud` per swap; when the budget runs out the array is sorted by `radixAct` (task 13.36;
+was `Array.mergeSort`: the same order). With
 `fuel ≥ size + bud + 1` the loop always ends by itself (each step inserts an element or
 spends a swap). -/
 def insSort : (fuel : Nat) → (a : Array AEdge) → (i j bud : Nat) → Array AEdge
@@ -1519,7 +1664,7 @@ def insSort : (fuel : Nat) → (a : Array AEdge) → (i j bud : Nat) → Array A
       | j' + 1, hj =>
         if a[j' + 1].cx < a[j'].cx then
           match bud with
-          | 0 => a.mergeSort (fun x y => x.cx ≤ y.cx)
+          | 0 => radixAct a
           | bud' + 1 => insSort fuel (a.swapIfInBounds j' (j' + 1)) i j' bud'
         else insSort fuel a (i + 1) (i + 1) bud
     else a
@@ -1534,7 +1679,7 @@ private theorem insSort_size : ∀ fuel (a : Array AEdge) i j bud,
       · exact insSort_size fuel a _ _ _
       · split
         · split
-          · exact Array.size_mergeSort
+          · exact radixAct_size a
           · rw [insSort_size]; simp
         · exact insSort_size fuel a _ _ _
     · rfl
@@ -1546,10 +1691,11 @@ def sortedFrom (a : Array AEdge) : (fuel i : Nat) → Int64 → Bool
     if h : i < a.size then prev ≤ a[i].cx && sortedFrom a fuel (i + 1) a[i].cx else true
 
 /-- Sort the active edges by crossing: insertion sort (the order of the previous sample row
-is nearly right) with a swap budget of `8·n + 64`, falling back to `Array.mergeSort` when it
-runs out, so the worst case stays `O(n log n)`. -/
+is nearly right) with a swap budget of `2·n + 64`, falling back to the stable radix sort
+`radixAct` when it runs out, so the worst case is `O(n)` per sample row (task 13.36; until then
+the budget was `8·n + 64` and the fallback `Array.mergeSort`, `O(n log n)`). -/
 def sortAct (a : Array AEdge) : Array AEdge :=
-  insSort (9 * a.size + 66) a 0 0 (8 * a.size + 64)
+  insSort (3 * a.size + 66) a 0 0 (2 * a.size + 64)
 
 /-- Sorting keeps every active edge: `sortAct` preserves the array size. -/
 theorem sortAct_size (a : Array AEdge) : (sortAct a).size = a.size := insSort_size _ _ _ _ _
@@ -1700,10 +1846,13 @@ def rowStepF (eo : Bool) (es : Array AEdge) (S w : Nat) (lim bx : Int64) (r : In
   let top := r * 256
   let ev := activateF es (top + 256) es.size st.idx st.act
   let act := keepLive top ev.2.size ev.2 0 0
+  -- the count is read before the sample loop, so `act` is not kept shared across it (else the
+  -- loop's first `crossAll` copies the array and every edge, each pixel row; task 13.36)
+  let n := act.size
   let sa := sampleLoopF eo S lim bx top S 0 act st.acc
   let pr := pushRowF (256 * S).toUInt32 w 0 0 sa.2 st.out
   { idx := ev.1, act := sa.1, acc := pr.1, out := pr.2,
-    steps := st.steps + (S * act.size + w + 1) }
+    steps := st.steps + (S * n + w + 1) }
 
 /-- Rasterize `fuel` pixel rows starting at row `r` — `rowLoop`, fast. -/
 def rowLoopF (eo : Bool) (es : Array AEdge) (S w : Nat) (lim bx : Int64) :
@@ -2145,6 +2294,145 @@ theorem fillEdgesCounted_steps_le (edges : Array Edge) (rule : FillRule) (clip :
   simp only [fillEdgesCounted]
   exact (fillRows_spec rule edges cfg.samples (maskRect edges clip)).2
 
+/-! ### Filling within a work allowance (task 13.36)
+
+`fillEdgesCounted` always rasterizes the whole mask, and its counted work
+`h · (w + 1) + S · Σₑ rowsₑ` (on both fast paths: `rowsₑ` = the pixel rows on which edge `e`
+is active, `⌊y0/256⌋ ≤ r < ⌈y1/256⌉` inside the mask) can be far above what the page has left
+of its render work allowance (13.4b): one filled zig-zag of 10⁶ segments over a letter page
+counts about 4·10⁸ steps against an allowance of 6.2·10⁷. The page is then over its allowance
+anyway, so its time was wasted. `fillEdgesCountedR room` computes that count first, in one pass
+over the edges (`activeRows`, `O(E)`), and when it exceeds `room` returns an all-zero mask of the
+same rectangle with that count, without rasterizing; otherwise it is `fillEdgesCounted`. So
+the counted steps are the same either way (tested), the bound `fillEdgesCountedR_steps_le` is
+`fillEdgesCounted_steps_le`'s, and with `room` at least that bound it is `fillEdgesCounted`
+(`fillEdgesCountedR_eq`). Inputs outside the fast-path guard `fastOK` are never cut. -/
+
+/-- `Σ` over the edges `es[i …]` of the pixel rows of the mask (top row `ym`, `h = hI` rows)
+on which the active-edge rasterizer has them active (`⌊y0/256⌋ ≤ r < ⌈y1/256⌉`, as `scanB`'s
+`act`), added to `acc`. -/
+def activeRows (h : Nat) (hI ym : Int64) (es : Array Edge) : (fuel i : Nat) → Nat → Nat
+  | 0, _, acc => acc
+  | fuel + 1, i, acc =>
+    if hi : i < es.size then
+      let e := es[i]
+      let lo := max (e.y0.toInt64 >>> 8) ym
+      let up := min ((e.y1.toInt64 + 255) >>> 8) (ym + hI)
+      activeRows h hI ym es fuel (i + 1)
+        (acc + if lo < up then min h (up - lo).toUInt64.toNat else 0)
+    else acc
+
+private theorem activeRows_le (h : Nat) (hI ym : Int64) (es : Array Edge) :
+    ∀ fuel i acc, activeRows h hI ym es fuel i acc ≤ acc + fuel * h
+  | 0, _, _ => by simp [activeRows]
+  | fuel + 1, i, acc => by
+    simp only [activeRows]
+    split
+    · refine Nat.le_trans (activeRows_le h hI ym es fuel _ _) ?_
+      rw [Nat.succ_mul]; split <;> omega
+    · rw [Nat.succ_mul]; omega
+
+/-- The counted work of the fast rasterizer on the mask rectangle `rc`, computed without
+rasterizing: `h · (w + 1) + S · Σₑ rowsₑ` (see above; equal to the counted steps of both fast
+paths, tested). -/
+def fastSteps (es : Array Edge) (S : Nat) (rc : Int × Int × Nat × Nat) : Nat :=
+  rc.2.2.2 * (rc.2.2.1 + 1) +
+    S * activeRows rc.2.2.2 rc.2.2.2.toInt64 rc.2.1.toInt64 es es.size 0 0
+
+/-- `fastSteps` is within the rasterizer's bound `h · (S · E + w + 1)`. -/
+theorem fastSteps_le (es : Array Edge) (S : Nat) (rc : Int × Int × Nat × Nat) :
+    fastSteps es S rc ≤ rc.2.2.2 * (S * es.size + rc.2.2.1 + 1) := by
+  simp only [fastSteps]
+  have ha := activeRows_le rc.2.2.2 rc.2.2.2.toInt64 rc.2.1.toInt64 es es.size 0 0
+  generalize activeRows rc.2.2.2 rc.2.2.2.toInt64 rc.2.1.toInt64 es es.size 0 0 = A at ha ⊢
+  have h1 : S * A ≤ S * (es.size * rc.2.2.2) := Nat.mul_le_mul_left _ (by omega)
+  have h2 : S * (es.size * rc.2.2.2) = rc.2.2.2 * (S * es.size) := by
+    rw [Nat.mul_comm rc.2.2.2, Nat.mul_assoc]
+  rw [Nat.mul_add, Nat.mul_add, Nat.mul_add, Nat.mul_one]
+  omega
+
+/-- `fillRows` within the allowance `room`: under `fastOK`, when the counted work `fastSteps`
+exceeds `room`, an all-zero buffer of `h · w` bytes with that count (nothing rasterized);
+otherwise `fillRows`. -/
+def fillRowsR (room : Nat) (rule : FillRule) (es : Array Edge) (S : Nat)
+    (rc : Int × Int × Nat × Nat) : ByteArray × Nat :=
+  if fastOK es rc then
+    let n := fastSteps es S rc
+    if room < n then (ByteArray.mk (Array.replicate (rc.2.2.2 * rc.2.2.1) 0), n)
+    else fillRows rule es S rc
+  else fillRows rule es S rc
+
+/-- `fillRowsR` writes exactly `h · w` bytes and counts at most `h · (S · E + w + 1)` steps
+(as `fillRows_spec`). -/
+theorem fillRowsR_spec (room : Nat) (rule : FillRule) (es : Array Edge) (S : Nat)
+    (rc : Int × Int × Nat × Nat) :
+    (fillRowsR room rule es S rc).1.size = rc.2.2.2 * rc.2.2.1 ∧
+      (fillRowsR room rule es S rc).2 ≤ rc.2.2.2 * (S * es.size + rc.2.2.1 + 1) := by
+  simp only [fillRowsR]
+  split
+  · split
+    · exact ⟨by simp [ByteArray.size], fastSteps_le es S rc⟩
+    · exact fillRows_spec rule es S rc
+  · exact fillRows_spec rule es S rc
+
+/-- With `room` at least the bound `h · (S · E + w + 1)`, `fillRowsR` is `fillRows`. -/
+theorem fillRowsR_eq (room : Nat) (rule : FillRule) (es : Array Edge) (S : Nat)
+    (rc : Int × Int × Nat × Nat) (h : rc.2.2.2 * (S * es.size + rc.2.2.1 + 1) ≤ room) :
+    fillRowsR room rule es S rc = fillRows rule es S rc := by
+  have := fastSteps_le es S rc
+  simp only [fillRowsR]
+  split
+  · have hn : ¬ room < fastSteps es S rc := by omega
+    simp only [hn, ite_false]
+  · rfl
+
+/-- **Coverage rasterizer within a work allowance** (task 13.36): `fillEdgesCounted`, except
+that a fill whose counted work exceeds `room` is not rasterized (all-zero mask over the same
+rectangle, the same count; see above). -/
+def fillEdgesCountedR (room : Nat) (edges : Array Edge) (rule : FillRule) (clip : IRect)
+    (cfg : Config := {}) : Mask × Nat :=
+  let S := cfg.samples
+  let rc := maskRect edges clip
+  let st := fillRowsR room rule edges S rc
+  ({ x0 := rc.1, y0 := rc.2.1, w := rc.2.2.1, h := rc.2.2.2, data := st.1 }, st.2)
+
+/-- `fillEdgesCountedR` covers the same rectangle as `fillEdgesCounted`. -/
+theorem fillEdgesCountedR_rect (room : Nat) (edges : Array Edge) (rule : FillRule)
+    (clip : IRect) (cfg : Config) :
+    (fillEdgesCountedR room edges rule clip cfg).1.w = (fillEdgesCounted edges rule clip cfg).1.w ∧
+      (fillEdgesCountedR room edges rule clip cfg).1.h =
+        (fillEdgesCounted edges rule clip cfg).1.h :=
+  ⟨rfl, rfl⟩
+
+/-- **Buffer shape** within an allowance: exactly `w · h` bytes. -/
+theorem fillEdgesCountedR_size (room : Nat) (edges : Array Edge) (rule : FillRule)
+    (clip : IRect) (cfg : Config) :
+    (fillEdgesCountedR room edges rule clip cfg).1.data.size =
+      (fillEdgesCountedR room edges rule clip cfg).1.w *
+        (fillEdgesCountedR room edges rule clip cfg).1.h := by
+  simp only [fillEdgesCountedR]
+  rw [(fillRowsR_spec room rule _ cfg.samples _).1, Nat.mul_comm]
+
+/-- **S3 work bound within an allowance**: the bound of `fillEdgesCounted_steps_le`. -/
+theorem fillEdgesCountedR_steps_le (room : Nat) (edges : Array Edge) (rule : FillRule)
+    (clip : IRect) (cfg : Config) :
+    (fillEdgesCountedR room edges rule clip cfg).2 ≤
+      (fillEdgesCountedR room edges rule clip cfg).1.h *
+        (cfg.samples * edges.size + (fillEdgesCountedR room edges rule clip cfg).1.w + 1) := by
+  simp only [fillEdgesCountedR]
+  exact (fillRowsR_spec room rule edges cfg.samples (maskRect edges clip)).2
+
+/-- **No change within the allowance**: when `room` covers the bound of
+`fillEdgesCounted_steps_le`, `fillEdgesCountedR room` is `fillEdgesCounted`. -/
+theorem fillEdgesCountedR_eq (room : Nat) (edges : Array Edge) (rule : FillRule) (clip : IRect)
+    (cfg : Config)
+    (h : (fillEdgesCounted edges rule clip cfg).1.h *
+        (cfg.samples * edges.size + (fillEdgesCounted edges rule clip cfg).1.w + 1) ≤ room) :
+    fillEdgesCountedR room edges rule clip cfg = fillEdgesCounted edges rule clip cfg := by
+  simp only [fillEdgesCounted] at h
+  simp only [fillEdgesCountedR, fillEdgesCounted]
+  rw [fillRowsR_eq room rule edges cfg.samples (maskRect edges clip) h]
+
 /-- **Fill a device path**: flatten then rasterize. -/
 def fillDPath (p : DPath) (rule : FillRule) (clip : IRect) (cfg : Config := {}) : Mask :=
   fillEdges (flatten cfg clip p) rule clip cfg
@@ -2199,5 +2487,25 @@ private def win : IRect := ⟨0, 0, 20, 20⟩
   let cfg := Config.ofLimits { curveSegCap := 16 }
   let p : DPath := #[.moveTo ⟨0, 0⟩, .curveTo ⟨0, 100000⟩ ⟨100000, 100000⟩ ⟨100000, 0⟩]
   (flatten cfg win p).size ≤ 17 && (flatten {} win p).size > 17
+-- Task 13.36: `fastSteps` is the counted work of the fast rasterizer (a small star on the
+-- bucketed path, a 300-point zig-zag with up to ~130 crossings per sample row on the
+-- active-edge path, both clipped by a window that cuts edges at both ends), and
+-- `fillEdgesCountedR` cuts exactly when that work exceeds `room` (else it is the plain fill).
+#guard
+  let zig : DPath := (#[DSeg.moveTo (px 2 2)] ++ ((List.range 300).map fun j =>
+    DSeg.lineTo ⟨(2 + ((j * 37) % 90 : Nat)) * 256 + 17, (2 + ((j * 53) % 110 : Nat)) * 256 + 91⟩).toArray).push
+      .closePath
+  let star := poly [(10, 1), (13, 18), (1, 7), (19, 7), (6, 18)]
+  let w2 : IRect := ⟨-3, 5, 70, 100⟩
+  [(zig, w2, Config.mk 26 4 512 1073741824 64 100000 16384 16 128 1048576),
+   (zig, win, {}), (star, win, {}), (star, w2, { vSamples := 5 }), (zig, w2, { vSamples := 3 })].all
+    fun (p, w, cfg) =>
+      let es := flatten cfg w p
+      let rc := maskRect es w
+      let f := fillEdgesCounted es .nonzero w cfg
+      fastOK es rc && fastSteps es cfg.samples rc == f.2 &&
+        (fillEdgesCountedR f.2 es .nonzero w cfg).1.data == f.1.data &&
+        (fillEdgesCountedR (f.2 - 1) es .evenOdd w cfg).2 == f.2 &&
+        (fillEdgesCountedR (f.2 - 1) es .evenOdd w cfg).1.data.toList.all (· == 0)
 
 end SafePdf.Core.Raster.Fill
