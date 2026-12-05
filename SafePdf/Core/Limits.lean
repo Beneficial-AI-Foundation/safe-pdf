@@ -156,6 +156,18 @@ structure Limits where
   /-- **Floor of the render work allowance** in counted steps (task 13.4b; default 2²⁰, one
   Letter full-page fill), so that tiny pages stay workable. See `renderStepFactor`. -/
   renderStepFloor : Nat := 1 <<< 20
+  /-- **Object-stream cache cap** in bytes (task 13.43, `Core.Doc.ObjStmIdx`): the most memory
+  the document-lifetime cache of decoded object-stream containers may hold (`Doc.getObjectC`,
+  used by navigation, text and rendering). A container is charged its decoded bytes plus 128
+  bytes per header entry for its constant-time index (`Core.Doc.objStmCost`). Each of the `N`
+  containers of a document gets an equal share of `maxCachedObjStmBytes / N`; a decode over its
+  share is not kept, and every fetch from that container decodes it again (the uncached fetch,
+  with the same result), so the cache holds at most this many bytes
+  (`Core.Doc.Doc.objs_held_le`). A pure memory knob: it never changes a result, so no
+  `LimitKind` corresponds to it. Default 64 MiB: every corpus container is kept; the most any
+  corpus file needs under the equal share is 1,827,600 bytes (48 containers, the largest charged
+  38,075 bytes; 280,198 decoded bytes, 837,766 charged, in all), a 36-fold margin. -/
+  maxCachedObjStmBytes : Nat := 64 <<< 20
   deriving Repr, Inhabited
 
 namespace Limits

@@ -95,6 +95,7 @@ running, load 5–8), as `stage min-ms/budget-ms`:
 | `dests-name-tree.pdf` | open 1.1/2000 · interpret 0.05/2000 · text 801.7/4000 · render 818.5/4000 · links 3691.6/15000 |
 | `objstm-annots.pdf` | open 6.1/2000 · interpret 0.18/2000 · text 22.3/2000 · render 18.1/2000 · links 18.1/2000 (13.37, all members in one stream, one run) |
 | `objstm-pages.pdf` | open 18.9/2000 · interpret 0.66/2000 · text 17.6/2000 · render 78.6/2000 (13.37, one run) |
+| `objstm-cache.pdf` | open 0.38/2000 · interpret 0.25/2000 · text 488.6/4000 · render 981.3/4000 (13.43, 2026-12-05; a single run's text, which also decodes the 32 kept containers, takes 1.0 s) |
 | `flat-outline.pdf` | open 7.7/2000 · interpret 0.07/2000 · text 2.6/2000 · render 4.9/2000 · outline 249.0/2000 |
 | `unclosed-brackets.pdf` | open 0.19/2000 · interpret 245.2/2000 · text 229.4/2000 · render 222.2/2000 |
 
@@ -699,6 +700,11 @@ def longFiles : List (String × List StageRow) := [
        ⟨"interpret", .okEq "pages=7500 forms=0 ops=0 items=0 warnings=0 truncated=false", 2000⟩,
        ⟨"text", .okEq "pages=7500 glyphs=0", 2000⟩,
        ⟨"render", .okEq "pages=7500", 2000⟩]),
+    ("objstm-cache.pdf",
+      [⟨"open", .okEq "pages=64 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=64 forms=0 ops=320 items=64 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=64 glyphs=128", 4000⟩,
+       ⟨"render", .okEq "pages=64", 4000⟩]),
     ("flat-outline.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
@@ -781,6 +787,47 @@ def runLong (name : String) (rows : List StageRow) (bytes : ByteArray) : IO Nat 
   IO.println s!"  {name}: {", ".intercalate parts}{if k > 1 then s!" (min of {k})" else ""}; {f} failures"
   (← IO.getStdout).flush
   return f
+
+/-- **The container cache stays under its cap** (task 13.43) on `objstm-cache.pdf`, opened
+with the default limits: 64 containers, so each gets a share of 1 MiB of the 64 MiB
+`Limits.maxCachedObjStmBytes`; the 32 of 1,000,000 decoded bytes are kept, the 32 of 3 MiB are
+not, and the cache then holds (every container forced through the debug accessors) more than
+32,000,000 bytes but at most the cap, while the same table without the cap
+(`maxCachedObjStmBytes` = 2⁴⁰) would hold more than the cap. Every font object (the members, 68 to 131) fetched
+through the cache is a dictionary. Returns the number of failures. -/
+def runCacheCap (bytes : ByteArray) : IO Nat := do
+  match Api.openBytes bytes with
+  | .error e =>
+    IO.println s!"  FAIL objstm-cache.pdf / cache: does not open ({errS (apiErr e)})"
+    return 1
+  | .ok d =>
+    let objs := d.doc.objs
+    let cap := objs.limits.maxCachedObjStmBytes
+    let t0 ← IO.monoNanosNow
+    let counts := objs.slotCounts
+    let held := objs.heldBytes
+    let unc := (SafePdf.Core.Doc.ObjStmIdx.of { objs.limits with maxCachedObjStmBytes := 1 <<< 40 }
+      d.doc.file).heldBytes
+    let fonts := (List.range 64).all fun i =>
+      match d.doc.getObjectC objs.limits (68 + i) 0 with
+      | .ok (.obj (.dict _)) => true
+      | _ => false
+    let t1 ← IO.monoNanosNow
+    let mut bad := 0
+    if counts != (32, 32, 0) then
+      IO.println s!"  FAIL objstm-cache.pdf / cache: kept, over, failed = {counts}, expected (32, 32, 0)"
+      bad := bad + 1
+    if !(held ≤ cap && 32000000 < held) then
+      IO.println s!"  FAIL objstm-cache.pdf / cache: holds {held} bytes, expected (32000000, {cap}]"
+      bad := bad + 1
+    if !(cap < unc) then
+      IO.println s!"  FAIL objstm-cache.pdf / cache: uncapped table holds {unc} ≤ cap {cap}"
+      bad := bad + 1
+    if !fonts then
+      IO.println s!"  FAIL objstm-cache.pdf / cache: a font fetch through the cache failed"
+      bad := bad + 1
+    IO.println s!"  objstm-cache.pdf / cache: kept, over, failed = {counts}, holds {held} of {cap} bytes (uncapped {unc}), {fmtMs (t1 - t0)}; {bad} failures"
+    return bad
 
 /-! ## Mutations -/
 
@@ -956,7 +1003,9 @@ def run : IO Nat := do
   for name in names do
     let bytes ← IO.FS.readBinFile (advDir / name)
     match longFiles.lookup name with
-    | some rows => failures := failures + (← runLong name rows bytes)
+    | some rows =>
+      failures := failures + (← runLong name rows bytes)
+      if name == "objstm-cache.pdf" then failures := failures + (← runCacheCap bytes)
     | none => failures := failures + (← runFile name bytes)
   -- mutations of the cyclic files
   for (name, minCycles) in [("xref-prev-cycle.pdf", 4), ("xref-prev-self.pdf", 1)] do

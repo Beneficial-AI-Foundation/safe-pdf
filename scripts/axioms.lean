@@ -1679,3 +1679,11 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Content.Ops.stepKT_eq
 #print axioms SafePdf.Core.Content.Ops.runKT_eq
 #print axioms SafePdf.Core.Content.Ops.run_eq_runK
+-- Phase 13, task 13.43: the bounded object-stream container cache (SafePdf/Core/Doc.lean)
+#print axioms SafePdf.Core.Doc.slotCost_admitSlot_le
+#print axioms SafePdf.Core.Doc.slotDec_admitSlot
+#print axioms SafePdf.Core.Doc.objStmTable_held_le
+#print axioms SafePdf.Core.Doc.objStmTable_get
+#print axioms SafePdf.Core.Doc.Doc.objs_held_le
+#print axioms SafePdf.Core.Doc.Doc.getObjectC_eq
+#print axioms SafePdf.Core.Doc.Doc.resolveC_eq

@@ -858,6 +858,56 @@ def objstm_annots():
     return page_doc(HELLO, page_extra=annots, extra=objs, chunk=OBJSTM_LINKS + 4)
 
 
+CACHE_CONTAINERS = 64
+CACHE_SMALL = 1_000_000
+CACHE_LARGE = 3 << 20
+
+
+def objstm_padded(n, members, size):
+    """Flate object stream `n` holding `members` [(num, direct object text)], padded with
+    spaces to `size` decoded bytes."""
+    pairs, parts, off = [], [], 0
+    for num, obj in members:
+        pairs.append(b"%d %d" % (num, off))
+        parts.append(obj.encode() + b"\n")
+        off += len(parts[-1])
+    hdr = b" ".join(pairs) + b"\n"
+    data = hdr + b"".join(parts)
+    data += b" " * (size - len(data))
+    return zstream(n, "/Type /ObjStm /N %d /First %d" % (len(members), len(hdr)), data, (1,))
+
+
+def objstm_cache():
+    # 64 pages, each with its font dictionary in its own object stream (13.43: the
+    # document-lifetime container cache `Doc.objs`, which text and render fetch the fonts
+    # through, held every decoded container). The pages are plain objects, so opening decodes
+    # no container. With the default 64 MiB cap (`Limits.maxCachedObjStmBytes`) each
+    # container's share is 1 MiB: the 32 odd ones (1,000,000 decoded bytes) are kept, the 32
+    # even ones (3 MiB) are over their share and decoded again at each fetch. 132 MB decoded
+    # in all from 145 KB. Every page draws "Hi" (a shared content stream, plain object 3).
+    n = CACHE_CONTAINERS
+    p = Pdf()
+    types = {}
+    kids = " ".join("%d 0 R" % (4 + i) for i in range(n))
+    p.add(1, plain_obj(1, "<< /Type /Catalog /Pages 2 0 R >>"))
+    p.add(2, plain_obj(2, "<< /Type /Pages /MediaBox [0 0 20 20] /Count %d /Kids [%s] >>"
+                       % (n, kids)))
+    p.add(3, stream_obj(3, "", b"BT /F1 8 Tf 2 6 Td (Hi) Tj ET"))
+    for i in range(n):
+        p.add(4 + i, plain_obj(4 + i, "<< /Type /Page /Parent 2 0 R /Contents 3 0 R "
+                               "/Resources << /Font << /F1 %d 0 R >> >> >>" % (4 + n + i)))
+    for k in range(1, 4 + n):
+        types[k] = (1, p.offs[k], 0)
+    for i in range(n):
+        font, cn = 4 + n + i, 4 + 2 * n + i
+        size = CACHE_LARGE if i % 2 == 0 else CACHE_SMALL
+        p.add(cn, objstm_padded(cn, [(font, HELV)], size))
+        types[cn] = (1, p.offs[cn], 0)
+        types[font] = (2, cn, 0)
+    x = p.xref_stream(4 + 3 * n, 5 + 3 * n, types, flate=True)
+    return p.finish(x)
+
+
 OUTLINE_ITEMS = 30_000
 
 
@@ -935,6 +985,7 @@ LONG_FILES = {
     "dests-names.pdf": dests_names,
     "dests-name-tree.pdf": dests_name_tree,
     "objstm-annots.pdf": objstm_annots,
+    "objstm-cache.pdf": objstm_cache,
     "flat-outline.pdf": flat_outline,
     "unclosed-brackets.pdf": unclosed_brackets,
 }
@@ -963,6 +1014,7 @@ f71d9a0a8c4f924fd16c31a8378ac80e2bbb60ce7af33a42a6000a726a7e8294  4830  lookups-
 18ed504b49dc7a8fb8b09ed223e4a05f3b2971b828eb9e91ca6d8d0401653633  590380  many-revisions.pdf
 051e33086b33287a6f147b65dd61f99f1f269ec90bce4a6ba9bdafd4de4c4d84  587  minimal-valid.pdf
 482efa3404cded4eee3b38619c8f8eec1e0288d011bb0c242851f690a118fa25  55092  objstm-annots.pdf
+3368d8010ad8d858887f937848cd2ff3c7e99d4b20eb715a33907aa00837c8ed  148630  objstm-cache.pdf
 31e51495eb527f5fac624fe9fbce925887260bcf2ba67d555bca5bb83280ff55  428  objstm-dup-claim.pdf
 71dfbad2cc405915967dfd64b25c7ff512a10cbeb81865f50adeb255f9fd608f  369  objstm-huge-n.pdf
 ea84aea344b6d346689ca3c216df24ae9ce99c5758be800964ebb38b99e204c9  276  objstm-n-overflow.pdf

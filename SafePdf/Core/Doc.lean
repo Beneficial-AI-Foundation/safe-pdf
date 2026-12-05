@@ -553,61 +553,173 @@ def containerOf (file : OpenDoc) (limits : Limits) (c : Nat) :
       c).map Xref.ObjStm.ObjStmIx.of
   | _ => .error (.malformed 0 "no object stream container")
 
-/-- The lazily decoded containers: for each container number named by a compressed entry, a
-`Thunk` of its decode. The table only holds thunks (nothing is decoded when it is built); a
-container is decoded the first time one of its members is fetched and then reused by every
-later fetch (task 13.25: each fetch used to inflate the whole container again, which made `n`
-members quadratic). -/
-def objStmTable (file : OpenDoc) (limits : Limits) :
-    Std.TreeMap Nat (Thunk (Except Error Xref.ObjStm.ObjStmIx)) compare :=
+/-! ### The bounded container cache (task 13.43)
+
+The cache of decoded containers lives as long as the document, so its memory is capped by
+`Limits.maxCachedObjStmBytes`. A `Doc` is a persistent value (no mutable state to evict from),
+so the policy is decided without decoding, when the table is built: each of the `N` containers
+named by the cross-reference data gets an equal share `maxCachedObjStmBytes / N`. A decode
+whose cost (`objStmCost`) fits its share is kept; one over it is dropped (`.ok none`), and every
+later fetch from that container decodes it again through the uncached container stage, which
+gives the same result (`Doc.getObjectC_eq` is unchanged). The cache's charged bytes, counted
+as if every container were decoded, are at most the cap (`ObjStmIdx.held_le`,
+`Doc.objs_held_le`). -/
+
+/-- Bytes charged per header entry of a cached container, for its constant-time index
+(task 13.43): a list cell (24 bytes) and a pair (24) of `ObjStm.entries`, an array slot (8) of
+`ObjStmIx.arr` and a tree node (48) of `ObjStmIx.ix`, 104 bytes on a 64-bit runtime, rounded
+up. -/
+def objStmEntryCost : Nat := 128
+
+/-- The bytes a cached container is charged (task 13.43): its decoded data plus
+`objStmEntryCost` per header entry. -/
+def objStmCost (x : Xref.ObjStm.ObjStmIx) : Nat :=
+  x.os.data.size + objStmEntryCost * x.arr.size
+
+/-- The decoded bytes of a container are part of its cost. -/
+theorem data_size_le_objStmCost (x : Xref.ObjStm.ObjStmIx) : x.os.data.size ≤ objStmCost x :=
+  Nat.le_add_right _ _
+
+/-- A cache slot (task 13.43): a decode kept in the cache (`.ok (some x)`), a decode over its
+share that is not kept (`.ok none`: each fetch decodes the container again), or a failed
+decode (`.error e`, kept: an error holds no decoded data). -/
+abbrev ObjStmSlot := Except Error (Option Xref.ObjStm.ObjStmIx)
+
+/-- The slot of a container decode under a share of `share` bytes. -/
+def admitSlot (share : Nat) : Except Error Xref.ObjStm.ObjStmIx → ObjStmSlot
+  | .ok x => if objStmCost x ≤ share then .ok (some x) else .ok none
+  | .error e => .error e
+
+/-- The bytes a slot holds: the cost of a kept decode, else nothing. -/
+def slotCost : ObjStmSlot → Nat
+  | .ok (some x) => objStmCost x
+  | _ => 0
+
+/-- **A slot holds at most its share.** -/
+theorem slotCost_admitSlot_le (share : Nat) (r : Except Error Xref.ObjStm.ObjStmIx) :
+    slotCost (admitSlot share r) ≤ share := by
+  cases r with
+  | error e => simp only [admitSlot, slotCost]; exact Nat.zero_le _
+  | ok x =>
+    by_cases h : objStmCost x ≤ share
+    · rw [show admitSlot share (.ok x) = .ok (some x) from ite_eq_left h]
+      exact h
+    · rw [show admitSlot share (.ok x) = .ok none from ite_eq_right h]
+      exact Nat.zero_le _
+
+/-- The decode of a container through its slot: the kept decode or the error, else
+(over its share) the uncached container stage `r ()`. -/
+def slotDec (sl : ObjStmSlot) (r : Unit → Except Error Xref.ObjStm.ObjStmIx) :
+    Except Error Xref.ObjStm.ObjStmIx :=
+  match sl with
+  | .ok (some x) => .ok x
+  | .ok none => r ()
+  | .error e => .error e
+
+/-- **Decoding through a slot is the decode** the slot was made from. -/
+theorem slotDec_admitSlot (share : Nat) (r : Unit → Except Error Xref.ObjStm.ObjStmIx)
+    (v : Except Error Xref.ObjStm.ObjStmIx) (hv : r () = v) :
+    slotDec (admitSlot share v) r = v := by
+  cases v with
+  | error e => rfl
+  | ok x =>
+    by_cases h : objStmCost x ≤ share
+    · rw [show admitSlot share (.ok x) = .ok (some x) from ite_eq_left h]
+      rfl
+    · rw [show admitSlot share (.ok x) = .ok none from ite_eq_right h]
+      exact hv
+
+/-- The container numbers named by compressed cross-reference entries. -/
+def objStmKeys (file : OpenDoc) : Std.TreeMap Nat Unit compare :=
   file.xref.entries.foldl (fun m e =>
     match e.2 with
-    | .compressed c _ => m.insertIfNew c (Thunk.mk fun _ => containerOf file limits c)
+    | .compressed c _ => m.insert c ()
     | _ => m) ∅
 
-private theorem objStmTable_inv (file : OpenDoc) (limits : Limits) :
-    ∀ (es : List (Nat × XrefEntry))
-      (m : Std.TreeMap Nat (Thunk (Except Error Xref.ObjStm.ObjStmIx)) compare),
-      (∀ c t, m[c]? = some t → t.get = containerOf file limits c) →
-      ∀ c t, (es.foldl (fun m e =>
-        match e.2 with
-        | .compressed c _ => m.insertIfNew c (Thunk.mk fun _ => containerOf file limits c)
-        | _ => m) m)[c]? = some t → t.get = containerOf file limits c
-  | [], m, hm => hm
-  | e :: rest, m, hm => by
-    simp only [List.foldl_cons]
-    refine objStmTable_inv file limits rest _ ?_
-    rcases e with ⟨k, v⟩
-    cases v with
-    | compressed c0 i0 =>
-      intro c t ht
-      simp only [Std.TreeMap.getElem?_insertIfNew] at ht
-      split at ht
-      · cases ht
-        rename_i hc
-        have : c0 = c := by simpa using hc.1
-        subst this
-        rw [thunk_get_mk]
-      · exact hm c t ht
-    | _ => exact hm
+/-- The lazily decoded containers: for each container number named by a compressed entry, a
+`Thunk` of its slot. The table only holds thunks (nothing is decoded when it is built); a
+container is decoded the first time one of its members is fetched and then reused by every
+later fetch (task 13.25: each fetch used to inflate the whole container again, which made `n`
+members quadratic) if it fits its equal share of `limits.maxCachedObjStmBytes` (task 13.43). -/
+def objStmTable (file : OpenDoc) (limits : Limits) :
+    Std.TreeMap Nat (Thunk ObjStmSlot) compare :=
+  let ks := objStmKeys file
+  let share := limits.maxCachedObjStmBytes / ks.size
+  ks.map fun c _ => Thunk.mk fun _ => admitSlot share (containerOf file limits c)
+
+/-- The bytes a container table holds, **counting every container as decoded** (a thunk not
+yet forced holds nothing, so the bytes actually held are at most this). -/
+def objStmHeld (m : Std.TreeMap Nat (Thunk ObjStmSlot) compare) : Nat :=
+  (m.toList.map fun p => slotCost p.2.get).sum
+
+private theorem sum_map_le_length_mul {α : Type} (f : α → Nat) (s : Nat) :
+    ∀ l : List α, (∀ a ∈ l, f a ≤ s) → (l.map f).sum ≤ l.length * s
+  | [], _ => by simp
+  | a :: l, h => by
+    simp only [List.map_cons, List.sum_cons, List.length_cons]
+    have h1 := h a (by simp)
+    have h2 := sum_map_le_length_mul f s l (fun b hb => h b (by simp [hb]))
+    rw [Nat.succ_mul]
+    omega
+
+/-- **The table holds at most the cap.** -/
+theorem objStmTable_held_le (file : OpenDoc) (limits : Limits) :
+    objStmHeld (objStmTable file limits) ≤ limits.maxCachedObjStmBytes := by
+  unfold objStmHeld objStmTable
+  simp only [Std.TreeMap.toList_map, List.map_map]
+  refine Nat.le_trans (sum_map_le_length_mul _
+    (limits.maxCachedObjStmBytes / (objStmKeys file).size) _ ?_) ?_
+  · intro a _
+    simp only [Function.comp_def, thunk_get_mk]
+    exact slotCost_admitSlot_le _ _
+  · rw [Std.TreeMap.length_toList]
+    exact Nat.mul_div_le _ _
+
+/-- Every slot of the table is made from the container stage. -/
+theorem objStmTable_get (file : OpenDoc) (limits : Limits) (c : Nat) (t : Thunk ObjStmSlot)
+    (ht : (objStmTable file limits)[c]? = some t) :
+    ∃ s, t.get = admitSlot s (containerOf file limits c) := by
+  unfold objStmTable at ht
+  simp only [Std.TreeMap.getElem?_map] at ht
+  cases hk : (objStmKeys file)[c]? with
+  | none => simp [hk] at ht
+  | some u =>
+    simp only [hk, Option.map_some, Option.some.injEq] at ht
+    subst ht
+    exact ⟨_, thunk_get_mk _⟩
 
 /-- The decoded containers of a document, for the limits it was opened with. `h` ties every
-stored decode to `containerOf` (the uncached container stage). -/
+slot to `containerOf` (the uncached container stage); `held_le` bounds the bytes the slots hold
+by `Limits.maxCachedObjStmBytes` (task 13.43). -/
 structure ObjStmIdx (file : OpenDoc) where
   /-- The limits the table was built under (the decode depends on them). -/
   limits : Limits
   /-- The lazily decoded containers. -/
-  tbl : Thunk (Std.TreeMap Nat (Thunk (Except Error Xref.ObjStm.ObjStmIx)) compare)
-  /-- Every stored decode is the container stage. -/
-  h : ∀ c t, tbl.get[c]? = some t → t.get = containerOf file limits c
+  tbl : Thunk (Std.TreeMap Nat (Thunk ObjStmSlot) compare)
+  /-- Every slot is made from the container stage. -/
+  h : ∀ c t, tbl.get[c]? = some t → ∃ s, t.get = admitSlot s (containerOf file limits c)
+  /-- The slots hold at most the cap, counting every container as decoded. -/
+  held_le : objStmHeld tbl.get ≤ limits.maxCachedObjStmBytes
 
 /-- The container table of a file, built on the first compressed fetch. -/
 def ObjStmIdx.of (limits : Limits) (file : OpenDoc) : ObjStmIdx file :=
-  ⟨limits, Thunk.mk fun _ => objStmTable file limits, by
-    intro c t ht
-    rw [thunk_get_mk] at ht
-    exact objStmTable_inv file limits file.xref.entries ∅
-      (fun c t ht => by simp at ht) c t ht⟩
+  ⟨limits, Thunk.mk fun _ => objStmTable file limits,
+    fun c t ht => objStmTable_get file limits c t (by rwa [thunk_get_mk] at ht),
+    by rw [thunk_get_mk]; exact objStmTable_held_le file limits⟩
+
+/-- **Debug accessor** (task 13.43, tests only): the bytes the cache holds once every container
+is decoded. Forces every container decode. -/
+def ObjStmIdx.heldBytes {file : OpenDoc} (idx : ObjStmIdx file) : Nat :=
+  objStmHeld idx.tbl.get
+
+/-- **Debug accessor** (task 13.43, tests only): the numbers of containers kept, over their
+share (not kept) and failed, once every container is decoded. Forces every container decode. -/
+def ObjStmIdx.slotCounts {file : OpenDoc} (idx : ObjStmIdx file) : Nat × Nat × Nat :=
+  idx.tbl.get.foldl (fun (k, o, e) _ t =>
+    match t.get with
+    | .ok (some _) => (k + 1, o, e)
+    | .ok none => (k, o + 1, e)
+    | .error _ => (k, o, e + 1)) (0, 0, 0)
 
 /-- An opened document with its page tree flattened. -/
 structure Doc where
@@ -617,7 +729,8 @@ structure Doc where
   catalog : Dict
   /-- The ordered index of the catalog's `/Dests` dictionary (task 13.24). -/
   dests : DestsIdx file catalog
-  /-- The decoded object streams (task 13.25). -/
+  /-- The decoded object streams (task 13.25), at most `Limits.maxCachedObjStmBytes` of them
+  (task 13.43, `Doc.objs_held_le`). -/
   objs : ObjStmIdx file
   /-- The root `/Pages` reference. -/
   pagesRef : Nat × Nat
@@ -628,12 +741,15 @@ structure Doc where
   /-- Dangling `/Kids` references skipped (rule W3). -/
   skippedKids : Nat
 
-/-- The decoder of container `c` for fetches under `limits`: the stored decode when `limits`
-are the limits of the index, else the container stage itself. -/
+/-- The decoder of container `c` for fetches under `limits`: the decode through its slot
+(`slotDec`: kept, failed, or over its share and decoded again) when `limits` are the limits of
+the index, else the container stage itself. -/
 def Doc.containerDec (doc : Doc) (limits : Limits) (c : Nat) (_off : Nat) :
     Except Error Xref.ObjStm.ObjStmIx :=
   match doc.objs.tbl.get[c]? with
-  | some t => if limits = doc.objs.limits then t.get else containerOf doc.file limits c
+  | some t =>
+    if limits = doc.objs.limits then slotDec t.get fun _ => containerOf doc.file limits c
+    else containerOf doc.file limits c
   | none => containerOf doc.file limits c
 
 /-- **Cached object fetch** (task 13.25): `OpenDoc.getObject` on the document's file, where a
@@ -673,7 +789,8 @@ theorem Doc.getObjectC_eq (doc : Doc) (limits : Limits) (num gen : Nat) :
       split
       · rename_i hlim
         subst hlim
-        rw [doc.objs.h c t ht]
+        obtain ⟨s, hs⟩ := doc.objs.h c t ht
+        rw [hs, slotDec_admitSlot s (fun _ => containerOf doc.file doc.objs.limits c) _ rfl]
         simp only [containerOf, hc]
       · simp only [containerOf, hc]
   · simp only [hg, ↓reduceIte]
@@ -694,6 +811,14 @@ def Doc.resolveC (doc : Doc) (limits : Limits) : PdfObject → Except Error PdfO
 theorem Doc.resolveC_eq (doc : Doc) (limits : Limits) (o : PdfObject) :
     doc.resolveC limits o = resolve doc.file limits o := by
   cases o <;> simp only [Doc.resolveC, resolve, Doc.getObjectC_eq]
+
+/-- **The container cache is bounded** (task 13.43): for every document, the bytes its cache of
+decoded object streams holds — counting every container as decoded, decoded data plus
+`objStmEntryCost` per header entry — are at most the `maxCachedObjStmBytes` of the limits it
+was opened with. -/
+theorem Doc.objs_held_le (doc : Doc) :
+    objStmHeld doc.objs.tbl.get ≤ doc.objs.limits.maxCachedObjStmBytes :=
+  doc.objs.held_le
 
 /-- Number of pages. -/
 def Doc.pageCount (doc : Doc) : Nat := doc.pages.size
