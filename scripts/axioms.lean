@@ -1905,3 +1905,11 @@ import SafePdf.Spec.WriteCap
 #print axioms SafePdf.Core.Raster.Stroke.lenScan_eq
 #print axioms SafePdf.Core.Raster.Stroke.streamD_eq
 #print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_map
+-- task 13.63: the repair scan's object-stream decode budget
+#print axioms SafePdf.Repair.r6Container_spec
+#print axioms SafePdf.Repair.r6Dec1_spec
+#print axioms SafePdf.Repair.r6Round1_spec
+#print axioms SafePdf.Repair.r6Round2_spec
+#print axioms SafePdf.Repair.r6Raw_decoded
+#print axioms SafePdf.Repair.r6Charge_le
+#print axioms SafePdf.Core.Open.repairOpen_decodes

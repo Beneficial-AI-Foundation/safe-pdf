@@ -80,13 +80,30 @@ document built from it is flagged `repaired := true` (S7, by the caller).
   Bounds: a candidate before the end of the last object a successful parse read is skipped
   (it lies inside that object), so successful parses read disjoint ranges; a failed one
   counts against `limits.maxRepairFailures` (a separate budget of the same size as the
-  scan's), after which no candidate is tried; all decodes are charged to one
-  `Filter.Budget.init limits` (`limits.maxDecodedTotalBytes` in total); at most
-  `min maxObjects bytes.size + 1` entries in the whole section (the R6 entries fill only the
-  room the classic ones leave, lowest numbers first). `r6Raw_bounds`: at most one attempt per
-  classic entry, at most `maxRepairFailures` failures, decode budget never raised, for every
-  pre-pass (the decrypting one never makes the data longer, `Pre.le`); `withObjStm_length_le`,
-  `withObjStm_entries`, `withObjStm_eq_of_noComp` hold for every pre-pass too.
+  scan's), after which no candidate is tried; at most `min maxObjects bytes.size + 1` entries
+  in the whole section (the R6 entries fill only the room the classic ones leave, lowest
+  numbers first). `r6Raw_bounds`: at most one attempt per classic entry, at most
+  `maxRepairFailures` failures, decode budget never raised, for every pre-pass (the decrypting
+  one never makes the data longer, `Pre.le`); `withObjStm_length_le`, `withObjStm_entries`,
+  `withObjStm_eq_of_noComp` hold for every pre-pass too.
+* R6'. **Decode budget** (task 13.63). The pass first finds the containers (the scan phase
+  above, `r6Step`: parses only, nothing decoded) and then decodes them (`r6Round1`,
+  `r6Round2`) within one budget, `r6Budget limits` = `min maxDecodedTotalBytes
+  maxCachedObjStmBytes` (64 MiB at the defaults: what a document may hold of decoded object
+  streams). First round, oldest container first: each container gets an equal share of what
+  is left (`rem / k` for the `k` still to decode), so a container that does not fit, or whose
+  data is broken, costs at most its share (a failing decode is charged its whole cap,
+  `Filter.failCharge`) and the others still get theirs. Second round: the containers that were
+  over their share (`limitExceeded`) are decoded once more, under equal shares of what the
+  first round left (small containers leave most of it, so one large container among small ones
+  still opens). The members are listed in container order either way, so the newest container
+  still wins. A container that fails both rounds adds no member. `r6Raw_decoded`: the decoded
+  data of the containers read plus the budget left are at most `r6Budget limits`;
+  `r6Charge_le`: the pass's charge, which bounds the bytes its decodes produce, is at most
+  `maxCachedObjStmBytes` and `maxDecodedTotalBytes`. Without this budget a 40 KB file of 8
+  containers decoding to 130 MiB each (`objstm-overshare.pdf`) made every repaired open decode
+  about 1 GiB (3.8 s). A decode failure no longer counts against `maxRepairFailures` (the
+  decodes run after the scan phase; the parse failures still do).
 
 ## Bounds (S2, S3)
 
@@ -112,9 +129,11 @@ as a failure against the budget; successful retries are not otherwise budgeted, 
 many streams sharing one long `/Length` chain costs up to `O(k · t)` length-object parses.
 
 R6 (informal, as above): successful candidate parses read disjoint byte ranges, so they cost
-`O(bytes.size)` in total; failed ones `O(limits.maxRepairFailures · bytes.size)`; each
-container decode is bounded by the decode budget, and its header parse by the decoded data
-(not by `/N`); plus an `O(k log k)` sort of the candidates and of the members.
+`O(bytes.size)` in total (the container streams kept for the decode phase are copies of
+disjoint ranges, at most `bytes.size` bytes together); failed ones
+`O(limits.maxRepairFailures · bytes.size)`; at most two decodes per container, all of them
+together within `r6Budget limits` decoded bytes (R6'), each header parse bounded by the decoded
+data (not by `/N`); plus an `O(k log k)` sort of the candidates and of the members.
 
 The repaired section (R5, R6) has at most `min maxObjects bytes.size + 1` entries
 (`repair_length_le`), in-use offsets inside the input (`repair_offset_lt`), and every entry
@@ -533,18 +552,39 @@ def isObjStmDict (d : Dict) : Bool :=
   | .ok () => true
   | .error _ => false
 
-/-- State of the container pass (R6). -/
+/-- State of the container pass (R6). The scan phase (`r6Step`) fills `lastEnd`, `fails`,
+`attempts`, `conts` and `nconts`; the decode phase (`r6Round1`, `r6Round2`, in `r6Raw`) sets
+`budget`, `out` and `acc`. -/
 structure R6State where
   /-- End of the last object a successful parse read: a candidate before it is skipped. -/
   lastEnd : Nat
-  /-- Failed container attempts so far. -/
+  /-- Failed container attempts so far (parse failures of the scan phase). -/
   fails : Nat
   /-- Container attempts so far (work measure). -/
   attempts : Nat
-  /-- What is left of the decode budget (`Filter.Budget.init limits` at the start). -/
+  /-- What is left of the pass's decode budget (`r6Budget limits` at the start of the decode
+  phase; untouched by the scan phase). -/
   budget : Filter.Budget
   /-- Members `(member number, container number, index)`, newest container first. -/
   acc : List (Nat × Nat × Nat)
+  /-- Bytes of decoded data of the containers whose members were read (task 13.63). -/
+  out : Nat := 0
+  /-- Containers found by the scan phase, `(number, stream after the pre-pass)`, newest
+  first (task 13.63). -/
+  conts : List (Nat × SafePdf.Stream) := []
+  /-- The number of containers in `conts`. -/
+  nconts : Nat := 0
+
+/-- **The decode budget of the container pass** (task 13.63): `maxCachedObjStmBytes` (the
+bytes of decoded object streams a document may hold), and never more than
+`maxDecodedTotalBytes`. All object-stream decodes of one R6 pass together are charged to it
+(`r6Raw_decoded`, `r6Charge_le`). At the defaults 64 MiB. -/
+def r6Budget (limits : Limits) : Nat :=
+  min limits.maxDecodedTotalBytes limits.maxCachedObjStmBytes
+
+/-- The start of the container pass. -/
+def r6Init (limits : Limits) : R6State :=
+  { lastEnd := 0, fails := 0, attempts := 0, budget := ⟨r6Budget limits⟩, acc := [] }
 
 /-- The members of a decoded object stream `os` of container `c`, as
 `(member number, c, index)` in header order. -/
@@ -554,11 +594,11 @@ def membersOf (os : Xref.ObjStm.ObjStm) (c : Nat) : List (Nat × Nat × Nat) :=
 /-- A failed container attempt: count it, keep the rest. -/
 def R6State.fail (s : R6State) : R6State := { s with fails := s.fails + 1 }
 
-/-- The full parse and decode of a candidate container `c` at `off` (R6), after its
-dictionary has `/Type /ObjStm`: `Length.parseIndirectResolved` against the classic entries
-`tbl` (an indirect `/Length` resolves through classic objects, fuel = their number), the
-header must be `c 0 obj`, the body a stream, and `ObjStm.decodeObjStmB` (strict header,
-`limits`, charged to the budget) must succeed. -/
+/-- The full parse of a candidate container `c` at `off` (R6), after its dictionary has
+`/Type /ObjStm`: `Length.parseIndirectResolved` against the classic entries `tbl` (an indirect
+`/Length` resolves through classic objects, fuel = their number), the header must be `c 0 obj`,
+the body a stream, and the pre-pass must succeed; the stream is then recorded in `conts` for
+the decode phase (task 13.63: nothing is decoded here). -/
 def r6Container (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre)
     (tbl : Array (Nat × XrefEntry)) (s : R6State) (c off r : Nat) : R6State :=
   match Xref.Length.parseIndirectResolved (entryLookup tbl) limits bytes tbl.size off pre with
@@ -570,10 +610,7 @@ def r6Container (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre)
         match pre.f c st0 with
         | .error _ => { s.fail with lastEnd := max r r2 }
         | .ok st =>
-          match Xref.ObjStm.decodeObjStmB limits s.budget st with
-          | (.ok os, b) =>
-            { s with lastEnd := max r r2, budget := b, acc := membersOf os c ++ s.acc }
-          | (.error _, b) => { s.fail with lastEnd := max r r2, budget := b }
+          { s with lastEnd := max r r2, conts := (c, st) :: s.conts, nconts := s.nconts + 1 }
       else { s.fail with lastEnd := r }
     | .obj _ => { s.fail with lastEnd := r }
 
@@ -598,6 +635,59 @@ def r6Step (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre)
       | .ok (_, r) => { s with lastEnd := r }
   else s
 
+/-- What the first round of the decode phase did with a container. -/
+inductive R6Dec where
+  /-- Decoded: its members `(member number, container number, index)`. -/
+  | ok (ms : List (Nat × Nat × Nat))
+  /-- Over its allowance (`limitExceeded`): container number and stream, for the second
+  round. -/
+  | retry (c : Nat) (st : SafePdf.Stream)
+  /-- Failed for another reason. -/
+  | fail
+
+/-- One charged decode of the decode phase: container stream `st` under an allowance of
+`rem / k` bytes (`rem` the budget left, `k` the containers still to decode in this round).
+Returns the result and the budget left: `rem` minus what the decode was charged. -/
+def r6Dec1 (limits : Limits) (k rem : Nat) (st : SafePdf.Stream) :
+    Except Error Xref.ObjStm.ObjStm × Nat :=
+  let a := rem / k
+  let p := Xref.ObjStm.decodeObjStmB limits ⟨a⟩ st
+  (p.1, rem - (a - p.2.remaining))
+
+/-- **Decode phase, first round** (task 13.63). Containers oldest first; `k` of them left;
+each decoded under an equal share of the budget left (`rem / k`, `r6Dec1`), so a container
+that does not fit costs at most its share and never the whole budget. Results are prepended
+(newest first) with the budget left, the bytes decoded and the number of `retry` results. -/
+def r6Round1 (limits : Limits) :
+    Nat → Nat → List (Nat × SafePdf.Stream) → Nat → Nat → List R6Dec →
+      Nat × Nat × Nat × List R6Dec
+  | _, rem, [], out, n, res => (rem, out, n, res)
+  | k, rem, (c, st) :: xs, out, n, res =>
+    let d := r6Dec1 limits k rem st
+    match d.1 with
+    | .ok os => r6Round1 limits (k - 1) d.2 xs (out + os.data.size) n
+        (.ok (membersOf os c) :: res)
+    | .error (.limitExceeded _) => r6Round1 limits (k - 1) d.2 xs out (n + 1)
+        (.retry c st :: res)
+    | .error _ => r6Round1 limits (k - 1) d.2 xs out n (.fail :: res)
+
+/-- **Decode phase, second round** (task 13.63). The first round's results oldest first: the
+`k` containers that were over their share are decoded once more, under equal shares of what
+the first round left. Members are prepended, so the result lists the newest container's
+members first, as the first round's order (oldest first) is kept. Returns the budget left, the
+bytes decoded and the members. -/
+def r6Round2 (limits : Limits) :
+    Nat → Nat → List R6Dec → Nat → List (Nat × Nat × Nat) →
+      Nat × Nat × List (Nat × Nat × Nat)
+  | _, rem, [], out, acc => (rem, out, acc)
+  | k, rem, .ok ms :: xs, out, acc => r6Round2 limits k rem xs out (ms ++ acc)
+  | k, rem, .fail :: xs, out, acc => r6Round2 limits k rem xs out acc
+  | k, rem, .retry c st :: xs, out, acc =>
+    let d := r6Dec1 limits k rem st
+    match d.1 with
+    | .ok os => r6Round2 limits (k - 1) d.2 xs (out + os.data.size) (membersOf os c ++ acc)
+    | .error _ => r6Round2 limits (k - 1) d.2 xs out acc
+
 /-- The in-use entries of a section as candidates `(num, gen, offset)`, ascending by offset. -/
 def r6Candidates (base : XrefSection) : List (Nat × Nat × Nat) :=
   (base.entries.filterMap (fun x =>
@@ -607,11 +697,24 @@ def r6Candidates (base : XrefSection) : List (Nat × Nat × Nat) :=
 
 /-- The container pass (R6) over the classic section `base`, with container pre-pass `pre`
 (`Pre.id` in `repair`; the decryption of an encrypted file's containers in
-`Core.Open.OpenDoc.withObjStmEnc`, task 12.7h). -/
+`Core.Open.OpenDoc.withObjStmEnc`, task 12.7h): the scan phase (`r6Step` over the candidates)
+finds the containers, then the decode phase (`r6Round1`, `r6Round2`) decodes them within
+`r6Budget limits` (task 13.63). -/
 def r6Raw (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre) (base : XrefSection) :
     R6State :=
-  (r6Candidates base).foldl (r6Step limits bytes pre base.entries.toArray)
-    ⟨0, 0, 0, Filter.Budget.init limits, []⟩
+  let s := (r6Candidates base).foldl (r6Step limits bytes pre base.entries.toArray)
+    (r6Init limits)
+  let r1 := r6Round1 limits s.nconts s.budget.remaining s.conts.reverse 0 0 []
+  let r2 := r6Round2 limits r1.2.2.1 r1.1 r1.2.2.2.reverse r1.2.1 []
+  { s with budget := ⟨r2.1⟩, out := r2.2.1, acc := r2.2.2, conts := [] }
+
+/-- **Bytes charged by the container pass** (task 13.63): what its decodes took from
+`r6Budget limits`. By the charging rules of `Filter.decodeStreamB` (B1–B5: every byte stage
+runs under a cap of the budget left and is charged its output, a failing one its cap) it bounds
+the bytes the pass's object-stream decodes produce. -/
+def r6Charge (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre)
+    (base : XrefSection) : Nat :=
+  r6Budget limits - (r6Raw limits bytes pre base).budget.remaining
 
 /-- **R6 entries.** The compressed entries the container pass adds to the classic section
 `base`: for each member number, the newest container listing it (stable sort, `keepAsc`, as
@@ -762,6 +865,16 @@ theorem scanObjects_offset_lt (limits : Limits) (bytes : ByteArray) :
 
 /-! ## Properties of the R6 pass -/
 
+/-- A container parse adds at most one failure and keeps the budget and the attempt count. -/
+theorem r6Container_spec (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre)
+    (tbl : Array (Nat × XrefEntry)) (s : R6State) (c off r : Nat) :
+    (r6Container limits bytes pre tbl s c off r).fails ≤ s.fails + 1 ∧
+    (r6Container limits bytes pre tbl s c off r).budget = s.budget ∧
+    (r6Container limits bytes pre tbl s c off r).attempts = s.attempts := by
+  unfold r6Container
+  repeat' split
+  all_goals simp [R6State.fail]
+
 /-- One step of the container pass keeps the failure count within the budget, never raises the
 decode budget, and makes at most one attempt. -/
 theorem r6Step_spec (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre)
@@ -780,23 +893,11 @@ theorem r6Step_spec (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre
     · split
       · simp [R6State.fail]; omega
       · split
-        · unfold r6Container
-          split
-          · simp [R6State.fail]; omega
-          · split
-            · split
-              · split
-                · simp [R6State.fail]; omega
-                · rename_i st _
-                  generalize hd : Xref.ObjStm.decodeObjStmB limits _ st = p
-                  have hle := Xref.ObjStm.decodeObjStmB_le limits
-                    { s with attempts := s.attempts + 1 }.budget st
-                  rw [hd] at hle
-                  rcases p with ⟨_ | os, b⟩
-                  · simp only [R6State.fail] at hle ⊢; omega
-                  · simp only at hle ⊢; omega
-              · simp [R6State.fail]; omega
-            · simp [R6State.fail]; omega
+        · obtain ⟨h1, h2, h3⟩ := r6Container_spec limits bytes pre tbl
+            { s with attempts := s.attempts + 1 } _ _ _
+          simp only at h1 h2 h3
+          rw [h2, h3]
+          exact ⟨fun _ => by omega, Nat.le_refl _, Nat.le_refl _⟩
         · simp
       · simp
   · exact ⟨id, Nat.le_refl _, Nat.le_succ _⟩
@@ -816,23 +917,115 @@ theorem r6Fold_spec (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre
     simp only [List.foldl_cons, List.length_cons]
     exact ⟨k1, Nat.le_trans k2 h2, by omega⟩
 
+/-- **Charge law of one decode** of the decode phase (task 13.63): the budget left is at most
+the budget before, and a decoded container's data plus the budget left are at most the budget
+before (its bytes were charged; `ObjStm.decodeObjStmB_charge`). -/
+theorem r6Dec1_spec (limits : Limits) (k rem : Nat) (st : SafePdf.Stream) :
+    (r6Dec1 limits k rem st).2 ≤ rem ∧
+    ∀ os, (r6Dec1 limits k rem st).1 = .ok os →
+      os.data.size + (r6Dec1 limits k rem st).2 ≤ rem := by
+  have hle := Xref.ObjStm.decodeObjStmB_le limits ⟨rem / k⟩ st
+  have ha := Nat.div_le_self rem k
+  unfold r6Dec1
+  simp only at hle ⊢
+  refine ⟨by omega, fun os h => ?_⟩
+  have hc := Xref.ObjStm.decodeObjStmB_charge h
+  simp only at hc
+  omega
+
+/-- **First round within the budget** (task 13.63): the bytes decoded plus the budget left
+never grow. -/
+theorem r6Round1_spec (limits : Limits) :
+    ∀ (k rem : Nat) (xs : List (Nat × SafePdf.Stream)) (out n : Nat) (res : List R6Dec),
+      (r6Round1 limits k rem xs out n res).2.1 + (r6Round1 limits k rem xs out n res).1 ≤
+        out + rem
+  | _, rem, [], out, n, res => by simp [r6Round1]
+  | k, rem, (c, st) :: xs, out, n, res => by
+    obtain ⟨h1, h2⟩ := r6Dec1_spec limits k rem st
+    rw [r6Round1]
+    split
+    · rename_i os hd
+      have := h2 os hd
+      have ih := r6Round1_spec limits (k - 1) (r6Dec1 limits k rem st).2 xs (out + os.data.size) n
+        (.ok (membersOf os c) :: res)
+      omega
+    · have ih := r6Round1_spec limits (k - 1) (r6Dec1 limits k rem st).2 xs out (n + 1)
+        (.retry c st :: res)
+      omega
+    · have ih := r6Round1_spec limits (k - 1) (r6Dec1 limits k rem st).2 xs out n (.fail :: res)
+      omega
+
+/-- **Second round within the budget** (task 13.63): the bytes decoded plus the budget left
+never grow. -/
+theorem r6Round2_spec (limits : Limits) :
+    ∀ (k rem : Nat) (xs : List R6Dec) (out : Nat) (acc : List (Nat × Nat × Nat)),
+      (r6Round2 limits k rem xs out acc).2.1 + (r6Round2 limits k rem xs out acc).1 ≤ out + rem
+  | _, rem, [], out, acc => by simp [r6Round2]
+  | k, rem, .ok ms :: xs, out, acc => by
+    rw [r6Round2]; exact r6Round2_spec limits k rem xs out _
+  | k, rem, .fail :: xs, out, acc => by
+    rw [r6Round2]; exact r6Round2_spec limits k rem xs out _
+  | k, rem, .retry c st :: xs, out, acc => by
+    obtain ⟨h1, h2⟩ := r6Dec1_spec limits k rem st
+    rw [r6Round2]
+    split
+    · rename_i os hd
+      have := h2 os hd
+      have ih := r6Round2_spec limits (k - 1) (r6Dec1 limits k rem st).2 xs (out + os.data.size)
+        (membersOf os c ++ acc)
+      omega
+    · have ih := r6Round2_spec limits (k - 1) (r6Dec1 limits k rem st).2 xs out acc
+      omega
+
+/-- **R6 decode bound** (task 13.63): the decoded data of the containers whose members the pass
+reads, plus the budget left, are at most `r6Budget limits`. -/
+theorem r6Raw_decoded (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre)
+    (base : XrefSection) :
+    (r6Raw limits bytes pre base).out + (r6Raw limits bytes pre base).budget.remaining ≤
+      r6Budget limits := by
+  obtain ⟨-, h2, -⟩ := r6Fold_spec limits bytes pre base.entries.toArray (r6Candidates base)
+    (r6Init limits) (Nat.zero_le _)
+  unfold r6Raw
+  simp only
+  generalize (r6Candidates base).foldl (r6Step limits bytes pre base.entries.toArray)
+    (r6Init limits) = s at h2 ⊢
+  have k1 := r6Round1_spec limits s.nconts s.budget.remaining s.conts.reverse 0 0 []
+  generalize r6Round1 limits s.nconts s.budget.remaining s.conts.reverse 0 0 [] = r1 at k1
+  have k2 := r6Round2_spec limits r1.2.2.1 r1.1 r1.2.2.2.reverse r1.2.1 []
+  simp only [r6Init] at h2
+  omega
+
+/-- **The bytes the container pass decodes are bounded** (task 13.63): its charge
+(`r6Charge`, an upper bound on the bytes its decodes produce) is at most
+`limits.maxCachedObjStmBytes` and at most `limits.maxDecodedTotalBytes`, for every pre-pass. -/
+theorem r6Charge_le (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre)
+    (base : XrefSection) :
+    r6Charge limits bytes pre base ≤ limits.maxCachedObjStmBytes ∧
+    r6Charge limits bytes pre base ≤ limits.maxDecodedTotalBytes := by
+  unfold r6Charge r6Budget
+  omega
+
 /-- **R6 work bound.** The container pass makes at most one attempt per classic entry, at most
 `limits.maxRepairFailures` of them fail, and all its object-stream decodes together stay within
-`limits.maxDecodedTotalBytes` (they are charged to one `Filter.Budget`). For every container
-pre-pass `pre` (task 12.7h: also the decrypting one). -/
+`limits.maxDecodedTotalBytes` (they are charged to one budget, `r6Budget limits`, which is
+smaller; `r6Raw_decoded`, `r6Charge_le`). For every container pre-pass `pre` (task 12.7h: also
+the decrypting one). -/
 theorem r6Raw_bounds (limits : Limits) (bytes : ByteArray) (pre : Xref.ObjStm.Pre)
     (base : XrefSection) :
     (r6Raw limits bytes pre base).attempts ≤ base.entries.length ∧
     (r6Raw limits bytes pre base).fails ≤ limits.maxRepairFailures ∧
     (r6Raw limits bytes pre base).budget.remaining ≤ limits.maxDecodedTotalBytes := by
-  obtain ⟨h1, h2, h3⟩ := r6Fold_spec limits bytes pre base.entries.toArray (r6Candidates base)
-    ⟨0, 0, 0, Filter.Budget.init limits, []⟩ (Nat.zero_le _)
+  obtain ⟨h1, -, h3⟩ := r6Fold_spec limits bytes pre base.entries.toArray (r6Candidates base)
+    (r6Init limits) (Nat.zero_le _)
   have hl : (r6Candidates base).length ≤ base.entries.length := by
     unfold r6Candidates
     rw [List.length_mergeSort]
     exact List.length_filterMap_le _ _
-  unfold r6Raw
-  refine ⟨by simp only at h3; omega, h1, h2⟩
+  have hd := r6Raw_decoded limits bytes pre base
+  have hb : r6Budget limits ≤ limits.maxDecodedTotalBytes := Nat.min_le_left _ _
+  refine ⟨?_, ?_, by omega⟩
+  · unfold r6Raw; simp only [r6Init] at h3 ⊢; omega
+  · unfold r6Raw; exact h1
 
 /-- Every R6 entry is compressed. -/
 theorem objStmAdds_compressed {limits : Limits} {bytes : ByteArray} {pre : Xref.ObjStm.Pre}
@@ -1269,6 +1462,16 @@ private def objStm (num : Nat) (members : List (Nat × String)) (n : Option Nat 
   s!"{num} 0 obj\n<< /Type /ObjStm /N {n.getD members.length} /First {hdr.utf8ByteSize} " ++
     s!"/Length {data.utf8ByteSize} >>\nstream\n{data}\nendstream\nendobj\n"
 
+/-- The decoded data of `objStm num members` (header and bodies). -/
+private def objStmData (members : List (Nat × String)) : String :=
+  let step := fun (acc : List String × String) (m : Nat × String) =>
+    (acc.1 ++ [s!"{m.1} {acc.2.utf8ByteSize}"], acc.2 ++ m.2 ++ "\n")
+  let (pairs, body) := members.foldl step ([], "")
+  " ".intercalate pairs ++ "\n" ++ body
+
+/-- A literal string object of `k` bytes of `x`. -/
+private def bigStr (k : Nat) : String := "(" ++ String.ofList (List.replicate k 'x') ++ ")"
+
 /-- A catalog (object 1, classic) and `rest`; no cross-reference data (repair only). -/
 private def withCat (rest : String) : String :=
   "%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" ++ rest
@@ -1276,6 +1479,18 @@ private def withCat (rest : String) : String :=
 /-- Page tree node and page (objects 2, 3) as object-stream members. -/
 private def pages23 : List (Nat × String) :=
   [(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"), (3, "<< /Type /Page /Parent 2 0 R >>")]
+
+/-- `repair`'s entries under `limits` without the offsets of in-use entries (`n:u`,
+`n:c<container>.<index>`, `n:f`). -/
+private def shapeL (limits : Limits) (s : String) : String :=
+  match repair limits s.toUTF8 with
+  | .ok (sec, tr) =>
+    ",".intercalate (sec.entries.map (fun x =>
+      match x.2 with
+      | .inUse _ _ => s!"{x.1}:u"
+      | .compressed c i => s!"{x.1}:c{c}.{i}"
+      | .free _ _ => s!"{x.1}:f")) ++ s!" size={tr.size}"
+  | .error e => errS e
 
 /-- `repair`'s entries without the offsets of in-use entries (`n:u`, `n:c<container>.<index>`,
 `n:f`). -/
@@ -1307,10 +1522,11 @@ private def shape (s : String) : String :=
 #guard shape (withCat (objStm 4 [(6, "<< >>"), (5, "<< /Type /ObjStm /N 1 /First 4 >>")] ++
     objStm 6 [(2, "<< >>")])) == "0:f,1:u,2:c6.0,4:u,5:c4.1,6:u size=7"
 -- /N claims more members than the header holds: the strict header check rejects the
--- container, nothing is added, one failed attempt
+-- container, nothing is added; a failed decode is not a failed parse (task 13.63: decodes run
+-- after the scan phase, within `r6Budget`), so the failure count stays 0
 #guard shape (withCat (objStm 4 pages23 (n := some 5))) == "0:f,1:u,4:u size=5"
 #guard (r6Raw Limits.default (withCat (objStm 4 pages23 (n := some 5))).toUTF8 Xref.ObjStm.Pre.id
-  (scanSection Limits.default (withCat (objStm 4 pages23 (n := some 5))).toUTF8)).fails == 1
+  (scanSection Limits.default (withCat (objStm 4 pages23 (n := some 5))).toUTF8)).fails == 0
 -- a huge /N: above limits.maxObjects it is a limit error before any decode; below it the
 -- header parse stops at the end of the header (bounded by the data, not by /N)
 #guard shape (withCat (objStm 4 pages23 (n := some 99999999))) == "0:f,1:u,4:u size=5"
@@ -1319,6 +1535,24 @@ private def shape (s : String) : String :=
 #guard (match repair { maxDecodedTotalBytes := 10 } (withCat (objStm 4 pages23)).toUTF8 with
   | .ok (sec, _) => sec.entries.length == 3
   | .error _ => false)
+-- the R6 decode budget (task 13.63) is `min maxDecodedTotalBytes maxCachedObjStmBytes`
+#guard (match repair { maxCachedObjStmBytes := 10 } (withCat (objStm 4 pages23)).toUTF8 with
+  | .ok (sec, _) => sec.entries.length == 3
+  | .error _ => false)
+-- equal shares, then a second round: a container over its share (4, 150 bytes of data, share
+-- 100 of 300) is decoded again with what the small ones (6, 8) left; one over the whole budget
+-- (400 bytes) adds nothing, and the small ones keep their members
+#guard shapeL { maxCachedObjStmBytes := 300 } (withCat (objStm 4 [(2, bigStr 140)] ++
+    objStm 6 [(3, "<< >>")] ++ objStm 8 [(5, "<< >>")])) ==
+  "0:f,1:u,2:c4.0,3:c6.0,4:u,5:c8.0,6:u,8:u size=9"
+#guard shapeL { maxCachedObjStmBytes := 300 } (withCat (objStm 4 [(2, bigStr 400)] ++
+    objStm 6 [(3, "<< >>")] ++ objStm 8 [(5, "<< >>")])) ==
+  "0:f,1:u,3:c6.0,4:u,5:c8.0,6:u,8:u size=9"
+-- the bytes read: the containers' data together, within the budget
+#guard (r6Raw { maxCachedObjStmBytes := 300 } (withCat (objStm 4 [(2, bigStr 140)] ++
+    objStm 6 [(3, "<< >>")])).toUTF8 Xref.ObjStm.Pre.id (scanSection { maxCachedObjStmBytes := 300 }
+    (withCat (objStm 4 [(2, bigStr 140)] ++ objStm 6 [(3, "<< >>")])).toUTF8)).out ==
+  (objStmData [(2, bigStr 140)]).utf8ByteSize + (objStmData [(3, "<< >>")]).utf8ByteSize
 -- the failure budget: with `maxRepairFailures := 0` no container is attempted
 #guard (match repair { maxRepairFailures := 0 } (withCat (objStm 4 pages23)).toUTF8 with
   | .ok (sec, _) => sec.entries.length == 3

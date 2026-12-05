@@ -88,9 +88,11 @@ strict validation, `repaired := true`), §6 Phase 2 (milestone M2).
   §7.5.7) is not found by `withCrypt` on the scanned section, so repair fails with
   `Error.encryption`, as the strict path does (`encryptDict` rejects a compressed `/Encrypt`).
   Bounds: those of `Repair.r6Raw_bounds` (one attempt per classic entry, the failure budget, a
-  separate `Filter.Budget.init limits` for the decodes; the open's budget in `repairOpenB` is
-  not charged), and at most `min maxObjects bytes.size + 1` entries
-  (`Repair.withObjStm_length_le`).
+  separate budget for the decodes, `Repair.r6Budget limits` = `min maxDecodedTotalBytes
+  maxCachedObjStmBytes`, task 13.63; the open's budget in `repairOpenB` is not charged), and
+  at most `min maxObjects bytes.size + 1` entries (`Repair.withObjStm_length_le`).
+  `repairOpen_decodes`: the section of a repaired document is the scanned one or R6 over it,
+  and R6's decodes are charged at most `maxCachedObjStmBytes` (`Repair.r6Charge_le`).
 * G5. `getObject` decrypts what it returns (`OpenDoc.decrypt` → `Crypt.decryptBody`): strings
   everywhere and stream data, except the encryption dictionary, xref streams and the other
   §7.6.2 exceptions (`Core.Crypt`, rule C7). An object in an object stream is not decrypted:
@@ -557,6 +559,37 @@ theorem repairOpen_repaired {limits : Limits} {bytes : ByteArray} {d : OpenDoc}
   obtain ⟨sec, tr, d0, -, hw, rfl, -⟩ := repairOpen_ok h
   obtain ⟨c, rfl⟩ := withCrypt_ok hw
   exact (withObjStmEnc_fields _ limits).2.1
+
+/-- **The object-stream decodes of the repaired open are bounded** (task 13.63). The section of
+a repaired document is the scanned one, or the container pass (R6, `Repair.withObjStm`) over the
+scanned section with some pre-pass `pre` (`Pre.id` in `Repair.repair`, the decrypting one in
+`withObjStmEnc`); that pass's decodes are charged at most `limits.maxCachedObjStmBytes`
+(`Repair.r6Charge`, which bounds the bytes they produce; `Repair.r6Charge_le`). The root
+validation adds at most one top-level fetch (`getObject_work`). -/
+theorem repairOpen_decodes {limits : Limits} {bytes : ByteArray} {d : OpenDoc}
+    (h : repairOpen limits bytes = .ok d) :
+    ∃ pre, (d.xref = SafePdf.Repair.scanSection limits bytes ∨
+        d.xref = SafePdf.Repair.withObjStm limits bytes pre
+          (SafePdf.Repair.scanSection limits bytes)) ∧
+      SafePdf.Repair.r6Charge limits bytes pre (SafePdf.Repair.scanSection limits bytes) ≤
+        limits.maxCachedObjStmBytes := by
+  obtain ⟨sec, tr, d0, hr, hw, rfl, -⟩ := repairOpen_ok h
+  have hx := withObjStmEnc_xref d0 limits
+  obtain ⟨hs, -⟩ := SafePdf.Repair.repair_ok hr
+  rcases hs with hs | ⟨he, hs⟩
+  · obtain ⟨c, rfl⟩ := withCrypt_ok hw
+    refine ⟨({ OpenDoc.mk' bytes sec tr 0 true with crypt := c } : OpenDoc).pre, ?_,
+      (SafePdf.Repair.r6Charge_le ..).1⟩
+    rw [hx]
+    split
+    · exact Or.inr (by rw [hs]; rfl)
+    · exact Or.inl (by rw [hs]; rfl)
+  · have hp : (OpenDoc.mk' bytes sec tr 0 true).trailer.encrypted = false := he
+    rw [withCrypt_plain hp] at hw
+    cases hw
+    refine ⟨Xref.ObjStm.Pre.id, ?_, (SafePdf.Repair.r6Charge_le ..).1⟩
+    rw [hx]
+    exact Or.inr (by simp [OpenDoc.mk', hs])
 
 /-- **S7: repaired documents are flagged.** A document with `repaired = false` came from the
 strict path: `loadChain` succeeded with a non-empty chain, the section is the merge of the
