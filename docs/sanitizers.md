@@ -90,12 +90,10 @@ assertions build (task 13.10, `lean.h`'s array asserts in the generated C), and 
 Seeing Lean objects with ASan would need a Lean runtime rebuilt with mimalloc's
 `MI_TRACK_ASAN` (or without `LEAN_MIMALLOC`), i.e. a custom toolchain: out of scope here.
 
-**A side observation (not a sanitizer finding).** A failing `lean.h` assert calls the
-runtime's `lean_notify_assert`, which prints "(C)ontinue, (A)bort/exit, (S)top/trap" and
-**reads the answer from stdin** (end of input: abort). In the worker, stdin is the request pipe,
-and the client sends the document's bytes over it. Our C objects keep those asserts (no
-`NDEBUG`), as does the whole assertions build of task 13.10: a failing assert there would
-consume a byte of the request stream, and a `C` would continue past the violation.
+**A side observation (not a sanitizer finding), fixed by task 13.62.** A failing `lean.h`
+assert called the runtime's `lean_notify_assert`, which prints "(C)ontinue, (A)bort/exit,
+(S)top/trap" and **reads the answer from stdin**; in the worker, stdin is the request pipe. Our
+C and the whole assertions build of task 13.10 now abort instead, without reading anything: §6.
 
 ## 3. Making reports reachable from the confined worker
 
@@ -170,3 +168,97 @@ macOS: not run here (no macOS machine); the `macos` CI job runs
 `SAFEPDF_SANITIZE=1 macos/tests/run_all.sh`. On Linux the four glue files compile without
 warnings against a libdispatch stub, with the hardening flags and with the sanitizers, and
 three of the four tests run (above); `select_test` needs blocks and runs only on macOS.
+
+## 6. A failed assertion never reads stdin (task 13.62)
+
+**Where the prompt comes from.** Not glibc: its `assert` prints and aborts. `lean.h` defines
+its own `assert` when nothing defined one before (`#ifndef assert`) and `NDEBUG` is off: a call
+to `lean_notify_assert(file, line, cond)` in the runtime (`libleanrt.a`, `debug.cpp.o`). In the
+Lean 4.36.0 runtime (disassembled; the C++ source is not shipped) that function calls
+`lean::notify_assertion_violation` (prints "LEAN ASSERTION VIOLATION", file, line, condition on
+stderr) and then, unconditionally, `lean::invoke_debugger`, which loops on
+`std::cin >> c` (whitespace skipped; libc++'s `cin` reads through stdio's `stdin`, so one call
+pulls up to a buffer's worth of the pipe):
+
+| Answer read | Effect |
+|---|---|
+| `C` / `c` | returns: execution **continues past the violated assertion** |
+| `G` / `g` | `system("gdb -nw /proc/<pid>/exe <pid>")`, then continues; in the confined worker `system` cannot fork, "ERROR STARTING GDB" and abort |
+| `A` / `a` | `exit(1)` (atexit handlers run) |
+| `S` / `s`, end of input, read error | `abort()` |
+| anything else | "INVALID COMMAND", prompt again, read the next byte |
+
+There is no runtime option or environment variable to switch it off (4.36 has no
+`enable_debug_dialog`; nothing is consulted before the read), and fd 0 cannot be closed or
+replaced for it in the worker, whose requests are streamed over stdin for its whole life. The
+prebuilt libraries (`libInit`, `libStd`, `libLean`, `libleancpp`, `libleanrt`, …) never
+reference `lean_notify_assert` (release builds); the runtime's own internal checks only print
+(`notify_assertion_violation`) and then panic. So the prompt is reachable only from objects
+compiled with `lean.h`'s live `assert`.
+
+**Which builds had it** (before the fix; objects referencing `lean_notify_assert`):
+
+| Build | Interactive asserts | stdin |
+|---|---|---|
+| release `worker`, `worker-probe` | none by luck: Lake's `-DNDEBUG` for the generated C; `worker_sandbox.o` (no `NDEBUG`) had every assert of the inline functions it uses folded away at `-O2` — no source-level guarantee | the request pipe |
+| release `viewer`, `viewer-dev` | `tk_shim.o` (1 object) | the terminal or launcher's |
+| `inspect`, `tests`, `fuzz`, `extract` | none | — |
+| assertions build (13.10) | every generated object (safe-pdf 169/172, jpeg2000 47/47) and our C, the `worker` included | the request pipe (worker) |
+| sanitizer build (13.11) | `tk_shim.o` (`worker_sandbox.o`: none at `-O1`, again by luck) | the viewer's |
+| macOS C API glue (`macos/safepdf_*.c`) | compiled without `NDEBUG`; not changed here (outside this task's files) | `/dev/null` when launched from Finder |
+
+**Reproducer** (`scripts/assert-abort-test.sh`, control step): the production worker linked with
+`-Wl,--wrap=safepdf_worker_confine` and `scripts/assert-abort-probe.c`, which right after the
+real confinement fails `lean_array_get_core`'s `assert(i < lean_array_size(o))`. Started like
+the client starts it (`env -i`, cwd `/`) with 64 `C` bytes on its stdin pipe, the
+`lean.h`-assert build printed the prompt, read **all 64 bytes**, continued ("CONTINUED past a
+failed assertion") and then served the rest of the pipe (`CCCC` taken as a frame header,
+oversized, exit 2).
+
+**The fix: `c/safepdf_assert.h`.** Included before `lean.h` (or with `-include`), it defines
+`assert` first, so `lean.h` keeps it: on failure it writes the same lines ("LEAN ASSERTION
+VIOLATION", file, line, condition, "non-interactive abort") with `write(2)` and calls `abort()`
+(SIGABRT; in the confined worker its handler adds "SIGABRT: the runtime aborted" and re-raises).
+Nothing is read. With `NDEBUG` it expands to nothing, as before. Header-only (no extra object in
+any link); it declares `write` itself when no C library headers are available, because the
+toolchain's bundled clang (which compiles the generated C) ships none.
+
+* **Our C** (`c/worker_sandbox.c`, `c/tk_shim.c`) includes it first, in every build (release,
+  sanitizer, assertions). Release keeps these asserts live rather than compiling them out with
+  `-DNDEBUG`: a check that aborts is safer than none, and they cost nothing measurable. The
+  lakefile traces the header for these objects (`ourCTrace`).
+* **The assertions build** force-includes it into every compile of the generated C: the
+  lakefile's `-Kasserts=1` for this package (`-UNDEBUG -include <dir>/c/safepdf_assert.h`) and
+  `scripts/asserts.sh`'s `CCC_OVERRIDE_OPTIONS` (`+-include…`) for the `jpeg2000` dependency.
+  Its build check now requires objects of both packages to contain `safepdf_assert_fail` and
+  none to reference `lean_notify_assert`.
+* The release generated C is unchanged (`-DNDEBUG`, no asserts).
+
+**The test** (`scripts/assert-abort-test.sh [--no-build] [--build-dir DIR]`, ~2 s after a
+build; harness `scripts/assert-stdin-check.py`):
+
+1. *scan*: no object in any executable's link list (`.lake/build/bin/*.rsp`) references
+   `lean_notify_assert` — together with the prebuilt libraries never doing so, no path of the
+   built executables reaches the prompt;
+2. *abort*: the probe compiled like `c/worker_sandbox.c` (our C flags, the header) in the
+   confined production worker, 64 `C` bytes on stdin, the pipe's write end kept open: the worker
+   must die of SIGABRT, print the violation, never the prompt, and leave all 64 bytes unread;
+3. *control*: the probe without the header must still continue (the hazard; a note, not a
+   failure, if a later runtime stops prompting).
+
+It runs as step 2b of `scripts/sanitize.sh` (CI job `sanitizers`; plus the reference check on
+the instrumented objects) and as stage 1b of `scripts/asserts.sh` on the assertions build (CI
+job `asserts`), whose rig (`assert-rig array|bytes`) also runs with 64 `C` bytes on stdin and
+must abort with them unread. Not covered: a new C file that includes `lean.h` without the header
+is caught by the scan once its object is in a link list; the macOS glue (above) is outside the
+Lake link lists and keeps `lean.h`'s assert (follow-up for its owner: include the header in
+`macos/safepdf_*.c` or add it to `macos/tests/cflags.sh`).
+
+**Results** (Linux aarch64, 2026-12-05): release build — 257 objects in 8 link lists, 0
+referencing `lean_notify_assert`, 3 with live asserts (our C); abort: SIGABRT, 64/64 bytes
+unread; control: prompt, 64 bytes consumed, continued. Assertions build — objects with live
+asserts safe-pdf 187/192, jpeg2000 47/47, interactive 0/192 and 0/47; 241 objects in its link
+lists, 0 interactive; `assert-rig array` and `bytes` aborted (SIGABRT) with 64/64 bytes unread;
+the confined assertions-built worker aborted likewise. `scripts/sanitize.sh` step 2b passes, the
+instrumented `worker_sandbox.o`, `worker_sandbox_probe.o` and `tk_shim.o` reference no
+`lean_notify_assert`.

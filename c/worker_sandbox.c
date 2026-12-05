@@ -37,6 +37,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+/* Before lean.h: a failed assert (lean.h's inline functions) aborts instead of asking for
+ * (C)ontinue on stdin, which is the request pipe here (task 13.62, docs/sanitizers.md §6). */
+#include "safepdf_assert.h"
 #include <lean/lean.h>
 #include <errno.h>
 #include <pthread.h>

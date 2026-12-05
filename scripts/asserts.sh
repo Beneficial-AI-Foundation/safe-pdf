@@ -6,8 +6,13 @@
 # `a[i]'h`. This script builds `tests`, `fuzz`, `inspect` and `worker` (plus `worker-probe` and
 # `assert-rig`) WITHOUT NDEBUG and runs everything through them:
 #   1. rig      : `assert-rig` (Tests/AssertRig.lean) performs a deliberately out-of-range
-#                 proof-carrying read; it must abort with LEAN ASSERTION VIOLATION (SIGABRT, 134),
-#                 its `control` mode must not (expected-failure subprocess).
+#                 proof-carrying read; it must abort with LEAN ASSERTION VIOLATION (SIGABRT, 134)
+#                 while 64 `C` bytes wait on its stdin, and leave them unread (task 13.62:
+#                 scripts/assert-stdin-check.py); its `control` mode must not abort
+#                 (expected-failure subprocess).
+#   1b. no prompt: scripts/assert-abort-test.sh on this build (task 13.62): no object of any
+#                 executable references lean_notify_assert, and the assertions-built worker,
+#                 confined, aborts on a failed assert with `C` bytes on stdin unread.
 #   2. suites   : `tests` (every registered suite, including the worker suites, which run the
 #                 assertions-built `worker`/`worker-probe`).
 #   3. fuzz     : `scripts/fuzz.sh smoke` and `scripts/fuzz.sh long` (the long profile capped by
@@ -38,9 +43,17 @@
 # (`assertsBuild`) adds `-UNDEBUG` to this package's C flags; the `jpeg2000` dependency's flags
 # are not ours to set, so the script also sets clang's CCC_OVERRIDE_OPTIONS (rewrites `-DNDEBUG`
 # to `-UNDEBUG` in every compile of the build, hence the `### CCC_OVERRIDE_OPTIONS` noise in the
-# build log). The build is then checked: objects of both packages must reference
-# `lean_notify_assert` (the symbol an enabled assert compiles to), and the compile flags are
-# probed.
+# build log). The build is then checked: objects of both packages must contain
+# `safepdf_assert_fail` (the function an enabled assert compiles to) and none may reference
+# `lean_notify_assert`, and the compile flags are probed.
+#
+# NO INTERACTIVE ASSERTS (task 13.62). lean.h's own `assert` calls the runtime's
+# lean_notify_assert, which asks "(C)ontinue, (A)bort/exit, (S)top/trap" on stderr and reads the
+# answer from stdin: in the worker that is the request pipe, so a `C` there would continue past
+# the violated assertion. Every compile of this build therefore force-includes
+# c/safepdf_assert.h (lakefile `-Kasserts=1` for this package, CCC_OVERRIDE_OPTIONS
+# `+-include...` for the dependency), whose `assert` writes the violation and aborts without
+# reading anything (docs/sanitizers.md section 6).
 #
 # WHAT IS COVERED. Only the generated C and the inline functions of lean.h (array, byte array,
 # constructor field accessors, ...). The prebuilt Lean runtime library (libleanshared, libInit,
@@ -60,7 +73,7 @@ while [ $# -gt 0 ]; do
     --jobs) jobs="${2:?--jobs needs a number}"; shift 2 ;;
     --no-corpus) do_corpus=0; shift ;;
     --skip-build) do_build=0; shift ;;
-    -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,61p' "$0"; exit 0 ;;
     *) echo "usage: $0 [--work DIR] [--jobs N] [--no-corpus] [--skip-build]" >&2; exit 2 ;;
   esac
 done
@@ -118,10 +131,18 @@ ln -s "$repo/corpus/files" "$work/corpus/files"
 # ------------------------------------------------------------------------------------- build
 # Rewrites -DNDEBUG to -UNDEBUG in every clang invocation of the build (covers the jpeg2000
 # dependency too). Exported for the whole script, so every `lake` call below keeps the flags.
-export CCC_OVERRIDE_OPTIONS='s/^-DNDEBUG$/-UNDEBUG/'
-probe_flags="$(echo | leanc -O3 -DNDEBUG -E -dM -x c - 2>/dev/null | grep -c '^#define NDEBUG' || true)"
-if [ "$probe_flags" != 0 ]; then
+# Task 13.62: and appends `-include <workspace>/c/safepdf_assert.h` (non-interactive asserts;
+# the option list is split at spaces, so the path must have none).
+assert_h="$work/c/safepdf_assert.h"
+case "$assert_h" in *" "*) echo "asserts: the workspace path must not contain spaces ($work)" >&2; exit 2 ;; esac
+[ -f "$assert_h" ] || { echo "asserts: $assert_h missing in the copy" >&2; exit 2; }
+export CCC_OVERRIDE_OPTIONS="s/^-DNDEBUG\$/-UNDEBUG/ +-include$assert_h"
+probe_defs="$(echo | leanc -O3 -DNDEBUG -E -dM -x c - 2>/dev/null || true)"
+if printf '%s\n' "$probe_defs" | grep -q '^#define NDEBUG'; then
   stage_fail "CCC_OVERRIDE_OPTIONS did not remove NDEBUG from a probe compile"
+fi
+if ! printf '%s\n' "$probe_defs" | grep -q '^#define SAFEPDF_ASSERT_H'; then
+  stage_fail "CCC_OVERRIDE_OPTIONS did not force-include c/safepdf_assert.h in a probe compile"
 fi
 
 targets=(tests fuzz inspect worker worker-probe assert-rig)
@@ -140,24 +161,30 @@ for t in tests fuzz inspect worker worker-probe assert-rig; do
   [ -x "$bin/$t" ] || { stage_fail "$bin/$t not built"; }
 done
 
-# Build check: objects that reference lean_notify_assert, per package. A release object never
-# does. `grep -a` finds the symbol name in the object's string table; no nm needed.
-asserted_objects() { # dir -> "with/total"
-  local dir="$1" total=0 with=0 f
+# Build check, per package: objects with live asserts (they contain safepdf_assert_fail, the
+# failure path of c/safepdf_assert.h) and objects that reference the runtime's interactive
+# lean_notify_assert (must be none, task 13.62). A release object has neither. `grep -a` finds
+# the symbol names in the object's symbol and string tables; no nm needed.
+asserted_objects() { # dir pattern -> "with/total"
+  local dir="$1" pat="$2" total=0 with=0 f
   while IFS= read -r -d '' f; do
     total=$((total + 1))
-    if grep -qa 'lean_notify_assert' "$f"; then with=$((with + 1)); fi
+    if grep -qa "$pat" "$f"; then with=$((with + 1)); fi
   done < <(find "$dir" -type f \( -name '*.o' -o -name '*.o.export' -o -name '*.o.noexport' \) -print0 2>/dev/null)
   echo "$with/$total"
 }
-own="$(asserted_objects "$work/.lake/build/ir")"
-dep="$(asserted_objects "$work/.lake/packages/jpeg2000/.lake/build/ir")"
+own="$(asserted_objects "$work/.lake/build/ir" safepdf_assert_fail)"
+dep="$(asserted_objects "$work/.lake/packages/jpeg2000/.lake/build/ir" safepdf_assert_fail)"
+own_i="$(asserted_objects "$work/.lake/build/ir" lean_notify_assert)"
+dep_i="$(asserted_objects "$work/.lake/packages/jpeg2000/.lake/build/ir" lean_notify_assert)"
 rel="n/a"
-if [ -d "$repo/.lake/build/ir" ]; then rel="$(asserted_objects "$repo/.lake/build/ir")"; fi
-note "objects referencing lean_notify_assert: safe-pdf $own, jpeg2000 $dep (release build in the repository: $rel)"
-[ "${own%%/*}" -gt 0 ] || stage_fail "no safe-pdf object references lean_notify_assert (NDEBUG still on?)"
-[ "${dep%%/*}" -gt 0 ] || stage_fail "no jpeg2000 object references lean_notify_assert (NDEBUG still on?)"
-lines+=("build        : tests fuzz inspect worker worker-probe assert-rig; objects with live asserts: safe-pdf $own, jpeg2000 $dep (release: $rel)")
+if [ -d "$repo/.lake/build/ir" ]; then rel="$(asserted_objects "$repo/.lake/build/ir" 'safepdf_assert_fail\|lean_notify_assert')"; fi
+note "objects with live asserts: safe-pdf $own, jpeg2000 $dep (release build in the repository: $rel); referencing the interactive lean_notify_assert: safe-pdf $own_i, jpeg2000 $dep_i"
+[ "${own%%/*}" -gt 0 ] || stage_fail "no safe-pdf object has live asserts (NDEBUG still on, or c/safepdf_assert.h not included?)"
+[ "${dep%%/*}" -gt 0 ] || stage_fail "no jpeg2000 object has live asserts (NDEBUG still on, or c/safepdf_assert.h not included?)"
+[ "${own_i%%/*}" = 0 ] || stage_fail "safe-pdf objects reference lean_notify_assert (interactive asserts; c/safepdf_assert.h not included?)"
+[ "${dep_i%%/*}" = 0 ] || stage_fail "jpeg2000 objects reference lean_notify_assert (interactive asserts; CCC_OVERRIDE_OPTIONS?)"
+lines+=("build        : tests fuzz inspect worker worker-probe assert-rig; objects with live asserts: safe-pdf $own, jpeg2000 $dep (release: $rel); interactive (lean_notify_assert): safe-pdf $own_i, jpeg2000 $dep_i")
 
 # --------------------------------------------------------------------------------- 1. rig
 note "== asserts: rig self-test (expected-failure subprocess)"
@@ -169,26 +196,44 @@ if [ -x "$bin/assert-rig" ]; then
     note "rig control: FAILED ($out)"; rig_ok=0
   fi
   rig_aborts=0
+  # Task 13.62: 64 `C` bytes wait on the rig's stdin (the answer "(C)ontinue" of the runtime's
+  # interactive handler); it must die of SIGABRT and leave them unread.
   for mode in array bytes; do
     set +e
-    (cd "$work" && timeout 60 "$bin/assert-rig" "$mode") > "$logs/rig-$mode.log" 2>&1
+    chk="$(python3 -I "$here/assert-stdin-check.py" --expect abort --cwd "$work" --timeout 60 \
+      --log "$logs/rig-$mode.log" -- "$bin/assert-rig" "$mode" 2>&1)"
     st=$?
     set -e
-    if [ "$st" = 134 ] && grep -q 'ASSERTION VIOLATION' "$logs/rig-$mode.log"; then
+    if [ "$st" = 0 ] && grep -q 'ASSERTION VIOLATION' "$logs/rig-$mode.log"; then
       rig_aborts=$((rig_aborts + 1))
-      note "rig $mode: aborted as required (exit 134): $(grep -m1 -A3 'ASSERTION VIOLATION' "$logs/rig-$mode.log" | tr '\n' ' ')"
+      note "rig $mode: aborted as required ($chk): $(grep -m1 -A3 'ASSERTION VIOLATION' "$logs/rig-$mode.log" | tr '\n' ' ')"
     else
-      note "rig $mode: DID NOT ABORT (exit $st): $(tr '\n' ' ' < "$logs/rig-$mode.log")"; rig_ok=0
+      note "rig $mode: DID NOT ABORT NON-INTERACTIVELY ($chk): $(tr '\n' ' ' < "$logs/rig-$mode.log")"; rig_ok=0
     fi
   done
 else
   rig_ok=0; rig_aborts=0
 fi
 if [ "$rig_ok" = 1 ]; then
-  lines+=("rig          : control ok; out-of-range Array read and ByteArray read aborted with LEAN ASSERTION VIOLATION (exit 134), $rig_aborts/2")
+  lines+=("rig          : control ok; out-of-range Array read and ByteArray read aborted with LEAN ASSERTION VIOLATION (SIGABRT, 'C' bytes on stdin left unread), $rig_aborts/2")
 else
-  stage_fail "rig self-test (the assertions build does not abort on an out-of-range proof-carrying read)"
+  stage_fail "rig self-test (the assertions build does not abort, or not without reading stdin, on an out-of-range proof-carrying read)"
   lines+=("rig          : FAILED")
+fi
+
+# ------------------------------------------------------------------------------ 1b. no prompt
+note "== asserts: no interactive asserts (scripts/assert-abort-test.sh on this build)"
+set +e
+"$here/assert-abort-test.sh" --no-build --build-dir "$work/.lake/build" --out "$work/assert-abort" \
+  > "$logs/assert-abort.log" 2>&1
+st=$?
+set -e
+sed 's/^/  /' "$logs/assert-abort.log" | grep -E 'objects|ok \(|FAIL|PASS|note' || true
+if [ "$st" = 0 ]; then
+  lines+=("no prompt    : $(grep -m1 -E '[0-9]+ objects' "$logs/assert-abort.log" | sed 's/^ *//'); confined worker aborted with 'C' bytes unread")
+else
+  stage_fail "no interactive asserts (scripts/assert-abort-test.sh, exit $st; $logs/assert-abort.log)"
+  lines+=("no prompt    : FAILED")
 fi
 
 # Run a stage command in the workspace; echo its status. Aborts (134), segfaults (139) and
@@ -216,7 +261,7 @@ lines+=("suites       : $pass passed, $fail failed (exit $st), assertion violati
 # ---------------------------------------------------------------------------------- 3. fuzz
 # scripts/fuzz.sh of the copy: it runs `lake build fuzz` and `lake exe fuzz` there, i.e. on the
 # assertions build (the copy's cached lakefile carries -Kasserts=1; CCC_OVERRIDE_OPTIONS is exported).
-fuzz_summary() { { grep -E '^fuzz: time limit' "$1" || true; grep -E '^fuzz: summary:' "$1" | tail -1; } | sed 's/^fuzz: //' | tr '\n' ';'; }
+fuzz_summary() { { grep -E '^fuzz: time limit' "$1" || true; grep -E '^fuzz: summary:' "$1" | tail -1 || true; } | sed 's/^fuzz: //' | tr '\n' ';' || true; }
 for profile in smoke long; do
   note "== asserts: fuzz $profile"
   set +e
@@ -304,7 +349,7 @@ fi
   echo
   echo "commit            : $commit"
   echo "toolchain         : $(cat "$repo/lean-toolchain" 2>/dev/null)"
-  echo "C flags           : -O3 without NDEBUG (lakefile -Kasserts=1 + CCC_OVERRIDE_OPTIONS for the dependency)"
+  echo "C flags           : -O3 without NDEBUG, -include c/safepdf_assert.h (lakefile -Kasserts=1 + CCC_OVERRIDE_OPTIONS for the dependency)"
   echo "not covered       : the prebuilt Lean runtime library (release build); generated C and lean.h inline functions only"
   for l in "${lines[@]}"; do echo "$l"; done
   echo "assertion failures: $assert_failures"

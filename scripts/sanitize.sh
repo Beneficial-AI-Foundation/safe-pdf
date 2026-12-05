@@ -15,6 +15,10 @@
 #   2. selftest the production `worker`, confined as the client starts it, with an injected
 #              heap overflow (ASan) or bad shift (UBSan) right after confinement (linker
 #              --wrap): each report must reach the log, symbolized;
+#   2b. no-prompt  task 13.62: scripts/assert-abort-test.sh on the normal build (no linked
+#              object references the runtime's interactive lean_notify_assert; a confined
+#              worker whose assert fails with `C` bytes on stdin aborts and leaves them unread),
+#              and the same reference check on the instrumented objects of our C;
 #   3. confinement  scripts/worker-confinement-test.sh on the sanitized worker and probe;
 #   4. tests   (only with --tests) every suite of `lake exe tests`, its workers sanitized;
 #   5. viewer  scripts/viewer-smoke.sh on the sanitized viewer, viewer-dev and worker (skipped
@@ -359,6 +363,22 @@ selftest() {
   return $bad
 }
 step selftest selftest
+
+# Step 2b: a failed assert never reads stdin (task 13.62; docs/sanitizers.md section 6).
+no_prompt() {
+  local o bad=0
+  "$here/assert-abort-test.sh" --no-build --out "$out/assert-abort" || bad=1
+  for o in "$obj/worker_sandbox.o" "$obj/worker_sandbox_probe.o" "$obj/tk_shim.o"; do
+    [ -f "$o" ] || continue
+    if nm "$o" | grep -q '[[:space:]]U lean_notify_assert$'; then
+      echo "instrumented object references lean_notify_assert: $o"; bad=1
+    else
+      echo "instrumented object: no lean_notify_assert reference: $(basename "$o")"
+    fi
+  done
+  return $bad
+}
+step no-prompt no_prompt
 
 # Steps 3-5 in the shadow tree.
 step confinement "$out/tree/scripts/worker-confinement-test.sh" --no-build
