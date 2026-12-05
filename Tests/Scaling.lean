@@ -1,6 +1,7 @@
 import SafePdf
 import SafePdf.Core.Write.Annots
 import SafePdf.Shell.App.Xfdf
+import SafePdf.Shell.App.Save
 import SafePdf.Shell.App.Select
 import SafePdf.Shell.Worker.Protocol
 
@@ -693,8 +694,38 @@ def probes1333 : List Probe := [
     paintPage (gen n fun i => s!"/R{i} gs 0 0 5 5 re f ") (resources := "/ExtGState 6 0 R")
       (extra := #[s!"<< {gen n fun i => s!"/R{i} << /CA 0.5 >> "}>>".toUTF8])) ]
 
+/-! ## Probe added by 13.40 -/
+
+open SafePdf.Shell.App in
+/-- A store of `n` marks on page 0 as the viewer makes them: in groups of four, a highlight,
+its comment (a note on the same quads), a note at a point and free text. Each group writes
+three annotations plus the highlight's popup, so `n` marks are `n` annotations (within
+`Annot.maxAnnots` for `n ≤ 4096`) and every mark reads back. -/
+def saveStoreOf (n : Nat) : Marks.Store := Id.run do
+  let mut s : Marks.Store := {}
+  for i in [0:n] do
+    let x : Rat := ((i / 4 % 50 * 12 : Nat) : Rat)
+    let y : Rat := ((i / 200 * 12 % 780 : Nat) : Rat)
+    let b : Raster.Geom.Box := ⟨x, y, x + 10, y + 10⟩
+    s := match i % 4 with
+      | 0 => (s.add 0 .yellow (.highlight [b])).1
+      | 1 => (s.addNote 0 .green s!"comment {i}" (.quads [b])).1
+      | 2 => (s.addNote 0 .blue s!"note {i}" (.point ⟨x, y⟩)).1
+      | _ => (s.add 0 .yellow (.freeText s!"text {i}" ⟨x, y⟩ 10 (0, 0, 255))).1
+  return s
+
+open SafePdf.Shell.App in
+/-- The probe of task 13.40: the viewer's save of `n` marks on one page (`Save.build`: the
+edit plan, the writer, the strict reopen, the read-back and its check). F4 (fuzz finding):
+it was cubic in the marks of a page. -/
+def saveMarksP : Probe :=
+  onDoc "save-marks" "Save.build" 32 2048 (fun _ => page1 "[0 0 612 792]" "") fun n d =>
+    match Save.build d.limits d.doc (saveStoreOf n) "D:20260101000000Z" ByteArray.empty with
+    | .ok (out, got, k) => (got.length == n && k == n && out.size > d.doc.file.bytes.size, out.size)
+    | .error _ => (false, 0)
+
 /-- Every probe. -/
-def probes : List Probe := baseline ++ newProbes ++ probes1333
+def probes : List Probe := baseline ++ newProbes ++ probes1333 ++ [saveMarksP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do
