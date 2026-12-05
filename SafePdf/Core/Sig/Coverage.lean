@@ -12,8 +12,8 @@ displayed document shows that the signed revision did not. The digest and the CM
 tasks 14.6/14.8; this module answers *which bytes and which revision* a signature is about.
 
 * **Harvesting** (`harvest`): the catalog's `/AcroForm /Fields`, walked through `/Kids` with
-  the inheritable `/FT` and `/V` (§12.7.4.1), bounded by `maxSigNodes` nodes and
-  `maxFieldDepth` levels; every node whose field type is `/Sig` and whose value is not
+  the inheritable `/FT` and `/V` (§12.7.4.1), bounded by `Limits.maxSigNodes` nodes and
+  `Limits.maxSigFieldDepth` levels; every node whose field type is `/Sig` and whose value is not
   `null` contributes its `/V` (deduplicated: a parent and its widget kids share one value).
 * **Locating `/Contents`** (`locateContents`): the signature dictionary must be an indirect
   object stored uncompressed (`n g obj << … >>` at the offset of its xref entry); a token walk
@@ -43,9 +43,10 @@ The theorems (`Spec/SigCoverage.lean`): the check is equivalent to its specifica
 covered prefix parses strictly as revisions 0..i of the file's chain, and `sigCoverage`
 enumerates exactly the objects whose value differs (the anti-shadow-attack property).
 
-Bounds: `maxSigNodes` field nodes, `maxFieldDepth` levels, the `/Contents` walk has the file
-size as fuel. Each checked signature strict-opens its prefix once and fetches every object of
-both documents once (`OpenDoc.getObject`, itself bounded by `Limits`).
+Bounds: `Limits.maxSigNodes` field nodes, `Limits.maxSigFieldDepth` levels, the `/Contents`
+walk has the file size as fuel. Each checked signature strict-opens its prefix once and
+fetches every object of both documents once (`OpenDoc.getObject`, itself bounded by
+`Limits`).
 -/
 
 namespace SafePdf.Core.Sig.Coverage
@@ -56,13 +57,6 @@ open SafePdf.Core.Xref (XrefEntry XrefSection Trailer)
 open SafePdf.Core.Xref.Chain (Revision)
 
 /-! ## Signature fields -/
-
-/-- At most this many field nodes are visited when harvesting signature fields (a module
-constant until `Limits` gets a field for it). -/
-def maxSigNodes : Nat := 1000
-
-/-- `/Kids` are followed at most this deep below `/AcroForm /Fields`. -/
-def maxFieldDepth : Nat := 32
 
 /-- `/FT`. -/
 def nameFT : Name := Name.ofString "FT"
@@ -119,9 +113,9 @@ def harvestGo (d : OpenDoc) (limits : Limits) : Nat → List Node → List SigFi
             ⟨t, vv⟩ :: acc
           else acc
         | _, _ => acc
-      let kids := if nd.depth < maxFieldDepth then
+      let kids := if nd.depth < limits.maxSigFieldDepth then
           match Doc.key d limits fd "Kids" with
-          | .ok (.array ks) => ks.take maxSigNodes
+          | .ok (.array ks) => ks.take limits.maxSigNodes
           | _ => []
         else []
       harvestGo d limits fuel (kids.map (fun k => ⟨k, ft, v, t, nd.depth + 1⟩) ++ rest) acc'
@@ -139,8 +133,8 @@ def harvest (d : OpenDoc) (limits : Limits) : List SigField :=
       | .ok (.dict af) =>
         match Doc.key d limits af "Fields" with
         | .ok (.array fs) =>
-          harvestGo d limits maxSigNodes
-            ((fs.take maxSigNodes).map (fun f => ⟨f, none, none, none, 0⟩)) []
+          harvestGo d limits limits.maxSigNodes
+            ((fs.take limits.maxSigNodes).map (fun f => ⟨f, none, none, none, 0⟩)) []
         | _ => []
       | _ => []
     | _ => []
