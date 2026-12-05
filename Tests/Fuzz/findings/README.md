@@ -260,7 +260,10 @@ over-budget sizes are the same recipe with more entries (tables below).
   list has grown since, so iteration 17 now draws `page-gen.pdf`, not `tree.pdf`); the same
   with the default seed: 28 iterations, `failures=0`; `scripts/fuzz.sh` (smoke) `failures=0`.
 
-## F5 — the writer puts more annotations on a page than the readers read
+## F5 — the writer puts more annotations on a page than the readers read (fixed for new marks, task 13.42)
+
+**Status: fixed** by task 13.42 for every page that is within the cap before the write (below,
+after the original report); the filter is narrowed to hosts whose page is already above the cap.
 
 * Target and entry point: `writer` / `writeMarks` (`Tests/Fuzz/Writer.lean`, `runWriteMarks`).
 * Found by the long profile (`--recipe many-marks`, e.g.
@@ -280,6 +283,38 @@ over-budget sizes are the same recipe with more entries (tables below).
 * Possible fixes (owner of `SafePdf/Core/Write/`): refuse (`Error.limitExceeded`) an update that
   would leave a page with more than `Annot.maxAnnots` annotation references, so writer and
   readers share one cap.
+* **Fix (task 13.42): refuse earlier, keep the readers' cap.** Rule A16 of
+  `Core.Write.Annots`: `capProblem` counts, per page that gains annotations, the original
+  `/Annots` list without the removed references plus the added dictionaries (popups included),
+  and `writeMarks` / `writeEdits` refuse (`Error.limitExceeded .objects`) an update that would
+  leave such a page above `Annot.maxAnnots`; a page that only loses annotations is never
+  refused. Proved (`Spec.WriteCap.writeMarks_cap`, `writeEdits_cap`, `writeUpdate_capped`):
+  after a successful write every page that gains annotations has at most `Annot.maxAnnots`
+  elements as the strict parser reads it back, so every new reference lies in the readers'
+  prefix. `Save.build` checks the plan first (`Write.Annots.editCapProblem`, message
+  `capText`) and keeps its read-back check as the last line of defence. The Tk viewer refuses
+  the add itself (highlight, note, text box, new drawing, an XFDF import as a whole) with a
+  status-line message (`Viewer.capCheck`, `Marks.Store.overCap`, `Marks.capRefusal`), and so
+  does the macOS C API (`FfiMarks.added`; the app already shows the error text). Limit: the
+  viewers count the store's own annotations only — the worker's open-time facts carry no
+  per-page `/Annots` count, so other programs' annotations on the page are not counted at add
+  time (`Viewer.othersOn` is 0); a save past the cap on such a page is refused by `Save.build`.
+  Tests: `Tests/WriteAnnots.lean` `runCap` (a page at 4,095 annotations accepts one highlight
+  and refuses the next; `writeEdits` remove-one-add-one at the cap is written, add-two
+  refused; `Save.build` one accepted, two refused with `capText`; `overCap` the same), guards in
+  `SafePdf/Shell/App/Marks.lean`.
+* **Filter now** (lifted by `--findings`): a mark that does not read back is counted as known
+  only when its page held more than `Annot.maxAnnots` elements in the host **before** the write
+  (`Writer.hostAnnots`), and a save refused with "is missing after the write" only on a host
+  with such a page (`Writer.maxPageAnnots`) — writes the new check refuses are refusals, never
+  counted as written. Elsewhere a mark that does not read back is a violation.
+* Runs after the fix: `lake exe fuzz --target writer --long --recipe many-marks --long-bytes
+  1024000 --seed 5 --findings --iters 30` (every filter lifted): violations=0, known=0,
+  over-budget=0, `failures=0`; `writeMarks` refused 16 cases past the cap (`limit 16`), `save`
+  refused them through its cap check. The same run with the cap check removed (A/B) has 3
+  `writeMarks` and 4 `save` violations in its first 8 iterations ("does not read back", page
+  with 9,165–18,370 annotations; "mark 4097 is missing after the write"). `scripts/fuzz.sh`
+  (smoke): `writer` 300 iterations, violations=0, known=0, `failures=0`.
 
 ## F6 — `CMap.tokenize` was quadratic in the number of unterminated literal strings (fixed, task 13.47)
 

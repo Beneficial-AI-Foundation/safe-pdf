@@ -37,10 +37,14 @@ and the strict re-parse are linear in both. With `--long`,
 `many-marks`, `many-points`, `long-texts` picks one shape).
 
 Findings (`Tests/Fuzz/findings/README.md`), left out of the gating run unless `--findings` is
-given: F5 (`writeMarks` puts more annotations on a page than the readers read) by counting a
-mark that does not read back on a page with more than `Annot.maxAnnots` annotations as known,
-and by giving `save` at most `saveGateMarks` (`Annot.maxAnnots / 2`) marks, so that its own
-annotations stay within the readers' cap. F4 (`Save.build` was cubic in the marks of a page;
+given: F5 (the writer put more annotations on a page than the readers read). Since task 13.42
+`writeMarks` and `Save.build` refuse an add that would leave a page above `Annot.maxAnnots`
+(rule A16 of `Core.Write.Annots`: `Error.limitExceeded .objects`, `Write.Annots.capText`); such
+a refusal is an outcome like any other refusal, never counted as written. F5 stays known only
+for hosts that hold more than `Annot.maxAnnots` annotations on a page **before** any mark is
+added (`hostAnnots`): a mark of such a page that does not read back, or a save refused because a
+mark there is missing after the write. `save` still gets at most `saveGateMarks`
+(`Annot.maxAnnots / 2`) marks, so that most saves stay within the cap and are written. F4 (`Save.build` was cubic in the marks of a page;
 fixed by task 13.40) had capped `save` at 200 marks.
 
 Task 13.40 also checks, on every store of at most `specMarks` marks, that the indexed save plan
@@ -243,6 +247,18 @@ def annotsCount (d : Api.Document) (i : Nat) : Nat :=
       | .array xs => xs.length
       | _ => 0
 
+/-- The number of `/Annots` elements of page `i` of a host before any mark is added (task
+13.42: F5 is known only on a page already above the cap). -/
+def hostAnnots (doc : Doc.Doc) (i : Nat) : Nat :=
+  match doc.pages[i]? with
+  | none => 0
+  | some p =>
+    match Doc.Nav.fetchDict doc lim p.num p.gen with
+    | none => 0
+    | some pd => match Doc.Nav.getL doc lim pd "Annots" with
+      | .array xs => xs.length
+      | _ => 0
+
 /-- The `writeMarks` entry. -/
 def runWriteMarks (findings : Bool) (h : Host) (marks : List Write.Annots.Mark) (seed : ByteArray) :
     Outcome :=
@@ -271,10 +287,12 @@ def runWriteMarks (findings : Bool) (h : Host) (marks : List Write.Annots.Mark) 
       | some m =>
         let why := s!"mark {m.id} ({subtypeOf m.kind}, page {m.page}) does not read back"
         let n := annotsCount d m.page
-        -- finding F5: the page holds more annotations than the readers look at
-        if !findings && Annot.maxAnnots < n then
-          ⟨0, none, some s!"F5 (page {m.page} has {n} > {Annot.maxAnnots} annotations): {why}"⟩
-        else ⟨0, some s!"{why} (page has {n} annotations)", none⟩
+        let n0 := hostAnnots h.doc m.page
+        -- finding F5 (task 13.42): known only when the host page was above the readers' cap
+        -- before any mark was added; otherwise the cap check (rule A16) should have refused
+        if !findings && Annot.maxAnnots < n0 then
+          ⟨0, none, some s!"F5 (page {m.page} had {n0} > {Annot.maxAnnots} annotations before the write): {why}"⟩
+        else ⟨0, some s!"{why} (page has {n} annotations, {n0} before the write)", none⟩
 
 /-- Messages of `Save.build`'s own checks (a refusal with one of these is a violation). -/
 def checkFailures : List String :=
@@ -386,9 +404,11 @@ def maxPageAnnots (doc : Doc.Doc) : Nat :=
 /-- The `save` entry: a save, then a second save after edits of the read-back store.
 
 Finding F5 (as in `runWriteMarks`): on a host that already has a page with more annotations
-than the readers look at (`Annot.maxAnnots`), `Save.build` correctly refuses a save whose marks
-would not read back ("is missing after the write"); that refusal is counted as known, not as a
-violation, unless `--findings`. -/
+than the readers look at (`Annot.maxAnnots`) before any mark is added, `Save.build` correctly
+refuses a save whose marks would not read back ("is missing after the write"); that refusal is
+counted as known, not as a violation, unless `--findings`. A save that would leave a page above
+the cap is refused by `Save.build`'s own cap check (task 13.42, `Write.Annots.capText`): a
+refusal, not a write. -/
 def runSave (findings : Bool) (h : Host) (s : Store) (g : Rng) (date : String) (seed : ByteArray) :
     Outcome :=
   if let some why := storeMismatch s then ⟨0, some why, none⟩ else
@@ -413,12 +433,13 @@ def runSave (findings : Bool) (h : Host) (s : Store) (g : Rng) (date : String) (
 /-- Long-input shapes (`--recipe`). -/
 def shapes : Array String := #["many-marks", "many-points", "long-texts"]
 
-/-- Gating run (finding F5 excluded, `Tests/Fuzz/findings/README.md`): the `save` entry gets
-at most this many marks, half the readers' annotation cap `Annot.maxAnnots`, so that a save's
-own annotations (at most one per mark: a comment note becomes its highlight's popup; up to
-about an eighth more marks in the second save; plus the host's own) stay within what `Save.readMarks` reads on a page; past
-it `Save.build` correctly refuses the save (F5, task 13.42). `writeMarks` still gets all of
-them. `--findings` lifts the cap. (Until task 13.40 the cap was 200 marks, for F4: `Save.build`
+/-- Gating run: the `save` entry gets at most this many marks, half the readers' annotation cap
+`Annot.maxAnnots`, so that a save's own annotations (at most one per mark: a comment note
+becomes its highlight's popup; up to about an eighth more marks in the second save; plus the
+host's own) mostly stay within what `Save.readMarks` reads on a page and the save is written;
+past it `Save.build` refuses the save with its cap check (task 13.42), which is a refusal, not a
+failure. `writeMarks` still gets all of them (and refuses past the cap). `--findings` lifts the
+cap. (Until task 13.40 the cap was 200 marks, for F4: `Save.build`
 was cubic in the marks of a page.) -/
 def saveGateMarks : Nat := Annot.maxAnnots / 2
 

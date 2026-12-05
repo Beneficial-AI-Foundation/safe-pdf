@@ -173,6 +173,13 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   selected one of the mode's kind. Unsaved ones are canvas items (`drawMarks`), saved ones are
   drawn by the renderer from their appearance streams (edits through the preview). Add
   comment adds a note (`addNote`).
+* **The readers' annotation cap** (task 13.42, fuzz finding F5): an add (highlight, note,
+  text box, a new drawing, an XFDF import as a whole) that would leave its page with more
+  annotations than `Annot.maxAnnots` (4,096, what every reader here reads back) is refused
+  with a status-line message (`capCheck`, `Marks.Store.overCap`, `Marks.capRefusal`) and
+  changes nothing; Save would refuse it anyway. The count is what Save writes for the store
+  (`Marks.Store.slotsByPage`) plus the page's other annotations (`othersOn`: 0 until the
+  worker's facts carry a page's `/Annots` count).
 * **Delete, undo and redo** (task 10.7): Delete or Backspace removes the selected mark
   (Backspace without one scrolls back, as before); Ctrl+Z / Edit → Undo and Ctrl+Shift+Z /
   Edit → Redo (Command+Z / Command+Shift+Z on macOS) step through `Marks.History`: every edit
@@ -2785,6 +2792,21 @@ of every mark it draws, computed once per overlay draw (`drawOverlay`) with the 
 comment index (`Xfdf.CommentIndex`, which agrees with `Store.commentOf`). -/
 def markFacts (s : State) : Marks.MarkFacts :=
   s.marks.markFacts (Xfdf.CommentIndex.ofStore s.marks).commentOf
+
+/-- Task 13.42: the annotations of page `p` of the open file that the store does not write
+(other programs' annotations), for the add-time cap check. The worker's open-time facts
+(`docFacts`: `Protocol.PageFacts` holds the CropBox, `/Rotate` and label) do not carry a page's
+`/Annots` count, and this process does not parse the document (reach guard, task 13.16), so
+this is 0: the check counts the store's own annotations, and a save past the cap on a page
+with other annotations is refused by `Save.build` in the worker (`Write.Annots.capText`). -/
+def othersOn (_s : State) (_p : Nat) : Nat := 0
+
+/-- **The add-time cap check** (task 13.42, fuzz finding F5): `none` when the store `marks`
+(the store after adding `what` on page `p`) stays within the readers' cap `Annot.maxAnnots` on
+that page (`Marks.Store.overCap`, with `othersOn`), else the status-line refusal. -/
+def capCheck (s : State) (marks : Marks.Store) (what : String) (p : Nat) : Option String :=
+  (marks.overCap (Xfdf.CommentIndex.ofStore marks).commentOf (othersOn s) [p]).map
+    fun (q, n) => Marks.capRefusal what q n
 
 /-- Whether the renderer can paint a saved free text (task 9.r5): its appearance stream uses
 the non-embedded standard-14 Helvetica (rule A13), which the renderer paints only with a
@@ -5443,6 +5465,11 @@ def importXfdf (st : IO.Ref State) (path : Option String := none) : IO Unit := d
   | .ok rep =>
     let s ← st.get
     let (marks, ids, dups) := Xfdf.importItems s.marks rep.items
+    -- task 13.42: the whole import is refused when a page it adds to would pass the cap
+    if let some (q, n) := marks.overCap (Xfdf.CommentIndex.ofStore marks).commentOf
+        (othersOn s) (marks.pagesOf ids) then
+      setStatus s!"{baseName path}: nothing imported: {Marks.capReason q n}"
+      return
     st.modify ({ · with marks })
     if !ids.isEmpty then
       marksChanged st
@@ -6133,6 +6160,9 @@ def highlight (st : IO.Ref State) (color : Option String) : IO Unit := do
     let .ok ix ← pageIndex st p | return
     match s.marks.addHighlight p c (Select.rangeBoxes ix.cells a b) with
     | some (marks, id) =>
+      if let some why := capCheck s marks "highlight" p then
+        setStatus why
+        return
       st.modify ({ · with marks, markSel := some id, sel := none })
       marksChanged st
       repaint st
@@ -6219,6 +6249,9 @@ def addNote (st : IO.Ref State) (pos : Option (Int × Int)) : IO Unit := do
       page := pg
   let some anc := anchor | return
   let (marks, id) := s.marks.addNote page color "" anc
+  if let some why := capCheck s marks "note" page then
+    setStatus why
+    return
   st.modify ({ · with marks, markSel := some id, sel := none })
   marksChanged st
   repaint st
@@ -6523,6 +6556,10 @@ def commitFt (st : IO.Ref State) : IO Bool := do
       setStatus "empty text box discarded"
     else
       let (marks, id) := s.marks.add fe.page .yellow (.freeText t fe.pos fe.size fe.rgb)
+      if let some why := capCheck s marks "text box" fe.page then
+        drawOverlay st
+        setStatus why
+        return true
       st.modify ({ · with marks, markSel := some id })
       marksChanged st
       drawOverlay st
@@ -6666,6 +6703,11 @@ def inkEnd (st : IO.Ref State) : IO Unit := do
       let (ms, id) := s.marks.add pg .yellow
         (.ink [stroke] s.ui.inkThick s.ui.inkOpacity s.ui.inkColor)
       (ms, id, 1)
+  if joins.isNone then
+    if let some why := capCheck s marks "drawing" pg then
+      drawOverlay st
+      setStatus why
+      return
   st.modify ({ · with marks, inkSession := some id, markSel := some id })
   marksChanged st
   drawOverlay st

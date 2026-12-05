@@ -62,7 +62,12 @@ checks and stores.
   (`readMarks`) must give every mark of the store (`sameMark`: page, kind, colour, text, quads
   and icon box within 1/500 of a unit — the writer rounds coordinates to 1/1000; a comment
   note takes its highlight's colour), each written id exactly once, and no deleted id. Only
-  then is the file written.
+  then is the file written. Before the writer runs, the readers' cap (task 13.42, rule A16 of
+  `Core.Write.Annots`: a page that gains annotations must end with at most `Annot.maxAnnots`)
+  is checked on the plan (`Write.Annots.editCapProblem`) and a save past it is refused with
+  `Write.Annots.capText`; the viewers already refuse the add that would pass it
+  (`Marks.Store.overCap`), and the writer refuses it again. The read-back check stays the last
+  line of defence (a page of the host already above the cap: a changed mark past the cap).
 * **Fresh AES IVs** (task 12.4, `Core.Write.Encrypt` rule E3'): every save of an encrypted
   document takes fresh bytes from the operating system (`freshSeed`: 32 bytes of
   `/dev/urandom` followed by 32 bytes of Lean's `IO.getRandomBytes` — libuv's `uv_random`,
@@ -1323,6 +1328,8 @@ def buildPlan (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String)
   let orig := doc.file.bytes
   if !plan.isEmpty then
     if let some why := refusal (protection doc limits) then throw why
+    if let some (p, n) := Write.Annots.editCapProblem limits doc plan.edits then
+      throw (Write.Annots.capText p n)
   let out ← if plan.isEmpty then pure orig
     else match Write.Annots.writeEdits limits doc plan.edits ivSeed with
       | .ok b => pure b
@@ -1355,6 +1362,8 @@ def preview (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String) :
     Except String (Option Doc.Doc) := do
   let plan ← edits doc (scan doc limits) store date (adds := false)
   if plan.isEmpty then return none
+  if let some (p, n) := Write.Annots.editCapProblem limits doc plan.edits then
+    throw (Write.Annots.capText p n)
   let out ← match Write.Annots.writeEdits limits doc plan.edits with
     | .ok b => pure b
     | .error e => throw (renderError e)
