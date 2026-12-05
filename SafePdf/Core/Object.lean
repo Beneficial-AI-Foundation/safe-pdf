@@ -212,10 +212,6 @@ ISO 32000-1 Annex C gives 127 bytes as an implementation limit; the longest name
 and the test fixtures has 38 bytes. -/
 def maxNameLen : Nat := 255
 
-/-- Migration aid (task 13.67a prototype): a byte list where a `ByteArray` payload is
-expected. -/
-instance : Coe (List UInt8) ByteArray := ⟨List.toByteArray⟩
-
 /-- `Repr` of a byte array as its byte list (task 13.67a prototype). -/
 instance : Repr ByteArray := ⟨fun b p => reprPrec b.data.toList p⟩
 

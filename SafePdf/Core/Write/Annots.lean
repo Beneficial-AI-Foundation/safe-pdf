@@ -455,7 +455,7 @@ def colorObj (c : Rat × Rat × Rat) : PdfObject :=
   .array [unitNum c.1, unitNum c.2.1, unitNum c.2.2]
 
 /-- A string object of ASCII text. -/
-def asciiStr (s : String) : PdfObject := .string s.toUTF8.toList
+def asciiStr (s : String) : PdfObject := .string s.toUTF8.toList.toByteArray
 
 /-- The bytes of a string (UTF-8; ASCII for the constants used here). -/
 def ascii' (s : String) : List UInt8 := s.toUTF8.toList
@@ -465,7 +465,7 @@ def ascii' (s : String) : List UInt8 := s.toUTF8.toList
 /-- **Every annotation dictionary starts with** `/Type /Annot /Subtype s /Rect r /NM n`. -/
 def mkAnnot (sub : String) (rect : PdfObject) (nmStr : String) (rest : Dict) : Dict :=
   (kType, .name vAnnot) :: (kSubtype, .name (nm sub)) :: (kRect, rect) ::
-    (kNM, .string (textBytes nmStr)) :: rest
+    (kNM, .string (textBytes nmStr).toByteArray) :: rest
 
 /-- What every dictionary we emit looks like (the head of `mkAnnot`). -/
 def IsAnnot (d : Dict) : Prop :=
@@ -485,7 +485,7 @@ def common (m : Mark) : Dict :=
     [(nm "F", .int 4)] ++
     [(nm "M", asciiStr m.date),
       (nm "CreationDate", asciiStr (if m.created.isEmpty then m.date else m.created))] ++
-    opt (!m.author.isEmpty) "T" (.string (textBytes m.author))
+    opt (!m.author.isEmpty) "T" (.string (textBytes m.author).toByteArray)
 
 /-- The highlight dictionary (rule A1) with popup reference `popup` (used when the mark has
 a comment), appearance stream `ap`, page reference `page`. -/
@@ -493,7 +493,7 @@ def highlightDictP (m : Mark) (popup : PdfObject) (ap : Nat) (page : PdfObject) 
   mkAnnot "Highlight" (rectObj m.annotRect) (nmOf m.id) <|
     [(kQuadPoints, quadPointsObj m.quads)] ++ common m ++
     [(nm "Border", .array [.int 0, .int 0, .int 0])] ++
-    opt m.hasPopup "Contents" (.string (textBytes m.contents)) ++
+    opt m.hasPopup "Contents" (.string (textBytes m.contents).toByteArray) ++
     opt m.hasPopup "Popup" popup ++
     [(nm "P", page), (kAP, .dict [(nm "N", .ref ap 0)])]
 
@@ -521,7 +521,7 @@ def popupDict (m : Mark) (parent : Nat) (page : PdfObject) : Dict :=
 /-- The note dictionary (rule A2). -/
 def noteDict (m : Mark) (ap : Nat) (page : PdfObject) : Dict :=
   mkAnnot "Text" (rectObj m.annotRect) (nmOf m.id) <|
-    [(kContents, .string (textBytes m.contents)), (nm "Name", .name (nm "Comment"))] ++
+    [(kContents, .string (textBytes m.contents).toByteArray), (nm "Name", .name (nm "Comment"))] ++
     common m ++ [(nm "Open", .bool false)] ++
     opt (!m.quads.isEmpty) "QuadPoints" (quadPointsObj m.quads) ++
     [(nm "P", page), (kAP, .dict [(nm "N", .ref ap 0)])]
@@ -539,11 +539,11 @@ def daBytes (m : Mark) : List UInt8 :=
 /-- The free-text dictionary (rule A12); `/Contents` comes first after the head. -/
 def freeTextDict (m : Mark) (ap : Nat) (page : PdfObject) : Dict :=
   mkAnnot "FreeText" (rectObj m.annotRect) (nmOf m.id) <|
-    [(kContents, .string (textBytes m.contents)), (kDA, .string (daBytes m)),
+    [(kContents, .string (textBytes m.contents).toByteArray), (kDA, .string (daBytes m).toByteArray),
       (nm "F", .int 4), (nm "Border", .array [.int 0, .int 0, .int 0]),
       (nm "M", asciiStr m.date),
       (nm "CreationDate", asciiStr (if m.created.isEmpty then m.date else m.created))] ++
-    opt (!m.author.isEmpty) "T" (.string (textBytes m.author)) ++
+    opt (!m.author.isEmpty) "T" (.string (textBytes m.author).toByteArray) ++
     [(nm "P", page), (kAP, .dict [(nm "N", .ref ap 0)])]
 
 /-- The numbers of one stroke: `x1 y1 x2 y2 …` (rule A14). -/
@@ -1298,7 +1298,7 @@ theorem quadsOf_quadPoints (qs : List Quad) :
 theorem mkAnnot_lookup (sub : String) (rect : PdfObject) (n : String) (rest : Dict) :
     Dict.lookup (mkAnnot sub rect n rest) kSubtype = some (.name (nm sub)) ∧
     Dict.lookup (mkAnnot sub rect n rest) kRect = some rect ∧
-    Dict.lookup (mkAnnot sub rect n rest) kNM = some (.string (textBytes n)) := by
+    Dict.lookup (mkAnnot sub rect n rest) kNM = some (.string (textBytes n).toByteArray) := by
   have h1 : kType ≠ kSubtype := by decide
   have h2 : kType ≠ kRect := by decide
   have h3 : kSubtype ≠ kRect := by decide
@@ -1319,14 +1319,14 @@ theorem mkAnnot_lookup_first (sub : String) (rect : PdfObject) (n : String) (k :
 theorem freeTextDict_shape (m : Mark) (ap : Nat) (page : PdfObject) :
     Dict.lookup (freeTextDict m ap page) kSubtype = some (.name (nm "FreeText")) ∧
     Dict.lookup (freeTextDict m ap page) kRect = some (rectObj m.annotRect) ∧
-    Dict.lookup (freeTextDict m ap page) kNM = some (.string (textBytes (nmOf m.id))) ∧
-    Dict.lookup (freeTextDict m ap page) kContents = some (.string (textBytes m.contents)) := by
+    Dict.lookup (freeTextDict m ap page) kNM = some (.string (textBytes (nmOf m.id)).toByteArray) ∧
+    Dict.lookup (freeTextDict m ap page) kContents = some (.string (textBytes m.contents).toByteArray) := by
   obtain ⟨a, b, c⟩ := mkAnnot_lookup "FreeText" (rectObj m.annotRect) (nmOf m.id)
-    ([(kContents, .string (textBytes m.contents)), (kDA, .string (daBytes m)),
+    ([(kContents, .string (textBytes m.contents).toByteArray), (kDA, .string (daBytes m).toByteArray),
       (nm "F", .int 4), (nm "Border", .array [.int 0, .int 0, .int 0]),
       (nm "M", asciiStr m.date),
       (nm "CreationDate", asciiStr (if m.created.isEmpty then m.date else m.created))] ++
-    opt (!m.author.isEmpty) "T" (.string (textBytes m.author)) ++
+    opt (!m.author.isEmpty) "T" (.string (textBytes m.author).toByteArray) ++
     [(nm "P", page), (kAP, .dict [(nm "N", .ref ap 0)])])
   refine ⟨a, b, c, ?_⟩
   exact mkAnnot_lookup_first _ _ _ _ _ _ (by decide) (by decide) (by decide) (by decide)
@@ -1336,7 +1336,7 @@ mark's name, `/InkList` one array per stroke (`inkListObj`). -/
 theorem inkDict_shape (m : Mark) (ap : Nat) (page : PdfObject) :
     Dict.lookup (inkDict m ap page) kSubtype = some (.name (nm "Ink")) ∧
     Dict.lookup (inkDict m ap page) kRect = some (rectObj m.annotRect) ∧
-    Dict.lookup (inkDict m ap page) kNM = some (.string (textBytes (nmOf m.id))) ∧
+    Dict.lookup (inkDict m ap page) kNM = some (.string (textBytes (nmOf m.id)).toByteArray) ∧
     Dict.lookup (inkDict m ap page) kInkList = some (.array (inkListObj m.strokes)) := by
   obtain ⟨a, b, c⟩ := mkAnnot_lookup "Ink" (rectObj m.annotRect) (nmOf m.id)
     ([(kInkList, .array (inkListObj m.strokes)),
@@ -1372,7 +1372,7 @@ theorem slots_freeText_ink (m : Mark) (h : m.kind = .freeText ∨ m.kind = .ink)
 /-- Printing a string object round-trips through the strict parser (M1's
 `Spec.RoundTripCore.parseObject_print`, via `Spec.Write.serialize_roundtrip`'s hypotheses):
 strings are always canonical, so every text string we write is read back exactly. -/
-theorem string_canonical (bs : List UInt8) : (PdfObject.string bs).Canonical := rfl
+theorem string_canonical (bs : List UInt8) : (PdfObject.string bs.toByteArray).Canonical := rfl
 
 /-- Every coordinate and colour number we write is canonical. -/
 theorem coord_canonical (q : Rat) : (coord q).Canonical := decRound_canonical 3 q

@@ -243,7 +243,7 @@ def encryptObj (f : StringEnc) (c : Nat) : PdfObject → Except Error (PdfObject
   | .ref n g => .ok (.ref n g, c)
   | .string s =>
     match f c s.data.toList with
-    | .ok s' => .ok (.string s', c + 1)
+    | .ok s' => .ok (.string s'.toByteArray, c + 1)
     | .error e => .error e
   | .array xs =>
     match encryptList f c xs with

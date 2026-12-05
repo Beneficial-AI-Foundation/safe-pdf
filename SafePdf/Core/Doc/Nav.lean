@@ -2243,11 +2243,11 @@ private def navPdf : ByteArray := mkPdf [
 
 -- Name tree, two levels with `/Limits`: lookups (array, `/D` dictionary), missing name.
 #guard withDoc navPdf fun doc =>
-  tp (resolveDest doc Limits.default (.string (B "alpha"))) == (some 0, some (B "alpha"), some .fit) &&
-  tp (resolveDest doc Limits.default (.string (B "beta"))) == (some 1, some (B "beta"), some .fitB) &&
-  tp (resolveDest doc Limits.default (.string (B "zeta"))) ==
+  tp (resolveDest doc Limits.default (.string (B "alpha").toByteArray)) == (some 0, some (B "alpha"), some .fit) &&
+  tp (resolveDest doc Limits.default (.string (B "beta").toByteArray)) == (some 1, some (B "beta"), some .fitB) &&
+  tp (resolveDest doc Limits.default (.string (B "zeta").toByteArray)) ==
     (some 3, some (B "zeta"), some (.fitV (Dc 5))) &&
-  resolveDest doc Limits.default (.string (B "nope")) == .unresolved (B "nope") &&
+  resolveDest doc Limits.default (.string (B "nope").toByteArray) == .unresolved (B "nope") &&
   -- a name is found in the tree when `/Dests` lacks it
   (tp (resolveDest doc Limits.default (.name (Name.ofString "alpha")))).1 == some 0
 
@@ -2261,7 +2261,7 @@ private def navPdf : ByteArray := mkPdf [
   treeLookup doc Limits.default nameTree (destsRoot doc Limits.default) (B "delta") == none &&
   (treeEntries doc Limits.default nameTree (destsRoot doc Limits.default)).map Prod.fst ==
     [B "alpha", B "beta", B "gamma", B "zeta"] &&
-  tp (resolveDest doc Limits.default (.string (B "gamma"))) ==
+  tp (resolveDest doc Limits.default (.string (B "gamma").toByteArray)) ==
     (some 2, some (B "gamma"), some (.fitR (Dc 1) (Dc 2) (Dc 3) (Dc 4)))
 
 -- Page labels: `/S /r`, then `/S /D /St 1 /P (A-)`.
@@ -2272,7 +2272,7 @@ private def navPdf : ByteArray := mkPdf [
 
 -- URI actions keep their string; a missing or over-long string leaves a bare action.
 #guard withDoc navPdf fun doc => resolveAction doc Limits.default
-    (.dict [(Name.ofString "S", .name (Name.ofString "URI")), (Name.ofString "URI", .string (B "a(b)"))]) ==
+    (.dict [(Name.ofString "S", .name (Name.ofString "URI")), (Name.ofString "URI", .string (B "a(b)").toByteArray)]) ==
   .uri (B "a(b)")
 #guard withDoc navPdf fun doc => resolveAction doc Limits.default
     (.dict [(Name.ofString "S", .name (Name.ofString "URI"))]) == .action (B "URI")
@@ -2340,7 +2340,7 @@ private def outlinePdf (items : List String) : ByteArray := mkPdf ([
     "<< /Names [(x) [3 0 R /FitH 7] (y)] /Kids [4 0 R] >>"]) fun doc =>
   let st := treeWalk doc Limits.default nameTree none (destsRoot doc Limits.default)
   st.out.map Prod.fst == [B "x"] && st.warnings == 4 && st.visited == [5, 4] &&
-  tp (resolveDest doc Limits.default (.string (B "x"))) == (some 0, some (B "x"), some (.fitH (Dc 7)))
+  tp (resolveDest doc Limits.default (.string (B "x").toByteArray)) == (some 0, some (B "x"), some (.fitH (Dc 7)))
 
 -- Page labels with an indirect number tree (two levels), letters and a prefix-only range.
 #guard withDoc (mkPdf [

@@ -221,7 +221,7 @@ private def bs (s : String) : List UInt8 := s.toUTF8.toList
 #guard str (.real ⟨0, 0⟩) == bs "0."
 #guard str (.real ⟨6125, 1⟩) == bs "612.5"
 #guard str (.string [].toByteArray) == bs "<>"
-#guard str (.string (bs "Hi\n")) == bs "<48690A>"
+#guard str (.string (bs "Hi\n").toByteArray) == bs "<48690A>"
 #guard str (.string [0, 255, 0xab].toByteArray) == bs "<00FFAB>"
 #guard str (.name ⟨[]⟩) == bs "/"
 #guard str (.name (Name.ofString "Type")) == bs "/Type"

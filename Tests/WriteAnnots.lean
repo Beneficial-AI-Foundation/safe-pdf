@@ -145,7 +145,7 @@ def rawByNm (doc : Doc.Doc) (lim : Limits) (page : Nat) (n : String) : Option Di
     | .ok xs => xs.findSome? fun a => match a with
       | .ref k g => match doc.file.getObject lim k g with
         | .ok (.obj (.dict d)) =>
-          if Dict.get? d kNM == some (.string (textBytes n)) then some d else none
+          if Dict.get? d kNM == some (.string (textBytes n).toByteArray) then some d else none
         | _ => none
       | _ => none
     | .error _ => none
@@ -291,7 +291,7 @@ def readBack (out : ByteArray) : IO Nat := do
         f := f + (← check "/P is the page" (Dict.get? h1 (nm "P") == pageRef 0 &&
           Dict.get? n3 (nm "P") == pageRef 0 && Dict.get? h5 (nm "P") == pageRef 1))
         f := f + (← check "/M is the caller's date" (Dict.get? h1 (nm "M") ==
-          some (.string date.toUTF8.toList)))
+          some (.string date.toUTF8.toList.toByteArray)))
         f := f + (← check "no /CA at full opacity" (Dict.get? h1 (nm "CA") == none))
         f := f + (← check "/CA at half opacity"
           (Dict.get? h5 (nm "CA") == some (.real ⟨5, 1⟩)))
@@ -436,7 +436,7 @@ def refByNm (doc : Doc.Doc) (lim : Limits) (page : Nat) (n : String) :
     | .ok xs => xs.findSome? fun a => match a with
       | .ref k g => match doc.file.getObject lim k g with
         | .ok (.obj (.dict d)) =>
-          if Dict.get? d kNM == some (.string (textBytes n)) then some ((k, g), d) else none
+          if Dict.get? d kNM == some (.string (textBytes n).toByteArray) then some ((k, g), d) else none
         | _ => none
       | _ => none
     | .error _ => none
@@ -507,9 +507,9 @@ def runEdits (ctx : String) (orig : System.FilePath) (out1 : ByteArray) (enc : B
       (q1 == r1 && q2 == r2 && q3 == r3 && qp2 == rp2))
     f := f + (← check s!"{ctx}: new colour" (Dict.get? e1 kC == some (colorObj green)))
     f := f + (← check s!"{ctx}: comments"
-      (Dict.get? e1 kContents == some (.string (textBytes "now commented ✓")) &&
-       Dict.get? e2 kContents == some (.string (textBytes "changed comment")) &&
-       Dict.get? e3 kContents == some (.string (textBytes "edited note"))))
+      (Dict.get? e1 kContents == some (.string (textBytes "now commented ✓").toByteArray) &&
+       Dict.get? e2 kContents == some (.string (textBytes "changed comment").toByteArray) &&
+       Dict.get? e3 kContents == some (.string (textBytes "edited note").toByteArray)))
     f := f + (← check s!"{ctx}: /Popup and /Parent link the new popup"
       (Dict.get? e1 (nm "Popup") == some (.ref qp1.1 qp1.2) &&
        Dict.get? p1 (nm "Parent") == some (.ref r1.1 r1.2) &&
@@ -642,8 +642,8 @@ def runEditors (ctx : String) (orig : System.FilePath) (enc : Bool) : IO Nat := 
       rawByNm doc lim 1 "safepdf-mark-13" with
   | some t, some i1, some i2 =>
     f := f + (← check s!"{ctx}: free text dictionary" (Dict.get? t kSubtype ==
-      some (.name (nm "FreeText")) && Dict.get? t kContents == some (.string (textBytes ftText)) &&
-      Dict.get? t kDA == some (.string (daBytes ft)) &&
+      some (.name (nm "FreeText")) && Dict.get? t kContents == some (.string (textBytes ftText).toByteArray) &&
+      Dict.get? t kDA == some (.string (daBytes ft).toByteArray) &&
       Dict.get? t kRect == some (rectObj ft.annotRect) && Dict.get? t (nm "F") == some (.int 4) &&
       Dict.get? t kC == none))
     f := f + (← check s!"{ctx}: /DA text" (daBytes ft == ascii "/Helv 20. Tf 0.8431 0. 0.1333 rg"))

@@ -440,7 +440,7 @@ private def flate : List (String × PdfObject) := [("Filter", PdfObject.nameOf "
 
 private def dictA : PdfObject := .dict [(Name.ofString "A", .int 1)]
 private def arr123 : PdfObject := .array [.int 1, .int 2, .int 3]
-private def strHi : PdfObject := .string "hi".toUTF8.toList
+private def strHi : PdfObject := .string "hi".toUTF8
 
 -- N = 3, raw
 #guard dec (mkSt (osDict 3 17) raw3) == .inr [(10, 0), (11, 11), (12, 19)]

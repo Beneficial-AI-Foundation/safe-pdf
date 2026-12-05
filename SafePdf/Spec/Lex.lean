@@ -595,17 +595,17 @@ private def all (s : String) : Option (List Token) :=
 #guard all "1 0 R obj T* '" == some [.int 1, .int 0, .keyword (bs "R"), .keyword (bs "obj"), .keyword (bs "T*"), .keyword (bs "'")]
 #guard tok "true/x" == some (some (.keyword (bs "true"), bs "/x"))
 -- 4. literal strings
-#guard tok "(a(b)c)d" == some (some (.litString (bs "a(b)c"), bs "d"))
+#guard tok "(a(b)c)d" == some (some (.litString (bs "a(b)c").toByteArray, bs "d"))
 #guard tok "(\\n\\r\\t\\b\\f\\(\\)\\\\)" == some (some (.litString [10, 13, 9, 8, 12, 40, 41, 92].toByteArray, []))
 #guard tok "(\\101\\60\\7\\0538\\400)" == some (some (.litString [65, 48, 7, 43, 56, 0].toByteArray, []))
-#guard tok "(a\\\r\nb\\\rc\\\nd\\q)" == some (some (.litString (bs "abcdq"), []))
-#guard tok "(a\r\nb\rc\nd)" == some (some (.litString (bs "a\nb\nc\nd"), []))
-#guard tok "(\\))" == some (some (.litString (bs ")"), []))
+#guard tok "(a\\\r\nb\\\rc\\\nd\\q)" == some (some (.litString (bs "abcdq").toByteArray, []))
+#guard tok "(a\r\nb\rc\nd)" == some (some (.litString (bs "a\nb\nc\nd").toByteArray, []))
+#guard tok "(\\))" == some (some (.litString (bs ")").toByteArray, []))
 #guard err " (abc" == some ⟨1, .unterminatedString⟩
 #guard err "(a(b)" == some ⟨0, .unterminatedString⟩
 #guard err "(abc\\" == some ⟨0, .unterminatedString⟩
 -- 5. hex strings
-#guard tok "<48 65 6C6c6F>x" == some (some (.hexString (bs "Hello"), bs "x"))
+#guard tok "<48 65 6C6c6F>x" == some (some (.hexString (bs "Hello").toByteArray, bs "x"))
 #guard tok "<901FA>" == some (some (.hexString [0x90, 0x1F, 0xA0].toByteArray, []))
 #guard tok "<>" == some (some (.hexString [].toByteArray, []))
 #guard err "  <12G4>" == some ⟨2, .badHexDigit⟩

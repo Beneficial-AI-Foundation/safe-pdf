@@ -465,7 +465,7 @@ def decryptObj (f : List UInt8 → Except Error (List UInt8)) : PdfObject → Ex
   | .ref n g => .ok (.ref n g)
   | .string s =>
     match f s.data.toList with
-    | .ok s' => .ok (.string s')
+    | .ok s' => .ok (.string s'.toByteArray)
     | .error e => .error e
   | .array xs =>
     match decryptList f xs with

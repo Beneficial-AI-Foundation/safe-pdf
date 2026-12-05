@@ -2028,15 +2028,15 @@ private def bs (s : String) : List UInt8 := s.toUTF8.toList
   some [.keyword (bs "true"), .keyword (bs "obj"), .keyword (bs "R"), .keyword (bs "a+b")]
 #guard toks "1 0 R/x" = some [.int 1, .int 0, .keyword (bs "R"), .name ⟨bs "x"⟩]
 -- Rule 4: literal strings
-#guard toks "(a(b)c)" = some [.litString (bs "a(b)c")]
+#guard toks "(a(b)c)" = some [.litString (bs "a(b)c").toByteArray]
 #guard toks "(\\n\\r\\t\\b\\f\\(\\)\\\\)" = some [.litString [10, 13, 9, 8, 12, 40, 41, 92].toByteArray]
 #guard toks "(\\101\\0053\\7\\777)" = some [.litString [65, 5, 51, 7, 255].toByteArray]
-#guard toks "(a\\\r\nb\\\rc\\\nd\\q)" = some [.litString (bs "abcdq")]
-#guard toks "(a\r\nb\rc\nd)" = some [.litString (bs "a\nb\nc\nd")]
+#guard toks "(a\\\r\nb\\\rc\\\nd\\q)" = some [.litString (bs "abcdq").toByteArray]
+#guard toks "(a\r\nb\rc\nd)" = some [.litString (bs "a\nb\nc\nd").toByteArray]
 #guard err "x (ab(c)" = some ⟨2, .unterminatedString⟩
 #guard err "(a\\" = some ⟨0, .unterminatedString⟩
 -- Rule 5: hex strings
-#guard toks "<48 65\n6C6c6F>" = some [.hexString (bs "Hello")]
+#guard toks "<48 65\n6C6c6F>" = some [.hexString (bs "Hello").toByteArray]
 #guard toks "<7> <>" = some [.hexString [0x70].toByteArray, .hexString [].toByteArray]
 #guard err "<4g>" = some ⟨0, .badHexDigit⟩
 #guard err "  <41" = some ⟨2, .unterminatedHexString⟩
@@ -2055,7 +2055,7 @@ private def bs (s : String) : List UInt8 := s.toUTF8.toList
 #guard nextS "  [1" 4 = some none
 #guard nextS "  [1" 9 = some none
 #guard nextS "x <<" 1 = some (some (.dictOpen, 4))
-#guard nextS "(a) " 0 = some (some (.litString (bs "a"), 3))
+#guard nextS "(a) " 0 = some (some (.litString (bs "a").toByteArray, 3))
 #guard nextS "<41>x" 0 = some (some (.hexString [0x41].toByteArray, 4))
 #guard nextS "/ab cd" 0 = some (some (.name ⟨bs "ab"⟩, 3))
 
