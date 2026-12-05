@@ -64,8 +64,18 @@ new strings in the clear when encrypted. Then one update moves and re-words the 
 (superseded under its own number, W11) and removes the green drawing: read back moved and
 re-worded, the green gone, the blue kept; `qpdf --check`.
 
+Dangling references (task 13.44, `runFresh`): new objects are numbered from
+`Write.Incremental.firstNew`, above every object number the original defines or refers to.
+`Tests/golden/pages/tree.pdf` (`/Size 11`, a dangling page-tree kid `99 0 R`) takes 45 and 60
+highlights (`writeMarks`; 45 was the first count whose new objects reached 99) and a save of
+45 highlights through `Shell.App.Save.build`; synthetic hosts refer to undefined objects 500
+(page tree) and 700 (catalog), with 250 highlights, and 900 (a content stream's dictionary).
+Checked: `firstNew`, the prefix, strict reopen not repaired, the dangling numbers still
+`null`, the page count, the marks read back (`Api.pageAnnotations`, `Save.readMarks`).
+
 Environment: `SAFEPDF_WRITEANNOTS_CORPUS=FILE` also writes a highlight over the first text
-line of page 1 of `FILE` plus a note, and checks reopen, read-back and our render;
+line of page 1 of `FILE` plus a note, and checks reopen, read-back and our render (and prints
+the time of `Write.Incremental.firstNew` and of the whole `writeMarks`, task 13.44);
 `SAFEPDF_WRITE_OUT=DIR` keeps the written files (`DIR/annots-*.pdf`).
 -/
 
@@ -355,7 +365,16 @@ def corpus (file : String) : IO Nat := do
             { page := 0, kind := .note, quads := [Quad.ofBox b.llx b.lly b.urx b.ury],
               rect := ⟨b.urx, b.ury - 20, b.urx + 20, b.ury⟩, color := (83 / 255, 1, 188 / 255),
               id := 2, date := date, contents := "note ✓" } ]
-        match writeMarks Limits.default d.doc ms with
+        -- task 13.44: the cost of the first-new-number scan next to the whole write
+        let t0 ← IO.monoNanosNow
+        let fn ← IO.lazyPure fun _ => Write.Incremental.firstNew d.doc
+        let t1 ← IO.monoNanosNow
+        let res ← IO.lazyPure fun _ => writeMarks Limits.default d.doc ms
+        let t2 ← IO.monoNanosNow
+        IO.println s!"  corpus {file}: /Size {d.doc.file.trailer.size}, firstNew {fn} \
+          ({d.doc.file.xref.entries.length} entries) in {(t1 - t0) / 1000000} ms; \
+          writeMarks in {(t2 - t1) / 1000000} ms"
+        match res with
         | .error e => check s!"corpus {file}: writeMarks" false (Api.Error.message (.pdf e))
         | .ok out =>
           let mut f := 0
@@ -754,6 +773,127 @@ def runEncrypted (name : String) : IO Nat := do
       | .error e => f := f + (← check s!"{ctx}: reopen for second update" false e.message)
       return f
 
+/-! ## Dangling references and the first new number (task 13.44) -/
+
+/-- Zero-padded ten-digit offset of a classic xref row. -/
+def pad10 (n : Nat) : String :=
+  let s := toString n
+  String.ofList (List.replicate (10 - s.length) '0') ++ s
+
+/-- A classic one-revision PDF with objects `1 …` (`objs`), `/Root 1 0 R`. -/
+def mkPdf (objs : List String) : ByteArray := Id.run do
+  let mut out := "%PDF-1.7\n"
+  let mut offs : Array Nat := #[]
+  for (o, i) in objs.zip (List.range objs.length) do
+    offs := offs.push out.utf8ByteSize
+    out := out ++ s!"{i + 1} 0 obj\n{o}\nendobj\n"
+  let x := out.utf8ByteSize
+  out := out ++ s!"xref\n0 {objs.length + 1}\n0000000000 65535 f\r\n"
+  for off in offs do
+    out := out ++ s!"{pad10 off} 00000 n\r\n"
+  out := out ++ s!"trailer\n<< /Size {objs.length + 1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n"
+  return out.toUTF8
+
+/-- `n` highlights on page `page`, ids from 1, each a 40 × 10 box in a grid. -/
+def manyHighlights (page n : Nat) : List Mark :=
+  (List.range n).map fun i =>
+    let x : Rat := 20 + 45 * (i % 10 : Nat)
+    let y : Rat := 20 + 15 * (i / 10 : Nat)
+    { page, kind := .highlight, quads := [Quad.ofBox x y (x + 40) (y + 10)],
+      rect := ⟨0, 0, 0, 0⟩, color := (1, 1, 0), id := i + 1, date := date }
+
+/-- One host with dangling references (task 13.44): `firstNew` is `want`; `writeMarks` of
+`n` highlights on page 0 succeeds, the result reopens strictly (not repaired) with the dangling
+numbers `dangling` still undefined (`null`), its page count is the original's, and the `n`
+marks read back by name and through `Save.readMarks`. -/
+def freshHost (ctx : String) (bytes : ByteArray) (want n : Nat) (dangling : List Nat) :
+    IO Nat := do
+  let lim := Limits.default
+  match Api.openBytes bytes { limits := lim, allowRepair := false } with
+  | .error e => check s!"{ctx}: strict open" false e.message
+  | .ok d =>
+    let mut f := 0
+    let fn := Write.Incremental.firstNew d.doc
+    f := f + (← check s!"{ctx}: firstNew" (fn == want) s!"{fn} (/Size {d.doc.file.trailer.size})")
+    match writeMarks lim d.doc (manyHighlights 0 n) with
+    | .error e =>
+      return f + (← check s!"{ctx}: writeMarks of {n} highlights" false
+        (Api.Error.message (.pdf e)))
+    | .ok out =>
+      f := f + (← check s!"{ctx}: original is a prefix" (out.extract 0 bytes.size == bytes))
+      match Open.openFile lim out with
+      | .error e => f := f + (← check s!"{ctx}: strict reopen" false (Api.Error.message (.pdf e)))
+      | .ok od =>
+        f := f + (← check s!"{ctx}: reopen not repaired" (!od.repaired))
+        f := f + (← check s!"{ctx}: dangling references stay undefined"
+          (dangling.all fun k => match od.getObject lim k 0 with
+            | .ok (.obj .null) => true
+            | _ => false))
+        f := f + (← check s!"{ctx}: new /Size above every new number"
+          (od.trailer.size ≥ want + 2 * n))
+      match Api.openBytes out { limits := lim, allowRepair := false } with
+      | .error e => f := f + (← check s!"{ctx}: Api reopen" false e.message)
+      | .ok d2 =>
+        f := f + (← check s!"{ctx}: page count kept" (d2.pageCount == d.pageCount)
+          s!"{d2.pageCount} vs {d.pageCount}")
+        match Api.pageAnnotations d2 0 with
+        | .ok as =>
+          let ours := as.filterMap (·.name) |>.filter (·.startsWith nmPrefix)
+          f := f + (← check s!"{ctx}: {n} marks read back" (ours.length == n)
+            s!"{ours.length}")
+        | .error e => f := f + (← check s!"{ctx}: pageAnnotations" false e.message)
+        f := f + (← check s!"{ctx}: Save.readMarks gives the {n} marks"
+          ((Shell.App.Save.readMarks d2.doc lim).length == n))
+      return f
+
+/-- `tree.pdf` through the viewer's save flow (`Save.build`, which reopens strictly and reads
+the marks back): 45 highlights on page 0, the number whose new objects reached the dangling
+kid `99 0 R` before task 13.44. -/
+def treeSave : IO Nat := do
+  let lim := Limits.default
+  let bytes ← IO.FS.readBinFile ("Tests" / "golden" / "pages" / "tree.pdf")
+  match Api.openBytes bytes with
+  | .error e => check "tree.pdf save: open" false e.message
+  | .ok d =>
+    let s := (List.range 45).foldl (init := ({} : Shell.App.Marks.Store)) fun s i =>
+      let x : Rat := 20 + 45 * (i % 10 : Nat)
+      let y : Rat := 20 + 15 * (i / 10 : Nat)
+      match s.addHighlight 0 .yellow [⟨x, y, x + 40, y + 10⟩] with
+      | some (s', _) => s'
+      | none => s
+    match Shell.App.Save.build lim d.doc s "D:20261205120000Z" .empty with
+    | .error e => check "tree.pdf: Save.build of 45 highlights" false e
+    | .ok (out, got, _) =>
+      let ok := match Open.openFile lim out with
+        | .ok od => !od.repaired
+        | .error _ => false
+      return (← check "tree.pdf: Save.build result reopens strictly" ok) +
+        (← check "tree.pdf: Save.build reads the 45 highlights back" (got.length == 45)
+          s!"{got.length}")
+
+/-- **Task 13.44**: new object numbers start above every number the original defines or
+refers to. `tree.pdf` (`/Size 11`, a dangling page-tree kid `99 0 R`) takes 45 and 60
+highlights (`writeMarks`) and a 45-highlight save (`Save.build`); synthetic hosts with
+dangling references to high numbers — in the page tree (`500 0 R`) and the catalog
+(`700 0 R`), 250 highlights (whose 500 new objects would cover 500 when numbered from
+`/Size`); and in a content stream's dictionary (`900 0 R`). -/
+def runFresh : IO Nat := do
+  let tree ← IO.FS.readBinFile ("Tests" / "golden" / "pages" / "tree.pdf")
+  let mut f := 0
+  f := f + (← freshHost "tree.pdf, 45" tree 100 45 [99])
+  f := f + (← freshHost "tree.pdf, 60" tree 100 60 [99])
+  f := f + (← treeSave)
+  let page := "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"
+  let high := mkPdf ["<< /Type /Catalog /Pages 2 0 R /Extra 700 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R 500 0 R] /Count 2 >>", page]
+  f := f + (← freshHost "dangling 500/700" high 701 250 [500, 700])
+  let inStream := mkPdf ["<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+    "<< /Length 7 /X 900 0 R >>\nstream\n0 0 m S\nendstream"]
+  f := f + (← freshHost "dangling 900 in a stream dictionary" inStream 901 3 [900])
+  return f
+
 /-- **Suite entry point.** -/
 def run : IO Nat := do
   let lim := Limits.default
@@ -822,6 +962,7 @@ def run : IO Nat := do
       | .error e => f := f + (← check "reopen for second update" false e.message)
   for name in encFixtures do
     f := f + (← runEncrypted name)
+  f := f + (← runFresh)
   match ← IO.getEnv "SAFEPDF_WRITEANNOTS_CORPUS" with
   | some file => f := f + (← corpus file)
   | none => pure ()

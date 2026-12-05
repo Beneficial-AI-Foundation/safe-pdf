@@ -1212,6 +1212,18 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Spec.Write.writeAnnots_value'
 #print axioms SafePdf.Spec.Write.c7Value'
 #print axioms SafePdf.Spec.Write.c7ValueAnnots'
+-- Phase 13, task 13.44: new object numbers above every defined or referenced number
+#print axioms SafePdf.Core.Write.Incremental.lt_bodyRefMax
+#print axioms SafePdf.Core.Write.Incremental.size_le_firstNew
+#print axioms SafePdf.Core.Write.Incremental.trailer_lt_firstNew
+#print axioms SafePdf.Spec.Write.firstNew_entries
+#print axioms SafePdf.Spec.Write.firstNew_container
+#print axioms SafePdf.Spec.Write.firstNew_getObject
+#print axioms SafePdf.Spec.Write.not_refOrDef
+#print axioms SafePdf.Spec.Write.writeUpdate_fresh
+#print axioms SafePdf.Spec.Write.writeAnnots_fresh
+#print axioms SafePdf.Spec.Write.planUpdate_ok
+#print axioms SafePdf.Spec.Write.plan_ok
 -- Phase 8, task 8.6: image memory bounds
 #print axioms SafePdf.Core.Raster.Image.rowRGBA_size
 #print axioms SafePdf.Core.Raster.Image.Src.row_size
