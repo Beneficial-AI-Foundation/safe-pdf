@@ -25,9 +25,9 @@ The calls are total; no property beyond the linear budget. The size a budget sca
 the input's. CMap inputs are as large as any other kind (`--long-bytes`) and the whole input is
 decoded with the CMap parsed from it: findings F2 and F3 (`Tests/Fuzz/findings/README.md`:
 `CMap.parse` quadratic in the entries, `CMap.lookup` scanning every range per code) are fixed
-(task 13.39), and the former caps (32 KiB of CMap, 512 decoded bytes) are gone. One shape stays
-filtered: finding F6, unterminated literal strings, which make `CMap.tokenize` quadratic
-(`runCMap`, counted as known; `--findings` lifts it).
+(task 13.39), and the former caps (32 KiB of CMap, 512 decoded bytes) are gone. Finding F6
+(unterminated literal strings made `CMap.tokenize` quadratic) is fixed too (task 13.47), and its
+filter is gone; the recipes `lit-open` and `lit-nested` build its shapes.
 -/
 
 namespace SafePdf.Fuzz.Fonts
@@ -229,7 +229,11 @@ def recipes : Array Recipe :=
       post := "" },
     { name := "sections", pre := cmapPre, a := "1 beginbfchar <01> <41> endbfchar\n",
       post := cmapPost },
-    { name := "hex-long", pre := cmapPre ++ "1 beginbfchar\n<01> <", a := "0041", post := ">\nendbfchar\n" ++ cmapPost }]
+    { name := "hex-long", pre := cmapPre ++ "1 beginbfchar\n<01> <", a := "0041", post := ">\nendbfchar\n" ++ cmapPost },
+    -- finding F6 (task 13.47): unterminated literal strings, without and with a closing `)`
+    { name := "lit-open", pre := "begincmap 1 beginbfchar", a := " stream(UNI_PA", post := "" },
+    { name := "lit-nested", pre := cmapPre ++ "1 beginbfchar\n<01> ", a := "(",
+      post := ")\nendbfchar\n" ++ cmapPost }]
 
 /-! ## Seeds -/
 
@@ -319,36 +323,19 @@ def runCMapAll (b : ByteArray) : Outcome :=
   let d := m.decode b.toList
   ⟨if d.isEmpty then 1 else 0, none, none⟩
 
-/-- The number of `(` without a later `)` (escapes ignored): the shape of finding F6. -/
-def unmatchedOpen (b : ByteArray) : Nat :=
-  b.foldl (fun d x => if x == 40 then d + 1 else if x == 41 && d > 0 then d - 1 else d) 0
-
-/-- Finding F6 (`Tests/Fuzz/findings/README.md`, found once task 13.39 lifted the CMap caps):
-`CMap.tokenize` is quadratic in the number of unterminated literal strings (`Lex.next` scans each
-one to the end of the input and reports the error at its start; lexing resumes one byte later).
-The gating run cuts a CMap input of more than 32 KiB with more than `f6Unmatched` unmatched `(`
-to its first 32 KiB and counts the case as known; `--findings` lifts the filter. -/
-def f6Unmatched : Nat := 64
-
-/-- The length an F6-shaped CMap input is cut to in the gating run. -/
-def f6Bytes : Nat := 32768
-
-/-- Parse a CMap and decode the whole input with it, under the F6 filter unless `findings`. -/
-def runCMap (b : ByteArray) (findings : Bool) : Outcome :=
-  if !findings && b.size > f6Bytes && unmatchedOpen b > f6Unmatched then
-    { runCMapAll (b.extract 0 f6Bytes) with
-      known := some "F6: unterminated literal strings, input cut to 32 KiB" }
-  else runCMapAll b
+/-- Parse a CMap and decode the whole input with it. Finding F6 (unterminated literal strings,
+`Tests/Fuzz/findings/README.md`) was filtered here until task 13.47 fixed it. -/
+def runCMap (b : ByteArray) : Outcome := runCMapAll b
 
 /-- The case of font kind `k` on `input`. -/
-def caseOf (cfg : Config) (k : Nat) (input : ByteArray) (desc : String) : Case :=
+def caseOf (_cfg : Config) (k : Nat) (input : ByteArray) (desc : String) : Case :=
   let run (e : Nat) : Option Outcome :=
     if e != k then none else
     some <| match k with
     | 0 => runTrueType input
     | 1 => runCFF input
     | 2 => runType1 input
-    | _ => runCMap input cfg.findings
+    | _ => runCMap input
   { input, work := input.size, desc := s!"{kinds[k]?.getD "?"} {desc}", run }
 
 /-- One case: a kind and an input. -/

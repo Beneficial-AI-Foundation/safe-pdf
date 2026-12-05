@@ -36,8 +36,14 @@ escapes, which are consumed, never re-read).
 
 All payload accumulators are reversed lists (`b :: acc`), finished with `List.reverse`.
 
+* `nextT bytes tb pos` (task 13.47) is `next` with a lazily built table of literal-string ends
+  (`LitTable`, one backward pass): an unterminated `(` is reported without scanning to the end
+  of the input, for callers that resume after a lexer error; `nextA` switches to it once a
+  caller has met its first unterminated string.
+
 Proven: `tokenAt_pos` and `next_pos` (a returned position is strictly after the input
-position and at most the input size) and their helper bounds.
+position and at most the input size) and their helper bounds; `nextT_eq` (`nextT` is `next`),
+from `litStr_map_snd`, `litEnd_add` and `LitTable.look_eq`, and `nextA_eq`.
 -/
 
 namespace SafePdf.Core.Lex
@@ -443,6 +449,303 @@ where
   termination_by bytes.size - pos
   decreasing_by have := next_pos bytes pos t pos' _hn; omega
 
+/-! ## Unterminated literal strings (task 13.47, fuzz finding F6)
+
+A `(` without its `)` makes `next` scan to the end of the input and report `unterminatedString`
+at the `(`. A caller that resumes after the error (`CMap.tokenizeAux` one byte later, the content
+tokenizer after an inline image's `EI`) meets the next `(` and scans to the end again: `n`
+unterminated strings cost `n` times the input. Not every later `(` is unterminated (in `((a)`
+the second string closes), so the end of the first scan says nothing about the next one by
+itself; but the end of the string at each position is a function of the position alone
+(`litEnd bytes x 1`), and `litEnd_add` gives it from the positions after it. `LitTable.build`
+fills that table in one backward pass and `nextT` answers an unterminated `(` from it in
+`O(1)`. `nextT_eq`: `nextT` is `next`, so callers switch without changing a token or an error.
+
+Cost: the table holds one `Nat` (a machine word) per input byte and is built at most once per
+`Thunk`. A short probe (`litProbe` steps, `litEndF`) settles most strings without it, and
+`nextA` lets a caller stay on plain `next` until its first unterminated string, so ordinary input
+never builds it; input that does pays one linear pass and that memory.
+-/
+
+/-- The end of a literal string body: `litStr` without the decoded bytes (the same steps;
+`litStr_map_snd`). `none` means unterminated. -/
+def litEnd (bytes : ByteArray) (pos depth : Nat) : Option Nat :=
+  if h : pos < bytes.size then
+    let b := bytes[pos]
+    if b == 92 then
+      if h1 : pos + 1 < bytes.size then
+        let r := escapeAt bytes (pos + 1) bytes[pos + 1]
+        litEnd bytes r.2 depth
+      else none
+    else if b == 40 then litEnd bytes (pos + 1) (depth + 1)
+    else if b == 41 then
+      if depth ≤ 1 then some (pos + 1)
+      else litEnd bytes (pos + 1) (depth - 1)
+    else if b == 13 then
+      litEnd bytes (if bytes[pos + 1]? == some 10 then pos + 2 else pos + 1) depth
+    else litEnd bytes (pos + 1) depth
+  else none
+termination_by bytes.size - pos
+decreasing_by
+  all_goals first
+    | omega
+    | (have := lt_escapeAt bytes (pos + 1) bytes[pos + 1]; omega)
+    | (split <;> omega)
+
+/-- `litEnd` is the end position `litStr` returns. -/
+theorem litStr_map_snd (bytes : ByteArray) (pos depth : Nat) (acc : List UInt8) :
+    (litStr bytes pos depth acc).map Prod.snd = litEnd bytes pos depth := by
+  fun_induction litStr bytes pos depth acc <;> rw [litEnd] <;> simp_all +zetaDelta <;>
+    intro h <;> omega
+
+/-- At or past the end of input there is no literal end. -/
+theorem litEnd_ge {bytes : ByteArray} {pos : Nat} (depth : Nat) (h : bytes.size ≤ pos) :
+    litEnd bytes pos depth = none := by
+  rw [litEnd, dite_eq_right (by omega)]
+
+/-- **Depth decomposition.** A scan at depth `d + k` runs as the scan at depth `d` until that one
+would close, then goes on at depth `k` (both scans take the same steps; only the depth of a `)`
+differs). With `d = k = 1`: the string opened by a nested `(` closes first. -/
+theorem litEnd_add (bytes : ByteArray) (k : Nat) (hk : 1 ≤ k) (pos d : Nat) :
+    1 ≤ d → litEnd bytes pos (d + k) = (litEnd bytes pos d).bind (fun y => litEnd bytes y k) := by
+  fun_induction litEnd bytes pos d <;> intro hd
+  all_goals first
+    | (rw [litEnd_ge _ (by omega)]; simp; done)
+    | skip
+  all_goals rw [litEnd] <;> simp_all +zetaDelta
+  all_goals first
+    | (intro h; omega)
+    | (rw [Nat.add_right_comm]; assumption)
+    | (rw [ite_eq_right (by omega)]
+       first
+         | (congr 1; omega)
+         | (rename_i _ ih; rw [← ih (by omega)]; congr 1; omega))
+
+/-- Decode a table entry: `0` is `none`, any other value `v` is `some v`. -/
+def decEnd (v : Nat) : Option Nat := if v = 0 then none else some v
+
+/-- The entry for position `y` of a table built from the end (`a[bytes.size - y]`; `0` if out of
+range). A position `y ≥ bytes.size` reads entry `0`, the one for `bytes.size`. -/
+def litLook (bytes : ByteArray) (a : Array Nat) (y : Nat) : Nat :=
+  if h : bytes.size - y < a.size then a[bytes.size - y] else 0
+
+/-- The encoded `litEnd bytes x 1` from the entries of the positions after `x` (`litEntry_eq`):
+one step of the scan, and for a nested `(` the end of the inner string, then the end from
+there (`litEnd_add`). -/
+def litEntry (bytes : ByteArray) (a : Array Nat) (x : Nat) : Nat :=
+  if h : x < bytes.size then
+    let b := bytes[x]
+    if b == 92 then
+      if h1 : x + 1 < bytes.size then litLook bytes a (escapeAt bytes (x + 1) bytes[x + 1]).2
+      else 0
+    else if b == 40 then
+      let y := litLook bytes a (x + 1)
+      if y = 0 then 0 else litLook bytes a y
+    else if b == 41 then x + 1
+    else if b == 13 then litLook bytes a (if bytes[x + 1]? == some 10 then x + 2 else x + 1)
+    else litLook bytes a (x + 1)
+  else 0
+
+/-- Push the entries of positions `bytes.size - a.size` downwards, `k` of them. -/
+def litBuild (bytes : ByteArray) : Nat → Array Nat → Array Nat
+  | 0, a => a
+  | k + 1, a => litBuild bytes k (a.push (litEntry bytes a (bytes.size - a.size)))
+
+/-- The entries of `a` are the literal ends of the positions `bytes.size`, `bytes.size - 1`, …
+(index `j` is position `bytes.size - j`). -/
+def LitInv (bytes : ByteArray) (a : Array Nat) : Prop :=
+  a.size ≤ bytes.size + 1 ∧
+    ∀ (j : Nat) (h : j < a.size), decEnd a[j] = litEnd bytes (bytes.size - j) 1
+
+/-- A lookup at a position covered by the entries is the literal end there. -/
+theorem litLook_eq {bytes : ByteArray} {a : Array Nat} (hinv : LitInv bytes a) (y : Nat)
+    (hy : bytes.size < y + a.size) : decEnd (litLook bytes a y) = litEnd bytes y 1 := by
+  unfold litLook
+  by_cases hys : y ≤ bytes.size
+  · have hj : bytes.size - y < a.size := by omega
+    rw [dite_eq_left hj, hinv.2 _ hj]
+    congr 1; omega
+  · rw [litEnd_ge _ (by omega)]
+    split
+    · rename_i hj
+      rw [hinv.2 _ hj, litEnd_ge _ (by omega)]
+    · simp [decEnd]
+
+/-- A literal end lies after its start. -/
+theorem litEnd_pos {bytes : ByteArray} {pos depth y : Nat} (h : litEnd bytes pos depth = some y) :
+    pos < y := by
+  have h2 := litStr_map_snd bytes pos depth []
+  rw [h] at h2
+  obtain ⟨⟨s, q⟩, hs, rfl⟩ := Option.map_eq_some_iff.mp h2
+  exact (litStr_bounds bytes pos depth [] s q hs).1
+
+/-- The encoding of `none`. -/
+theorem decEnd_eq_none {v : Nat} : decEnd v = none ↔ v = 0 := by
+  unfold decEnd; split <;> simp_all
+
+/-- One table entry is the literal end at its position. -/
+theorem litEntry_eq {bytes : ByteArray} {a : Array Nat} (hinv : LitInv bytes a) (x : Nat)
+    (hx : x + a.size = bytes.size) : decEnd (litEntry bytes a x) = litEnd bytes x 1 := by
+  have look : ∀ y, x < y → decEnd (litLook bytes a y) = litEnd bytes y 1 :=
+    fun y hy => litLook_eq hinv y (by omega)
+  unfold litEntry
+  by_cases h : x < bytes.size
+  · rw [dite_eq_left h, litEnd, dite_eq_left h]
+    simp only
+    by_cases h92 : bytes[x] = 92
+    · simp only [h92, beq_self_eq_true, ite_true]
+      by_cases h1 : x + 1 < bytes.size
+      · rw [dite_eq_left h1, dite_eq_left h1]
+        exact look _ (by have := lt_escapeAt bytes (x + 1) bytes[x + 1]; omega)
+      · rw [dite_eq_right h1, dite_eq_right h1]; rfl
+    by_cases h40 : bytes[x] = 40
+    · simp only [h40, ite_true, show ((40 : UInt8) == 92) = false by decide, Bool.false_eq_true,
+        ite_false, beq_self_eq_true]
+      rw [litEnd_add bytes 1 (by omega) (x + 1) 1 (by omega)]
+      have e1 := look (x + 1) (by omega)
+      split
+      · rename_i hz
+        rw [hz] at e1
+        rw [← e1]; rfl
+      · rename_i hz
+        have hs : litEnd bytes (x + 1) 1 = some (litLook bytes a (x + 1)) := by
+          rw [← e1]; simp [decEnd, hz]
+        rw [hs, Option.bind_some]
+        exact look _ (by have := litEnd_pos hs; omega)
+    by_cases h41 : bytes[x] = 41
+    · simp only [h41, show ((41 : UInt8) == 92) = false by decide,
+        show ((41 : UInt8) == 40) = false by decide, Bool.false_eq_true, ite_false,
+        beq_self_eq_true, ite_true, Nat.le_refl]
+      simp [decEnd]
+    by_cases h13 : bytes[x] = 13
+    · simp only [h13, show ((13 : UInt8) == 92) = false by decide,
+        show ((13 : UInt8) == 40) = false by decide, show ((13 : UInt8) == 41) = false by decide,
+        Bool.false_eq_true, ite_false, beq_self_eq_true, ite_true]
+      exact look _ (by split <;> omega)
+    · have e92 : (bytes[x] == 92) = false := by simpa using h92
+      have e40 : (bytes[x] == 40) = false := by simpa using h40
+      have e41 : (bytes[x] == 41) = false := by simpa using h41
+      have e13 : (bytes[x] == 13) = false := by simpa using h13
+      simp only [e92, e40, e41, e13, Bool.false_eq_true, ite_false]
+      exact look _ (by omega)
+  · rw [dite_eq_right h, litEnd_ge _ (by omega)]; rfl
+
+/-- The build loop keeps the invariant and pushes `k` entries. -/
+theorem litBuild_inv (bytes : ByteArray) :
+    ∀ (k : Nat) (a : Array Nat), LitInv bytes a → a.size + k ≤ bytes.size + 1 →
+      LitInv bytes (litBuild bytes k a) ∧ (litBuild bytes k a).size = a.size + k
+  | 0, a, h, _ => ⟨h, rfl⟩
+  | k + 1, a, h, hk => by
+    have he := litEntry_eq h (bytes.size - a.size) (by omega)
+    have hp : LitInv bytes (a.push (litEntry bytes a (bytes.size - a.size))) := by
+      refine ⟨by simp; omega, ?_⟩
+      intro j hj
+      simp only [Array.size_push] at hj
+      by_cases hja : j < a.size
+      · rw [Array.getElem_push_lt hja]; exact h.2 j hja
+      · have : j = a.size := by omega
+        subst this
+        rw [Array.getElem_push_eq]; exact he
+    have := litBuild_inv bytes k _ hp (by simp; omega)
+    refine ⟨this.1, ?_⟩
+    rw [litBuild, this.2]; simp; omega
+
+/-- A table of literal-string ends for `bytes`: entry `bytes.size - x` holds `litEnd bytes x 1`
+(encoded by `decEnd`) for every `x ≤ bytes.size`. -/
+structure LitTable (bytes : ByteArray) where
+  /-- The entries, position `bytes.size` first. -/
+  ends : Array Nat
+  /-- One entry per position `0 … bytes.size`. -/
+  size_eq : ends.size = bytes.size + 1
+  /-- Every entry is the literal end at its position. -/
+  inv : LitInv bytes ends
+
+/-- Build the table: one backward pass, `O(1)` per position. -/
+def LitTable.build (bytes : ByteArray) : LitTable bytes :=
+  let h := litBuild_inv bytes (bytes.size + 1) #[] ⟨by simp, by simp⟩ (by simp)
+  ⟨litBuild bytes (bytes.size + 1) #[], by rw [h.2]; simp, h.1⟩
+
+/-- The table of `bytes`, built when first needed. -/
+def LitTable.lazy (bytes : ByteArray) : Thunk (LitTable bytes) :=
+  Thunk.mk fun _ => LitTable.build bytes
+
+/-- A table lookup is the literal end. -/
+theorem LitTable.look_eq {bytes : ByteArray} (t : LitTable bytes) (y : Nat) :
+    decEnd (litLook bytes t.ends y) = litEnd bytes y 1 :=
+  litLook_eq t.inv y (by rw [t.size_eq]; omega)
+
+/-- `litEnd` with at most `fuel` steps (`none` also when the fuel runs out): the cheap probe that
+lets `nextT` leave the table unbuilt for short strings. Its result never changes `nextT`'s. -/
+def litEndF : Nat → ByteArray → Nat → Nat → Option Nat
+  | 0, _, _, _ => none
+  | f + 1, bytes, pos, depth =>
+    if h : pos < bytes.size then
+      let b := bytes[pos]
+      if b == 92 then
+        if h1 : pos + 1 < bytes.size then
+          litEndF f bytes (escapeAt bytes (pos + 1) bytes[pos + 1]).2 depth
+        else none
+      else if b == 40 then litEndF f bytes (pos + 1) (depth + 1)
+      else if b == 41 then
+        if depth ≤ 1 then some (pos + 1)
+        else litEndF f bytes (pos + 1) (depth - 1)
+      else if b == 13 then
+        litEndF f bytes (if bytes[pos + 1]? == some 10 then pos + 2 else pos + 1) depth
+      else litEndF f bytes (pos + 1) depth
+    else none
+
+/-- Steps of the probe before `nextT` consults the table. -/
+def litProbe : Nat := 32
+
+/-- **`next` with a literal-end table** (task 13.47). Equal to `next` (`nextT_eq`); a `(` whose
+string the probe does not close is checked in the table (`tb` is forced then, once), and an
+unterminated one is reported at once instead of being scanned to the end of the input. -/
+def nextT (bytes : ByteArray) (tb : Thunk (LitTable bytes)) (pos : Nat) :
+    Except LexError (Option (Token × Nat)) :=
+  let p := skipWs bytes pos false
+  if h : p < bytes.size then
+    if bytes[p] == 40 && (litEndF litProbe bytes (p + 1) 1).isNone &&
+        litLook bytes tb.get.ends (p + 1) == 0 then
+      .error { offset := p, kind := .unterminatedString }
+    else tokenOf bytes p bytes[p]
+  else .ok none
+
+/-- **`nextT` is `next`**, whatever the (lazily built) table. -/
+theorem nextT_eq (bytes : ByteArray) (tb : Thunk (LitTable bytes)) (pos : Nat) :
+    nextT bytes tb pos = next bytes pos := by
+  unfold nextT next tokenAt
+  simp only
+  split
+  · rename_i h
+    split
+    · rename_i hc
+      simp only [Bool.and_eq_true, beq_iff_eq] at hc
+      obtain ⟨⟨h40, -⟩, h0⟩ := hc
+      have he := tb.get.look_eq (skipWs bytes pos false + 1)
+      rw [h0] at he
+      have hl : litStr bytes (skipWs bytes pos false + 1) 1 [] = none := by
+        have := litStr_map_snd bytes (skipWs bytes pos false + 1) 1 []
+        rw [← he] at this
+        simpa [decEnd] using this
+      rw [h40]
+      simp [tokenOf, hl]
+    · rfl
+  · rfl
+
+/-- `nextT` once `armed`, plain `next` before (`nextA_eq`). Callers arm it after their first
+unterminated string (or failed step), so input without one never builds the table, which takes
+one machine word per input byte. -/
+def nextA (bytes : ByteArray) (tb : Thunk (LitTable bytes)) (armed : Bool) (pos : Nat) :
+    Except LexError (Option (Token × Nat)) :=
+  if armed then nextT bytes tb pos else next bytes pos
+
+/-- `nextA` is `next`. -/
+theorem nextA_eq (bytes : ByteArray) (tb : Thunk (LitTable bytes)) (armed : Bool) (pos : Nat) :
+    nextA bytes tb armed pos = next bytes pos := by
+  unfold nextA; split
+  · exact nextT_eq bytes tb pos
+  · rfl
+
 /-! ## Tests -/
 
 section Tests
@@ -521,6 +824,22 @@ private def bs (s : String) : List UInt8 := s.toUTF8.toList
 #guard nextS "(a) " 0 = some (some (.litString (bs "a"), 3))
 #guard nextS "<41>x" 0 = some (some (.hexString [0x41], 4))
 #guard nextS "/ab cd" 0 = some (some (.name ⟨bs "ab"⟩, 3))
+
+-- Task 13.47: `nextT` (literal-end table) agrees with `next`
+private def nextTS (s : String) (pos : Nat) : Bool :=
+  let b := s.toUTF8
+  let r1 := next b pos
+  let r2 := nextT b (LitTable.lazy b) pos
+  match r1, r2 with
+  | .ok a, .ok c => a == c
+  | .error e1, .error e2 => e1 == e2
+  | _, _ => false
+#guard ["((a)", "(a(b)", "x (ab(c)", "(a\\", "(\\(a\\)", "((((((((((((((((((((((((((((((((((((x)",
+    "(\r\n)(", "(" ++ "abcdefghijklmnopqrstuvwxyz0123456789" ++ ")", ")(", "",
+    "(" ++ "abcdefghijklmnopqrstuvwxyz0123456789", "(\\\n(\\101(" ].all fun s =>
+  (List.range (s.utf8ByteSize + 2)).all (nextTS s)
+#guard (LitTable.build "((a)".toUTF8).ends.toList = [0, 4, 4, 0, 0]
+#guard (LitTable.build "(()".toUTF8).ends.toList = [0, 3, 0, 0]
 
 end Tests
 

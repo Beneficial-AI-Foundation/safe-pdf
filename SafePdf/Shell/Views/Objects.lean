@@ -15,7 +15,10 @@ shell code finds objects by a linear token scan: it lexes from offset 0 with
 `endstream` (or at end of input if there is none), so binary stream data is never lexed
 (task 1.14: lexing binary data with unbalanced `(` is quadratic, since each unterminated
 literal string runs to the end of the input and the scan then skips one byte). A lexer error
-skips one byte. Every step advances at least one byte, and the loop carries fuel
+skips one byte; after the first unterminated literal string the scan lexes with
+`Core.Lex.nextT` and one literal-end table per file, so an unterminated `(` costs `O(1)` after the
+first (task 13.47). A failed object parse (`parseIndirectAt`, `resumeAfterError`) still scans
+an unterminated string to the end of the input, once per failed header. Every step advances at least one byte, and the loop carries fuel
 `bytes.size + 1`.
 
 **Indirect `/Length`.** A second pass re-parses the objects that failed with `unsupported:
@@ -94,12 +97,18 @@ def resumeAfterError (limits : Limits) (bytes : ByteArray) (p3 : Nat) : Nat :=
   | _ => p3
 
 /-- Linear scan for `n g obj` headers from `pos`, with `fuel` steps (each advances at least
-one byte). -/
-def scan (limits : Limits) (bytes : ByteArray) : Nat → Nat → Array Found → Array Found
+one byte). Tokens are lexed with `Core.Lex.nextA` (equal to `Core.Lex.next`, `nextA_eq`), armed
+by the first unterminated literal string, with the literal-end table `tb`, so a run of
+unterminated `(` (each one a lexer error that skips one byte) is not scanned to the end of the
+input once per `(` (task 13.47). -/
+def scan (limits : Limits) (bytes : ByteArray) (tb : Thunk (Core.Lex.LitTable bytes))
+    (armed : Bool) : Nat → Nat → Array Found → Array Found
   | 0, _, acc => acc
   | fuel + 1, pos, acc =>
-    match Core.Lex.next bytes pos with
-    | .error e => scan limits bytes fuel (max (e.offset + 1) (pos + 1)) acc
+    match Core.Lex.nextA bytes tb armed pos with
+    | .error e =>
+      scan limits bytes tb (armed || e.kind == .unterminatedString) fuel
+        (max (e.offset + 1) (pos + 1)) acc
     | .ok none => acc
     | .ok (some (tok, p1)) =>
       let skip := max p1 (pos + 1)
@@ -107,25 +116,25 @@ def scan (limits : Limits) (bytes : ByteArray) : Nat → Nat → Array Found →
         match tok with
         | .int n =>
           if n < 0 then none else
-          match Core.Lex.next bytes p1 with
+          match Core.Lex.nextA bytes tb armed p1 with
           | .ok (some (.int g, p2)) =>
             if g < 0 then none else
-            match Core.Lex.next bytes p2 with
+            match Core.Lex.nextA bytes tb armed p2 with
             | .ok (some (.keyword kw, p3)) =>
               if kw == objKeyword then some (n.toNat, g.toNat, p3) else none
             | _ => none
           | _ => none
         | _ => none
       match header with
-      | none => scan limits bytes fuel skip acc
+      | none => scan limits bytes tb armed fuel skip acc
       | some (n, g, p3) =>
         let start := Core.Lex.skipWs bytes pos false
         match SafePdf.parseIndirectAt limits bytes start with
         | .ok (io, p4) =>
-          scan limits bytes fuel (max p4 (pos + 1))
+          scan limits bytes tb armed fuel (max p4 (pos + 1))
             (acc.push { num := n, gen := g, offset := start, outcome := .ok io })
         | .error e =>
-          scan limits bytes fuel (max (resumeAfterError limits bytes p3) (pos + 1))
+          scan limits bytes tb armed fuel (max (resumeAfterError limits bytes p3) (pos + 1))
             (acc.push { num := n, gen := g, offset := start, outcome := .err e })
 
 /-- A cross-reference substitute built from the scan: for each object number, the generation
@@ -166,7 +175,7 @@ def resolveFound (limits : Limits) (bytes : ByteArray) (t : Array (Nat × Nat ×
 /-- All `n g obj` headers in `bytes`, in file order. Streams with an indirect `/Length` are
 resolved in a second pass against the offsets of all headers found. -/
 def discover (limits : Limits) (bytes : ByteArray) : Array Found :=
-  let found := scan limits bytes (bytes.size + 1) 0 #[]
+  let found := scan limits bytes (Core.Lex.LitTable.lazy bytes) false (bytes.size + 1) 0 #[]
   let t := headerTable found
   found.map (resolveFound limits bytes t)
 
