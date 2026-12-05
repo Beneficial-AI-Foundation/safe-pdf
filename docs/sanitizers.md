@@ -16,8 +16,8 @@ the results.
 | CI | job `sanitizers` (Linux); step "C API suites under ASan and UBSan" in job `macos` | both of the above; any report fails the job |
 
 `scripts/sanitize.sh` never writes under `.lake/build`: it compiles our C with
-`-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1`
-into `DIR` (default `.lake/sanitize`) and re-links the executables from the object files of
+`-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1
+-U_FORTIFY_SOURCE` (§3 says why the last) into `DIR` (default `.lake/sanitize`) and re-links the executables from the object files of
 the normal build (the `.rsp` link lists Lake leaves in `.lake/build/bin`) through `leanc` with
 `LEAN_CC=cc`, so the system compiler supplies the sanitizer runtime (the toolchain's bundled
 clang has none). The unmodified test scripts then run in a shadow tree (`DIR/tree`: symlinks
@@ -115,7 +115,26 @@ Frames the confined process cannot symbolize (`(MODULE+0xOFFSET)`) are resolved 
 with `addr2line` into `<log>.sym`. The script's step 2 proves the path end to end: the
 production worker, linked with `-Wl,--wrap=safepdf_worker_confine` and an overflow (ASan) or a
 bad shift (UBSan) right after confinement, started like the client starts it (`env -i`, cwd
-`/`), must exit 86 with a symbolized report naming the wrapper in its log.
+`/`), must exit 86 with a symbolized report naming the wrapper in its log. The two faults are
+two executables (`worker-selftest-asan`, `worker-selftest-ubsan`), each run and checked on its
+own, so `halt_on_error` in one never hides the other's report.
+
+The ASan fault is a one-byte store one past a 16-byte `malloc` block, through a `volatile`
+pointer, and must be reported as `heap-buffer-overflow` (task 13.c2). Two forms that looked
+equivalent are not:
+
+* `memset(p, 0, n + 1)` passed on Debian's gcc 14 but failed on the x86_64 CI runner (Ubuntu
+  24.04, gcc 13.3): Ubuntu's gcc predefines `_FORTIFY_SOURCE=3` at `-O1`, `memset` then comes
+  from `string_fortified.h`, gcc instruments it inline and reports the **start** of the
+  17-byte range, whose shadow is addressable, so ASan classifies it `unknown-crash`. Debian's
+  gcc 14 with `-D_FORTIFY_SOURCE=3` does the same; without it the call goes through ASan's
+  interceptor, which reports the first bad byte. Reproduced on aarch64 in an `ubuntu:24.04`
+  container with the runner's gcc, so this is the distribution default, not the architecture.
+  The sanitizer compiles now pass `-U_FORTIFY_SOURCE` (§4: FORTIFY's checked functions are
+  not ASan's interceptors), so every distribution builds the same instrumented code.
+* `p[n] = 1` on the pointer `malloc` returned is caught first by UBSan's `object-size` check
+  ("store to address … with insufficient space"), which with `halt_on_error` ends the process
+  before ASan sees it; the `volatile` pointer hides the allocation size from it.
 
 ## 4. Hardening flags on the normal builds
 

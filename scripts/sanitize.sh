@@ -89,7 +89,11 @@ san_logs="$logs/san"
 rm -rf "$obj" "$logs" "$out/tree" "$out/bin" "$out/glue"
 mkdir -p "$obj" "$logs" "$san_logs" "$out/bin"
 
-san=(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1)
+# -U_FORTIFY_SOURCE: Ubuntu's gcc predefines level 3 at -O1 and above (Debian's does not). Its
+# checked string functions are not ASan's interceptors, and gcc's inline instrumentation of a
+# fortified memset reports the start of the range ("unknown-crash"), not the first bad byte.
+san=(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1
+  -U_FORTIFY_SOURCE)
 cflags=(-fPIC -Wall -Wextra -I "$prefix/include")
 
 # 0. The compiler must build and run an instrumented program.
@@ -223,8 +227,13 @@ lean_obj_res __wrap_safepdf_worker_confine(void) {
 #ifdef SELFTEST_UBSAN
   safepdf_selftest_sink = 1 << safepdf_selftest_shift;
 #else
-  char *p = malloc(safepdf_selftest_n);
-  memset(p, 0, safepdf_selftest_n + 1); /* one past the end */
+  /* A one-byte store one past the end, through a pointer UBSan's object-size check cannot
+   * follow (it would report first, as "insufficient space"), not an overlong memset: with
+   * _FORTIFY_SOURCE gcc instruments that inline and ASan names the range start, whose shadow
+   * is addressable ("unknown-crash"; Ubuntu gcc 13, task 13.c2). */
+  char *volatile p = malloc(safepdf_selftest_n);
+  memset(p, 0, safepdf_selftest_n);
+  p[safepdf_selftest_n] = 1;
   safepdf_selftest_sink = p[0];
   free(p);
 #endif
@@ -355,7 +364,8 @@ selftest() {
         && grep -q '__wrap_safepdf_worker_confine' "$log.sym"; then
       echo "worker-selftest-$k: ok (report reached the log, symbolized)"
     else
-      echo "worker-selftest-$k: FAIL (expected exit 86 and a symbolized '$want' report)"
+      echo "worker-selftest-$k: FAIL (expected exit 86 and a symbolized '$want' report; got exit $rc, $(
+        [ -n "$log" ] && grep -m 1 -o -E 'AddressSanitizer: [a-z-]+|runtime error: .*' "$log" || echo 'no report'))"
       bad=1
     fi
     [ -n "$log" ] && mv "$log" "$log.sym" "$logs/"
