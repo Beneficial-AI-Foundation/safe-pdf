@@ -7,6 +7,9 @@
 #   macos/build/core_test         the C API v2 test program (macos/tests/run.sh runs it)
 #   macos/build.sh                (run from anywhere; uses the repository's Lake project;
 #                                 `lake build macosApp` runs it too)
+#   SAFEPDF_SANITIZE=1 macos/build.sh   (task 13.11) builds only macos/build/sanitize/core_test
+#                                 with AddressSanitizer + UBSan (macos/tests/cflags.sh,
+#                                 docs/sanitizers.md); the app and the bundle are left alone
 # Needs: the Lean toolchain (elan), the Xcode command line tools (clang, swiftc, iconutil,
 # codesign; macOS SDK). No other dependency. Never launches the app.
 #
@@ -17,6 +20,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(dirname "$here")"
 out="$here/build"
 mkdir -p "$out"
+# harden, san, san_tag (task 13.11)
+# shellcheck source=tests/cflags.sh
+. "$here/tests/cflags.sh"
 
 if [ "$(uname)" != Darwin ]; then
   echo "macos/build.sh: macOS only" >&2
@@ -36,11 +42,24 @@ prefix="$(cd "$repo" && lean --print-prefix)"
 leanlibs=(-L "$prefix/lib/lean" -L "$prefix/lib"
   -lleancpp -lInit -lStd -lleanrt -lcadical -lc++ -lgmp -luv)
 
+# Sanitizer mode (task 13.11): the C API v2 test program only, into its own directory (step
+# 3b's commands with the sanitizer flags; the object is also run_all.sh's symbol check input).
+if [ -n "$san_tag" ]; then
+  sout="$out/sanitize"
+  mkdir -p "$sout"
+  clang -O2 -Wall -Wextra ${san[@]+"${san[@]}"} -I "$prefix/include" -c "$here/safepdf_core.c" -o "$sout/safepdf_core.o"
+  clang -O2 -Wall -Wextra ${san[@]+"${san[@]}"} -I "$prefix/include" -c "$here/tests/core_test.c" -o "$sout/core_test.o"
+  clang ${san[@]+"${san[@]}"} -o "$sout/core_test" "$sout/core_test.o" "$sout/safepdf_core.o" "$ffi" "${leanlibs[@]}" \
+    -Wl,-dead_strip
+  echo "built $sout/core_test (sanitizers: ${san[*]})"
+  exit 0
+fi
+
 # 2. The C API shims with the system clang (it has the macOS SDK), at the app's deployment
 #    target: macOS 15 (task 11.6a, the human's decision; the Lean toolchain's libgmp.a and
 #    libuv.a are built for 15.0, so nothing older can be promised).
 min=15.0
-cflags=(-O2 -Wall -Wextra -I "$prefix/include" -I "$here")
+cflags=(-O2 -Wall -Wextra ${harden[@]+"${harden[@]}"} -I "$prefix/include" -I "$here")
 for m in core view marks select; do
   clang "${cflags[@]}" -mmacosx-version-min="$min" -c "$here/safepdf_$m.c" -o "$out/safepdf_$m.o"
 done
@@ -74,8 +93,8 @@ cp "$worker" "$out/worker"
 
 # 3b. The C API v2 test program (task 11.3a1; run it with macos/tests/run.sh): plain C over
 #     the same library, no AppKit (built as before 11.3b: no deployment target).
-clang -O2 -Wall -Wextra -I "$prefix/include" -c "$here/safepdf_core.c" -o "$out/core_test_core.o"
-clang -O2 -Wall -Wextra -I "$prefix/include" -c "$here/tests/core_test.c" -o "$out/core_test.o"
+clang -O2 -Wall -Wextra ${harden[@]+"${harden[@]}"} -I "$prefix/include" -c "$here/safepdf_core.c" -o "$out/core_test_core.o"
+clang -O2 -Wall -Wextra ${harden[@]+"${harden[@]}"} -I "$prefix/include" -c "$here/tests/core_test.c" -o "$out/core_test.o"
 clang -o "$out/core_test" "$out/core_test.o" "$out/core_test_core.o" "$ffi" "${leanlibs[@]}" \
   -Wl,-dead_strip
 

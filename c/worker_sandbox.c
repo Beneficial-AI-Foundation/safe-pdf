@@ -436,7 +436,8 @@ lean_obj_res safepdf_worker_confine(void) {
   size_t n = 0;
 #define EMIT(...) do { struct sock_filter t_[] = { __VA_ARGS__ }; \
     for (size_t i_ = 0; i_ < sizeof t_ / sizeof t_[0]; i_++) { \
-      if (n >= SP_MAX) return safepdf_io_fail("seccomp filter too long"); f[n++] = t_[i_]; } } while (0)
+      if (n >= SP_MAX) { return safepdf_io_fail("seccomp filter too long"); } \
+      f[n++] = t_[i_]; } } while (0)
 
   /* Architecture check: anything but the native ABI is killed. */
   EMIT(SP_LD(offsetof(struct seccomp_data, arch)));
