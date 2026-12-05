@@ -77,7 +77,11 @@ The fill and stroke work of a run is then 7.2a/7.2b's bound for a path of at mos
 `maxRunSegs` segments. Both are counted against the render work allowance: the fill per
 column group (task 13.4b), the stroke's outline fill like a path stroke's (task 13.51,
 `runStroke`: `runStroke_steps_le`, `runStroke_room_eq`, `runStroke_eq`; skipped when its fill
-alone exceeds what is left of the allowance).
+alone exceeds what is left of the allowance). Since task 13.54 a fill group is filled within what
+is left of the allowance (`Fill.fillEdgesCountedR`: not rasterized when its own count exceeds
+it), and the stroke's outline is built against it (`runStrokeEdgesR`, `Stroke.strokeDPathR`): its
+construction stops once the charge of the edges built so far exceeds the room, so the outline
+held is at most `room / S + 3·polyCap` edges (`Stroke.strokeDPathC_held_le'`).
 
 ## Wiring (driver and hook)
 
@@ -1035,10 +1039,12 @@ whose fill alone exceeds the remaining room not rasterized (task 13.36's rule). 
 `Clip.strokeEdgeCapN` of the device path's size, which the stroker never exceeds
 (`runStrokeEdges_size_le`), so with enough room the mask is the old one (`runStroke_eq`). The
 construction of the outline itself is 7.2b's bound and not counted (as for path strokes).
-**Gap**: that construction is only bounded by `maxRunSegs` and the flattening caps, and it
-happens before the fill is checked: one `1 Tr` run of 250,000 overlapping 700-pt glyphs
-(10⁶ device segments, about 400 outline edges per glyph) holds about 11 GB of outline edges at
-72 dpi before the page stops (it ran out of memory before task 13.51 too). -/
+Until task 13.54 that construction happened before the fill was checked: one `1 Tr` run of
+250,000 overlapping 700-pt glyphs (10⁶ device segments, about 400 outline edges per glyph) held
+about 11 GB of outline edges at 72 dpi before the page stopped. Now, when the room is below the
+fill's bound, the outline is built against the room (`runStrokeEdgesR`, `Stroke.strokeDPathR`)
+and its construction stops once the charge of the edges built so far exceeds it; the stroke then
+paints nothing and counts `room + 1` (the page is over its allowance). -/
 
 /-- Most outline edges of a glyph run's stroke: `Clip.strokeEdgeCapN` for the size of the run's
 device path `dp`. -/
@@ -1073,27 +1079,57 @@ theorem runStrokeCap_le (cfg : Fill.Config) (dp : DPath) (h : dp.size ≤ maxRun
   have := Nat.mul_le_mul_left (max 2 cfg.segCap) h
   omega
 
+/-- The outline of a glyph run's stroke built against the room `room` of its fill over `win`
+(task 13.54, `Stroke.strokeDPathR`): `runStrokeEdges`, or `none` when the construction stopped. -/
+def runStrokeEdgesR (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun) (dp : DPath)
+    (room : Nat) : Option (Array Edge) :=
+  let geo := Stroke.Geo.make (Stroke.userToSub view r.stroke.ctm)
+    (Fixed.toRat r.stroke.line.width) cfg
+  Stroke.strokeDPathR cfg room win geo r.stroke.line dp
+
+/-- An outline `runStrokeEdgesR` returns is `runStrokeEdges`'s. -/
+theorem runStrokeEdgesR_some (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun)
+    (dp : DPath) (room : Nat) (es : Array Edge)
+    (h : runStrokeEdgesR cfg view win r dp room = some es) :
+    es = runStrokeEdges cfg view r dp :=
+  Stroke.strokeDPathR_some cfg room win _ r.stroke.line dp es h
+
 /-- **The stroke mask of a glyph run** (task 13.51) inside the device window `win`, with the
-counted steps of its fill: the run's outline filled by `Clip.strokeFillN` within `room`. -/
+counted steps of its fill: the run's outline filled by `Clip.strokeFillN` within `room`. When
+`room` is below the bound of that fill the outline is built against it (task 13.54,
+`runStrokeEdgesR`); if its construction stops, nothing is painted and the stroke counts
+`room + 1`. -/
 def runStroke (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun) (dp : DPath)
     (room : Nat) : Mask × Nat :=
-  Clip.strokeFillN cfg room (runStrokeCap cfg dp) (runStrokeEdges cfg view r dp) win
+  if room < win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) then
+    match runStrokeEdgesR cfg view win r dp room with
+    | some es => Clip.strokeFillN cfg room (runStrokeCap cfg dp) es win
+    | none => ({}, room + 1)
+  else Clip.strokeFillN cfg room (runStrokeCap cfg dp) (runStrokeEdges cfg view r dp) win
 
 /-- **Work bound of a glyph run's stroke**: at most `h · (S · runStrokeCap + w + 1)` for the
 window's height `h` and width `w`, whatever the room. -/
 theorem runStroke_steps_le (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun)
     (dp : DPath) (room : Nat) :
     (runStroke cfg view win r dp room).2 ≤
-      win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) :=
-  Clip.strokeFillN_steps_le cfg room _ _ win
+      win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) := by
+  unfold runStroke
+  split
+  · rename_i hr
+    split
+    · exact Clip.strokeFillN_steps_le cfg room _ _ win
+    · exact hr
+  · exact Clip.strokeFillN_steps_le cfg room _ _ win
 
 /-- With `room` covering the bound of `runStroke_steps_le`, `runStroke` does not depend on it. -/
 theorem runStroke_room_eq (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun)
     (dp : DPath) (r1 r2 : Nat)
     (h1 : win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) ≤ r1)
     (h2 : win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) ≤ r2) :
-    runStroke cfg view win r dp r1 = runStroke cfg view win r dp r2 :=
-  Clip.strokeFillN_room_eq cfg r1 r2 _ _ win h1 h2
+    runStroke cfg view win r dp r1 = runStroke cfg view win r dp r2 := by
+  unfold runStroke
+  simp only [Nat.not_lt.2 h1, Nat.not_lt.2 h2, ↓reduceIte]
+  exact Clip.strokeFillN_room_eq cfg r1 r2 _ _ win h1 h2
 
 /-- **Same mask as before task 13.51**: with room covering the bound of `runStroke_steps_le`,
 the stroke mask is the plain fill of the stroker's outline (`Fill.fillEdges`, what `runMasks`
@@ -1101,8 +1137,10 @@ painted before). -/
 theorem runStroke_eq (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun) (dp : DPath)
     (room : Nat) (h : win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) ≤ room) :
     (runStroke cfg view win r dp room).1 =
-      fillEdges (runStrokeEdges cfg view r dp) .nonzero win cfg :=
-  Clip.strokeFillN_eq_fillEdges cfg room _ _ win (runStrokeEdges_size_le cfg view r dp) h
+      fillEdges (runStrokeEdges cfg view r dp) .nonzero win cfg := by
+  unfold runStroke
+  simp only [Nat.not_lt.2 h, ↓reduceIte]
+  exact Clip.strokeFillN_eq_fillEdges cfg room _ _ win (runStrokeEdges_size_le cfg view r dp) h
 
 /-- The page's fonts for rendering: positions (`Text.FontTable`) and outlines. -/
 structure PageFonts where
@@ -1145,12 +1183,14 @@ def runMasks (cfg : Fill.Config) (view : Aff) (win : IRect) (pf : PageFonts) (ca
         -- Render work allowance (task 13.4b), checked per fill: no further group is filled once
         -- the work of those already filled (their counted rows, plus the compositing of a flat
         -- colour, which `paintAll` charges exactly so) exceeds `room`. Same masks, in the same
-        -- order, when it never does.
+        -- order, when it never does. Task 13.54: each group is filled within what is left of
+        -- `room` (`fillEdgesCountedR`, task 13.36): a group whose count alone exceeds it is not
+        -- rasterized (all-zero mask, the same count), and no group follows it.
         let flat := (pf.shadings.patternOf r.fill.color r.fill.pattern).isNone &&
           (pf.tilings.tileOf r.fill.color r.fill.pattern).isNone
         groups.foldl (fun (acc : Array (Mask × Color × Comp × Nat) × Nat) g =>
           if room < acc.2 then acc else
-          let f := fillEdgesCounted (flatten cfg win g) .nonzero win cfg
+          let f := fillEdgesCountedR (room - acc.2) (flatten cfg win g) .nonzero win cfg
           let rr := f.1.rect.inter win
           (acc.1.push (f.1, r.fill.color, r.fill.alpha, f.2),
             acc.2 + f.2 + (if flat then rr.width * rr.height else 0))) (#[], 0)

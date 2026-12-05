@@ -32,6 +32,12 @@ The coverage bounds, buffer shape and work bound are theorems in
   (printed; at most 4 s × `SAFEPDF_TIME_SCALE`), because the fill of its stroke outline is
   charged to the render work allowance; one stroked glyph and a 100-glyph run (modes 1 and 2)
   render complete and identical under the default allowance and a 10⁶ times larger one.
+* outlines built against the room (task 13.54): a stroked zig-zag of 20,000 segments checked
+  with no limit (`Stroke.strokeDPathC`) runs to the end with exactly `strokeDPath`'s edges, and
+  with a room of 10⁶ it stops holding at most `room / S + 3·polyCap` edges; a `1 Tr` run of
+  64,000 glyphs and a `0 Tr` run of 64,000 glyphs (its fill group cut by
+  `Fill.fillEdgesCountedR`) stop with the page marked `exceeded` within 2 s ×
+  `SAFEPDF_TIME_SCALE` (printed).
 
 Set `SAFEPDF_PPM_DIR=<dir>` to also write the rendered test pages as PPM files there.
 -/
@@ -373,6 +379,34 @@ def run : IO Nat := do
   if !ok || t1 - t0 > 4000 * scale then
     failures := failures + 1
     report s!"long-stroked-text: exceeded {ok}, {t1 - t0} ms (bound {4000 * scale} ms)"
+  -- 15. Outlines built against the room (task 13.54).
+  let zz : DPath := (Array.range 20000).foldl (fun (d : DPath) j =>
+      d.push (.lineTo ⟨256 * (6 + (j * 37 % 600 : Nat) : Int), 256 * (6 + (j * 53 % 780 : Nat) : Int)⟩))
+    #[.moveTo ⟨256 * 6, 256 * 6⟩]
+  let scfg : Config := {}
+  let geo := Raster.Stroke.Geo.make (Raster.Stroke.userToSub Aff.id Content.Matrix.identity) 1 scfg
+  let sline : Content.LineStyle := {}
+  let swin : IRect := ⟨0, 0, 612, 792⟩
+  let sfull := Raster.Stroke.strokeDPath scfg geo sline zz
+  let sbig := Raster.Stroke.strokeDPathC scfg (.ofWin scfg noLimit swin) geo sline zz
+  let ssmall := Raster.Stroke.strokeDPathC scfg (.ofWin scfg 1000000 swin) geo sline zz
+  let held := 1000000 / scfg.samples + 3 * geo.pen.polyCap
+  IO.println s!"  raster-clip: checked stroke of 20,000 segments: {sfull.size} edges; room 10⁶: stop {ssmall.stop}, {ssmall.es.size} held (bound {held})"
+  if sbig.stop || sbig.es != sfull || !ssmall.stop || ssmall.es.size > held ||
+      ssmall.es.size ≥ sfull.size then
+    failures := failures + 1
+    report s!"checked stroke: big stop {sbig.stop} same {sbig.es == sfull}, small stop {ssmall.stop} held {ssmall.es.size}"
+  for (n, mode, label) in [(64000, 1, "1 Tr"), (64000, 0, "0 Tr")] do
+    let bT := longStrokedText ttf n mode
+    let t2 ← IO.monoMsNow
+    let okT := match renderPartial {} bT with
+      | some r => r.exceeded && r.image.data.size == 4 * 612 * 792
+      | none => false
+    let t3 ← IO.monoMsNow
+    IO.println s!"  raster-clip: {n} glyphs ({label}) at 72 dpi: {t3 - t2} ms, exceeded {okT}"
+    if !okT || t3 - t2 > 2000 * scale then
+      failures := failures + 1
+      report s!"{n} glyphs ({label}): exceeded {okT}, {t3 - t2} ms (bound {2000 * scale} ms)"
   if let some dir ← IO.getEnv "SAFEPDF_PPM_DIR" then
     IO.FS.createDirAll dir
     for (name, img) in dumps do
