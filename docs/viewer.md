@@ -734,7 +734,7 @@ the viewer process.
   zoom and rotation again. Zoom, rotation or layers changes are new renders with their own
   allowance; thumbnails show the partial raster without a note; the text index, links and search
   do not depend on the raster. The in-process fallback (no worker) behaves the same way
-  (`Viewer.renderPageP`).
+  (`Fallback.InProcess.render`).
 * **Images are checked** before Tk sees them: `4·w·h` bytes or the page shows an error
   (`Viewer.outOfReply`). Worker errors show their own text (`Viewer.workerErr`, `pageErr`).
 * **Outline (13.14a: asynchronous)**: asked for once the facts are there (not together with
@@ -772,21 +772,29 @@ the viewer process.
   and since 12.3 `--mem-limit-mib=N` / `--cpu-limit-s=N` (the resource fences, "Budgets and
   ceilings" below) and `--test-spin-ms=N`; an unknown argument ends the worker with status 5. So the worker searches exactly the fonts the
   viewer would, and no render stays in-process for its layers state or font configuration.
-* **No in-process fallback in release builds (13.14a, ledger Decision 13.12, pending the
-  human's confirmation).** The policy is one module, `SafePdf/Shell/App/Fallback.lean`:
-  `Fallback.inReleaseBuilds` (`false`) is **the switch**; `Fallback.devBuild` is set only by the
-  development/test executable `viewer-dev` (`lake build viewer-dev`; its root
-  `apps/SafePdfViewerDev.lean` sets it before `main`), never by `viewer`, an environment
-  variable or an argument. `startWorker`:
+* **No in-process fallback in release builds (13.14a, 13.16, ledger Decision 13.12, pending
+  the human's confirmation).** The policy is one module, `SafePdf/Shell/App/Fallback.lean`, and
+  **the switch is at compile time** (13.16): every piece of in-process document work (open,
+  outline, render, page text, links, attachment bytes, preview, Save's build) is a field of the
+  record `Fallback.Ops`, whose only value `Fallback.InProcess.ops` is installed by
+  `Fallback.install` — called only by the root of the development/test executable `viewer-dev`
+  (`lake build viewer-dev`, `apps/SafePdfViewerDev.lean`, before `main`), never by `viewer`, an
+  environment variable or an argument. `startWorker` hands the record to the window
+  (`State.inproc`; `State.inProcess` is `inproc.isSome`), and the viewer calls the operations
+  only through it, so the release program contains no reference to them: 13.16's reach guard
+  (`scripts/envscan.lean --reach`) checks that nothing under `Fallback.InProcess` is reachable
+  from the release `main`. Giving release builds the fallback back would be `Fallback.install`
+  in `apps/SafePdfViewer.lean` too, with the guard's target and the Decision changed.
+  `startWorker`:
   * release `viewer`: always the worker. A missing worker executable leaves no session and
     every open is refused (`cannot open: no document worker at … (this viewer opens documents
     only through it)`), as the macOS app does; a worker that cannot confine itself exits before
     it answers and the open says so. `SAFEPDF_VIEWER_WORKER=0` is ignored, with the status note
     `SAFEPDF_VIEWER_WORKER=0 ignored: only a development build renders in this process`.
-  * `viewer-dev` (or any build once `inReleaseBuilds` is flipped): `SAFEPDF_VIEWER_WORKER=0`
-    or a missing executable give the in-process fallback (`State.inProcess`): the open parses
-    here (`Fallback.openLocal`: `Api.openBytes` and the worker's own `Serve.factsOf`, so both
-    paths fill the window from the same `DocFacts`), pages render on 8.8 threads, the outline,
+  * `viewer-dev`: `SAFEPDF_VIEWER_WORKER=0` or a missing executable give the in-process
+    fallback (`State.inproc`): the open parses here (`Ops.openDoc`, `Fallback.InProcess.openDoc`:
+    `Api.openBytes` and the worker's own `Serve.factsOf`, so both paths fill the window from the
+    same `DocFacts`), pages render on 8.8 threads, the outline,
     links and the text index (only for waiting calls) are read here — and the status line
     always says `development build: pages render in this process (…)`.
   * No in-process outline after a worker failure in any build (`outline unavailable: …`).
@@ -829,9 +837,12 @@ the viewer process.
   bytes themselves are parsed and written here (`Shell/App/Xfdf.lean`, under `Xfdf.Limits`;
   13.12's exception).
 * **What still parses in this process:** only the development build's in-process fallback
-  (`State.inProcess`: `Fallback.openLocal`, `Save.buildNow`, `Save.preview` on `State.parsed`)
-  and the smoke test's comparisons (`smokeLocalDoc` for `measureRender` and 12.2d's same-text
-  check, `fileMarks`). The macOS FFI shell (`SafePdf/Shell/Ffi`) went through the worker in task
+  (`State.inproc`, the record `Fallback.InProcess.ops`: `Api.openBytes`, `Save.buildNow`,
+  `Save.preview`, the renderer, text, links, outline and attachment calls, on `State.parsed`;
+  not reachable from the release `main`) and the smoke test's comparisons (namespace
+  `Viewer.SmokeLocal`: `SmokeLocal.doc` for `measureRender` and 12.2d's same-text check,
+  `SmokeLocal.render`, `SmokeLocal.textAndLinks`, `SmokeLocal.fileMarks`; reachable only through
+  the smoke dispatcher `smoke`, which the reach guard checks and lists as its exception). The macOS FFI shell (`SafePdf/Shell/Ffi`) went through the worker in task
   13.15.
 * **Measurements** (macOS, the smoke case 12.2c, medians of 3): page 1 of the two-page fixture
   at 124 % (1014×1312 px) 8.2 ms in-process, 9.1 ms through the worker; page 1 of the

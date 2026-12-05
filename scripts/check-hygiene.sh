@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Proof-hygiene guard (Plan.md section 3 rule 3, tasks 0.3 and 13.9). Run from the repo root.
-#   scripts/check-hygiene.sh [--root DIR] [--lib DIR] [--no-axioms] [--no-envscan] [--no-source]
+# Proof-hygiene guard (Plan.md section 3 rule 3, tasks 0.3, 13.9 and 13.16). Run from the repo root.
+#   scripts/check-hygiene.sh [--root DIR] [--lib DIR] [--no-axioms] [--no-envscan] [--no-source] [--no-reach]
 # --root DIR     scan DIR's sources (and the strict modules found there) instead of the current
 #                directory (for testing the guard itself, scripts/test-hygiene.sh)
 # --lib DIR      extra directory with built .oleans of the modules under --root (the self-test)
 # --no-axioms    skip the `#print axioms` check (it needs built .oleans)
 # --no-envscan   skip the environment scan (scripts/envscan.lean; it needs built .oleans)
 # --no-source    skip the source scan
-# Steps: source scan (hygiene.py), `#print axioms` (axioms.lean), environment scan (envscan.lean).
+# --no-reach     skip the reach guard (scripts/envscan.lean --reach; it needs built .oleans)
+# Steps: source scan (hygiene.py), `#print axioms` (axioms.lean), environment scan (envscan.lean),
+# reach guard (envscan.lean --reach, task 13.16: no GUI root reaches the parser, interpreter,
+# renderer or writer). On the real tree the reach guard first builds the .oleans of its roots
+# (`lake build +SafePdfViewer SafePdfFfi`: Lean modules only, no Tk, no C; a no-op when built); with
+# --root it takes every module under DIR/SafePdf/Shell as a root module (the self-test).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,6 +22,7 @@ lib=""
 axioms=1
 envscan=1
 source=1
+reach=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) root="${2:?--root needs a directory}"; shift 2 ;;
@@ -24,7 +30,8 @@ while [ $# -gt 0 ]; do
     --no-axioms) axioms=0; shift ;;
     --no-envscan) envscan=0; shift ;;
     --no-source) source=0; shift ;;
-    *) echo "usage: $0 [--root DIR] [--lib DIR] [--no-axioms] [--no-envscan] [--no-source]" >&2; exit 2 ;;
+    --no-reach) reach=0; shift ;;
+    *) echo "usage: $0 [--root DIR] [--lib DIR] [--no-axioms] [--no-envscan] [--no-source] [--no-reach]" >&2; exit 2 ;;
   esac
 done
 
@@ -61,5 +68,41 @@ if [ "$envscan" = 1 ]; then
       lake env lean --run scripts/envscan.lean $mods
     ) || status=1
   fi
+fi
+
+if [ "$reach" = 1 ]; then
+  absroot="$(cd "$root" && pwd)"
+  (
+    cd "$repo"
+    if [ "$root" = "." ]; then
+      # The roots' .oleans (the Tk viewer's root module and the C API's modules).
+      if ! out="$(lake build +SafePdfViewer SafePdfFfi 2>&1)"; then
+        printf '%s\n' "$out" | tail -20 >&2
+        echo "reach: cannot build the GUI roots' .oleans" >&2
+        exit 1
+      fi
+      lake env lean --run scripts/envscan.lean --reach
+    else
+      if [ -n "$lib" ]; then
+        # Lean looks a module up in the first search-path entry that has its root directory
+        # (`SafePdf/`), so the fixture's .oleans go into an overlay of the real build (symbolic
+        # links; --remove-destination never writes through one) that is searched first.
+        overlay="$(mktemp -d)"
+        trap 'rm -rf "$overlay"' EXIT
+        cp -rs "$repo/.lake/build/lib/lean/SafePdf" "$overlay/SafePdf"
+        if [ -d "$lib/SafePdf" ]; then cp -r --remove-destination "$lib/SafePdf/." "$overlay/SafePdf/"; fi
+        export ENVSCAN_LIB="$overlay"
+      fi
+      gui=""
+      if [ -d "$absroot/SafePdf/Shell" ]; then
+        gui="$(cd "$absroot" && find SafePdf/Shell -name '*.lean' | sort | sed 's/\.lean$//; s|/|.|g' | paste -sd, -)"
+      fi
+      if [ -z "$gui" ]; then
+        echo "reach: no GUI modules under $root (skipped)"
+      else
+        lake env lean --run scripts/envscan.lean --reach --modules "$gui"
+      fi
+    fi
+  ) || status=1
 fi
 exit $status
