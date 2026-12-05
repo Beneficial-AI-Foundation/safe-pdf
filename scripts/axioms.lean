@@ -28,6 +28,8 @@ import SafePdf.Spec.FixedFast
 import SafePdf.Spec.ContentTokenize
 -- Task 13.42 (until `SafePdf.lean` imports it; harmless afterwards)
 import SafePdf.Spec.WriteCap
+-- Task 14.7 (until `SafePdf.lean` imports it; harmless afterwards)
+import SafePdf.Spec.SigCoverage
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -2052,3 +2054,39 @@ import SafePdf.Spec.WriteCap
 #print axioms SafePdf.Core.Crypt.Rsa.powModGo_eq
 #print axioms SafePdf.Core.Crypt.Rsa.powMod_eq
 #print axioms SafePdf.Core.Crypt.Rsa.powMod_lt
+-- Task 14.7: ByteRange well-formedness and the signature coverage theorem (SafePdf/Spec/SigCoverage.lean)
+#print axioms SafePdf.Spec.SigCoverage.parseRange_ok_iff
+#print axioms SafePdf.Spec.SigCoverage.checkRange_ok_iff
+#print axioms SafePdf.Spec.SigCoverage.prefix_split
+#print axioms SafePdf.Spec.SigCoverage.covered_eq
+#print axioms SafePdf.Spec.SigCoverage.covered_size
+#print axioms SafePdf.Spec.SigCoverage.findContents_sound
+#print axioms SafePdf.Spec.SigCoverage.locateContents_sound
+#print axioms SafePdf.Spec.SigCoverage.trailerEq_sound
+#print axioms SafePdf.Spec.SigCoverage.revEq_sound
+#print axioms SafePdf.Spec.SigCoverage.revEq_refl
+#print axioms SafePdf.Spec.SigCoverage.chainEq_iff
+#print axioms SafePdf.Spec.SigCoverage.isTail_iff
+#print axioms SafePdf.Spec.SigCoverage.strictOpen_xref
+#print axioms SafePdf.Spec.SigCoverage.extends_extract
+#print axioms SafePdf.Spec.SigCoverage.extract_of_extends
+#print axioms SafePdf.Spec.SigCoverage.coverageOf_sound
+#print axioms SafePdf.Spec.SigCoverage.coverageOf_complete
+#print axioms SafePdf.Spec.SigCoverage.coverageOf_append
+#print axioms SafePdf.Spec.SigCoverage.classify_eq_none_iff
+#print axioms SafePdf.Spec.SigCoverage.classify_added
+#print axioms SafePdf.Spec.SigCoverage.classify_freed
+#print axioms SafePdf.Spec.SigCoverage.classify_changed
+#print axioms SafePdf.Spec.SigCoverage.objValue_of_lookup_none
+#print axioms SafePdf.Spec.SigCoverage.mem_keys_iff
+#print axioms SafePdf.Spec.SigCoverage.mem_domain
+#print axioms SafePdf.Spec.SigCoverage.domain_sorted
+#print axioms SafePdf.Spec.SigCoverage.mem_sigCoverage
+#print axioms SafePdf.Spec.SigCoverage.sigCoverage_spec
+#print axioms SafePdf.Spec.SigCoverage.sigCoverage_sorted
+#print axioms SafePdf.Spec.SigCoverage.getObject_toOption
+#print axioms SafePdf.Spec.SigCoverage.getObject_unchanged
+#print axioms SafePdf.Spec.SigCoverage.resolve_unchanged
+#print axioms SafePdf.Spec.SigCoverage.lookup_eq_of_unlisted
+#print axioms SafePdf.Spec.SigCoverage.checkField_sound
+#print axioms SafePdf.Spec.SigCoverage.verifyCoverage_sound

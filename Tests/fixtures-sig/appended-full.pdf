@@ -1,0 +1,61 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [ 4 0 R ] /SigFlags 3 >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 200 200 ] /Annots [ 4 0 R 6 0 R ] >>
+endobj
+4 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Sig /T (Sig1) /V 5 0 R /Rect [ 0 0 0 0 ] /F 132 /P 3 0 R >>
+endobj
+5 0 obj
+<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 542 672 886                                                 ] /Contents <30820000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000> /M (D:20261205000000Z) >>
+endobj
+6 0 obj
+<< /Type /Annot /Subtype /Text /Rect [ 10 10 30 30 ] /Contents (original) >>
+endobj
+7 0 obj
+<< /Producer (safe-pdf signature fixture) >>
+endobj
+xref
+0 8
+0000000000 65535 f
+0000000015 00000 n
+0000000110 00000 n
+0000000169 00000 n
+0000000266 00000 n
+0000000379 00000 n
+0000000706 00000 n
+0000000798 00000 n
+trailer
+<< /Size 8 /Root 1 0 R /Info 7 0 R >>
+startxref
+858
+%%EOF
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 200 200 ] /Annots [ 4 0 R 6 0 R 8 0 R ] >>
+endobj
+6 0 obj
+<< /Type /Annot /Subtype /Text /Rect [ 10 10 30 30 ] /Contents (CHANGED) >>
+endobj
+8 0 obj
+<< /Type /Annot /Subtype /Text /Rect [ 40 40 60 60 ] /Contents (added) >>
+endobj
+xref
+0 1
+0000000007 65535 f
+3 1
+0000001093 00000 n
+6 3
+0000001196 00000 n
+0000000000 00001 f
+0000001287 00000 n
+trailer
+<< /Size 9 /Root 1 0 R /Prev 858 >>
+startxref
+1376
+%%EOF
