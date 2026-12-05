@@ -242,15 +242,6 @@ jobs:
       - name: C API suites (headless)
         run: macos/tests/run_all.sh
 
-      # Task 13.11 (docs/sanitizers.md): the same suites with the C API glue and the C test
-      # programs built with AddressSanitizer + UBSan (halt on the first report) into separate
-      # directories; the worker they start is the normal build (scripts/sanitize.sh covers
-      # c/worker_sandbox.c on Linux). Only our C is instrumented, not the Lean heap.
-      - name: C API suites under ASan and UBSan (headless)
-        env:
-          SAFEPDF_SANITIZE: "1"
-        run: macos/tests/run_all.sh
-
       - name: Headless self-test of the app
         run: macos/selftest.sh Tests/golden/text/latin.pdf "$RUNNER_TEMP/selftest"
 
@@ -263,6 +254,16 @@ jobs:
         run: |
           codesign -v --strict --verbose=2 macos/build/SafePdf.app
           codesign -v --verbose=2 macos/build/SafePdf.app/Contents/Helpers/worker
+
+      # Task 13.11 (docs/sanitizers.md; last, so a sanitizer failure does not hide the app
+      # checks above — row 13.c1): the same suites with the C API glue and the C test
+      # programs built with AddressSanitizer + UBSan (halt on the first report) into separate
+      # directories; the worker they start is the normal build (scripts/sanitize.sh covers
+      # c/worker_sandbox.c on Linux). Only our C is instrumented, not the Lean heap.
+      - name: C API suites under ASan and UBSan (headless)
+        env:
+          SAFEPDF_SANITIZE: "1"
+        run: macos/tests/run_all.sh
 
       # actions/upload-artifact v4.6.2
       - name: Upload the link log and self-test output

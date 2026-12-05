@@ -99,7 +99,12 @@ inline functions of `lean.h`; the prebuilt runtime library stays a release build
 the `-K` options and reuses it on later calls without `-K` (only `-R` reconfigures), so a plain
 `lake build` afterwards would keep building with assertions. `scripts/asserts.sh` runs it in a
 separate copy of the sources (its own `.lake`), which is also where the `jpeg2000` dependency,
-whose flags this file cannot set, gets `-UNDEBUG` (through clang's `CCC_OVERRIDE_OPTIONS`). -/
+whose flags this file cannot set, gets `-UNDEBUG` (through clang's `CCC_OVERRIDE_OPTIONS`).
+
+Task 13.62: the same compiles force-include `c/safepdf_assert.h`, so a failed assert writes
+"LEAN ASSERTION VIOLATION" and aborts. Without it `lean.h`'s `assert` calls the runtime's
+`lean_notify_assert`, which asks "(C)ontinue, (A)bort/exit, (S)top/trap" and reads the answer
+from stdin — the worker's request pipe (`docs/sanitizers.md` §6). -/
 def assertsBuild : Bool := (get_config? asserts) == some "1"
 
 package «safe-pdf» where
@@ -108,10 +113,12 @@ package «safe-pdf» where
   -- macOS: compile Lean's C output for the app's minimum, macOS 15 (decided 2026-11-24, task
   -- 11.6a), so `libsafepdfffi.a` links into `SafePdf.app` without "built for newer macOS"
   -- warnings; no effect elsewhere. `-UNDEBUG` (task 13.10) comes after the build type's
-  -- `-DNDEBUG`, so it wins.
+  -- `-DNDEBUG`, so it wins; `-include c/safepdf_assert.h` (task 13.62) makes a failed assert
+  -- abort without reading stdin.
   moreLeancArgs :=
     (if System.Platform.isOSX then #["-mmacosx-version-min=15.0"] else #[]) ++
-    (if assertsBuild then #["-UNDEBUG"] else #[])
+    (if assertsBuild then #["-UNDEBUG", "-include", (__dir__ / "c" / "safepdf_assert.h").toString]
+     else #[])
 
 require jpeg2000 from git
   "https://github.com/Beneficial-AI-Foundation/jpeg2000-lean.git" @
@@ -158,13 +165,18 @@ def ourCFlags : Array String :=
   #["-fPIC", "-O2", "-Wall", "-Wextra", "-fstack-protector-strong", "-U_FORTIFY_SOURCE",
     "-D_FORTIFY_SOURCE=2", "-Wformat", "-Wformat-security"]
 
+/-- Extra trace of our C objects: Lean's trace plus `c/safepdf_assert.h` (task 13.62), which
+every `c/*.c` includes before `lean.h`; `buildO` traces only the source file itself. -/
+def ourCTrace (dir : FilePath) : JobM BuildTrace := do
+  return (← getLeanTrace).mix (← computeTrace (TextFilePath.mk (dir / "c" / "safepdf_assert.h")))
+
 /-- `c/worker_sandbox.c` (task 12.2b): the worker's confinement (macOS seatbelt, Linux
 seccomp). Plain C with Lean's include directory; no pkg-config. Attached only to `worker`
 (like `tkShim` to `viewer`: an `extern_lib` would be linked into every executable). -/
 target workerSandbox pkg : FilePath := do
   let src ← inputTextFile <| pkg.dir / "c" / "worker_sandbox.c"
   let oFile := pkg.buildDir / "c" / "worker_sandbox.o"
-  buildO oFile src #["-I", (← getLeanIncludeDir).toString] ourCFlags "cc" getLeanTrace
+  buildO oFile src #["-I", (← getLeanIncludeDir).toString] ourCFlags "cc" (ourCTrace pkg.dir)
 
 /-- The same file compiled with `-DSAFEPDF_WORKER_PROBE` (adds the TCP probe), for the
 test-only `worker-probe` executable. -/
@@ -172,7 +184,7 @@ target workerSandboxProbe pkg : FilePath := do
   let src ← inputTextFile <| pkg.dir / "c" / "worker_sandbox.c"
   let oFile := pkg.buildDir / "c" / "worker_sandbox_probe.o"
   buildO oFile src #["-I", (← getLeanIncludeDir).toString]
-    (ourCFlags.push "-DSAFEPDF_WORKER_PROBE") "cc" getLeanTrace
+    (ourCFlags.push "-DSAFEPDF_WORKER_PROBE") "cc" (ourCTrace pkg.dir)
 
 /-- The document worker (tasks 12.2a, 12.2b): confines itself, then serves a document received
 as bytes over stdin/stdout. -/
@@ -229,7 +241,7 @@ target tkShim pkg : FilePath := do
     | error "tk_shim: Tcl/Tk development files not found by pkg-config (Debian/Ubuntu: \
         apt-get install tk-dev; macOS: brew install tcl-tk)"
   let weak := #["-I", (← getLeanIncludeDir).toString] ++ cflags
-  buildO oFile src weak ourCFlags "cc" getLeanTrace
+  buildO oFile src weak ourCFlags "cc" (ourCTrace pkg.dir)
 
 /-- The native viewer (Tcl/Tk shell; `docs/viewer.md`). Links the Tk shim and Tk itself. -/
 lean_exe viewer where
