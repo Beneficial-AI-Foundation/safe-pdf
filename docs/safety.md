@@ -508,9 +508,11 @@ none is proven small:
   (rule W3) — so a writer call on `objstm-overshare.pdf`'s 1 GiB of decoded containers takes
   about 2 s even after the faster inflate of task 13.c6 (half of it skipping the containers'
   white-space tails); the fuzz entry points refuse that file's over-cap page before it.
-* **Inspector timings of the long-structure files** were measured by task 13.5 before the
-  fixes of 13.33–13.38 and not re-measured since; the suite's budgets are measured in the
-  library.
+* **Inspector timings of the long-structure files** were re-measured at the end of Phase 13
+  (2026-12-05, quiet machine): all 46 files of `Tests/adversarial` through the inspector's
+  `text` and `raster` views finish or end in `limitExceeded` within 2.2 s for the whole file
+  (slowest: `page-tree-kids.pdf` `raster`, every page, 2.14 s); the suite's per-call budgets
+  (at least 2 s each) are measured in the library.
 * **Hostile inputs are generated, not collected.** The adversarial files and the fuzzers'
   inputs come from our own generators, seeds and mutators; no in-the-wild exploit sample
   (§5 item 11) has been run.

@@ -578,6 +578,17 @@ process at a time (`--jobs 1`).
 | `arxiv-0704.0001`, 37 pages, 72 dpi | 4.5 s whole file (timing.py) | 5.8 |
 
 The M13 part (5) comparison is median and p95 of the first row, on the same machine, quiet.
+
+**M13 part (5) result (2026-12-05, phase tip d0f3a06, quiet machine, load average 1.0–2.3).**
+Baseline `abfb5b97c004` rebuilt in its own worktree; both `inspect` binaries run alternately,
+twice each, as `taskset -c 6 nice -n 10 python3 -I scripts/corpus/timing.py --jobs 1`:
+
+| corpus, 81 files, 2,450 pages, 72 dpi | median | p95 | p99 | max | total | pages > 500 ms |
+|---|---|---|---|---|---|---|
+| baseline `abfb5b97c004`, run 1 / 2 | 60.0 / 60.5 ms | 219.4 / 218.3 ms | 416.6 / 417.6 ms | 2,533 / 2,523 ms | 207.1 / 208.0 s | 15 / 17 |
+| phase tip, run 1 / 2 | 34.7 / 34.6 ms | 138.7 / 138.4 ms | 362.1 / 355.1 ms | 1,264 / 1,260 ms | 132.3 / 131.8 s | 10 / 10 |
+
+0 errors and 0 timeouts in every run. Median 42 % and p95 37 % below the baseline.
 The older figures quoted in the 13.17 row (2.7 s, 4.1 s, median 106 ms) came from 031d779
 with 109 and 54 samples; the corpus figures above also supersede the 7.9 table (the tree has
 moved on since).
