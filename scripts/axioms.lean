@@ -1655,6 +1655,15 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Raster.Clip.strokeFill_default_eq
 #print axioms SafePdf.Core.Raster.Clip.strokeMask_steps_le
 #print axioms SafePdf.Core.Raster.Clip.strokeMask_room_eq
+-- Phase 13, task 13.51: glyph-run strokes charged to the render work allowance (SafePdf/Core/Raster/Clip.lean, SafePdf/Core/Raster/Glyph.lean)
+#print axioms SafePdf.Core.Raster.Clip.strokeFillN_steps_le
+#print axioms SafePdf.Core.Raster.Clip.strokeFillN_room_eq
+#print axioms SafePdf.Core.Raster.Clip.strokeFillN_eq_fillEdges
+#print axioms SafePdf.Core.Raster.Glyph.runStrokeEdges_size_le
+#print axioms SafePdf.Core.Raster.Glyph.runStrokeCap_le
+#print axioms SafePdf.Core.Raster.Glyph.runStroke_steps_le
+#print axioms SafePdf.Core.Raster.Glyph.runStroke_room_eq
+#print axioms SafePdf.Core.Raster.Glyph.runStroke_eq
 #print axioms SafePdf.Core.Raster.Clip.renderItem_steps_le
 
 

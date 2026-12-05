@@ -74,7 +74,10 @@ most `maxRunSegs` segments (`runPath_size_le`: further glyphs of the run are not
 documented degradation, never an error); the cache holds at most `glyphCacheCap` outlines
 (`Cache.insert_length_le`); the rendered page keeps its `4 · w · h` bytes (`renderPage_size`).
 The fill and stroke work of a run is then 7.2a/7.2b's bound for a path of at most
-`maxRunSegs` segments.
+`maxRunSegs` segments. Both are counted against the render work allowance: the fill per
+column group (task 13.4b), the stroke's outline fill like a path stroke's (task 13.51,
+`runStroke`: `runStroke_steps_le`, `runStroke_room_eq`, `runStroke_eq`; skipped when its fill
+alone exceeds what is left of the allowance).
 
 ## Wiring (driver and hook)
 
@@ -1021,6 +1024,86 @@ def columnGroups (dp : DPath) : Array DPath :=
       gs.modify (comp[k]?.getD 0) (·.push s)) (Array.replicate n #[])
   | _ => #[dp]
 
+/-! ### Stroked text (task 13.51)
+
+The stroke of a glyph run (render modes 1, 2, 5, 6) is 7.2b's stroker on the run's device path
+(`Stroke.strokeDPath`), its outline filled with the nonzero rule. Before task 13.51 that fill
+was `Fill.fillEdges` with **0 counted steps**, so the render work allowance could not stop a
+long stroked run. Now it is filled as a path stroke is (task 13.46, `Clip.strokeFillN`): within
+what is left of the allowance after the run's fill groups, its counted steps charged, an outline
+whose fill alone exceeds the remaining room not rasterized (task 13.36's rule). The cap is
+`Clip.strokeEdgeCapN` of the device path's size, which the stroker never exceeds
+(`runStrokeEdges_size_le`), so with enough room the mask is the old one (`runStroke_eq`). The
+construction of the outline itself is 7.2b's bound and not counted (as for path strokes).
+**Gap**: that construction is only bounded by `maxRunSegs` and the flattening caps, and it
+happens before the fill is checked: one `1 Tr` run of 250,000 overlapping 700-pt glyphs
+(10⁶ device segments, about 400 outline edges per glyph) holds about 11 GB of outline edges at
+72 dpi before the page stops (it ran out of memory before task 13.51 too). -/
+
+/-- Most outline edges of a glyph run's stroke: `Clip.strokeEdgeCapN` for the size of the run's
+device path `dp`. -/
+def runStrokeCap (cfg : Fill.Config) (dp : DPath) : Nat := Clip.strokeEdgeCapN cfg dp.size
+
+/-- The outline edges of a glyph run's stroke: 7.2b's stroker (`Stroke.strokeDPath`) on the
+run's device path `dp`, with the run's line style and CTM. -/
+def runStrokeEdges (cfg : Fill.Config) (view : Aff) (r : GlyphRun) (dp : DPath) : Array Edge :=
+  let geo := Stroke.Geo.make (Stroke.userToSub view r.stroke.ctm)
+    (Fixed.toRat r.stroke.line.width) cfg
+  Stroke.strokeDPath cfg geo r.stroke.line dp
+
+/-- The stroker's outline of a glyph run is within `runStrokeCap` (`Stroke.strokeDPath_size_le`,
+`Stroke.subpaths_bound`). -/
+theorem runStrokeEdges_size_le (cfg : Fill.Config) (view : Aff) (r : GlyphRun) (dp : DPath) :
+    (runStrokeEdges cfg view r dp).size ≤ runStrokeCap cfg dp := by
+  unfold runStrokeEdges runStrokeCap Clip.strokeEdgeCapN
+  have h1 := Stroke.strokeDPath_size_le cfg
+    (Stroke.Geo.make (Stroke.userToSub view r.stroke.ctm) (Fixed.toRat r.stroke.line.width) cfg)
+    r.stroke.line dp
+  rw [Stroke.Geo.make_polyCap] at h1
+  have h2 := Stroke.subpaths_bound cfg dp
+  refine Nat.le_trans h1 (Nat.mul_le_mul_left _ ?_)
+  omega
+
+/-- A run's device path has at most `maxRunSegs` segments (`runPath_size_le`), so its stroke cap
+is at most `Clip.strokeEdgeCapN cfg maxRunSegs`. -/
+theorem runStrokeCap_le (cfg : Fill.Config) (dp : DPath) (h : dp.size ≤ maxRunSegs) :
+    runStrokeCap cfg dp ≤ Clip.strokeEdgeCapN cfg maxRunSegs := by
+  unfold runStrokeCap Clip.strokeEdgeCapN
+  refine Nat.mul_le_mul_left _ ?_
+  have := Nat.mul_le_mul_left (max 2 cfg.segCap) h
+  omega
+
+/-- **The stroke mask of a glyph run** (task 13.51) inside the device window `win`, with the
+counted steps of its fill: the run's outline filled by `Clip.strokeFillN` within `room`. -/
+def runStroke (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun) (dp : DPath)
+    (room : Nat) : Mask × Nat :=
+  Clip.strokeFillN cfg room (runStrokeCap cfg dp) (runStrokeEdges cfg view r dp) win
+
+/-- **Work bound of a glyph run's stroke**: at most `h · (S · runStrokeCap + w + 1)` for the
+window's height `h` and width `w`, whatever the room. -/
+theorem runStroke_steps_le (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun)
+    (dp : DPath) (room : Nat) :
+    (runStroke cfg view win r dp room).2 ≤
+      win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) :=
+  Clip.strokeFillN_steps_le cfg room _ _ win
+
+/-- With `room` covering the bound of `runStroke_steps_le`, `runStroke` does not depend on it. -/
+theorem runStroke_room_eq (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun)
+    (dp : DPath) (r1 r2 : Nat)
+    (h1 : win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) ≤ r1)
+    (h2 : win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) ≤ r2) :
+    runStroke cfg view win r dp r1 = runStroke cfg view win r dp r2 :=
+  Clip.strokeFillN_room_eq cfg r1 r2 _ _ win h1 h2
+
+/-- **Same mask as before task 13.51**: with room covering the bound of `runStroke_steps_le`,
+the stroke mask is the plain fill of the stroker's outline (`Fill.fillEdges`, what `runMasks`
+painted before). -/
+theorem runStroke_eq (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun) (dp : DPath)
+    (room : Nat) (h : win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) ≤ room) :
+    (runStroke cfg view win r dp room).1 =
+      fillEdges (runStrokeEdges cfg view r dp) .nonzero win cfg :=
+  Clip.strokeFillN_eq_fillEdges cfg room _ _ win (runStrokeEdges_size_le cfg view r dp) h
+
 /-- The page's fonts for rendering: positions (`Text.FontTable`) and outlines. -/
 structure PageFonts where
   /-- Widths and code splitting (as text extraction). -/
@@ -1052,7 +1135,8 @@ def runMasks (cfg : Fill.Config) (view : Aff) (win : IRect) (pf : PageFonts) (ca
   | some gs =>
     let (dp, cache) := runPath cfg view (pf.fonts.get r.font) (Text.fontKey r.font) gs r cache
     if dp.size = 0 then ([], cache) else
-    let fillM : List (Mask × Color × Comp × Nat) :=
+    -- The fill masks and their work (counted rows plus the compositing of a flat colour).
+    let fillA : Array (Mask × Color × Comp × Nat) × Nat :=
       if TextRenderMode.fills r.renderMode then
         let groups :=
           if (pf.shadings.patternOf r.fill.color r.fill.pattern).isNone &&
@@ -1064,22 +1148,22 @@ def runMasks (cfg : Fill.Config) (view : Aff) (win : IRect) (pf : PageFonts) (ca
         -- order, when it never does.
         let flat := (pf.shadings.patternOf r.fill.color r.fill.pattern).isNone &&
           (pf.tilings.tileOf r.fill.color r.fill.pattern).isNone
-        let acc := groups.foldl (fun (acc : Array (Mask × Color × Comp × Nat) × Nat) g =>
+        groups.foldl (fun (acc : Array (Mask × Color × Comp × Nat) × Nat) g =>
           if room < acc.2 then acc else
           let f := fillEdgesCounted (flatten cfg win g) .nonzero win cfg
           let rr := f.1.rect.inter win
           (acc.1.push (f.1, r.fill.color, r.fill.alpha, f.2),
             acc.2 + f.2 + (if flat then rr.width * rr.height else 0))) (#[], 0)
-        acc.1.toList
-      else []
+      else (#[], 0)
+    -- Task 13.51: the stroke's outline is filled within what the fill left of `room` and its
+    -- counted steps are charged (`runStroke`); no stroke once the fill alone exceeds `room`.
     let strokeM : List (Mask × Color × Comp × Nat) :=
       if TextRenderMode.strokes r.renderMode then
-        let geo := Stroke.Geo.make (Stroke.userToSub view r.stroke.ctm)
-          (Fixed.toRat r.stroke.line.width) cfg
-        let es := Stroke.strokeDPath cfg geo r.stroke.line dp
-        [(fillEdges es .nonzero win cfg, r.stroke.color, r.stroke.alpha, 0)]
+        if room < fillA.2 then [] else
+        let f := runStroke cfg view win r dp (room - fillA.2)
+        [(f.1, r.stroke.color, r.stroke.alpha, f.2)]
       else []
-    (fillM ++ strokeM, cache)
+    (fillA.1.toList ++ strokeM, cache)
 
 /-! ## 5. Pages -/
 
