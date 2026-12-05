@@ -568,7 +568,9 @@ private def outcome : Except Failure Unit → Option Failure
 #guard outcome (verifyDer .p384 key384 .sha256 "abc".toUTF8 sig384) == none
 #guard outcome (verifyDer .p256 key256 .sha256 "abd".toUTF8 sig256) == some .invalid
 #guard outcome (verifyDer .p256 key256 .sha384 "abc".toUTF8 sig256) == some .invalid
-#guard outcome (verifyDer .p256 key256 .sha1 "abc".toUTF8 sig256) == some .unsupportedHash
+-- SHA-1 is available since 14.2 (the SHA-256 signature does not verify as SHA-1); SHA-224 is not.
+#guard outcome (verifyDer .p256 key256 .sha1 "abc".toUTF8 sig256) == some .invalid
+#guard outcome (verifyDer .p256 key256 .sha224 "abc".toUTF8 sig256) == some .unsupportedHash
 #guard outcome (verifyDer .p384 key256 .sha256 "abc".toUTF8 sig256) == some .badPoint
 #guard outcome (verifyDer .p256 key256 .sha256 "abc".toUTF8 (sig256.push 0)) ==
   some .badSignatureEncoding
