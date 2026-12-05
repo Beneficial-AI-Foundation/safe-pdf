@@ -18,7 +18,7 @@ start the `worker` executable (`SafePdf.Shell.Worker.Main`), exchange frames wit
   when the deadline passes the worker is **killed** (which closes its stdout, so the reading
   task ends) and `timeout` is returned. A killed or crashed worker gives `exited`; the client
   must spawn a new one.
-* **Kill** (`kill`): `SIGTERM` and reap. Waiting on the reading task after a kill keeps the
+* **Kill** (`kill`): `SIGKILL` (Lean's `Child.kill`) and reap. Waiting on the reading task after a kill keeps the
   rule that no dedicated task outlives the call (the Lean runtime joins them at exit).
 * **Save** (task 13.14b, `Session.saveBuild`, `Session.strictCheck`, `Session.saveBytes`):
   `saveBuild` in the document's worker answers the update, the caller appends it to the bytes
@@ -86,7 +86,7 @@ def Client.exited? (c : Client) : IO (Option UInt32) := do
   | some s => c.status.set (some s); return some s
   | none => return none
 
-/-- **Kill** the worker (`SIGTERM`) and reap it, unless it has already exited (then it is
+/-- **Kill** the worker (`SIGKILL`: Lean's `Child.kill`) and reap it, unless it has already exited (then it is
 only reaped, so a reused process id is never signalled). Returns the exit status (`none` if
 it could not be reaped). Never throws. -/
 def Client.kill (c : Client) : IO (Option UInt32) := do
@@ -155,8 +155,11 @@ def Client.sendRaw (c : Client) (bytes : ByteArray) : IO (Except ClientError Uni
     return .ok ()
   catch e => return .error (.exited (toString e))
 
-/-- Wait for a response, killing the worker after `timeoutMs` milliseconds (`none`: wait). -/
-def Client.awaitResponse (c : Client) (timeoutMs : Option Nat) :
+/-- Wait for a response, killing the worker after `timeoutMs` milliseconds (`none`: wait).
+Task 13.c7: `stop` is how an overdue worker is stopped (default: `Client.kill`; `askFresh`
+passes `Client.stopOverdue`). -/
+def Client.awaitResponse (c : Client) (timeoutMs : Option Nat)
+    (stop : Client → IO Unit := fun c => discard c.kill) :
     IO (Except ClientError Protocol.Response) := do
   match timeoutMs with
   | none => c.readResponse
@@ -166,7 +169,7 @@ def Client.awaitResponse (c : Client) (timeoutMs : Option Nat) :
     repeat
       if ← IO.hasFinished task then break
       if (← IO.monoMsNow) ≥ deadline then
-        discard c.kill
+        stop c
         discard <| IO.wait task
         return .error .timeout
       IO.sleep 1
@@ -175,15 +178,16 @@ def Client.awaitResponse (c : Client) (timeoutMs : Option Nat) :
     | .error e => return .error (.exited (toString e))
 
 /-- **Send a request and read its response**, with an optional timeout in milliseconds after
-which the worker is killed. -/
-def Client.request (c : Client) (req : Protocol.Request) (timeoutMs : Option Nat := none) :
+which the worker is killed (`stop`, see `Client.awaitResponse`). -/
+def Client.request (c : Client) (req : Protocol.Request) (timeoutMs : Option Nat := none)
+    (stop : Client → IO Unit := fun c => discard c.kill) :
     IO (Except ClientError Protocol.Response) := do
   match Protocol.frameRequest c.limits req with
   | none => return .error .notEncodable
   | some f =>
     match ← c.sendRaw f with
     | .error e => return .error e
-    | .ok () => c.awaitResponse timeoutMs
+    | .ok () => c.awaitResponse timeoutMs stop
 
 /-- Ask the worker to quit and reap it (killing it if it does not answer within
 `timeoutMs`). -/
@@ -289,6 +293,99 @@ structure SessionConfig where
   /-- A `prio` 0 request preempts a `prio` 0 request in flight only when submitted this many ms
   after it (pages of one spread are submitted together). -/
   newerMs : Nat := 100
+  /-- Task 13.c7, diagnostics (the viewer's smoke mode under `scripts/sanitize.sh`; 0
+  everywhere else): a worker stopped because it missed the deadline first gets `SIGABRT` and
+  up to this many ms to end — the sanitizer build's handler writes the stuck thread's stack
+  into the worker's sanitizer log — and only then `SIGKILL` (`Client.stopOverdue`). 0: the
+  plain kill. -/
+  abortFirstMs : Nat := 0
+  /-- Task 13.c7, diagnostics (the viewer's smoke mode): one line on stderr for every worker
+  stopped because it missed the deadline — the request outstanding, its document, priority and
+  wait, the worker's process id and whether it was still running (`Client.stopOverdue`). -/
+  logStops : Bool := false
+
+/-- A short description of a request (task 13.c7, the diagnostics of `Client.stopOverdue`):
+its kind and small arguments, never document content. -/
+def describeRequest : Protocol.Request → String
+  | .openDoc b r => s!"openDoc ({b.size} bytes, repair {r})"
+  | .info => "info"
+  | .pageInfo p => s!"pageInfo page {p}"
+  | .render p z r oc =>
+    s!"render page {p} zoom {z.num}/{z.den} rotation {r}{if oc.isSome then " with a layers state" else ""}"
+  | .text p a => s!"text page {p} annotations {a}"
+  | .outline => "outline"
+  | .links p => s!"links page {p}"
+  | .quit => "quit"
+  | .pageIndex p _ => s!"pageIndex page {p}"
+  | .viewLinks p => s!"viewLinks page {p}"
+  | .docFacts => "docFacts"
+  | .attachment i => s!"attachment {i}"
+  | .saveBuild st _ _ => s!"saveBuild ({st.marks.size} marks)"
+  | .strictCheck b _ w g => s!"strictCheck ({b.size} bytes, {w.length} written, {g.length} gone)"
+  | .preview st _ => s!"preview ({st.marks.size} marks)"
+
+#guard describeRequest (.render 2 (3 / 2) 1 none) == "render page 2 zoom 3/2 rotation 1"
+
+/-- Sends signal `sig` (a name, e.g. `ABRT`) to the worker through the system's `kill` command
+(task 13.c7: Lean's `Child.kill` sends only `SIGKILL`), unless it has exited (a reaped
+process id is never signalled). Whether `kill` succeeded. Never throws. -/
+def Client.signal (c : Client) (sig : String) : IO Bool := do
+  if (← c.exited?).isSome then return false
+  try
+    let o ← IO.Process.output { cmd := "kill", args := #[s!"-{sig}", toString c.child.pid] }
+    return o.exitCode == 0
+  catch _ => return false
+
+/-- What Linux's `/proc` shows of process `pid` (task 13.c7, the diagnostics of
+`Client.stopOverdue`): its command name and state from `stat` (the name is the parent's until
+the child runs `exec`, so a spawned child that never became the worker shows the viewer's), the
+kernel function it sleeps in (`wchan`), its thread count (`status`) and its current system call
+(`syscall`; only readable while the process is still dumpable, i.e. before the worker confines
+itself). Fields that cannot be read are left out; empty without `/proc` (macOS). -/
+def procInfo (pid : UInt32) : IO String := do
+  let rd (f : String) : IO (Option String) := do
+    try some <$> IO.FS.readFile s!"/proc/{pid}/{f}" catch _ => pure none
+  let mut parts : Array String := #[]
+  if let some st ← rd "stat" then
+    match st.trimAscii.toString.splitOn " " with
+    | _ :: comm :: state :: _ => parts := parts.push s!"name {comm} state {state}"
+    | _ => pure ()
+  if let some w ← rd "wchan" then parts := parts.push s!"wchan {w.trimAscii.toString}"
+  if let some st ← rd "status" then
+    if let some l := (st.splitOn "\n").find? (·.startsWith "Threads:") then
+      parts := parts.push s!"threads {(l.drop 8).trimAscii.toString}"
+  if let some sc ← rd "syscall" then
+    parts := parts.push s!"syscall {" ".intercalate ((sc.trimAscii.toString.splitOn " ").take 3)}"
+  return ", ".intercalate parts.toList
+
+/-- **Stops a worker that missed its deadline** (task 13.c7) after `waitedMs` ms on `what`:
+with `cfg.abortFirstMs > 0` (the sanitizer build's diagnostics) `SIGABRT` first, up to
+`abortFirstMs` ms for the worker to end; then (and otherwise only) the plain kill (`SIGKILL`),
+which reaps it. With `cfg.logStops`, one line on stderr: the worker's process id (its
+sanitizer log is `worker.<pid>.log`), `what`, whether it was still running (a worker that had
+already exited without its output ending would be a client-side fault) and how it ended. -/
+def Client.stopOverdue (c : Client) (cfg : SessionConfig) (what : String) (waitedMs : Nat) :
+    IO Unit := do
+  let pid := c.child.pid
+  let before ← c.exited?
+  let proc ← if cfg.logStops && before.isNone then procInfo pid else pure ""
+  let mut how := "killed"
+  if before.isNone && cfg.abortFirstMs > 0 then
+    if ← c.signal "ABRT" then
+      let deadline := (← IO.monoMsNow) + cfg.abortFirstMs
+      while (← c.exited?).isNone && (← IO.monoMsNow) < deadline do IO.sleep 5
+      if (← c.exited?).isNone then
+        how := s!"SIGABRT, still running after {cfg.abortFirstMs} ms, SIGKILL"
+      else how := "SIGABRT"
+    else how := "killed (kill -ABRT failed)"
+  let status ← c.kill
+  if cfg.logStops then
+    let state := match before with
+      | some s => s!"had already exited (status {s}) but its output had not ended"
+      | none => "was running"
+    let proc := if proc.isEmpty then "" else s!" (/proc: {proc})"
+    IO.eprintln s!"safe-pdf worker client: worker {pid} missed the deadline: no answer within \
+      {waitedMs} ms to {what}; it {state}{proc}; stopped: {how}; exit status {status}"
 
 /-- A worker session (see the section doc). -/
 structure Session where
@@ -361,7 +458,7 @@ one (spawned with `env`, opened with `d`'s bytes within the deadline). Task 13.1
 for the `openDoc` answer ends as soon as `d` is no longer the session's document (another
 `setDoc`, or `shutdown`): the half-opened worker is killed at once (`exited "superseded"`), so
 opening another file while an open is stalled no longer waits up to the deadline. -/
-def Session.ensureClient (s : Session) (d : Nat × ByteArray × Bool) :
+def Session.ensureClient (s : Session) (d : Nat × ByteArray × Bool) (forWhat : String := "") :
     IO (Except ClientError Client) := do
   if let some (c, id) ← s.client.get then
     if id == d.1 && (← c.exited?).isNone then return .ok c
@@ -394,7 +491,13 @@ def Session.ensureClient (s : Session) (d : Nat × ByteArray × Bool) :
         break
       IO.sleep 1
     if let some e := stop then
-      discard c.kill
+      if let .timeout := e then
+        -- Task 13.c7: the diagnostics of an overdue open.
+        let st ← s.state.get
+        c.stopOverdue s.cfg s!"the openDoc ({d.2.1.size} bytes) of document {d.1} in a newly \
+          spawned worker{forWhat} (session: {st.spawns} spawns, {st.timeouts} timeouts, \
+          {st.kills} kills, {st.queue.size} queued)" ((← IO.monoMsNow) - start)
+      else discard c.kill
       discard <| IO.wait task
       if let .timeout := e then s.state.modify fun st => { st with timeouts := st.timeouts + 1 }
       return .error e
@@ -417,7 +520,7 @@ def Session.ensureClient (s : Session) (d : Nat × ByteArray × Bool) :
 
 /-- Answers `q` for document `d` (see the section doc: deadline, cancellation, preemption). -/
 def Session.serve (s : Session) (q : Queued) (d : Nat × ByteArray × Bool) : IO Unit := do
-  match ← s.ensureClient d with
+  match ← s.ensureClient d s!", for {describeRequest q.req} (request {q.id})" with
   | .error e =>
     -- Task 13.14b: an open abandoned for another document answers nothing.
     let st ← s.state.get
@@ -448,7 +551,15 @@ def Session.serve (s : Session) (q : Queued) (d : Nat × ByteArray × Bool) : IO
             break
           IO.sleep 1
         if timedOut || abort.isSome then
-          s.dropClient
+          if timedOut then
+            -- Task 13.c7: the diagnostics of an overdue request.
+            let st ← s.state.get
+            c.stopOverdue s.cfg s!"{describeRequest q.req} (request {q.id}, document {q.doc}, \
+              priority {q.prio}, queued {start - q.submitted} ms before it was sent; session: \
+              {st.spawns} spawns, {st.timeouts} timeouts, {st.kills} kills, {st.queue.size} \
+              queued)" ((← IO.monoMsNow) - start)
+            s.client.set none
+          else s.dropClient
           discard <| IO.wait task
           if timedOut then
             s.state.modify fun st => { st with timeouts := st.timeouts + 1 }
@@ -591,7 +702,9 @@ def askFresh (cfg : SessionConfig) (env : Array (String × Option String))
   | .error m => return .failed (.exited m)
   | .ok c =>
     let t0 ← IO.monoNanosNow
-    match ← c.request req (some cfg.deadlineMs) with
+    let stop (c : Client) : IO Unit :=
+      c.stopOverdue cfg s!"{describeRequest req} (a fresh worker)" cfg.deadlineMs
+    match ← c.request req (some cfg.deadlineMs) stop with
     | .ok r =>
       let ns := (← IO.monoNanosNow) - t0
       c.close
