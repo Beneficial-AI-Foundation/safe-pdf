@@ -92,7 +92,8 @@ running, load 5–8), as `stage min-ms/budget-ms`:
 | `distinct-fonts.pdf` | open 7.5/2000 · interpret 17.2/2000 · text 2158.9/9000 · render 4209.1/17000 |
 | `dests-names.pdf` | open 34.5/2000 · interpret 0.05/2000 · text 3861.3/16000 · render 3857.5/16000 · links 4.2/2000 |
 | `dests-name-tree.pdf` | open 1.1/2000 · interpret 0.05/2000 · text 801.7/4000 · render 818.5/4000 · links 3691.6/15000 |
-| `objstm-annots.pdf` | open 2.5/2000 · interpret 0.05/2000 · text 3436.6/14000 · render 3448.6/14000 · links 25.2/2000 |
+| `objstm-annots.pdf` | open 6.1/2000 · interpret 0.18/2000 · text 22.3/2000 · render 18.1/2000 · links 18.1/2000 (13.37, all members in one stream, one run) |
+| `objstm-pages.pdf` | open 18.9/2000 · interpret 0.66/2000 · text 17.6/2000 · render 78.6/2000 (13.37, one run) |
 | `flat-outline.pdf` | open 7.7/2000 · interpret 0.07/2000 · text 2.6/2000 · render 4.9/2000 · outline 249.0/2000 |
 | `unclosed-brackets.pdf` | open 0.19/2000 · interpret 245.2/2000 · text 229.4/2000 · render 222.2/2000 |
 
@@ -112,14 +113,13 @@ stays within the same budgets for every file and view (`summary`, `objects`, `pa
   n `Tf` lookups are quadratic in `interpret`, `text` and `render` (0.50 / 2.06 / 7.7 s at
   n = 1,000 / 2,000 / 4,000; 30,000 did not finish in 6 minutes). The direct dictionary
   (`lookups-font.pdf`) is linear (text 0.10 / 0.22 / 0.41 s at 7,500 / 15,000 / 30,000).
-* Annotations in object streams, `text` (annotations included) and `render`: every annotation
-  fetch costs about the decode of its whole container. 4,000 links in containers of 100 / 1,000
-  members: 0.53 / 3.1 s; all in one container: 3.1 s at 2,000 links and 12 s at 4,000
-  (quadratic up to the 4,096-annotation cap). `dests-names.pdf` (1,000 links sharing containers
-  with a catalog of 30,000 `/Dests`) takes 3.9 s for the same reason. Pages in object streams
-  likewise: one `pageText`/`renderPage` per page of `page-tree-kids.pdf` decodes the page's
-  container, 0.11 ms per page with 100 members, 0.55 ms with 1,000, 4.5 ms with all 7,500 pages
-  in one container (34 s for a pass over the document).
+* *Fixed by 13.37.* Annotations in object streams, `text` (annotations included) and `render`:
+  every annotation fetch cost about the decode of its whole container (the content runner's
+  `Text.docSource` fetched with the uncached `OpenDoc.getObject`). 4,000 links all in one
+  container took 12 s, a pass over 7,500 pages in one container 34 s. `Text.docSource` now
+  fetches through the document's container cache (`Doc.getObjectC`, task 13.25), so each
+  container is decoded once per document: `objstm-annots.pdf` (all 5,000 members in one
+  stream) and `objstm-pages.pdf` (7,500 pages in one stream) are budgeted at 2 s.
 * `Api.pageLinks` with string-named destinations (`dests-name-tree.pdf`): one name-tree walk
   per link; 4,096 links into trees of 7,500 / 15,000 / 30,000 names take 10 / 21 / 42 s. The
   13.31 node cache serves `Core.Doc.Nav.pageLinks` (the scaling probe), not this path.
@@ -672,9 +672,14 @@ def longFiles : List (String × List StageRow) := [
     ("objstm-annots.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,
-       ⟨"text", .okEq "pages=1 glyphs=5", 14000⟩,
-       ⟨"render", .okEq "pages=1", 14000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=5", 2000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩,
        ⟨"links", .okEq "links=4096 toPage=4096", 2000⟩]),
+    ("objstm-pages.pdf",
+      [⟨"open", .okEq "pages=7500 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=7500 forms=0 ops=0 items=0 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=7500 glyphs=0", 2000⟩,
+       ⟨"render", .okEq "pages=7500", 2000⟩]),
     ("flat-outline.pdf",
       [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
        ⟨"interpret", .okEq "pages=1 forms=0 ops=5 items=1 warnings=0 truncated=false", 2000⟩,

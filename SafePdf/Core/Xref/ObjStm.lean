@@ -232,6 +232,13 @@ nothing. Only successful decodes are cached; a failed decode is charged again on
 parsed with `Length.parseIndirectResolvedB`, so object streams decoded while resolving the
 container's own indirect `/Length` (rule L6) are charged as well.
 
+Task 13.37: the cache is an ordered map from container number to the decode with its
+constant-time header (`ObjStmIx`, task 13.25), so a hit costs a map lookup and a header lookup
+instead of a scan of the cached containers and of the container's header list. The
+accounting is unchanged: a hit charges nothing (`fetchCompressedB_hit`), a miss charges the
+container's `/Length` resolution and its full decode (`decodeObjStmB`) exactly as before, and
+the index is built from the decoded header without charging (it is no decode).
+
 * `decodeObjStmB_le`, `decodeObjStmB_cost`, `decodeObjStmB_eq`, `decodeObjStmB_charge`: never
   increases the budget; costs at most `(maxFilters + 1) · (maxDecodedStreamBytes + data
   size)`; with at least that much left, returns what `decodeObjStm` returns; charges at least
@@ -250,14 +257,6 @@ container's own indirect `/Length` (rule L6) are charged as well.
 -/
 
 open SafePdf.Core.Filter (Budget)
-
-/-- Decoded object streams of one document, by container object number (newest first). -/
-abbrev Cache := List (Nat × ObjStm)
-
-/-- The cached decode of container `c`, if any (the newest entry). -/
-def Cache.find? : Cache → Nat → Option ObjStm
-  | [], _ => none
-  | (k, os) :: rest, c => if k = c then some os else Cache.find? rest c
 
 /-- Member `num` at index `idx` of the decoded object stream `os` (container `c` at `off`):
 the header index check, then the object (rule O6, after the decode). -/
@@ -345,6 +344,29 @@ theorem selectMemberIx_eq (x : ObjStmIx) (limits : Limits) (off c num idx : Nat)
   unfold selectMemberIx selectMember
   rw [x.ix_eq num, x.arr_eq, List.getElem?_toArray, List.getElem?_toArray,
     getObject_eq_with]
+
+/-- Decoded object streams of one document, by container object number, each with its
+constant-time header (`ObjStmIx`). Task 13.37: an ordered map of indexed decodes; it was a
+list of `(container, ObjStm)` pairs, so a cache hit scanned the list of containers and then
+the header list of the container (linear in each). -/
+abbrev Cache := Std.TreeMap Nat ObjStmIx compare
+
+/-- The cached decode of container `c`, if any. -/
+def Cache.find? (cache : Cache) (c : Nat) : Option ObjStm := cache[c]?.map ObjStmIx.os
+
+/-- The empty cache finds nothing. -/
+theorem Cache.find?_empty (c : Nat) : Cache.find? (∅ : Cache) c = none := by
+  simp [Cache.find?]
+
+/-- A cache with container `c` added finds its decode at `c` and is unchanged elsewhere. -/
+theorem Cache.find?_insert (cache : Cache) (c c' : Nat) (x : ObjStmIx) :
+    Cache.find? (cache.insert c x) c' = if c = c' then some x.os else cache.find? c' := by
+  unfold Cache.find?
+  rw [Std.TreeMap.getElem?_insert]
+  by_cases h : c = c'
+  · subst h; simp
+  · have : ¬ compare c c' = Ordering.eq := fun h' => h (by simpa using h')
+    simp [this, h]
 
 /-- **The container stage of rule O6**: parse the container at `off` (its `/Length` resolved
 with `fuel`), check its header against the entry, apply `pre`, decode it. The result depends
@@ -445,8 +467,8 @@ def fetchCompressedB (pre : Pre) (lookup : Nat → Option XrefEntry) (limits : L
       match lookup c with
       | some (.inUse off g) =>
         if g = 0 then
-          match cache.find? c with
-          | some os => (selectMember os limits off c num idx, budget, cache)
+          match cache[c]? with
+          | some x => (selectMemberIx x limits off c num idx, budget, cache)
           | none =>
             match Length.parseIndirectResolvedB lookup limits bytes fuel off pre budget with
             | (.error e, b0) => (.error e, b0, cache)
@@ -462,7 +484,9 @@ def fetchCompressedB (pre : Pre) (lookup : Nat → Option XrefEntry) (limits : L
                   | .ok st =>
                     match decodeObjStmB limits b0 st with
                     | (.error e, b1) => (.error e, b1, cache)
-                    | (.ok os, b1) => (selectMember os limits off c num idx, b1, (c, os) :: cache)
+                    | (.ok os, b1) =>
+                      (selectMemberIx (ObjStmIx.of os) limits off c num idx, b1,
+                        cache.insert c (ObjStmIx.of os))
               else (.error (.malformed off
                 "object header does not match the cross-reference entry"), b0, cache)
         else (.error (.malformed off s!"object stream {c} has a non-zero generation"), budget,
@@ -492,7 +516,7 @@ theorem fetchCompressedB_le (pre : Pre) (lookup : Nat → Option XrefEntry) (lim
     all_goals try exact Nat.le_refl _
     by_cases hg : g = 0
     · simp only [hg, ↓reduceIte]
-      rcases hf : cache.find? c with _ | os
+      rcases hf : cache[c]? with _ | x
       · simp only
         have hp0 := Length.parseIndirectResolvedB_le lookup limits bytes fuel off pre budget
         rcases hp : Length.parseIndirectResolvedB lookup limits bytes fuel off pre budget with
@@ -542,7 +566,7 @@ theorem fetchCompressedB_cost (pre : Pre) (lookup : Nat → Option XrefEntry) (l
     all_goals try omega
     by_cases hg : g = 0
     · simp only [hg, ↓reduceIte]
-      rcases hf : cache.find? c with _ | os
+      rcases hf : cache[c]? with _ | x
       · simp only
         have hp0 := Length.parseIndirectResolvedB_cost lookup limits bytes fuel off pre budget
         rcases hp : Length.parseIndirectResolvedB lookup limits bytes fuel off pre budget with
@@ -579,7 +603,12 @@ theorem fetchCompressedB_hit {pre : Pre} {lookup : Nat → Option XrefEntry} {li
     (hc : lookup c = some (.inUse off 0)) (hf : cache.find? c = some os) :
     fetchCompressedB pre lookup limits bytes fuel num budget cache =
       (selectMember os limits off c num idx, budget, cache) := by
-  simp [fetchCompressedB, hn, hne, hc, hf]
+  unfold Cache.find? at hf
+  rcases hx : cache[c]? with _ | x
+  · simp [hx] at hf
+  · simp only [hx, Option.map_some, Option.some.injEq] at hf
+    subst hf
+    simp [fetchCompressedB, hn, hne, hc, hx, selectMemberIx_eq]
 
 /-- **Exact cache**: every cached container `c` is the decode (`decodeObjStm`, unbudgeted) of
 the stream object that the cross-reference entry of `c` points at, read as
@@ -593,8 +622,8 @@ def CacheExact (pre : Pre) (lookup : Nat → Option XrefEntry) (limits : Limits)
 
 /-- The empty cache is exact. -/
 theorem cacheExact_nil (pre : Pre) (lookup : Nat → Option XrefEntry) (limits : Limits)
-    (bytes : ByteArray) (fuel : Nat) : CacheExact pre lookup limits bytes fuel [] := by
-  intro c os h; simp [Cache.find?] at h
+    (bytes : ByteArray) (fuel : Nat) : CacheExact pre lookup limits bytes fuel ∅ := by
+  intro c os h; simp [Cache.find?_empty] at h
 
 /-- **The cache returns what `fetchCompressed` would** (tasks 3.13, 4.5; a-posteriori form):
 with an exact cache, if at least one `Length.allowance` is left after the fetch,
@@ -622,7 +651,7 @@ theorem fetchCompressedB_eq_post {pre : Pre} {lookup : Nat → Option XrefEntry}
     by_cases hg : g = 0
     · subst hg
       simp only [↓reduceIte]
-      rcases hf : cache.find? c with _ | os
+      rcases hf : cache[c]? with _ | x
       · simp only
         have heq := fun hA => Length.parseIndirectResolvedB_eq (lookup := lookup)
           (limits := limits) (bytes := bytes) (fuel := fuel) (pos := off) (pre := pre)
@@ -668,9 +697,11 @@ theorem fetchCompressedB_eq_post {pre : Pre} {lookup : Nat → Option XrefEntry}
               rw [← he hA0]
               rcases r1 with e | os
               · exact ⟨by first | rfl | trivial, hc⟩
-              · refine ⟨by simp only [selectMember]; split <;> rfl, ?_⟩
+              · refine ⟨?_, ?_⟩
+                · simp only [selectMemberIx_eq, ObjStmIx.of, selectMember]
+                  split <;> rfl
                 intro c' os' hf'
-                simp only [Cache.find?] at hf'
+                rw [Cache.find?_insert] at hf'
                 by_cases hk : c = c'
                 · subst hk
                   simp only [↓reduceIte, Option.some.injEq] at hf'
@@ -686,12 +717,15 @@ theorem fetchCompressedB_eq_post {pre : Pre} {lookup : Nat → Option XrefEntry}
             exact ⟨by first | rfl | trivial, hc⟩
       · simp only
         intro _
-        obtain ⟨off', io, r, st0, st, hl', hp, hnum, hgen, hb, hpre, hd⟩ := hc c os hf
+        obtain ⟨off', io, r, st0, st, hl', hp, hnum, hgen, hb, hpre, hd⟩ :=
+          hc c x.os (by simp [Cache.find?, hf])
         rw [hcl] at hl'
         simp only [Option.some.injEq, XrefEntry.inUse.injEq] at hl'
         obtain ⟨rfl, -⟩ := hl'
         simp only [hp, hnum, hgen, and_self, ↓reduceIte, hb, hpre, hd]
-        exact ⟨by simp only [selectMember]; split <;> rfl, hc⟩
+        refine ⟨?_, hc⟩
+        simp only [selectMemberIx_eq, selectMember]
+        split <;> rfl
     · simp only [hg, ↓reduceIte]; exact fun _ => ⟨by first | rfl | trivial, hc⟩
 
 /-- **The cache returns what `fetchCompressed` would** (a-priori form, *restated by task
@@ -722,9 +756,12 @@ theorem fetchCompressedB_depth {pre : Pre} {lookup : Nat → Option XrefEntry} {
     split at hm
     · exact getObject_depth hm
     · cases hm
+  have hx : ∀ x off c idx, selectMemberIx x limits off c num idx = .ok o →
+      o.depth ≤ limits.maxObjectDepth := fun x off c idx hm =>
+    hs x.os off c idx (by rw [← selectMemberIx_eq]; exact hm)
   unfold fetchCompressedB at h
   repeat' split at h
-  all_goals first | cases h | exact hs _ _ _ _ h
+  all_goals first | cases h | exact hx _ _ _ _ h
 
 /-! ## Tests -/
 
@@ -838,14 +875,14 @@ results, the budget left and the cached containers. -/
 private def fcb (lookup : Nat → Option XrefEntry) (b : ByteArray) (n : Nat) (nums : List Nat) :
     List (Sum String PdfObject) × Nat × List Nat :=
   let (rs, bud, cache) := nums.foldl (init := (([] : List (Sum String PdfObject)),
-      (⟨n⟩ : Filter.Budget), ([] : Cache)))
+      (⟨n⟩ : Filter.Budget), (∅ : Cache)))
     fun (rs, bud, cache) num =>
       let (r, bud', cache') := fetchCompressedB Pre.id lookup Limits.default b 100 num bud cache
       let r' : Sum String PdfObject := match r with
         | .ok o => .inr o
         | .error e => .inl (errS e)
       (rs ++ [r'], bud', cache')
-  (rs, bud.remaining, cache.map Prod.fst)
+  (rs, bud.remaining, cache.keys)
 
 -- one decode of container 20 (41 bytes charged), then three cache hits; only it is cached
 #guard fcb lookup20 file20 1000 [10, 11, 12, 13] ==
