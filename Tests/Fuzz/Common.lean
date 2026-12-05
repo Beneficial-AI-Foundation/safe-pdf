@@ -218,6 +218,33 @@ def looksPdf (b : ByteArray) : Bool :=
   let pat : List UInt8 := "%PDF-".toUTF8.toList
   (List.range pre.length).any fun i => (pre.drop i).take pat.length == pat
 
+/-- The stream objects of one opened seed file, at most `perFile`, in object-number order. When
+the file also opens as a document, `w` is that document with one object-stream window
+(`Doc.withWindow`, 13.53) and every fetch goes through it: a plain `OpenDoc.getObject` loop
+decodes a compressed object's container at every fetch (`objstm-redecode.pdf`: about 11 minutes
+in each of the `filters` and `fonts` targets). Same objects (`Doc.getObjectC_eq`,
+`Doc.withWindow_eq`), so the harvested streams are unchanged. `w` is an argument (evaluated once
+per file), not a `let` captured by a closure, which compiled code may rebuild per call (13.28). -/
+@[noinline] def harvestFile (lim : Limits) (perFile : Nat) (d : Core.Open.OpenDoc)
+    (w : Option Core.Doc.Doc) : Array SafePdf.Stream := Id.run do
+  let mut out := #[]
+  let mut n := 0
+  for (num, e) in d.index do
+    if n ≥ perFile then break
+    let gen := match e with
+      | .inUse _ g => g
+      | _ => 0
+    match e with
+    | .free .. => pure ()
+    | _ =>
+      let r := match w with
+        | some doc => doc.getObjectC lim num gen
+        | none => d.getObject lim num gen
+      if let .ok (.stream s) := r then
+        out := out.push s
+        n := n + 1
+  return out
+
 /-- The stream objects of the seed PDFs that open (strictly or repaired), at most `perFile`
 per file, in object-number order: material for the filter and font targets. -/
 def harvestStreams (files : Array (System.FilePath × ByteArray)) (perFile : Nat := 400) :
@@ -229,18 +256,7 @@ def harvestStreams (files : Array (System.FilePath × ByteArray)) (perFile : Nat
     match Core.Open.openFile lim b with
     | .error _ => pure ()
     | .ok d =>
-      let mut n := 0
-      for (num, e) in d.index do
-        if n ≥ perFile then break
-        let gen := match e with
-          | .inUse _ g => g
-          | _ => 0
-        match e with
-        | .free .. => pure ()
-        | _ =>
-          if let .ok (.stream s) := d.getObject lim num gen then
-            out := out.push s
-            n := n + 1
+      out := out ++ harvestFile lim perFile d ((Core.Doc.openDoc lim b).toOption.map (·.withWindow))
   return out
 
 /-- The value of key `k` of a stream dictionary. -/

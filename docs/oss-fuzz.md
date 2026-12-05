@@ -86,6 +86,8 @@ counted as `known` (not failures).
 | long | `worker` | 108 | 20260128 | 45.4 s | 139 MB | `5ff30fa2e5f29f78` | — |
 | long | `writer` | 6 | 20260128 | 51.3 s | (host + marks) | `7a5c382816ad335b` | F5 |
 
+Update 2026-12-05 (task 13.41): F1 is fixed (the XFDF export keeps a note's stored icon box), so the `xfdf` runs above now meet no known finding (smoke input hash unchanged, `e8488f658ce3194e`, known 0); the fuzzer counts a re-import that adds marks as a violation again.
+
 Smoke in all: 12,800 iterations, 17.9 s; long in all: 2,896 iterations, 566 s. In a long run the
 time limit ends each target, so its iteration counts and hashes depend on the machine's speed;
 the smoke hashes do not.
