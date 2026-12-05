@@ -972,9 +972,9 @@ private def bi1 : String := "BI /W 4 /H 1 /CS /G /BPC 8 /F /AHx ID 00ff> EI Q"
   some [97, 32, 69, 73]
 #guard ((tk "BI /IM true /W 9 /H 2 ID abcd EI").ops[0]?.map (·.data.size)) == some 4
 #guard (Ops.expandInline [(Name.ofString "CS", .array [.name (Name.ofString "I"),
-    .name (Name.ofString "RGB"), .int 1, .string [0, 0, 0, 255, 255, 255]])]) ==
+    .name (Name.ofString "RGB"), .int 1, .string [0, 0, 0, 255, 255, 255].toByteArray])]) ==
   [(Name.ofString "ColorSpace", .array [.name (Name.ofString "Indexed"),
-    .name (Name.ofString "DeviceRGB"), .int 1, .string [0, 0, 0, 255, 255, 255]])]
+    .name (Name.ofString "DeviceRGB"), .int 1, .string [0, 0, 0, 255, 255, 255].toByteArray])]
 #guard (Ops.tokenize { maxOpsPerPage := 2 } "q q q".toUTF8).truncated
 #guard (Ops.tokenize { maxOpsPerPage := 2 } "q q q".toUTF8).ops.size == 2
 

@@ -372,7 +372,7 @@ def readOC {σ : Type} (src : Source σ) (s : σ) (cat : Dict) (limits : Limits 
   let (st, s) := Doc.OptionalContent.defaultState (Run.resolve src) limits s cat
   let (da, s) := match resolveOpt src s (Dict.get? cat (nm "AcroForm")) with
     | (.dict af, s) => match resolveOpt src s (Dict.get? af (nm "DA")) with
-      | (.string b, s) => (b, s)
+      | (.string b, s) => (byteList b, s)
       | (_, s) => ([], s)
     | (_, s) => ([], s)
   ({ state := st, acroDA := da }, s)
@@ -2012,7 +2012,7 @@ def inheritGet {σ : Type} (src : Source σ) (k : Name) : Nat → Dict → σ �
 def strOf {σ : Type} (src : Source σ) (s : σ) : Option PdfObject → List UInt8 × σ
   | none => ([], s)
   | some o => match Run.resolve src s o with
-    | (.string b, s) => (b, s)
+    | (.string b, s) => (byteList b, s)
     | (_, s) => ([], s)
 
 /-- An integer value (`pdf_dict_get_int`: a real is truncated; anything else 0). -/
@@ -2148,12 +2148,12 @@ def synthesize {σ : Type} (src : Source σ) (s : σ) (ad : Dict) (sub : Name) (
       let text := (textOf contents).take maxSynthText
       let (c, res, r) := match rcO, dsO with
         | .string rc, ds =>
-          let dsT := match ds with | .string b => textOf b | _ => []
-          freeTextAp st orect (richText true ((textOf rc).take maxSynthText)) qn da rd rot cl leO
+          let dsT := match ds with | .string b => textOf (byteList b) | _ => []
+          freeTextAp st orect (richText true ((textOf (byteList rc)).take maxSynthText)) qn da rd rot cl leO
             (some (richStyle da.size dsT))
         | _, .string ds =>
           freeTextAp st orect (richText false text) qn da rd rot cl leO
-            (some (richStyle da.size (textOf ds)))
+            (some (richStyle da.size (textOf (byteList ds))))
         | _, _ => freeTextAp st orect text qn da rd rot cl leO
       (some (c, res, r, none), s)
     else if sub = nm "Stamp" then

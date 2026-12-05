@@ -1193,11 +1193,54 @@ def saveMarksPagesP : Probe :=
     else (false, 0)
 
 
+/-! ## Probe added by 13.67b
+
+**Long strings.** A string token used to be decoded into a `List UInt8` (24 bytes of heap per
+decoded byte, plus the reversed accumulator), so one large string in a page dictionary made the
+whole document cost 25 bytes per byte. Strings are now `ByteArray`s (`Token.litString`,
+`Token.hexString`, `PdfObject.string`), decoded by `Lex.tokenOfS` into an array pre-sized from an
+allocation-free scan (`Lex.litEnd`, `Lex.hexEnd`). Memory (peak resident set of `inspect FILE
+VIEW`, binaries run directly) for a 64 MiB string in a page dictionary: literal `(lll…)`
+1,670,048 KB (`pages`) / 1,670,944 KB (`text`) / 1,670,960 KB (`raster`) before, about 205 MB
+after; hex `<444…>` (32 MiB decoded) 884,496 / 885,040 / 890,192 KB before, about 205 MB after;
+the same file without the string costs about 203 MB (the input and the runtime). A string shown
+in a content stream still goes through the list-based `TextPart.str` (follow-up 13.67c).
+
+The probe: a literal string of `n` bytes and a hex string of `n` digits in a page dictionary
+(`Api.openBytes` accepts the document; `ObjParse.parseObject` on the dictionary gives payloads
+of `n` and `n / 2` bytes) and as `Tj` operands in a content stream (`Ops.tokenize`: two text
+operators, no warning). -/
+
+/-- The probe of task 13.67b: an `n`-byte literal string and an `n`-digit hex string in a page
+dictionary and in a content stream. -/
+def longStringP : Probe where
+  name := "long-string-payload"
+  entry := "Api.openBytes, ObjParse.parseObject, Ops.tokenize"
+  n0 := 100000
+  maxN := 8000000
+  setup n :=
+    let lit := "(" ++ String.ofList (List.replicate n 'l') ++ ")"
+    let hex := "<" ++ String.ofList (List.replicate n '4') ++ ">"
+    let dict := s!"<< /X {lit} /Y {hex} >>".toUTF8
+    let doc := page1 "[0 0 612 792]" "q 10 10 m Q" (pageExtra := s!"/X {lit} /Y {hex}")
+    let content := s!"BT /F1 12 Tf {lit} Tj {hex} Tj ET".toUTF8
+    prep (doc, dict, content) fun (doc, dict, content) =>
+      let opened := match Api.openBytes doc {} with
+        | .ok d => d.pageCount == 1
+        | .error _ => false
+      let sizes := match ObjParse.parseObject {} dict 0 with
+        | .ok (.dict [(_, .string a), (_, .string b)], _) => (a.size, b.size)
+        | _ => (0, 0)
+      let r := Content.Ops.tokenize {} content
+      (opened && sizes == (n, n / 2) && r.ops.size == 5 && r.warnings == 0,
+        sizes.1 + sizes.2 + r.ops.size)
+
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
     cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP,
-    longNumberP] ++ probes1358 ++ [writeMarksObjStmP, longTokensP] ++ [saveMarksPagesP]
+    longNumberP] ++ probes1358 ++ [writeMarksObjStmP, longTokensP] ++ [saveMarksPagesP, longStringP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

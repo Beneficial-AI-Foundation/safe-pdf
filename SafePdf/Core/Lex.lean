@@ -77,7 +77,11 @@ read, `regularFor_eq`) before decoding it; `tokenOfF` refuses an over-long keywo
 suffix, so `badEnd` jumps over the run of a long keyword or name at once. Proven: `regularFor_eq`,
 `nameRun_length`, `classifyRun_len`, `tokenOf_len`, `next_len`, `lexAll_len` (every lexed keyword
 has at most `maxKeywordLen` bytes and every name at most `maxNameLen`, `LenBounded`). Literal and
-hex strings stay unbounded here: their payload is a `List UInt8` in `Token` and `PdfObject`.
+hex strings stay unbounded (real files carry large strings): since task 13.67b their payload is a
+`ByteArray` in `Token` and `PdfObject`, and the compiled lexer decodes a string into an array
+pre-sized from an allocation-free scan (`tokenOfS`, reached from `tokenOfF`; `litStrB_eq`,
+`hexStrB_eq`, `tokenOfS_eq`), one byte per decoded byte: a 64 MiB literal string in a page
+dictionary costs about 205 MB for the whole run of `inspect` instead of 1.67 GB.
 -/
 
 namespace SafePdf.Core.Lex
@@ -347,13 +351,13 @@ def tokenOf (bytes : ByteArray) (p : Nat) (b : UInt8) : Except LexError (Option 
   else if b == 125 then .ok (some (.braceClose, p + 1))
   else if b == 60 then
     if bytes[p + 1]? == some 60 then .ok (some (.dictOpen, p + 2))
-    else liftAt p .hexString (hexStr bytes (p + 1) none [])
+    else liftAt p (fun s => .hexString s.toByteArray) (hexStr bytes (p + 1) none [])
   else if b == 62 then
     if bytes[p + 1]? == some 62 then .ok (some (.dictClose, p + 2))
     else .error { offset := p, kind := .unexpectedDelimiter }
   else if b == 40 then
     match litStr bytes (p + 1) 1 [] with
-    | some (s, q) => .ok (some (.litString s, q))
+    | some (s, q) => .ok (some (.litString s.toByteArray, q))
     | none => .error { offset := p, kind := .unterminatedString }
   else if b == 41 then .error { offset := p, kind := .unexpectedDelimiter }
   else if b == 47 then
@@ -481,6 +485,160 @@ theorem kwStart_facts : ∀ b : UInt8, kwStart b = true →
     (b == 47) = false ∧ (b == 43 || b == 45 || b == 46 || isDigit b) = false := by
   decide
 
+/-- The end of a literal string body: `litStr` without the decoded bytes (the same steps;
+`litStr_map_snd`). `none` means unterminated. -/
+def litEnd (bytes : ByteArray) (pos depth : Nat) : Option Nat :=
+  if h : pos < bytes.size then
+    let b := bytes[pos]
+    if b == 92 then
+      if h1 : pos + 1 < bytes.size then
+        let r := escapeAt bytes (pos + 1) bytes[pos + 1]
+        litEnd bytes r.2 depth
+      else none
+    else if b == 40 then litEnd bytes (pos + 1) (depth + 1)
+    else if b == 41 then
+      if depth ≤ 1 then some (pos + 1)
+      else litEnd bytes (pos + 1) (depth - 1)
+    else if b == 13 then
+      litEnd bytes (if bytes[pos + 1]? == some 10 then pos + 2 else pos + 1) depth
+    else litEnd bytes (pos + 1) depth
+  else none
+termination_by bytes.size - pos
+decreasing_by
+  all_goals first
+    | omega
+    | (have := lt_escapeAt bytes (pos + 1) bytes[pos + 1]; omega)
+    | (split <;> omega)
+
+/-- Position of the first `>` from `pos`: a capacity hint for `hexStrB` (task 13.67b), read
+without allocating. -/
+def hexEnd (bytes : ByteArray) (pos : Nat) : Option Nat :=
+  if h : pos < bytes.size then
+    if bytes[pos] == 62 then some pos else hexEnd bytes (pos + 1)
+  else none
+termination_by bytes.size - pos
+
+/-! ## Packed string payloads (task 13.67b)
+
+`Token.litString`/`hexString` carry a `ByteArray`. `tokenOf` (the reference, proved against the
+spec lexer) decodes into a `List UInt8` and packs it; the compiled lexer (`tokenOfF`, through
+`tokenOfS`) decodes straight into a byte array pre-sized from an allocation-free scan (`litEnd`,
+`hexEnd`), so a decoded string costs one byte per byte instead of a list cell (24 bytes) plus its
+reversed copy. A doubling `push` without the hint would peak at about three times the final
+size. The capacity is only a runtime hint: `ByteArray.emptyWithCapacity c` is definitionally
+`ByteArray.empty`. -/
+
+/-- Push an optional byte onto a packed accumulator. -/
+def pushOptB (o : Option UInt8) (acc : ByteArray) : ByteArray :=
+  match o with
+  | some x => acc.push x
+  | none => acc
+
+/-- `litStr` onto a packed accumulator (`litStrB_eq`). -/
+def litStrB (bytes : ByteArray) (pos depth : Nat) (acc : ByteArray) :
+    Option (ByteArray × Nat) :=
+  if h : pos < bytes.size then
+    let b := bytes[pos]
+    if b == 92 then
+      if h1 : pos + 1 < bytes.size then
+        let r := escapeAt bytes (pos + 1) bytes[pos + 1]
+        litStrB bytes r.2 depth (pushOptB r.1 acc)
+      else none
+    else if b == 40 then litStrB bytes (pos + 1) (depth + 1) (acc.push b)
+    else if b == 41 then
+      if depth ≤ 1 then some (acc, pos + 1)
+      else litStrB bytes (pos + 1) (depth - 1) (acc.push b)
+    else if b == 13 then
+      litStrB bytes (if bytes[pos + 1]? == some 10 then pos + 2 else pos + 1) depth (acc.push 10)
+    else litStrB bytes (pos + 1) depth (acc.push b)
+  else none
+termination_by bytes.size - pos
+decreasing_by
+  all_goals first
+    | omega
+    | (have := lt_escapeAt bytes (pos + 1) bytes[pos + 1]; omega)
+    | (split <;> omega)
+
+/-- `hexStr` onto a packed accumulator (`hexStrB_eq`). -/
+def hexStrB (bytes : ByteArray) (pos : Nat) (hi : Option UInt8) (acc : ByteArray) :
+    Except LexErrorKind (ByteArray × Nat) :=
+  if h : pos < bytes.size then
+    let b := bytes[pos]
+    if b == 62 then .ok (pushOptB (hi.map (· * 16)) acc, pos + 1)
+    else if isWhite b then hexStrB bytes (pos + 1) hi acc
+    else
+      match hexVal? b with
+      | some v =>
+        match hi with
+        | none => hexStrB bytes (pos + 1) (some v) acc
+        | some x => hexStrB bytes (pos + 1) none (acc.push (x * 16 + v))
+      | none => .error .badHexDigit
+  else .error .unterminatedHexString
+termination_by bytes.size - pos
+
+/-- `pushOptB` against `pushOpt` on the reversed list. -/
+theorem pushOptB_rev (o : Option UInt8) (acc : ByteArray) :
+    (pushOptB o acc).data.toList.reverse = pushOpt o acc.data.toList.reverse := by
+  cases o <;> simp [pushOptB, pushOpt]
+
+/-- **`litStrB` is `litStr`**, packed. -/
+theorem litStrB_eq (bytes : ByteArray) (pos depth : Nat) (acc : ByteArray) :
+    litStrB bytes pos depth acc =
+      (litStr bytes pos depth acc.data.toList.reverse).map (fun r => (r.1.toByteArray, r.2)) := by
+  -- the rewrite rules as hypotheses: each case uses a different subset (`simp_all` picks them
+  -- up), so a `simp_all [..]` list would trip the unused-argument linter
+  have := @pushOptB_rev; have := @data_toList_push; have := @toByteArray_data_toList
+  fun_induction litStrB bytes pos depth acc <;> (conv => rhs; rw [litStr]) <;>
+    (try simp_all +zetaDelta) <;> (repeat' split) <;> first | omega | simp_all +zetaDelta
+
+/-- **`hexStrB` is `hexStr`**, packed. -/
+theorem hexStrB_eq (bytes : ByteArray) (pos : Nat) (hi : Option UInt8) (acc : ByteArray) :
+    hexStrB bytes pos hi acc =
+      (hexStr bytes pos hi acc.data.toList.reverse).map (fun r => (r.1.toByteArray, r.2)) := by
+  fun_induction hexStrB bytes pos hi acc
+  case case6 p hi acc h =>
+    rw [hexStr]; simp [show ¬ p < bytes.size by omega, Except.map]
+  all_goals (conv => rhs; rw [hexStr])
+  all_goals simp_all +zetaDelta [Except.map]
+  all_goals rw [← pushOptB_rev, List.reverse_reverse, toByteArray_data_toList]
+
+/-- The string branches of `tokenOf` with packed accumulators, pre-sized from an
+allocation-free scan (task 13.67b; `tokenOfS_eq`). -/
+def tokenOfS (bytes : ByteArray) (p : Nat) (b : UInt8) : Except LexError (Option (Token × Nat)) :=
+  if b == 40 then
+    let cap := match litEnd bytes (p + 1) 1 with | some e => e - p | none => 0
+    match litStrB bytes (p + 1) 1 (ByteArray.emptyWithCapacity cap) with
+    | some (s, q) => .ok (some (.litString s, q))
+    | none => .error { offset := p, kind := .unterminatedString }
+  else if b == 60 && bytes[p + 1]? != some 60 then
+    let cap := match hexEnd bytes (p + 1) with | some e => (e - p) / 2 + 1 | none => 0
+    match hexStrB bytes (p + 1) none (ByteArray.emptyWithCapacity cap) with
+    | .ok (s, q) => .ok (some (.hexString s, q))
+    | .error k => .error { offset := p, kind := k }
+  else tokenOf bytes p b
+
+/-- **`tokenOfS` is `tokenOf`.** -/
+theorem tokenOfS_eq (bytes : ByteArray) (p : Nat) (b : UInt8) :
+    tokenOfS bytes p b = tokenOf bytes p b := by
+  unfold tokenOfS
+  split
+  · rename_i h40
+    simp at h40; subst h40
+    have e : ∀ c, litStrB bytes (p + 1) 1 (ByteArray.emptyWithCapacity c) =
+        (litStr bytes (p + 1) 1 []).map (fun r => (r.1.toByteArray, r.2)) := fun c =>
+      litStrB_eq ..
+    simp only [e]; simp only [tokenOf]
+    cases litStr bytes (p + 1) 1 [] <;> simp
+  · split
+    · rename_i _ h60
+      simp at h60; obtain ⟨rfl, h2⟩ := h60
+      have e : ∀ c, hexStrB bytes (p + 1) none (ByteArray.emptyWithCapacity c) =
+          (hexStr bytes (p + 1) none []).map (fun r => (r.1.toByteArray, r.2)) := fun c =>
+        hexStrB_eq ..
+      simp only [e]; simp only [tokenOf]
+      cases hexStr bytes (p + 1) none [] <;> simp [h2, liftAt, Except.map]
+    · rfl
+
 /-- **`tokenOf` that refuses an over-long number run after reading `maxNumberLen` bytes of it**
 (task 13.61), and an over-long keyword run after reading `maxKeywordLen` bytes of it (task
 13.64), instead of building the run's list first. Equal to `tokenOf` (`tokenOfF_eq`); the
@@ -490,7 +648,7 @@ def tokenOfF (bytes : ByteArray) (p : Nat) (b : UInt8) : Except LexError (Option
     .error { offset := p, kind := .badNumber }
   else if kwStart b && regularFor bytes (p + 1) maxKeywordLen then
     .error { offset := p, kind := .badNumber }
-  else tokenOf bytes p b
+  else tokenOfS bytes p b
 
 /-- **`tokenOfF` is `tokenOf`.** -/
 theorem tokenOfF_eq (bytes : ByteArray) (p : Nat) (b : UInt8) :
@@ -513,7 +671,7 @@ theorem tokenOfF_eq (bytes : ByteArray) (p : Nat) (b : UInt8) :
       have hl : maxKeywordLen < (runList bytes (p + 1)).length + 1 := by omega
       simp [tokenOf, h91, h93, h123, h125, h60, h62, h40, h41, h47, readRun_eq, runToken,
         classifyRun, hn, hl]
-    · rfl
+    · exact tokenOfS_eq bytes p b
 
 /-- The compiler runs `tokenOfF` for `tokenOf` (`tokenOfF_eq`); placed before `tokenAt`, the
 first compiled caller. -/
@@ -672,30 +830,6 @@ list of every byte to the end of the input first (three machine words per byte, 
 3.2 GB before task 13.52, 341 MB after (input 64 MiB + table 256 MiB).
 -/
 
-/-- The end of a literal string body: `litStr` without the decoded bytes (the same steps;
-`litStr_map_snd`). `none` means unterminated. -/
-def litEnd (bytes : ByteArray) (pos depth : Nat) : Option Nat :=
-  if h : pos < bytes.size then
-    let b := bytes[pos]
-    if b == 92 then
-      if h1 : pos + 1 < bytes.size then
-        let r := escapeAt bytes (pos + 1) bytes[pos + 1]
-        litEnd bytes r.2 depth
-      else none
-    else if b == 40 then litEnd bytes (pos + 1) (depth + 1)
-    else if b == 41 then
-      if depth ≤ 1 then some (pos + 1)
-      else litEnd bytes (pos + 1) (depth - 1)
-    else if b == 13 then
-      litEnd bytes (if bytes[pos + 1]? == some 10 then pos + 2 else pos + 1) depth
-    else litEnd bytes (pos + 1) depth
-  else none
-termination_by bytes.size - pos
-decreasing_by
-  all_goals first
-    | omega
-    | (have := lt_escapeAt bytes (pos + 1) bytes[pos + 1]; omega)
-    | (split <;> omega)
 
 /-- `litEnd` is the end position `litStr` returns. -/
 theorem litStr_map_snd (bytes : ByteArray) (pos depth : Nat) (acc : List UInt8) :
@@ -1899,16 +2033,16 @@ private def bs (s : String) : List UInt8 := s.toUTF8.toList
   some [.keyword (bs "true"), .keyword (bs "obj"), .keyword (bs "R"), .keyword (bs "a+b")]
 #guard toks "1 0 R/x" = some [.int 1, .int 0, .keyword (bs "R"), .name ⟨bs "x"⟩]
 -- Rule 4: literal strings
-#guard toks "(a(b)c)" = some [.litString (bs "a(b)c")]
-#guard toks "(\\n\\r\\t\\b\\f\\(\\)\\\\)" = some [.litString [10, 13, 9, 8, 12, 40, 41, 92]]
-#guard toks "(\\101\\0053\\7\\777)" = some [.litString [65, 5, 51, 7, 255]]
-#guard toks "(a\\\r\nb\\\rc\\\nd\\q)" = some [.litString (bs "abcdq")]
-#guard toks "(a\r\nb\rc\nd)" = some [.litString (bs "a\nb\nc\nd")]
+#guard toks "(a(b)c)" = some [.litString (bs "a(b)c").toByteArray]
+#guard toks "(\\n\\r\\t\\b\\f\\(\\)\\\\)" = some [.litString [10, 13, 9, 8, 12, 40, 41, 92].toByteArray]
+#guard toks "(\\101\\0053\\7\\777)" = some [.litString [65, 5, 51, 7, 255].toByteArray]
+#guard toks "(a\\\r\nb\\\rc\\\nd\\q)" = some [.litString (bs "abcdq").toByteArray]
+#guard toks "(a\r\nb\rc\nd)" = some [.litString (bs "a\nb\nc\nd").toByteArray]
 #guard err "x (ab(c)" = some ⟨2, .unterminatedString⟩
 #guard err "(a\\" = some ⟨0, .unterminatedString⟩
 -- Rule 5: hex strings
-#guard toks "<48 65\n6C6c6F>" = some [.hexString (bs "Hello")]
-#guard toks "<7> <>" = some [.hexString [0x70], .hexString []]
+#guard toks "<48 65\n6C6c6F>" = some [.hexString (bs "Hello").toByteArray]
+#guard toks "<7> <>" = some [.hexString [0x70].toByteArray, .hexString [].toByteArray]
 #guard err "<4g>" = some ⟨0, .badHexDigit⟩
 #guard err "  <41" = some ⟨2, .unterminatedHexString⟩
 -- Rule 6: names
@@ -1926,8 +2060,8 @@ private def bs (s : String) : List UInt8 := s.toUTF8.toList
 #guard nextS "  [1" 4 = some none
 #guard nextS "  [1" 9 = some none
 #guard nextS "x <<" 1 = some (some (.dictOpen, 4))
-#guard nextS "(a) " 0 = some (some (.litString (bs "a"), 3))
-#guard nextS "<41>x" 0 = some (some (.hexString [0x41], 4))
+#guard nextS "(a) " 0 = some (some (.litString (bs "a").toByteArray, 3))
+#guard nextS "<41>x" 0 = some (some (.hexString [0x41].toByteArray, 4))
 #guard nextS "/ab cd" 0 = some (some (.name ⟨bs "ab"⟩, 3))
 
 -- Task 13.47: `nextT` (literal-end table) agrees with `next`
@@ -2023,6 +2157,34 @@ private def tokK (s : String) : Bool :=
 #guard badEnd ("/" ++ ks 1000).toUTF8 1 = 1 + 1000 - maxKeywordLen
 #guard [ks 300, "/" ++ ks 300 ++ " x", ks 256 ++ sevens 10, sevens 10 ++ ks 300].all badOk
 #guard [sevens 300, "+" ++ sevens 300, "1." ++ sevens 300 ++ ".", sevens 256 ++ "a"].all badOk
+
+-- Task 13.67b: the packed, pre-sized string scanners (`tokenOfS`, the compiled path) against the
+-- list scanners they are proved equal to (`litStr`, `hexStr`, run directly here: `tokenOf`
+-- itself compiles to `tokenOfS`): escapes, nesting, CR LF, odd hex digit counts, unterminated
+-- and bad input
+private def litS (s : String) : Bool :=
+  let b := s.toUTF8
+  match tokenOfS b 0 40, litStr b 1 1 [] with
+  | .ok (some (.litString x, q)), some (l, q') => x == l.toByteArray && q == q'
+  | .error e, none => e == ⟨0, .unterminatedString⟩
+  | _, _ => false
+private def hexS (s : String) : Bool :=
+  let b := s.toUTF8
+  match tokenOfS b 0 60, hexStr b 1 none [] with
+  | .ok (some (.hexString x, q)), .ok (l, q') => x == l.toByteArray && q == q'
+  | .error e, .error k => e == ⟨0, k⟩
+  | _, _ => false
+#guard ["()", "(a)", "(a(b)c)", "(a\\)b)", "(\\n\\r\\t\\b\\f\\(\\)\\\\)", "(\\101\\0053\\7\\777)",
+  "(a\\\r\nb\\\rc\\\nd\\q)", "(a\r\nb\rc\nd)", "(a\r", "(\r\n)", "((()))x", "(ab(c)", "(a\\",
+  "(" ++ ks 1000 ++ ")", "(" ++ ks 1000].all litS
+#guard ["<>", "<41>", "<7>", "<48 65\n6C6c6F>", "<901FA>", "<4g>", "<41", "<", "< 4 1 2 >x",
+  "<" ++ sevens 1001 ++ ">", "<" ++ sevens 1000].all hexS
+#guard (match tokenOfS "(ab\\051)".toUTF8 0 40 with
+  | .ok (some (.litString x, 8)) => x.size == 3 && byteList x == [97, 98, 41]
+  | _ => false)
+#guard (match tokenOfS "<123>".toUTF8 0 60 with
+  | .ok (some (.hexString x, 5)) => byteList x == [0x12, 0x30]
+  | _ => false)
 
 end Tests
 

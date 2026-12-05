@@ -718,10 +718,10 @@ def exp? {σ : Type} (src : Source σ) (s : σ) (o : PdfObject) : Option Exp × 
 
 /-- The bytes of an `Indexed` lookup table (string, or stream decoded through the source). -/
 def lookupBytes {σ : Type} (src : Source σ) (s : σ) : PdfObject → Option ByteArray × σ
-  | .string b => (some ⟨b.toArray⟩, s)
+  | .string b => (some b, s)
   | .ref n g =>
     match src.fetch s n g with
-    | (.ok (.obj (.string b)), s) => (some ⟨b.toArray⟩, s)
+    | (.ok (.obj (.string b)), s) => (some b, s)
     | (.ok (.stream st), s) =>
       match src.decode s n st with
       | (.ok b, s) => (some b, s)
@@ -937,7 +937,7 @@ def CSInfo.toObj : CSInfo → PdfObject
   | .dev d _ => .name (devName d)
   | .pattern => .name (nm "Pattern")
   | .indexed b hival lut =>
-    .array [.name (nm "Indexed"), .name (devName b), .int hival, .string lut.data.toList]
+    .array [.name (nm "Indexed"), .name (devName b), .int hival, .string lut]
   | .separation a fn =>
     let f : PdfObject := match fn with
       | some e => .dict [(nm "FunctionType", .int 2), (nm "Domain", .array [.int 0, .int 1]),

@@ -64,9 +64,9 @@ inductive Token where
   /-- A real literal, canonical (`Decimal.normalize`d). -/
   | real (d : Decimal)
   /-- A literal string `( … )`, escapes and line ends decoded. -/
-  | litString (bytes : List UInt8)
+  | litString (bytes : ByteArray)
   /-- A hexadecimal string `< … >`, decoded. -/
-  | hexString (bytes : List UInt8)
+  | hexString (bytes : ByteArray)
   /-- A name `/…`, `#xx` sequences decoded. -/
   | name (n : Name)
   /-- `[` -/

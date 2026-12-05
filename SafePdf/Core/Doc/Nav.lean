@@ -163,7 +163,7 @@ structure TreeSpec (K : Type) where
 def nameTree : TreeSpec (List UInt8) where
   entries := "Names"
   keyOf := fun
-    | .string s => some s
+    | .string s => some (byteList s)
     | .name n => some n.bytes
     | _ => none
   le := bytesLe
@@ -958,7 +958,7 @@ def resolveDest (doc : Doc) (limits : Limits) (o : PdfObject) : Target doc.pages
     | some d => .dest d
     | none => .none
   | .name nm => named true nm.bytes
-  | .string s => named false s
+  | .string s => named false (byteList s)
   | _ => .none
 
 /-- Resolve an action (rule N5): `GoTo` resolves its `/D`; `URI` keeps its string; other types
@@ -971,7 +971,7 @@ def resolveAction (doc : Doc) (limits : Limits) (a : PdfObject) : Target doc.pag
       if s = Name.ofString "GoTo" then resolveDest doc limits ((raw ad "D").getD .null)
       else if s = Name.ofString "URI" then
         match getL doc limits ad "URI" with
-        | .string u => if u.length ≤ maxUriBytes then .uri u else .action s.bytes
+        | .string u => if u.size ≤ maxUriBytes then .uri (byteList u) else .action s.bytes
         | _ => .action s.bytes
       else .action s.bytes
     | _ => .none
@@ -1035,7 +1035,7 @@ def resolveDestC (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (o : 
       | some d => .dest d
       | none => .none, c)
   | .name nm => named true nm.bytes
-  | .string s => named false s
+  | .string s => named false (byteList s)
   | _ => (.none, c)
 
 /-- **`resolveDestC` is `resolveDest`**, for every cache. -/
@@ -1058,7 +1058,7 @@ theorem resolveDestC_eq (doc : Doc) (limits : Limits) (c : DestsCache doc limits
   unfold resolveDestC resolveDest
   cases res doc limits o with
   | name nm => exact hn true nm.bytes
-  | string s => exact hn false s
+  | string s => exact hn false (byteList s)
   | array xs => rfl
   | _ => rfl
 
@@ -1072,7 +1072,7 @@ def resolveActionC (doc : Doc) (limits : Limits) (c : DestsCache doc limits) (a 
       if s = Name.ofString "GoTo" then resolveDestC doc limits c ((raw ad "D").getD .null)
       else if s = Name.ofString "URI" then
         match getL doc limits ad "URI" with
-        | .string u => (if u.length ≤ maxUriBytes then .uri u else .action s.bytes, c)
+        | .string u => (if u.size ≤ maxUriBytes then .uri (byteList u) else .action s.bytes, c)
         | _ => (.action s.bytes, c)
       else (.action s.bytes, c)
     | _ => (.none, c)
@@ -1164,7 +1164,7 @@ def outlineItemT (doc : Doc) (limits : Limits) (n g dp : Nat) (nd : Dict)
   num := n
   gen := g
   title := match getL doc limits nd "Title" with
-    | .string s => s
+    | .string s => byteList s
     | _ => []
   target := t
   depth := dp
@@ -1583,7 +1583,7 @@ def rangeOf (doc : Doc) (limits : Limits) (k : Int) (v : PdfObject) : Option Lab
     | .dict ld =>
       some { start := k.toNat, style := styleOf (getL doc limits ld "S"),
              pfx := (match getL doc limits ld "P" with
-               | .string s => s
+               | .string s => byteList s
                | _ => []),
              first := (match getL doc limits ld "St" with
                | .int s => if 1 ≤ s then s.toNat else 1
@@ -2243,11 +2243,11 @@ private def navPdf : ByteArray := mkPdf [
 
 -- Name tree, two levels with `/Limits`: lookups (array, `/D` dictionary), missing name.
 #guard withDoc navPdf fun doc =>
-  tp (resolveDest doc Limits.default (.string (B "alpha"))) == (some 0, some (B "alpha"), some .fit) &&
-  tp (resolveDest doc Limits.default (.string (B "beta"))) == (some 1, some (B "beta"), some .fitB) &&
-  tp (resolveDest doc Limits.default (.string (B "zeta"))) ==
+  tp (resolveDest doc Limits.default (.string (B "alpha").toByteArray)) == (some 0, some (B "alpha"), some .fit) &&
+  tp (resolveDest doc Limits.default (.string (B "beta").toByteArray)) == (some 1, some (B "beta"), some .fitB) &&
+  tp (resolveDest doc Limits.default (.string (B "zeta").toByteArray)) ==
     (some 3, some (B "zeta"), some (.fitV (Dc 5))) &&
-  resolveDest doc Limits.default (.string (B "nope")) == .unresolved (B "nope") &&
+  resolveDest doc Limits.default (.string (B "nope").toByteArray) == .unresolved (B "nope") &&
   -- a name is found in the tree when `/Dests` lacks it
   (tp (resolveDest doc Limits.default (.name (Name.ofString "alpha")))).1 == some 0
 
@@ -2261,7 +2261,7 @@ private def navPdf : ByteArray := mkPdf [
   treeLookup doc Limits.default nameTree (destsRoot doc Limits.default) (B "delta") == none &&
   (treeEntries doc Limits.default nameTree (destsRoot doc Limits.default)).map Prod.fst ==
     [B "alpha", B "beta", B "gamma", B "zeta"] &&
-  tp (resolveDest doc Limits.default (.string (B "gamma"))) ==
+  tp (resolveDest doc Limits.default (.string (B "gamma").toByteArray)) ==
     (some 2, some (B "gamma"), some (.fitR (Dc 1) (Dc 2) (Dc 3) (Dc 4)))
 
 -- Page labels: `/S /r`, then `/S /D /St 1 /P (A-)`.
@@ -2272,16 +2272,16 @@ private def navPdf : ByteArray := mkPdf [
 
 -- URI actions keep their string; a missing or over-long string leaves a bare action.
 #guard withDoc navPdf fun doc => resolveAction doc Limits.default
-    (.dict [(Name.ofString "S", .name (Name.ofString "URI")), (Name.ofString "URI", .string (B "a(b)"))]) ==
+    (.dict [(Name.ofString "S", .name (Name.ofString "URI")), (Name.ofString "URI", .string (B "a(b)").toByteArray)]) ==
   .uri (B "a(b)")
 #guard withDoc navPdf fun doc => resolveAction doc Limits.default
     (.dict [(Name.ofString "S", .name (Name.ofString "URI"))]) == .action (B "URI")
 #guard withDoc navPdf fun doc => resolveAction doc Limits.default
     (.dict [(Name.ofString "S", .name (Name.ofString "URI")),
-            (Name.ofString "URI", .string (List.replicate (maxUriBytes + 1) 0x61))]) == .action (B "URI")
+            (Name.ofString "URI", .string (List.replicate (maxUriBytes + 1) 0x61).toByteArray)]) == .action (B "URI")
 #guard withDoc navPdf fun doc => resolveAction doc Limits.default
     (.dict [(Name.ofString "S", .name (Name.ofString "URI")),
-            (Name.ofString "URI", .string (List.replicate maxUriBytes 0x61))]) ==
+            (Name.ofString "URI", .string (List.replicate maxUriBytes 0x61).toByteArray)]) ==
   .uri (List.replicate maxUriBytes 0x61)
 
 -- Links on page 0: a GoTo link (rect normalized), a URI link kept as an action; the text
@@ -2340,7 +2340,7 @@ private def outlinePdf (items : List String) : ByteArray := mkPdf ([
     "<< /Names [(x) [3 0 R /FitH 7] (y)] /Kids [4 0 R] >>"]) fun doc =>
   let st := treeWalk doc Limits.default nameTree none (destsRoot doc Limits.default)
   st.out.map Prod.fst == [B "x"] && st.warnings == 4 && st.visited == [5, 4] &&
-  tp (resolveDest doc Limits.default (.string (B "x"))) == (some 0, some (B "x"), some (.fitH (Dc 7)))
+  tp (resolveDest doc Limits.default (.string (B "x").toByteArray)) == (some 0, some (B "x"), some (.fitH (Dc 7)))
 
 -- Page labels with an indirect number tree (two levels), letters and a prefix-only range.
 #guard withDoc (mkPdf [

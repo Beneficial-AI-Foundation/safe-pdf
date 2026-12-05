@@ -795,7 +795,7 @@ private def z3 : ByteArray := ⟨#[120, 156, 51, 52, 80, 48, 80, 48, 52, 4, 35, 
 
 private def dictA : PdfObject := .dict [(Name.ofString "A", .int 1)]
 private def arr123 : PdfObject := .array [.int 1, .int 2, .int 3]
-private def strHi : PdfObject := .string "hi".toUTF8.toList
+private def strHi : PdfObject := .string "hi".toUTF8
 
 
 /-- A file holding object stream `20 0 obj` (Flate, the three objects of `raw3`) at offset 0. -/

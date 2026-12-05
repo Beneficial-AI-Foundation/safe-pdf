@@ -422,14 +422,14 @@ structure PState where
 
 /-- The bytes of a string token. -/
 def strBytes? : Token → Option (List UInt8)
-  | .hexString b => some b
-  | .litString b => some b
+  | .hexString b => some (byteList b)
+  | .litString b => some (byteList b)
   | _ => none
 
 /-- A `bfchar`/array destination: UTF-16BE string, or a glyph name. -/
 def dstText? : Token → Option String
-  | .hexString b => some (ofUtf16 b)
-  | .litString b => some (ofUtf16 b)
+  | .hexString b => some (ofUtf16 (byteList b))
+  | .litString b => some (ofUtf16 (byteList b))
   | .name n => some ((glyphToUnicode (glyphNameOf n.bytes)).getD (String.ofList [replacement]))
   | _ => none
 
