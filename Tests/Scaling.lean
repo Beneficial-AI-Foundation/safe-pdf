@@ -1287,12 +1287,62 @@ def longStringP : Probe where
         sizes.1 + sizes.2 + r.ops.size)
 
 
+/-! ## Probe added by 13.67c
+
+**Shown strings.** 13.67b left the strings a content stream shows as lists: `Interp.lastString?`
+and `textPart?` turned the payload into a `List UInt8` for `TextPart.str` even when no font was
+set and nothing was shown, so a 64 MiB literal string in a content stream cost 1,726,800 KB
+(`text`) / 1,740,768 KB (`raster`), hex (32 MiB decoded) 906,272 / 919,904 KB. `TextPart.str`
+now carries the packed payload; `Text.advanceFn` sums one- and two-byte code advances by index
+(`advanceFn_eq_impl`), `SplitKind.codesOf` builds the codes from the array
+(`codesOf_eq_impl`), `Api.textStringOf` decodes from the array onto one `String`
+(`textStringOf_eq_impl`), the printer spells a string in one pass (`tokBytes_eq_fast`), and the
+`objects` view renders strings from the payload (text form: strings over 65,536 bytes show a
+256-byte prefix and their length; the JSON form is written piece by piece). Peak resident
+set after: 270,480 / 273,552 KB (literal), 238,224 / 240,784 KB (hex); the same file with a
+64 MiB comment instead of the string costs 204,944 KB, so the string now adds its payload only.
+The `objects` view of a 64 MiB literal string in a page dictionary: 204,960 KB (text and
+JSON).
+
+The probe: a page whose content stream shows an `n`-byte literal string without a font
+(`Api.pageText`: no glyph), `advanceFn` of the string with a one-byte font (`n` codes of
+Times-Roman `l`, 278/1000 each), `Api.textStringOf` of it (`n` characters), the printer
+(`2n + 2` bytes) and the `objects` view's JSON value (`2n + 4` characters). -/
+
+/-- The probe of task 13.67c: an `n`-byte string shown in a content stream, advanced, decoded,
+printed and rendered. -/
+def shownStringP : Probe where
+  name := "long-string-shown"
+  entry := "Api.pageText, Text.advanceFn, Api.textStringOf, Print.printObj, Objects.jsonValue"
+  n0 := 100000
+  maxN := 8000000
+  setup n :=
+    let lit := "(" ++ String.ofList (List.replicate n 'l') ++ ")"
+    let doc := page1 "[0 0 612 792]" s!"BT 72 720 Td {lit} Tj ET" (resources := "")
+    let bytes := (String.ofList (List.replicate n 'l')).toUTF8
+    let ts : Content.TextState :=
+      { font := some { name := Name.ofString "F1", size := Content.Fixed.ofInt 1 } }
+    prep (doc, bytes) fun (doc, bytes) =>
+      let glyphs := match Api.openBytes doc {} with
+        | .ok d => match Api.pageText d 0 with
+          | .ok t => some t.glyphs.size
+          | .error _ => none
+        | .error _ => none
+      let adv := Text.advanceFn (Text.KeyTable.ofList []) ts bytes
+      let txt := Api.textStringOf bytes
+      let printed := Print.printObj (.string bytes)
+      let json := SafePdf.Shell.Views.Objects.jsonValue (.string bytes)
+      (glyphs == some 0 && adv.raw > 0 && txt.length == n &&
+          printed.length == 2 * n + 2 && json.length == 2 * n + 4,
+        txt.length + printed.length + json.length + adv.raw.toNat % 1000)
+
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
     cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP,
     longNumberP] ++ probes1358 ++ [writeMarksObjStmP, longTokensP] ++ [saveMarksPagesP, longStringP,
-    saveLongTextP]
+    saveLongTextP, shownStringP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do

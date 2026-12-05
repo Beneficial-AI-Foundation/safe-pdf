@@ -36,7 +36,10 @@ MuPDF's substitute Times-Roman (`FontInfo.unknown`, task 6.12). Every collected 
 * **Code splitting** (`SplitKind`): one byte for simple fonts; two bytes for Type0 with
   `Identity-H`/`-V`; for other Type0 fonts the `codespacerange` of an embedded `/Encoding` CMap,
   else of the `/ToUnicode` CMap, else two bytes. Every split concatenates back to the shown
-  string (`SplitKind.codes_flatten`).
+  string (`SplitKind.codes_flatten`). A shown string is the packed operand
+  (`TextPart.str : ByteArray`, task 13.67c); `SplitKind.codesOf` splits it as the codes of its
+  byte list, compiled for one- and two-byte codes straight from the array
+  (`codesOf_eq_impl`).
 * **Widths** (text-space `w0`, glyph width / 1000): `Font.FontMetrics.ofDict` (task 6.4); for a
   simple Type 1 font whose width is unknown there (no `/Widths`, not a standard 14 font) the
   embedded program (`/FontDescriptor /FontFile`, `Font.Type1.parse`, task 6.3) gives the
@@ -84,7 +87,8 @@ MuPDF's substitute Times-Roman (`FontInfo.unknown`, task 6.12). Every collected 
 ## Positions (`runGlyphs`)
 
 The advance handed to the runner (`advanceFn`) is, per code, `((w0 · Tfs) + Tc + Tw?) · Th`
-(`Tw` only for the single-byte code 32), the per-string sum; `TJ` numbers are applied by the
+(`Tw` only for the single-byte code 32), the per-string sum (compiled for one- and two-byte
+codes as a loop over the array that builds no codes, `advanceFn_eq_impl`, task 13.67c); `TJ` numbers are applied by the
 interpreter itself. Extraction recomputes the same sums inside each run: the glyph at text-space
 offset `tx` has its origin at `(tx, Ts)` mapped by `Tm × CTM` (equal to `(0, 0)` mapped by the
 text rendering matrix of §9.4.4), its width is the page-space extent of its advance along its baseline direction, and its
@@ -259,6 +263,95 @@ theorem SplitKind.codes_flatten (k : SplitKind) (bs : List UInt8) : (k.codes bs)
     | cons b bs ih => simpa [SplitKind.codes] using ih
   | two => exact pairs_flatten bs
   | cmap m => exact m.codes_flatten bs
+
+/-- The codes of a packed shown string: `k.codes (byteList a)`. Compiled as `codesOfImpl`. -/
+def SplitKind.codesOf (k : SplitKind) (a : ByteArray) : List (List UInt8) := k.codes (byteList a)
+
+/-- One-byte codes of `a[0], …, a[i-1]` consed onto `acc`, last first. -/
+def onesGo (a : ByteArray) : (i : Nat) → i ≤ a.size → List (List UInt8) → List (List UInt8)
+  | 0, _, acc => acc
+  | i + 1, h, acc => onesGo a i (by omega) ([a[i]] :: acc)
+
+/-- `onesGo` conses the one-byte codes of the first `i` bytes. -/
+theorem onesGo_eq (a : ByteArray) : ∀ (i : Nat) (h : i ≤ a.size) (acc : List (List UInt8)),
+    onesGo a i h acc = SplitKind.one.codes ((byteList a).take i) ++ acc
+  | 0, _, acc => by simp [onesGo, SplitKind.codes]
+  | i + 1, h, acc => by
+    rw [onesGo, onesGo_eq a i _ _, byteList_take_succ a i (by omega)]
+    simp [SplitKind.codes]
+
+/-- `pairs` of a list of even length followed by two bytes. -/
+theorem pairs_append_two : ∀ (l : List UInt8) (x y : UInt8), l.length % 2 = 0 →
+    pairs (l ++ [x, y]) = pairs l ++ [[x, y]]
+  | [], x, y, _ => by simp [pairs]
+  | [_], _, _, h => by simp at h
+  | a :: b :: rest, x, y, h => by
+    simp only [List.cons_append, pairs]
+    rw [pairs_append_two rest x y (by simp at h; omega)]
+
+/-- `pairs` of a list of even length followed by one byte. -/
+theorem pairs_append_one : ∀ (l : List UInt8) (x : UInt8), l.length % 2 = 0 →
+    pairs (l ++ [x]) = pairs l ++ [[x]]
+  | [], x, _ => by simp [pairs]
+  | [_], _, h => by simp at h
+  | a :: b :: rest, x, h => by
+    simp only [List.cons_append, pairs]
+    rw [pairs_append_one rest x (by simp at h; omega)]
+
+/-- Two-byte codes of `a[0], …, a[j-1]` (`j` even) consed onto `acc`, last first. -/
+def twosGo (a : ByteArray) : (j : Nat) → j ≤ a.size → List (List UInt8) → List (List UInt8)
+  | 0, _, acc => acc
+  | 1, _, acc => acc
+  | j + 2, h, acc => twosGo a j (by omega) ([a[j], a[j + 1]] :: acc)
+
+/-- `twosGo` conses the two-byte codes of the first `j` bytes (`j` even). -/
+theorem twosGo_eq (a : ByteArray) : ∀ (j : Nat) (h : j ≤ a.size) (acc : List (List UInt8)),
+    j % 2 = 0 → twosGo a j h acc = pairs ((byteList a).take j) ++ acc
+  | 0, _, acc, _ => by simp [twosGo, pairs]
+  | 1, _, _, hj => by simp at hj
+  | j + 2, h, acc, hj => by
+    rw [twosGo, twosGo_eq a j _ _ (by omega)]
+    have ht : (byteList a).take (j + 2) = (byteList a).take j ++ [a[j], a[j + 1]] := by
+      rw [show j + 2 = (j + 1) + 1 from rfl, byteList_take_succ a (j + 1) (by omega),
+        byteList_take_succ a j (by omega)]
+      simp
+    rw [ht, pairs_append_two _ _ _ (by simp; omega)]
+    simp
+
+/-- `SplitKind.codesOf` without the byte list: one- and two-byte codes straight from the
+array, built from the end; a CMap splits the byte list. -/
+def SplitKind.codesOfImpl (k : SplitKind) (a : ByteArray) : List (List UInt8) :=
+  match k with
+  | .one => onesGo a a.size (Nat.le_refl _) []
+  | .two =>
+    if h : a.size % 2 = 0 then twosGo a a.size (Nat.le_refl _) []
+    else twosGo a (a.size - 1) (by omega) [[a[a.size - 1]'(by omega)]]
+  | .cmap m => m.codes (byteList a)
+
+/-- **The compiler runs `codesOfImpl` for `codesOf`.** -/
+@[csimp] theorem SplitKind.codesOf_eq_impl : @SplitKind.codesOf = @SplitKind.codesOfImpl := by
+  funext k a
+  cases k with
+  | one =>
+    simp only [SplitKind.codesOf, SplitKind.codesOfImpl, onesGo_eq, List.append_nil]
+    rw [List.take_of_length_le (by simp)]
+  | two =>
+    simp only [SplitKind.codesOf, SplitKind.codesOfImpl, SplitKind.codes]
+    split
+    · rw [twosGo_eq a _ _ _ (by omega), List.take_of_length_le (by simp), List.append_nil]
+    · rename_i h
+      rw [twosGo_eq a _ _ _ (by omega), ← pairs_append_one _ _ (by simp; omega)]
+      have hs : a.size - 1 + 1 = a.size := by omega
+      have := byteList_take_succ a (a.size - 1) (by omega)
+      simp only [hs] at this
+      rw [← this, List.take_of_length_le (by simp)]
+  | cmap m => rfl
+
+-- The compiled `codesOf` agrees with the list definition.
+#guard (SplitKind.two.codesOf ⟨#[1,2,3]⟩) == [[1,2],[3]]
+#guard (SplitKind.two.codesOf ⟨#[1,2,3,4]⟩) == [[1,2],[3,4]]
+#guard (SplitKind.one.codesOf ⟨#[1,2,3]⟩) == [[1],[2],[3]]
+
 
 /-! ## Fonts -/
 
@@ -499,13 +592,79 @@ def endTx (fi : FontInfo) (ts : TextState) (size : Fixed) (tx : Fixed) (cs : Lis
     Fixed :=
   cs.foldl (fun t c => Fixed.add t (codeAdvance fi ts size c)) tx
 
+/-- Sum of the one-byte code advances of `a[i], a[i+1], …` from `t`. -/
+def advOnes (fi : FontInfo) (ts : TextState) (size : Fixed) (a : ByteArray) (i : Nat)
+    (t : Fixed) : Fixed :=
+  if h : i < a.size then advOnes fi ts size a (i + 1) (Fixed.add t (codeAdvance fi ts size [a[i]]))
+  else t
+termination_by a.size - i
+
+/-- `advOnes` is `endTx` over the one-byte codes of the bytes from `i` on. -/
+theorem advOnes_eq (fi : FontInfo) (ts : TextState) (size : Fixed) (a : ByteArray) (i : Nat)
+    (t : Fixed) :
+    advOnes fi ts size a i t = endTx fi ts size t (SplitKind.one.codes ((byteList a).drop i)) := by
+  fun_induction advOnes fi ts size a i t with
+  | case1 i t h ih =>
+    rw [ih, byteList_drop a i h]
+    simp [SplitKind.codes, endTx]
+  | case2 i t h =>
+    rw [List.drop_of_length_le (by simp; omega)]
+    simp [SplitKind.codes, endTx]
+
+/-- Sum of the two-byte code advances of `a[i], a[i+1], …` from `t` (a trailing odd byte is a
+code of its own). -/
+def advTwos (fi : FontInfo) (ts : TextState) (size : Fixed) (a : ByteArray) (i : Nat)
+    (t : Fixed) : Fixed :=
+  if h : i + 1 < a.size then
+    advTwos fi ts size a (i + 2) (Fixed.add t (codeAdvance fi ts size [a[i], a[i + 1]]))
+  else if h1 : i < a.size then Fixed.add t (codeAdvance fi ts size [a[i]])
+  else t
+termination_by a.size - i
+
+/-- `advTwos` is `endTx` over the two-byte codes (`pairs`) of the bytes from `i` on. -/
+theorem advTwos_eq (fi : FontInfo) (ts : TextState) (size : Fixed) (a : ByteArray) (i : Nat)
+    (t : Fixed) :
+    advTwos fi ts size a i t = endTx fi ts size t (pairs ((byteList a).drop i)) := by
+  fun_induction advTwos fi ts size a i t with
+  | case1 i t h ih =>
+    rw [ih, byteList_drop a i (by omega), byteList_drop a (i + 1) h]
+    simp [pairs, endTx]
+  | case2 i t h h1 =>
+    rw [byteList_drop a i h1, List.drop_of_length_le (by simp; omega)]
+    simp [pairs, endTx]
+  | case3 i t h h1 =>
+    rw [List.drop_of_length_le (by simp; omega)]
+    simp [pairs, endTx]
+
 /-- The advance the interpreter applies for a shown string (`Config.advance`). -/
-def advanceFn (t : FontTable) (ts : TextState) (bs : List UInt8) : Fixed :=
+def advanceFn (t : FontTable) (ts : TextState) (bs : ByteArray) : Fixed :=
   match ts.font with
   | some f =>
     let fi := t.get f
-    endTx fi ts f.size Fixed.zero (fi.split.codes bs)
+    endTx fi ts f.size Fixed.zero (fi.split.codesOf bs)
   | none => Fixed.zero
+
+/-- `advanceFn` without building the codes: a loop over the array for one- and two-byte
+codes. -/
+def advanceFnImpl (t : FontTable) (ts : TextState) (bs : ByteArray) : Fixed :=
+  match ts.font with
+  | some f =>
+    let fi := t.get f
+    match fi.split with
+    | .one => advOnes fi ts f.size bs 0 Fixed.zero
+    | .two => advTwos fi ts f.size bs 0 Fixed.zero
+    | .cmap m => endTx fi ts f.size Fixed.zero (m.codes (byteList bs))
+  | none => Fixed.zero
+
+/-- **The compiler runs `advanceFnImpl` for `advanceFn`.** -/
+@[csimp] theorem advanceFn_eq_impl : @advanceFn = @advanceFnImpl := by
+  funext t ts bs
+  unfold advanceFn advanceFnImpl
+  split
+  · rename_i f _
+    generalize (t.get f) = fi
+    cases h : fi.split <;> simp [SplitKind.codesOf, SplitKind.codes, h, advOnes_eq, advTwos_eq]
+  · rfl
 
 /-! ### Loading fonts through a `Source` -/
 
@@ -1184,7 +1343,7 @@ theorem offsets_codes (fi : FontInfo) (ts : TextState) (size : Fixed) :
 /-- The bytes shown by the strings of a run, string by string. -/
 def strParts : List TextPart → List (List UInt8)
   | [] => []
-  | .str bs :: rest => bs :: strParts rest
+  | .str bs :: rest => byteList bs :: strParts rest
   | .adjust _ :: rest => strParts rest
 
 /-- Lay out the parts of a run: every code with its offset and advance. -/
@@ -1192,7 +1351,7 @@ def layoutParts (fi : FontInfo) (ts : TextState) (size : Fixed) :
     Fixed → List TextPart → List (List UInt8 × Fixed × Fixed)
   | _, [] => []
   | tx, .str bs :: rest =>
-    let cs := fi.split.codes bs
+    let cs := fi.split.codesOf bs
     offsets fi ts size tx cs ++ layoutParts fi ts size (endTx fi ts size tx cs) rest
   | tx, .adjust a :: rest => layoutParts fi ts size (Fixed.add tx (Interp.adjustTx ts size a)) rest
 
@@ -1202,7 +1361,8 @@ theorem layoutParts_codes (fi : FontInfo) (ts : TextState) (size : Fixed) :
       (layoutParts fi ts size tx ps).map (·.1) = (strParts ps).flatMap fi.split.codes
   | _, [] => rfl
   | tx, .str bs :: rest => by
-    simp [layoutParts, strParts, offsets_codes, layoutParts_codes fi ts size _ rest]
+    simp [layoutParts, strParts, SplitKind.codesOf, offsets_codes,
+      layoutParts_codes fi ts size _ rest]
   | tx, .adjust a :: rest => by
     simp [layoutParts, strParts, layoutParts_codes fi ts size _ rest]
 

@@ -31,6 +31,11 @@ indirect /Length` through `Core.Xref.Length.parseIndirectResolved`, with the sca
 Later definitions of the same `(num, gen)` win (incremental updates): only the last
 occurrence of each pair is shown unless `--all` is given.
 
+**Long strings** (task 13.67c). Strings are rendered from their packed payload onto one
+`String` (no byte list). In the text form a string of more than `stringShowMax` (65,536) bytes
+shows its first `stringPrefixLen` (256) bytes, then ` … <N bytes>`; shorter strings print as
+before. The JSON form always carries the whole string.
+
 **JSON contract** (`--json`, consumed by `Tests/differential/objects.py`, task 1.11): one
 line per indirect object, `{"num": N, "gen": G, "offset": O, "value": V}` or
 `{"num": N, "gen": G, "offset": O, "error": "message"}`, then
@@ -374,6 +379,12 @@ def hexByte (b : UInt8) : String :=
 /-- Lowercase hex of a byte list. -/
 def hexText (bs : List UInt8) : String := String.join (bs.map hexByte)
 
+/-- `acc` followed by the lowercase hex of the bytes `s[0], …, s[stop-1]`, pushed one digit at
+a time onto one string (no byte list; task 13.67c). -/
+def hexPush (acc : String) (s : ByteArray) (stop : Nat) : String :=
+  s.foldl (fun a b => (a.push (hexDigit (b.toNat / 16))).push (hexDigit (b.toNat % 16))) acc 0
+    stop
+
 /-- Does a name byte need `#xx`? Outside 0x21–0x7E, a delimiter, or `#`. -/
 def nameNeedsEscape (b : UInt8) : Bool :=
   b < 0x21 || b > 0x7E || "()<>[]{}/%#".toList.contains (Char.ofNat b.toNat)
@@ -392,7 +403,7 @@ def jsonValue : PdfObject → String
   | .bool b => if b then "true" else "false"
   | .int i => toString i
   | .real d => decimalText d
-  | .string s => jsonString ("b:" ++ hexText (byteList s))
+  | .string s => (hexPush "\"b:" s s.size).push '"'
   | .name n => jsonString (nameText n)
   | .ref n g => jsonString s!"{n} {g} R"
   | .array xs => "[" ++ ", ".intercalate (jsonItems xs) ++ "]"
@@ -423,19 +434,88 @@ def jsonLine (f : Found) : String :=
   | .ok io => jsonObject (head ++ [("value", jsonBody io.body)])
   | .err e => jsonObject (head ++ [("error", jsonString (renderError e))])
 
+/-- Bytes per chunk when a string's hex goes straight to the output (`hexEmit`). -/
+def emitChunk : Nat := 65536
+
+/-- Write the lowercase hex of `s` to `out` in chunks of `emitChunk` bytes, so a huge string
+never becomes one `String` (task 13.67c). -/
+def hexEmit (out : IO.FS.Stream) (s : ByteArray) : IO Unit := do
+  for i in [0:s.size:emitChunk] do
+    out.putStr (s.foldl (fun a b => (a.push (hexDigit (b.toNat / 16))).push
+      (hexDigit (b.toNat % 16))) "" i (min s.size (i + emitChunk)))
+
+mutual
+/-- Write `jsonValue o` to `out` (the same text) without building it: strings go out in hex
+chunks (`hexEmit`), arrays and dictionaries member by member. -/
+def jsonEmit (out : IO.FS.Stream) : PdfObject → IO Unit
+  | .string s => do out.putStr "\"b:"; hexEmit out s; out.putStr "\""
+  | .array xs => do out.putStr "["; jsonEmitItems out true xs; out.putStr "]"
+  | .dict d => do out.putStr "{"; jsonEmitEntries out true d; out.putStr "}"
+  | o => out.putStr (jsonValue o)
+
+/-- Write array items as `jsonItems` joined by `, ` (`first`: no separator before the
+first). -/
+def jsonEmitItems (out : IO.FS.Stream) (first : Bool) : List PdfObject → IO Unit
+  | [] => pure ()
+  | x :: xs => do
+    if !first then out.putStr ", "
+    jsonEmit out x
+    jsonEmitItems out false xs
+
+/-- Write dictionary entries as `jsonEntries` joined by `, `. -/
+def jsonEmitEntries (out : IO.FS.Stream) (first : Bool) : List (Name × PdfObject) → IO Unit
+  | [] => pure ()
+  | (k, v) :: rest => do
+    if !first then out.putStr ", "
+    out.putStr (jsonString (nameText k) ++ ": ")
+    jsonEmit out v
+    jsonEmitEntries out false rest
+end
+
+/-- Write `jsonLine f` and a newline to `out`, the value through `jsonEmit` (task 13.67c: the
+line of an object with a huge string is never built in memory). -/
+def jsonLineEmit (out : IO.FS.Stream) (f : Found) : IO Unit := do
+  match f.outcome with
+  | .ok io =>
+    out.putStr s!"\{\"num\": {f.num}, \"gen\": {f.gen}, \"offset\": {f.offset}, \"value\": "
+    match io.body with
+    | .obj o => jsonEmit out o
+    | .stream st =>
+      out.putStr "{\"stream\": {\"dict\": "
+      jsonEmit out (.dict st.dict)
+      out.putStr s!", \"length\": {st.data.size}}}"
+    out.putStr "}\n"
+  | .err _ => out.putStr (jsonLine f ++ "\n")
+
 /-! ## Text -/
 
-/-- Is every byte printable ASCII (0x20–0x7E)? -/
-def printable (s : List UInt8) : Bool := s.all fun b => 0x20 ≤ b && b ≤ 0x7E
+/-- Is every byte of `s[0], …, s[stop-1]` printable ASCII (0x20–0x7E)? -/
+def printable (s : ByteArray) (stop : Nat) : Bool :=
+  s.foldl (fun ok b => ok && 0x20 ≤ b && b ≤ 0x7E) true 0 stop
 
-/-- Display form of a string: `(text)` (with `\`, `(`, `)` backslash-escaped) when all bytes
-are printable ASCII, else `<hex>`. -/
-def stringText (s : List UInt8) : String :=
-  if printable s then
-    "(" ++ String.join (s.map fun b =>
+/-- Strings of more than this many bytes are shown by their first `stringPrefixLen` bytes and
+their length (task 13.67c), so a huge string does not make a huge line; shorter strings are
+shown in full. -/
+def stringShowMax : Nat := 65536
+
+/-- How many leading bytes of a string over `stringShowMax` are shown. -/
+def stringPrefixLen : Nat := 256
+
+/-- Display form of the bytes `s[0], …, s[stop-1]`: `(text)` (with `\`, `(`, `)`
+backslash-escaped) when all are printable ASCII, else `<hex>`; built on one string. -/
+def stringBody (s : ByteArray) (stop : Nat) : String :=
+  if printable s stop then
+    (s.foldl (fun acc b =>
       let c := Char.ofNat b.toNat
-      if c == '(' || c == ')' || c == '\\' then "\\" ++ c.toString else c.toString) ++ ")"
-  else "<" ++ hexText s ++ ">"
+      if c == '(' || c == ')' || c == '\\' then (acc.push '\\').push c else acc.push c)
+      "(" 0 stop).push ')'
+  else (hexPush "<" s stop).push '>'
+
+/-- Display form of a string: `stringBody` of the whole string up to `stringShowMax` bytes;
+a longer one shows its first `stringPrefixLen` bytes followed by ` … <N bytes>`. -/
+def stringText (s : ByteArray) : String :=
+  if s.size ≤ stringShowMax then stringBody s s.size
+  else stringBody s stringPrefixLen ++ s!" … <{s.size} bytes>"
 
 /-- Single-line text of a scalar; `none` for arrays and dictionaries. -/
 def scalarText : PdfObject → Option String
@@ -443,7 +523,7 @@ def scalarText : PdfObject → Option String
   | .bool b => some (if b then "true" else "false")
   | .int i => some (toString i)
   | .real d => some (decimalText d)
-  | .string s => some (stringText (byteList s))
+  | .string s => some (stringText s)
   | .name n => some (nameText n)
   | .ref n g => some s!"{n} {g} R"
   | .array _ | .dict _ => none
@@ -535,7 +615,8 @@ def view : View where
     let errs := errorCount shown
     let ok := shown.length - errs
     if cfg.json then
-      for f in shown do IO.println (jsonLine f)
+      let out ← IO.getStdout
+      for f in shown do jsonLineEmit out f
       IO.println (jsonObject [("summary", jsonObject [("objects", toString ok),
                                                       ("errors", toString errs)])])
     else

@@ -71,8 +71,8 @@ structure Config where
   limits : Limits := {}
   /-- Horizontal displacement, in text space, of showing a string with the given text state
   (font metrics, `Tc`, `Tw`, `Tz`; ISO 32000-2 §9.4.4). Phase 6 supplies real widths; the
-  default stub returns 0. -/
-  advance : TextState → List UInt8 → Fixed := fun _ _ => Fixed.zero
+  default stub returns 0. The string is the packed operand (task 13.67c). -/
+  advance : TextState → ByteArray → Fixed := fun _ _ => Fixed.zero
 
 instance : Inhabited Config := ⟨{}⟩
 
@@ -211,10 +211,10 @@ def lastName? (o : List PdfObject) : Option Name :=
   | some (.name n) => some n
   | _ => none
 
-/-- The last operand, if a string. -/
-def lastString? (o : List PdfObject) : Option (List UInt8) :=
+/-- The last operand, if a string (its packed payload, task 13.67c). -/
+def lastString? (o : List PdfObject) : Option ByteArray :=
   match o.getLast? with
-  | some (.string s) => some (byteList s)
+  | some (.string s) => some s
   | _ => none
 
 /-! ## Output of one simple operator -/
@@ -394,7 +394,7 @@ def showText (cfg : Config) (c : Core) (parts : List TextPart) (w : Nat) : Out :
 
 /-- A `TJ` array element. -/
 def textPart? : PdfObject → Option TextPart
-  | .string s => some (.str (byteList s))
+  | .string s => some (.str s)
   | o => (num? o).map .adjust
 
 /-! ## Marked content (§14.6, task 6.8d) -/
@@ -627,7 +627,7 @@ def simple (cfg : Config) (c : Core) (op : Op) : Out :=
       match num? aw, num? ac with
       | some aw, some ac =>
         let c1 := setText c { c.gs.text with wordSpacing := aw, charSpacing := ac }
-        showText cfg (nextLine c1) [.str (byteList s)] 0
+        showText cfg (nextLine c1) [.str s] 0
       | _, _ => bad c
     | _ => bad c
   | [100, 48] => ok c -- d0 (Type 3 glyph metrics)
@@ -937,9 +937,9 @@ private def txt : String :=
   "BT /F1 12 Tf 72 700 Td (Hi) Tj [(A) -250 (B)] TJ (C) Tj 0 -14 TD (D) ' ET"
 #guard kinds txt == ["glyphRun", "glyphRun", "glyphRun", "glyphRun"]
 #guard ((item txt 0).bind runOf).map (·.tm) == some (Matrix.translate (fi 72) (fi 700))
-#guard ((item txt 0).bind runOf).map (·.parts) == some [.str [72, 105]]
+#guard ((item txt 0).bind runOf).map (·.parts) == some [.str [72, 105].toByteArray]
 #guard ((item txt 1).bind runOf).map (·.parts) ==
-  some [.str [65], .adjust (fi (-250)), .str [66]]
+  some [.str [65].toByteArray, .adjust (fi (-250)), .str [66].toByteArray]
 -- the TJ adjustment -250 at 12pt moves Tm by 3
 #guard ((item txt 2).bind runOf).map (·.tm) == some (Matrix.translate (fi 75) (fi 700))
 -- TD sets the leading to 14 and ' moves another line down

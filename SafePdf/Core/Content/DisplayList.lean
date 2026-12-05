@@ -144,8 +144,9 @@ def GState.strokeStyle (g : GState) : StrokeStyle :=
 /-- One element of a text-showing operator: a string, or a `TJ` adjustment in thousandths of
 text space (positive moves left/down). `Tj` is a single `str`. -/
 inductive TextPart where
-  /-- Bytes of a string operand (character codes, decoded by the font in Phase 6). -/
-  | str (bytes : List UInt8)
+  /-- Bytes of a string operand (character codes, decoded by the font in Phase 6), packed as
+  the operand's payload (task 13.67c: no per-byte list for a huge shown string). -/
+  | str (bytes : ByteArray)
   /-- A `TJ` number. -/
   | adjust (thousandths : Fixed)
   deriving DecidableEq, Repr, Inhabited
@@ -376,7 +377,7 @@ private def sampleRun : GlyphRun :=
   { font := { name := Name.ofString "F1", size := Fixed.ofInt 12 }, tm := Matrix.translate (Fixed.ofInt 72)
       (Fixed.ofInt 700), ctm := Matrix.identity, charSpacing := Fixed.zero,
     wordSpacing := Fixed.zero, horizScaling := Fixed.ofInt 100, rise := Fixed.zero,
-    renderMode := .fill, parts := [.str "Hi".toUTF8.toList, .adjust (Fixed.ofInt (-250))],
+    renderMode := .fill, parts := [.str "Hi".toUTF8, .adjust (Fixed.ofInt (-250))],
     fill := ({} : GState).fillStyle, stroke := ({} : GState).strokeStyle }
 
 #guard ((Paint.fill .nonzero).items sampleSquare {}).map DisplayItem.kind == ["fillPath"]
