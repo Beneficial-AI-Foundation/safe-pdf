@@ -362,7 +362,18 @@ container stage itself (`Doc.containerOf`), not through the document's slots: fi
 container over its share in the document's slot and then in the window's costs a decode each
 before the fetch decodes it a third time (`Doc.Doc.containerDec`; since task 13.66 the window
 is skipped for a container whose cost hint is over the window share, so twice), 24 decodes for
-the 8 containers of `objstm-overshare.pdf`; with the container stage the pass makes 8 (5 s). -/
+the 8 containers of `objstm-overshare.pdf`; with the container stage the pass makes 8 (5 s).
+
+**Why the pass decodes whole containers (task 13.c6).** The pass needs more than a container's
+header (the `/N` pairs before `/First`): `entryRefMax` takes the references of every member's
+*body* (W3 must hold for a dangling reference inside an object-stream member:
+`Spec.Write.firstNew_getObject`), and the fetch of the last member is valid only if everything
+after it up to the end of the decoded data is white space (`ObjStm.getObject`), so the value
+`firstNew_eq_W` states depends on all the decoded bytes. A decode capped at `/First` would drop
+the members' references (a smaller number, which W3 forbids). Task 13.c6 made the decode itself cheaper instead: back-references
+copied as slices and Adler-32 by blocks (`Filter.Flate.copyBack_eq_fast`,
+`Filter.Flate.adler32_eq_fast`): `firstNew` on `objstm-overshare.pdf` 5.5 s → 2.1 s (release),
+about half of what is left being `Lex.skipWs` over the containers' white-space tails. -/
 
 /-- The document's cached container decoder is the container stage (`Doc.containerOf`), for
 every container and offset. -/
