@@ -146,6 +146,15 @@ jobs:
       - name: Viewer smoke test (Xvfb)
         run: env -u DISPLAY scripts/viewer-smoke.sh --no-build
 
+      # Task 13.50: the bib-lean integration scripts (launch, text, annotations, self-test,
+      # window; docs/biblean.md). Each starts its own Xvfb directly (xvfb-run would reuse fd 3,
+      # the token pipe). Nothing ran them before, so a title change went unnoticed.
+      - name: bib-lean integration tests (Xvfb)
+        run: |
+          for t in launch text annots selftest window; do
+            env -u DISPLAY Tests/biblean/$t-test.sh --no-build
+          done
+
       # Task 12.3 / M12: zoom, search and thumbnails interleaved on the pinned Transformer
       # paper; the peak RSS of the viewer and of every document worker must stay within the
       # published ceilings (docs/viewer.md "Budgets and ceilings"), and the viewer's

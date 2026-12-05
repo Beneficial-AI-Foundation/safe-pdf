@@ -149,14 +149,22 @@ lean_exe inspect where
   srcDir := "apps"
   root := `SafePdfInspect
 
+/-- Compile flags of our hand-written C (`c/*.c`; task 13.11, `docs/sanitizers.md`): `-O2`,
+warnings, and hardening — stack canaries in functions with arrays or address-taken locals,
+`_FORTIFY_SOURCE=2` (checked `snprintf`/`memcpy`/... where the object size is known; needs
+`-O1` or more; `-U` first because some compilers predefine it) and format-string warnings.
+The sanitizer build (`scripts/sanitize.sh`) compiles the same files with its own flags. -/
+def ourCFlags : Array String :=
+  #["-fPIC", "-O2", "-Wall", "-Wextra", "-fstack-protector-strong", "-U_FORTIFY_SOURCE",
+    "-D_FORTIFY_SOURCE=2", "-Wformat", "-Wformat-security"]
+
 /-- `c/worker_sandbox.c` (task 12.2b): the worker's confinement (macOS seatbelt, Linux
 seccomp). Plain C with Lean's include directory; no pkg-config. Attached only to `worker`
 (like `tkShim` to `viewer`: an `extern_lib` would be linked into every executable). -/
 target workerSandbox pkg : FilePath := do
   let src ← inputTextFile <| pkg.dir / "c" / "worker_sandbox.c"
   let oFile := pkg.buildDir / "c" / "worker_sandbox.o"
-  buildO oFile src #["-I", (← getLeanIncludeDir).toString] #["-fPIC", "-O2", "-Wall", "-Wextra"]
-    "cc" getLeanTrace
+  buildO oFile src #["-I", (← getLeanIncludeDir).toString] ourCFlags "cc" getLeanTrace
 
 /-- The same file compiled with `-DSAFEPDF_WORKER_PROBE` (adds the TCP probe), for the
 test-only `worker-probe` executable. -/
@@ -164,7 +172,7 @@ target workerSandboxProbe pkg : FilePath := do
   let src ← inputTextFile <| pkg.dir / "c" / "worker_sandbox.c"
   let oFile := pkg.buildDir / "c" / "worker_sandbox_probe.o"
   buildO oFile src #["-I", (← getLeanIncludeDir).toString]
-    #["-fPIC", "-O2", "-Wall", "-Wextra", "-DSAFEPDF_WORKER_PROBE"] "cc" getLeanTrace
+    (ourCFlags.push "-DSAFEPDF_WORKER_PROBE") "cc" getLeanTrace
 
 /-- The document worker (tasks 12.2a, 12.2b): confines itself, then serves a document received
 as bytes over stdin/stdout. -/
@@ -221,7 +229,7 @@ target tkShim pkg : FilePath := do
     | error "tk_shim: Tcl/Tk development files not found by pkg-config (Debian/Ubuntu: \
         apt-get install tk-dev; macOS: brew install tcl-tk)"
   let weak := #["-I", (← getLeanIncludeDir).toString] ++ cflags
-  buildO oFile src weak #["-fPIC", "-O2", "-Wall", "-Wextra"] "cc" getLeanTrace
+  buildO oFile src weak ourCFlags "cc" getLeanTrace
 
 /-- The native viewer (Tcl/Tk shell; `docs/viewer.md`). Links the Tk shim and Tk itself. -/
 lean_exe viewer where
