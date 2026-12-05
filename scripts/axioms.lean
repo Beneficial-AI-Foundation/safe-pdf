@@ -30,6 +30,8 @@ import SafePdf.Spec.ContentTokenize
 import SafePdf.Spec.WriteCap
 -- Task 14.7 (until `SafePdf.lean` imports it; harmless afterwards)
 import SafePdf.Spec.SigCoverage
+-- Task 14.4 (until `SafePdf.lean` imports it; harmless afterwards; brings in 14.3's Rsa too)
+import SafePdf.Core.Crypt.Ecdsa
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -2090,3 +2092,14 @@ import SafePdf.Spec.SigCoverage
 #print axioms SafePdf.Spec.SigCoverage.lookup_eq_of_unlisted
 #print axioms SafePdf.Spec.SigCoverage.checkField_sound
 #print axioms SafePdf.Spec.SigCoverage.verifyCoverage_sound
+-- Task 14.4: ECDSA field operations, infinity handling, verification checks
+-- (SafePdf/Core/Crypt/Ecdsa.lean)
+#print axioms SafePdf.Core.Crypt.Ecdsa.addMod_lt
+#print axioms SafePdf.Core.Crypt.Ecdsa.subMod_lt
+#print axioms SafePdf.Core.Crypt.Ecdsa.mulMod_lt
+#print axioms SafePdf.Core.Crypt.Ecdsa.invMod_lt
+#print axioms SafePdf.Core.Crypt.Ecdsa.subMod_add
+#print axioms SafePdf.Core.Crypt.Ecdsa.add_infinity_left
+#print axioms SafePdf.Core.Crypt.Ecdsa.add_infinity_right
+#print axioms SafePdf.Core.Crypt.Ecdsa.double_infinity
+#print axioms SafePdf.Core.Crypt.Ecdsa.verifyDigestOn_ok
