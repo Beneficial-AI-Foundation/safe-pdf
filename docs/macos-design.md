@@ -162,12 +162,25 @@ preview (`MarksPreview.swift`).
 thread: every call above blocks only the thread that makes it (bounded by the deadline), save
 and preview work on a snapshot of the store taken under its lock and run without it, and
 `safepdf_doc_open_file_async` (new in 13.15) runs an open on a global queue and calls back on
-the caller's. The Swift app still calls the blocking open and Save from `@MainActor` code; for a
-normal document that costs about what the in-process parse did (worker start ≈ 13 ms plus the
-parse and the facts), but a stalled worker freezes the window for up to the deadline (20 s per
-request; Save waits for two workers). **Required Swift change** (not made in 13.15: it reshapes
-synchronous flows the self-tests and smoke sessions drive, and could not be compiled or run on
-the Linux machine where 13.15 was done):
+the caller's. Until 13.49 the Swift app called the blocking open and Save from `@MainActor`
+code, so a stalled worker froze the window for up to the deadline (20 s per request; Save waits
+for two workers). The change below was specified by 13.15 (which could not compile Swift on
+its Linux machine).
+
+**Status (task 13.49, made; verified by the `macos` CI job's build, self-test and
+`scripts/macos-smoke.sh` cases "13.15 stalled …" and "13.49 async open/save", not on Linux):**
+items 1–3 are in the code. `Document.open(_:done:)` wraps `safepdf_doc_open_file_async`
+(`OpenTicket`, the callback on the main queue builds `Document(handle:url:)`); the window keeps
+its document while an open runs (subtitle "opening NAME…"), drops a superseded result by an
+open counter (also on close), and shows errors as before (a hook for the headless session).
+`SaveController.build(_:prefix:done:)` runs the build on its own serial queue (`BuildTicket`,
+the seed in a buffer the build zeroes and frees) and drops the built bytes when the store
+changed meanwhile ("the marks changed while the save was being prepared; nothing was written").
+`SaveController.busy` covers a Save or Save As… from the command to the reopen: Open, Save,
+Save As… and XFDF are disabled meanwhile (`Commands.waitForWorker`), and the unsaved-marks
+question (close, quit, opening another file) answers no with "… cancelled: a save is in
+progress". What stays on the main thread: the disk-state checks, the atomic write and the
+reopen's layout, as specified.
 
 1. `DocumentWindowController.load(_:keep:)` (`macos/App/DocumentWindowController.swift`): open
    with `safepdf_doc_open_file_async(url.path, nil, DispatchQueue.main, cb, ctx)` and build the

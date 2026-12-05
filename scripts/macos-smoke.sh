@@ -1169,18 +1169,28 @@ fi
 # worker stalled in the save's build (`saveBuild`) or in the fresh worker's strict check
 # (`strictCheck`) fails the save the same way, writes nothing and keeps the marks unsaved. The
 # stalls use the worker hook's request names (`--test-stall-ms` extended by task 13.14a),
-# passed through the C API's test environment. Both run on the main thread today (the app's
-# open and Save are synchronous; docs/macos-design.md lists the Swift change that moves them
-# off it), so these cases check the bound and the message, not a heartbeat.
+# passed through the C API's test environment. Task 13.49 moved the window's open and Save off
+# the main thread, so these are heartbeat checks (as the Tk smoke's 13.14 cases): a 20 ms timer
+# on the main run loop keeps firing while the stalled request runs into the deadline (3 s; the
+# blocking calls of 13.15 left a gap of at least the deadline), the open and the Save return at
+# once (`last_ms`), a second Save is disabled while the first runs, a close is refused.
 if wanted "13.15 stalled"; then
 case_begin "13.15 stalled open"
 cat > "$work/c1315o.txt" <<'EOF'
-open-error $IN/two.pdf
+heartbeat on
+open $IN/two.pdf
+expect last_ms < 250
+expect opened = 0
 expect error ~ too long
-open-error $IN/latin.pdf
+open $IN/latin.pdf
+expect opened = 0
 expect error ~ too long
+expect busy = 0
+heartbeat off
+expect heartbeat_gap < 500
+expect heartbeat_ticks > 20
 EOF
-session_env=(SAFEPDF_TEST_WORKER_STALL_MS=8000 SAFEPDF_TEST_WORKER_STALL_ON=docFacts SAFEPDF_TEST_DEADLINE_MS=1500)
+session_env=(SAFEPDF_TEST_WORKER_STALL_MS=8000 SAFEPDF_TEST_WORKER_STALL_ON=docFacts SAFEPDF_TEST_DEADLINE_MS=3000)
 run_session c1315o "$work/c1315o.txt"
 session_env=()
 for stage in saveBuild strictCheck; do
@@ -1193,15 +1203,81 @@ dblclick 1 0
 cmd highlight
 expect edited = 1
 remember size0 size:$OUT/s.pdf
+heartbeat on
+async on
 key cmd+s
+expect last_ms < 250
+expect busy = 1
+key cmd+s
+expect ran = 0
+close
+expect closed = 0
+async off
+wait
+expect busy = 0
+heartbeat off
+expect heartbeat_gap < 500
+expect heartbeat_ticks > 20
 expect size:$OUT/s.pdf = @size0
 expect dirty = 1
 expect pill ~ too long
+expect pills ~ closing cancelled: a save is in progress
 EOF
-session_env=(SAFEPDF_TEST_WORKER_STALL_MS=8000 "SAFEPDF_TEST_WORKER_STALL_ON=$stage" SAFEPDF_TEST_DEADLINE_MS=1500)
+session_env=(SAFEPDF_TEST_WORKER_STALL_MS=8000 "SAFEPDF_TEST_WORKER_STALL_ON=$stage" SAFEPDF_TEST_DEADLINE_MS=3000)
 run_session "c1315s-$stage" "$work/c1315s-$stage.txt"
 session_env=()
 done
+fi
+
+# 13.49: the window's open and Save run off the main thread (docs/macos-design.md §3, "Opening
+# and saving through the worker"), with healthy workers: the open returns at once and its
+# document arrives; an open superseded by a newer one is dropped (also when it arrives late); a
+# Save returns at once, a second Save is disabled meanwhile, the save writes the C7 update and
+# the reopen keeps the marks saved; the heartbeat keeps firing throughout.
+if wanted "13.49 async"; then
+case_begin "13.49 async open/save"
+cat > "$work/c1349.txt" <<'EOF'
+fixture text3 $OUT/orig.pdf
+copy-file $OUT/orig.pdf $OUT/s.pdf
+heartbeat on
+open $OUT/s.pdf
+expect last_ms < 250
+expect opened = 1
+expect doc = s.pdf
+expect busy = 0
+open-start $IN/latin.pdf
+expect busy = 1
+expect opening = latin.pdf
+expect subtitle ^ opening latin.pdf
+open $IN/two.pdf
+expect doc = two.pdf
+sleep 1000
+expect doc = two.pdf
+expect busy = 0
+open $OUT/s.pdf
+expect doc = s.pdf
+dblclick 1 0
+cmd highlight
+expect edited = 1
+answer overwrite
+async on
+key cmd+s
+expect last_ms < 250
+expect busy = 1
+key cmd+s
+expect ran = 0
+async off
+wait
+expect busy = 0
+expect saved = 1
+expect dirty = 0
+expect pill ^ saved 1 new
+prefix $OUT/orig.pdf $OUT/s.pdf
+heartbeat off
+expect heartbeat_gap < 1000
+expect heartbeat_ticks > 20
+EOF
+run_session c1349 "$work/c1349.txt"
 fi
 
 # 13.32 (Tk 13.4d): a page the worker stops at the render work allowance is shown with

@@ -38,6 +38,18 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     private(set) var saver = SaveController(dialogs: SheetDialogs(window: { nil }))
     /// The unsaved-marks question was answered for this close (the next close goes through).
     private var closeConfirmed = false
+    /// The open in flight (task 13.49: opens run off the main thread): the file, nil when none.
+    private(set) var opening: URL?
+    /// Numbers the opens: a result is used only when no newer open (or a close) came after it.
+    private var openGeneration = 0
+    /// Where an open's error goes instead of the sheet (the smoke session; nil in the app):
+    /// title and detail.
+    var onOpenError: ((String, String) -> Void)?
+
+    /// An open or a save is in flight (task 13.49): Open, Save, Save As… and the XFDF commands
+    /// are disabled meanwhile (`isEnabled`); a close or quit during a save is refused with a
+    /// status (SaveController.confirmDiscard).
+    var busy: Bool { opening != nil || saver.busy }
 
     init() {
         let window = NSWindow(
@@ -110,24 +122,55 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     func openConfirmed(_ url: URL) { load(url) }
 
     /// The reopen after Save (task 11.3e2; Viewer.afterWrite): the written file, keeping the
-    /// view mode, zoom, rotation, page, sidebar and layers (9.r8).
-    func reopenAfterSave(_ url: URL, keep: KeptView?) -> Bool {
-        load(url, keep: keep)
-        return pdf?.url.standardizedFileURL == url.standardizedFileURL
+    /// view mode, zoom, rotation, page, sidebar and layers (9.r8). Asynchronous (task 13.49):
+    /// `done` gets whether the written file is now the window's document.
+    func reopenAfterSave(_ url: URL, keep: KeptView?, done: @escaping @MainActor (Bool) -> Void) {
+        load(url, keep: keep) { [weak self] opened in
+            done(opened && self?.pdf?.url.standardizedFileURL == url.standardizedFileURL)
+        }
     }
 
-    /// Loads `url` into this window (no question); `keep`: the reopen after Save.
-    private func load(_ url: URL, keep: KeptView? = nil) {
+    /// Loads `url` into this window (no question); `keep`: the reopen after Save. Task 13.49:
+    /// the open runs off the main thread (Document.open); the window keeps its current document
+    /// and handles events meanwhile (the subtitle says "opening …", Open, Save, Save As… and XFDF
+    /// are disabled). A newer open or a close supersedes it: its result is dropped (a document
+    /// is released). Errors appear as a sheet. `done` (when given) runs once with whether this
+    /// open's document is now shown (false for a failed or superseded open).
+    private func load(_ url: URL, keep: KeptView? = nil, done: (@MainActor (Bool) -> Void)? = nil) {
         let t0 = Core.nowMs()
-        let doc: Document
-        do {
-            doc = try Document(url: url)
-        } catch {
-            Sheets.error("“\(url.lastPathComponent)” could not be opened.", detail: error.message, on: window)
-            return
+        openGeneration += 1
+        let gen = openGeneration
+        opening = url
+        updateChrome()
+        Document.open(url) { [weak self] result in
+            guard let self, gen == self.openGeneration else {
+                // Superseded (or the window is gone): a document opened is released here.
+                done?(false)
+                return
+            }
+            self.opening = nil
+            switch result {
+            case .failure(let error):
+                self.updateChrome()
+                self.openFailed(url, error.message)
+                done?(false)
+            case .success(let doc):
+                NSLog("SafePDF: opened %@ (%d pages) in %.1f ms", url.lastPathComponent, doc.pageCount,
+                      Core.nowMs() - t0)
+                self.showOpened(doc, url: url, keep: keep)
+                done?(true)
+            }
         }
-        NSLog("SafePDF: opened %@ (%d pages) in %.1f ms", url.lastPathComponent, doc.pageCount,
-              Core.nowMs() - t0)
+    }
+
+    /// An open failed: the C API's message as a sheet on the window (or to `onOpenError`).
+    private func openFailed(_ url: URL, _ message: String) {
+        let title = "“\(url.lastPathComponent)” could not be opened."
+        if let hook = onOpenError { hook(title, message) } else { Sheets.error(title, detail: message, on: window) }
+    }
+
+    /// Shows the opened `doc` in this window (the second half of the open, on the main thread).
+    private func showOpened(_ doc: Document, url: URL, keep: KeptView?) {
         // The reopen after a save keeps the layers' state (Tk 9.r11b).
         if keep != nil { doc.layers = pdf?.layers }
         pdf = doc
@@ -319,7 +362,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         } else {
             chromeToolbar?.setPage(entry: "", of: "", force: true)
         }
-        window?.subtitle = Self.subtitle(pdf: pdf, pages: pages)
+        // Task 13.49: an open in flight says so (the current document stays meanwhile).
+        window?.subtitle = opening.map { "opening \($0.lastPathComponent)…" } ?? Self.subtitle(pdf: pdf, pages: pages)
         chromeToolbar?.setZoom(pages.canvas.zoomChoice)
         chromeToolbar?.setViewChoice(pages.canvas.modes.choice)
         sidebar.isShown = !(sidebarItem?.isCollapsed ?? true)
@@ -358,6 +402,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     func isEnabled(_ cmd: Int) -> Bool {
         guard Commands.implemented.contains(cmd), let st = states, cmd >= 0,
               cmd < st.commandEnabled.count else { return false }
+        // Task 13.49: Open, Save, Save As… and XFDF wait for an open or save in flight.
+        if busy && Commands.waitForWorker.contains(cmd) { return false }
         return st.commandEnabled[cmd]
     }
 
@@ -602,6 +648,9 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func windowWillClose(_ notification: Notification) {
         closeConfirmed = false
+        // Task 13.49: an open in flight is superseded (its document is released on arrival).
+        openGeneration += 1
+        opening = nil
         identity?.sync(show: false, url: nil)
         pages.show(nil)
         sidebar.show(nil, pages: pages)
