@@ -97,10 +97,10 @@ inductive Parses : Nat → List Token → PdfObject → List Token → Prop
   | real {fuel : Nat} {d : Decimal} {ts : List Token} :
       Parses fuel (.real d :: ts) (.real d) ts
   /-- G2: a literal string. -/
-  | litString {fuel : Nat} {s : List UInt8} {ts : List Token} :
+  | litString {fuel : Nat} {s : ByteArray} {ts : List Token} :
       Parses fuel (.litString s :: ts) (.string s) ts
   /-- G2: a hexadecimal string. -/
-  | hexString {fuel : Nat} {s : List UInt8} {ts : List Token} :
+  | hexString {fuel : Nat} {s : ByteArray} {ts : List Token} :
       Parses fuel (.hexString s :: ts) (.string s) ts
   /-- G2: a name. -/
   | name {fuel : Nat} {k : Name} {ts : List Token} :
@@ -679,8 +679,8 @@ private def err? (F : Nat) (ts : List Token) : Option Err :=
 #guard ok? 0 [.int (-5), kw "R"] == some (.int (-5), [kw "R"])
 -- G2: scalars
 #guard ok? 0 [.real ⟨15, 1⟩] == some (.real ⟨15, 1⟩, [])
-#guard ok? 0 [.litString [65], .hexString [66]] == some (.string [65], [.hexString [66]])
-#guard ok? 0 [.hexString [66]] == some (.string [66], [])
+#guard ok? 0 [.litString [65].toByteArray, .hexString [66].toByteArray] == some (.string [65].toByteArray, [.hexString [66].toByteArray])
+#guard ok? 0 [.hexString [66].toByteArray] == some (.string [66].toByteArray, [])
 #guard ok? 0 [.name (nm "Type"), .arrayClose] == some (.name (nm "Type"), [.arrayClose])
 -- G3: keywords and stray tokens
 #guard ok? 0 [kw "true"] == some (.bool true, [])

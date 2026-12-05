@@ -28,13 +28,19 @@ object shared under several names or by several forms is parsed once, and an Ext
 every form with its own `/Resources` (at most `maxFormFonts` resource dictionaries, each form
 once, at most `maxFormFonts` XObjects inspected per dictionary). A name a form's own resources
 do not define falls back to the page's font of that name (`FontTable.get`; sloppy producers
-rely on it); a name no resources define, or a font object that is not a dictionary, gets
+rely on it). The table keeps an ordered index beside its entry list (`KeyTable`, task 13.31), so
+a lookup is `O(log n)`; the specifications speak of the list (`FontTable.get_eq`,
+`loadFonts_eq`); a name no resources define, or a font object that is not a dictionary, gets
 MuPDF's substitute Times-Roman (`FontInfo.unknown`, task 6.12). Every collected font object becomes a `FontInfo`:
 
 * **Code splitting** (`SplitKind`): one byte for simple fonts; two bytes for Type0 with
   `Identity-H`/`-V`; for other Type0 fonts the `codespacerange` of an embedded `/Encoding` CMap,
   else of the `/ToUnicode` CMap, else two bytes. Every split concatenates back to the shown
-  string (`SplitKind.codes_flatten`).
+  string (`SplitKind.codes_flatten`). A shown string is the packed operand
+  (`TextPart.str : ByteArray`, task 13.67c); `SplitKind.codesOf` splits it as the codes of its
+  byte list, compiled for one- and two-byte codes straight from the array
+  (`codesOf_eq_impl`), and for a CMap by `Font.CMap.CMap.codesOf` (task 13.69: an array loop
+  that reads each code length from at most four bytes, `CMap.codeLen_take`).
 * **Widths** (text-space `w0`, glyph width / 1000): `Font.FontMetrics.ofDict` (task 6.4); for a
   simple Type 1 font whose width is unknown there (no `/Widths`, not a standard 14 font) the
   embedded program (`/FontDescriptor /FontFile`, `Font.Type1.parse`, task 6.3) gives the
@@ -82,7 +88,8 @@ MuPDF's substitute Times-Roman (`FontInfo.unknown`, task 6.12). Every collected 
 ## Positions (`runGlyphs`)
 
 The advance handed to the runner (`advanceFn`) is, per code, `((w0 · Tfs) + Tc + Tw?) · Th`
-(`Tw` only for the single-byte code 32), the per-string sum; `TJ` numbers are applied by the
+(`Tw` only for the single-byte code 32), the per-string sum (compiled for one- and two-byte
+codes as a loop over the array that builds no codes, `advanceFn_eq_impl`, task 13.67c); `TJ` numbers are applied by the
 interpreter itself. Extraction recomputes the same sums inside each run: the glyph at text-space
 offset `tx` has its origin at `(tx, Ts)` mapped by `Tm × CTM` (equal to `(0, 0)` mapped by the
 text rendering matrix of §9.4.4), its width is the page-space extent of its advance along its baseline direction, and its
@@ -155,6 +162,11 @@ was placed (MuPDF puts it at the bounds of the sequence's images and paths; here
 dropped). A form's sequences left open at its end are closed only at the end of the page (MuPDF
 closes them with the form). `PageText.glyphs` stays the plain extraction (C3/C6 below);
 without `/ActualText` marks the two are equal (`shownItems_eq_extract`).
+
+The `actualTextBegin` item carries the packed payload (task 13.69). `shownItems` is specified
+with `actualChars` of its byte list; the compiler runs `shownItemsImpl` (`shownItems_eq_impl`),
+where an open sequence is a cursor over the payload (`ActCur`) that decodes one character when a
+glyph takes it (`ActCur.chars_next?`, `actualSrc_chars`), so a long `/ActualText` costs no list.
 
 ## Properties
 
@@ -258,6 +270,96 @@ theorem SplitKind.codes_flatten (k : SplitKind) (bs : List UInt8) : (k.codes bs)
   | two => exact pairs_flatten bs
   | cmap m => exact m.codes_flatten bs
 
+/-- The codes of a packed shown string: `k.codes (byteList a)`. Compiled as `codesOfImpl`. -/
+def SplitKind.codesOf (k : SplitKind) (a : ByteArray) : List (List UInt8) := k.codes (byteList a)
+
+/-- One-byte codes of `a[0], …, a[i-1]` consed onto `acc`, last first. -/
+def onesGo (a : ByteArray) : (i : Nat) → i ≤ a.size → List (List UInt8) → List (List UInt8)
+  | 0, _, acc => acc
+  | i + 1, h, acc => onesGo a i (by omega) ([a[i]] :: acc)
+
+/-- `onesGo` conses the one-byte codes of the first `i` bytes. -/
+theorem onesGo_eq (a : ByteArray) : ∀ (i : Nat) (h : i ≤ a.size) (acc : List (List UInt8)),
+    onesGo a i h acc = SplitKind.one.codes ((byteList a).take i) ++ acc
+  | 0, _, acc => by simp [onesGo, SplitKind.codes]
+  | i + 1, h, acc => by
+    rw [onesGo, onesGo_eq a i _ _, byteList_take_succ a i (by omega)]
+    simp [SplitKind.codes]
+
+/-- `pairs` of a list of even length followed by two bytes. -/
+theorem pairs_append_two : ∀ (l : List UInt8) (x y : UInt8), l.length % 2 = 0 →
+    pairs (l ++ [x, y]) = pairs l ++ [[x, y]]
+  | [], x, y, _ => by simp [pairs]
+  | [_], _, _, h => by simp at h
+  | a :: b :: rest, x, y, h => by
+    simp only [List.cons_append, pairs]
+    rw [pairs_append_two rest x y (by simp at h; omega)]
+
+/-- `pairs` of a list of even length followed by one byte. -/
+theorem pairs_append_one : ∀ (l : List UInt8) (x : UInt8), l.length % 2 = 0 →
+    pairs (l ++ [x]) = pairs l ++ [[x]]
+  | [], x, _ => by simp [pairs]
+  | [_], _, h => by simp at h
+  | a :: b :: rest, x, h => by
+    simp only [List.cons_append, pairs]
+    rw [pairs_append_one rest x (by simp at h; omega)]
+
+/-- Two-byte codes of `a[0], …, a[j-1]` (`j` even) consed onto `acc`, last first. -/
+def twosGo (a : ByteArray) : (j : Nat) → j ≤ a.size → List (List UInt8) → List (List UInt8)
+  | 0, _, acc => acc
+  | 1, _, acc => acc
+  | j + 2, h, acc => twosGo a j (by omega) ([a[j], a[j + 1]] :: acc)
+
+/-- `twosGo` conses the two-byte codes of the first `j` bytes (`j` even). -/
+theorem twosGo_eq (a : ByteArray) : ∀ (j : Nat) (h : j ≤ a.size) (acc : List (List UInt8)),
+    j % 2 = 0 → twosGo a j h acc = pairs ((byteList a).take j) ++ acc
+  | 0, _, acc, _ => by simp [twosGo, pairs]
+  | 1, _, _, hj => by simp at hj
+  | j + 2, h, acc, hj => by
+    rw [twosGo, twosGo_eq a j _ _ (by omega)]
+    have ht : (byteList a).take (j + 2) = (byteList a).take j ++ [a[j], a[j + 1]] := by
+      rw [show j + 2 = (j + 1) + 1 from rfl, byteList_take_succ a (j + 1) (by omega),
+        byteList_take_succ a j (by omega)]
+      simp
+    rw [ht, pairs_append_two _ _ _ (by simp; omega)]
+    simp
+
+/-- `SplitKind.codesOf` without the byte list: one- and two-byte codes straight from the
+array, built from the end; a CMap splits the array (`CMap.codesOf`, compiled as an array loop,
+task 13.69). -/
+def SplitKind.codesOfImpl (k : SplitKind) (a : ByteArray) : List (List UInt8) :=
+  match k with
+  | .one => onesGo a a.size (Nat.le_refl _) []
+  | .two =>
+    if h : a.size % 2 = 0 then twosGo a a.size (Nat.le_refl _) []
+    else twosGo a (a.size - 1) (by omega) [[a[a.size - 1]'(by omega)]]
+  | .cmap m => m.codesOf a
+
+/-- **The compiler runs `codesOfImpl` for `codesOf`.** -/
+@[csimp] theorem SplitKind.codesOf_eq_impl : @SplitKind.codesOf = @SplitKind.codesOfImpl := by
+  funext k a
+  cases k with
+  | one =>
+    simp only [SplitKind.codesOf, SplitKind.codesOfImpl, onesGo_eq, List.append_nil]
+    rw [List.take_of_length_le (by simp)]
+  | two =>
+    simp only [SplitKind.codesOf, SplitKind.codesOfImpl, SplitKind.codes]
+    split
+    · rw [twosGo_eq a _ _ _ (by omega), List.take_of_length_le (by simp), List.append_nil]
+    · rename_i h
+      rw [twosGo_eq a _ _ _ (by omega), ← pairs_append_one _ _ (by simp; omega)]
+      have hs : a.size - 1 + 1 = a.size := by omega
+      have := byteList_take_succ a (a.size - 1) (by omega)
+      simp only [hs] at this
+      rw [← this, List.take_of_length_le (by simp)]
+  | cmap m => rfl
+
+-- The compiled `codesOf` agrees with the list definition.
+#guard (SplitKind.two.codesOf ⟨#[1,2,3]⟩) == [[1,2],[3]]
+#guard (SplitKind.two.codesOf ⟨#[1,2,3,4]⟩) == [[1,2],[3,4]]
+#guard (SplitKind.one.codesOf ⟨#[1,2,3]⟩) == [[1],[2],[3]]
+
+
 /-! ## Fonts -/
 
 /-- What extraction and positioning need from a font. -/
@@ -315,16 +417,173 @@ def fontKey (f : FontRef) : FontKey :=
   | .ref n g => .obj n g
   | .res o => .res o f.name
 
+/-- An injective encoding of a font key as a list of numbers (the key of the ordered index). -/
+def FontKey.enc : FontKey → List Nat
+  | .obj n g => [0, n, g]
+  | .res o nm => 1 :: o :: nm.bytes.map UInt8.toNat
+
+private theorem map_toNat_inj : ∀ (l l' : List UInt8), l.map UInt8.toNat = l'.map UInt8.toNat → l = l'
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+  | a :: l, b :: l', h => by
+      simp only [List.map_cons, List.cons.injEq] at h
+      rw [UInt8.toNat_inj.mp h.1, map_toNat_inj l l' h.2]
+
+/-- The encoding is injective. -/
+theorem FontKey.enc_inj {a b : FontKey} (h : a.enc = b.enc) : a = b := by
+  cases a with
+  | obj n g =>
+    cases b with
+    | obj n' g' => simp only [FontKey.enc, List.cons.injEq, and_true, true_and] at h; obtain ⟨h1, h2⟩ := h; subst h1; subst h2; rfl
+    | res o nm => simp [FontKey.enc] at h
+  | res o nm =>
+    cases b with
+    | obj n' g' => simp [FontKey.enc] at h
+    | res o' nm' =>
+      simp only [FontKey.enc, List.cons.injEq, true_and] at h
+      obtain ⟨h1, h2⟩ := h
+      subst h1
+      have : nm.bytes = nm'.bytes := by
+        exact map_toNat_inj _ _ h2
+      cases nm; cases nm'; simp_all
+
+/-! ### Keyed tables with an ordered index (task 13.31)
+
+A font table (and the glyph-source table of `Raster.Glyph`) is a list of entries by `FontKey`,
+looked up by its **first** entry of a key (`List.lookup`). `n` lookups into a list of `n`
+entries are quadratic (a page that uses the last of `n` fonts `n` times), so the table carries
+an ordered index (`Std.TreeMap`, balanced: `O(log n)` per lookup in the worst case) built by
+inserting the entries in order with `insertIfNew` (the first entry of a key wins, as in
+`List.lookup`). The index is a function of the list (`KeyTable.idx_eq`), so two tables with the
+same entries are equal (`KeyTable.ext`) and every specification can keep speaking of the list
+(`KeyTable.find?_eq`). -/
+
+/-- The ordered index of a keyed list: each encoded key mapped to the value of its first
+entry. -/
+def keyIdx {α : Type} (l : List (FontKey × α)) : Std.TreeMap (List Nat) α compare :=
+  l.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) ∅
+
+/-- Inserting a list of entries (first wins) into an index: the index's own value, else the
+list's first entry of the key. -/
+theorem keyIdx_fold_get {α : Type} (key : FontKey) :
+    ∀ (new : List (FontKey × α)) (m : Std.TreeMap (List Nat) α compare),
+      (new.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) m)[key.enc]? =
+        (match m[key.enc]? with | some v => some v | none => new.lookup key)
+  | [], m => by cases h : m[key.enc]? <;> simp [List.lookup, h]
+  | (k', v) :: rest, m => by
+      simp only [List.foldl_cons]
+      rw [keyIdx_fold_get key rest, Std.TreeMap.getElem?_insertIfNew]
+      by_cases hk : k' = key
+      · subst hk
+        cases hm : m[k'.enc]? with
+        | some v0 =>
+          have hmem : k'.enc ∈ m := by
+            have h1 : (m[k'.enc]?).isSome = true := by simp [hm]
+            rw [Std.TreeMap.isSome_getElem?_eq_contains] at h1
+            exact Std.TreeMap.contains_iff_mem.mp h1
+          simp [hmem]
+        | none =>
+          have hmem : ¬ k'.enc ∈ m := by
+            intro hin
+            have h1 := Std.TreeMap.contains_iff_mem.mpr hin
+            rw [← Std.TreeMap.isSome_getElem?_eq_contains] at h1
+            simp [hm] at h1
+          simp [hmem, List.lookup]
+      · have hc : ¬ compare k'.enc key.enc = Ordering.eq := fun h => hk (FontKey.enc_inj (by simpa using h))
+        have hb : (key == k') = false := by simpa [beq_iff_eq] using Ne.symm hk
+        simp [hc, List.lookup, hb]
+
+/-- **The index finds the first entry of a key**: `List.lookup`, for every list (repeated keys
+included). -/
+theorem keyIdx_get {α : Type} (l : List (FontKey × α)) (key : FontKey) :
+    (keyIdx l)[key.enc]? = l.lookup key := by
+  unfold keyIdx
+  rw [keyIdx_fold_get]
+  simp
+
+/-- The index of a concatenation: the second list's entries inserted into the first's index. -/
+theorem keyIdx_append {α : Type} (l u : List (FontKey × α)) :
+    keyIdx (l ++ u) = u.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) (keyIdx l) := by
+  unfold keyIdx
+  rw [List.foldl_append]
+
+/-- A table of values by `FontKey` (first entry of a key wins), with its ordered index. -/
+structure KeyTable (α : Type) where
+  /-- The entries, in table order (the specification's list). -/
+  entries : List (FontKey × α)
+  /-- The ordered index of `entries`. -/
+  idx : Std.TreeMap (List Nat) α compare
+  /-- The index is that of the entries. -/
+  idx_eq : idx = keyIdx entries
+
+/-- The table of a list of entries. -/
+def KeyTable.ofList {α : Type} (l : List (FontKey × α)) : KeyTable α := ⟨l, keyIdx l, rfl⟩
+
+/-- The empty table. -/
+instance {α : Type} : EmptyCollection (KeyTable α) := ⟨KeyTable.ofList []⟩
+
+/-- A list of entries is a table (`KeyTable.ofList`). -/
+instance {α : Type} : Coe (List (FontKey × α)) (KeyTable α) := ⟨KeyTable.ofList⟩
+
+/-- The empty list literal is the empty table (`fonts := []`). -/
+instance {α β : Type} : CoeDep (List β) [] (KeyTable α) := ⟨KeyTable.ofList []⟩
+
+/-- Tables with the same entries are equal (the index is a function of the entries). -/
+theorem KeyTable.ext {α : Type} {a b : KeyTable α} (h : a.entries = b.entries) : a = b := by
+  obtain ⟨ea, ia, ha⟩ := a
+  obtain ⟨eb, ib, hb⟩ := b
+  simp only at h
+  subst h
+  subst ha
+  subst hb
+  rfl
+
+/-- The value of the first entry of `key`, through the index (`O(log n)`). -/
+def KeyTable.find? {α : Type} (t : KeyTable α) (key : FontKey) : Option α := t.idx[key.enc]?
+
+/-- **`find?` is the list scan** `List.lookup` of the entries (first entry of the key). -/
+theorem KeyTable.find?_eq {α : Type} (t : KeyTable α) (key : FontKey) :
+    t.find? key = t.entries.lookup key := by
+  unfold KeyTable.find?
+  rw [t.idx_eq, keyIdx_get]
+
+/-- Concatenation: the entries of `a` then those of `b` (`a`'s first entries win); `b`'s
+entries are inserted into `a`'s index (`O(|b| log n)` for the index). -/
+def KeyTable.append {α : Type} (a b : KeyTable α) : KeyTable α :=
+  ⟨a.entries ++ b.entries, b.entries.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) a.idx, by
+    rw [keyIdx_append, a.idx_eq]⟩
+
+instance {α : Type} : Append (KeyTable α) := ⟨KeyTable.append⟩
+
+/-- The entries of a concatenation. -/
+@[simp] theorem KeyTable.append_entries {α : Type} (a b : KeyTable α) :
+    (a ++ b).entries = a.entries ++ b.entries := rfl
+
+/-- The entries of a table built from a list. -/
+@[simp] theorem KeyTable.ofList_entries {α : Type} (l : List (FontKey × α)) :
+    (KeyTable.ofList l).entries = l := rfl
+
 /-- Fonts by key; a referenced font is also listed under its resource names (`.res`), so the
-fallback of `get` finds page fonts by name. -/
-abbrev FontTable := List (FontKey × FontInfo)
+fallback of `get` finds page fonts by name. Looked up through an ordered index (task 13.31);
+`entries` is the list the specifications speak of. -/
+abbrev FontTable := KeyTable FontInfo
 
 /-- The font of a font reference: by its key, else (a name a form's resources do not define)
-the page's font of that name, else `FontInfo.unknown`. -/
+the page's font of that name, else `FontInfo.unknown`. `O(log n)` (`FontTable.get_eq`). -/
 def FontTable.get (t : FontTable) (f : FontRef) : FontInfo :=
-  match t.lookup (fontKey f) with
+  match t.find? (fontKey f) with
   | some fi => fi
-  | none => (t.lookup (.res 0 f.name)).getD FontInfo.unknown
+  | none => (t.find? (.res 0 f.name)).getD FontInfo.unknown
+
+/-- **`FontTable.get` is the list scan** of the table's entries (first entry of a key). -/
+theorem FontTable.get_eq (t : FontTable) (f : FontRef) :
+    t.get f =
+      match t.entries.lookup (fontKey f) with
+      | some fi => fi
+      | none => (t.entries.lookup (.res 0 f.name)).getD FontInfo.unknown := by
+  unfold FontTable.get
+  rw [KeyTable.find?_eq, KeyTable.find?_eq]
 
 /-- Whether word spacing applies to a code (§9.3.3: the single-byte code 32). -/
 def isSpaceCode (c : List UInt8) : Bool := c == [32]
@@ -340,13 +599,103 @@ def endTx (fi : FontInfo) (ts : TextState) (size : Fixed) (tx : Fixed) (cs : Lis
     Fixed :=
   cs.foldl (fun t c => Fixed.add t (codeAdvance fi ts size c)) tx
 
+/-- Sum of the one-byte code advances of `a[i], a[i+1], …` from `t`. -/
+def advOnes (fi : FontInfo) (ts : TextState) (size : Fixed) (a : ByteArray) (i : Nat)
+    (t : Fixed) : Fixed :=
+  if h : i < a.size then advOnes fi ts size a (i + 1) (Fixed.add t (codeAdvance fi ts size [a[i]]))
+  else t
+termination_by a.size - i
+
+/-- `advOnes` is `endTx` over the one-byte codes of the bytes from `i` on. -/
+theorem advOnes_eq (fi : FontInfo) (ts : TextState) (size : Fixed) (a : ByteArray) (i : Nat)
+    (t : Fixed) :
+    advOnes fi ts size a i t = endTx fi ts size t (SplitKind.one.codes ((byteList a).drop i)) := by
+  fun_induction advOnes fi ts size a i t with
+  | case1 i t h ih =>
+    rw [ih, byteList_drop a i h]
+    simp [SplitKind.codes, endTx]
+  | case2 i t h =>
+    rw [List.drop_of_length_le (by simp; omega)]
+    simp [SplitKind.codes, endTx]
+
+/-- Sum of the two-byte code advances of `a[i], a[i+1], …` from `t` (a trailing odd byte is a
+code of its own). -/
+def advTwos (fi : FontInfo) (ts : TextState) (size : Fixed) (a : ByteArray) (i : Nat)
+    (t : Fixed) : Fixed :=
+  if h : i + 1 < a.size then
+    advTwos fi ts size a (i + 2) (Fixed.add t (codeAdvance fi ts size [a[i], a[i + 1]]))
+  else if h1 : i < a.size then Fixed.add t (codeAdvance fi ts size [a[i]])
+  else t
+termination_by a.size - i
+
+/-- `advTwos` is `endTx` over the two-byte codes (`pairs`) of the bytes from `i` on. -/
+theorem advTwos_eq (fi : FontInfo) (ts : TextState) (size : Fixed) (a : ByteArray) (i : Nat)
+    (t : Fixed) :
+    advTwos fi ts size a i t = endTx fi ts size t (pairs ((byteList a).drop i)) := by
+  fun_induction advTwos fi ts size a i t with
+  | case1 i t h ih =>
+    rw [ih, byteList_drop a i (by omega), byteList_drop a (i + 1) h]
+    simp [pairs, endTx]
+  | case2 i t h h1 =>
+    rw [byteList_drop a i h1, List.drop_of_length_le (by simp; omega)]
+    simp [pairs, endTx]
+  | case3 i t h h1 =>
+    rw [List.drop_of_length_le (by simp; omega)]
+    simp [pairs, endTx]
+
+/-- Sum of the code advances of `a[i], a[i+1], …` split by the CMap `m`, from `t` (task 13.69:
+each code is read from the array, `CMap.codes_drop`). -/
+def advCMap (fi : FontInfo) (ts : TextState) (size : Fixed) (m : Font.CMap.CMap) (a : ByteArray)
+    (i : Nat) (t : Fixed) : Fixed :=
+  if _h : i < a.size then
+    advCMap fi ts size m a (i + m.stepAt a i)
+      (Fixed.add t (codeAdvance fi ts size (Font.CMap.sliceList a i (m.stepAt a i))))
+  else t
+termination_by a.size - i
+decreasing_by simp only [Font.CMap.CMap.stepAt]; omega
+
+/-- `advCMap` is `endTx` over the CMap codes of the bytes from `i` on. -/
+theorem advCMap_eq (fi : FontInfo) (ts : TextState) (size : Fixed) (m : Font.CMap.CMap)
+    (a : ByteArray) (i : Nat) (t : Fixed) :
+    advCMap fi ts size m a i t = endTx fi ts size t (m.codes ((byteList a).drop i)) := by
+  fun_induction advCMap fi ts size m a i t with
+  | case1 i t h ih =>
+    rw [ih, m.codes_drop a i h]
+    simp [endTx]
+  | case2 i t h =>
+    rw [List.drop_of_length_le (by simp; omega)]
+    simp [Font.CMap.CMap.codes, endTx]
+
 /-- The advance the interpreter applies for a shown string (`Config.advance`). -/
-def advanceFn (t : FontTable) (ts : TextState) (bs : List UInt8) : Fixed :=
+def advanceFn (t : FontTable) (ts : TextState) (bs : ByteArray) : Fixed :=
   match ts.font with
   | some f =>
     let fi := t.get f
-    endTx fi ts f.size Fixed.zero (fi.split.codes bs)
+    endTx fi ts f.size Fixed.zero (fi.split.codesOf bs)
   | none => Fixed.zero
+
+/-- `advanceFn` without building the codes: a loop over the array for one- and two-byte
+codes and for CMap codes (`advCMap`, task 13.69). -/
+def advanceFnImpl (t : FontTable) (ts : TextState) (bs : ByteArray) : Fixed :=
+  match ts.font with
+  | some f =>
+    let fi := t.get f
+    match fi.split with
+    | .one => advOnes fi ts f.size bs 0 Fixed.zero
+    | .two => advTwos fi ts f.size bs 0 Fixed.zero
+    | .cmap m => advCMap fi ts f.size m bs 0 Fixed.zero
+  | none => Fixed.zero
+
+/-- **The compiler runs `advanceFnImpl` for `advanceFn`.** -/
+@[csimp] theorem advanceFn_eq_impl : @advanceFn = @advanceFnImpl := by
+  funext t ts bs
+  unfold advanceFn advanceFnImpl
+  split
+  · rename_i f _
+    generalize (t.get f) = fi
+    cases h : fi.split <;>
+      simp [SplitKind.codesOf, SplitKind.codes, h, advOnes_eq, advTwos_eq, advCMap_eq]
+  · rfl
 
 /-! ### Loading fonts through a `Source` -/
 
@@ -793,24 +1142,175 @@ def scanFonts {σ : Type} (src : Source σ) :
       if acc.2.contains n then acc else (acc.1 ++ [(n, d)], n :: acc.2)) ([], seen)
     scanFonts src f (rest ++ new) seen (acc ++ es) s
 
+/-- One step of the construction of a keyed table (the specification, a list scan per key): the
+entry `e` is added under every key not yet in the table; its object is built once (`build`)
+the first time its key is seen, at most `maxFonts` objects. -/
+def tableStep {α σ : Type} (build : σ → PdfObject → α × σ) (acc : List (FontKey × α) × Nat × σ)
+    (e : FontEntry) : List (FontKey × α) × Nat × σ :=
+  let (t, k, s) := acc
+  let (key, keys, o) := e
+  let add (fi : α) : List (FontKey × α) :=
+    t ++ (keys.filter fun k' => (t.lookup k').isNone).map fun k' => (k', fi)
+  match t.lookup key with
+  | some fi => (add fi, k, s)
+  | none =>
+    if maxFonts ≤ k then acc
+    else
+      let (fi, s') := build s o
+      (add fi, k + 1, s')
+
+/-- One step of the font table construction (the specification, a list scan per key): the font
+entry `e` is added under every key not yet in the table; its font object is built once
+(`buildFont`) the first time its key is seen, at most `maxFonts` objects. -/
+def loadStep {σ : Type} (limits : Limits) (src : Source σ) (acc : List (FontKey × FontInfo) × Nat × σ)
+    (e : FontEntry) : List (FontKey × FontInfo) × Nat × σ :=
+  tableStep (buildFont limits src) acc e
+
+/-- **Specification of the font table of a page** (a list scan per key, quadratic in the number
+of entries): `loadStep` over the entries `scanFonts` collects. `loadFonts` computes the same
+table with an ordered index (`loadFonts_eq`). -/
+def loadFontsSpec {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict) :
+    FontTable × σ :=
+  let (es, s) := scanFonts src (maxFormFonts + 1) [(0, res)] [] [] s
+  let (t, _, s) := es.foldl (loadStep limits src) (([] : List (FontKey × FontInfo)), 0, s)
+  (KeyTable.ofList t, s)
+
+/-- A keyed table under construction, with its ordered index: `rev` is the table reversed (so
+adding entries is a cons), `idx` the index of the table (`inv`), `k` counts the objects
+built. -/
+structure TableAcc (α σ : Type) where
+  /-- The table so far, reversed. -/
+  rev : List (FontKey × α)
+  /-- First value of each key, by encoded key. -/
+  idx : Std.TreeMap (List Nat) α compare
+  /-- The index is that of the table. -/
+  inv : idx = keyIdx rev.reverse
+  /-- Objects built. -/
+  k : Nat
+  /-- Source state. -/
+  s : σ
+
+/-- The table of an accumulator. -/
+def TableAcc.table {α σ : Type} (a : TableAcc α σ) : KeyTable α := ⟨a.rev.reverse, a.idx, a.inv⟩
+
+/-- Add the entries `new` to an accumulator's table and index. -/
+def TableAcc.push {α σ : Type} (a : TableAcc α σ) (new : List (FontKey × α)) (k : Nat) (s : σ) :
+    TableAcc α σ :=
+  ⟨new.reverse ++ a.rev, new.foldl (fun m kv => m.insertIfNew kv.1.enc kv.2) a.idx, by
+    rw [List.reverse_append, List.reverse_reverse, keyIdx_append, a.inv], k, s⟩
+
+/-- `tableStep` with the ordered index: `O(log n)` per key instead of a scan of the table. -/
+def tableStepFast {α σ : Type} (build : σ → PdfObject → α × σ) (a : TableAcc α σ)
+    (e : FontEntry) : TableAcc α σ :=
+  let (key, keys, o) := e
+  let new (fi : α) : List (FontKey × α) :=
+    (keys.filter fun k' => (a.idx[k'.enc]?).isNone).map fun k' => (k', fi)
+  match a.idx[key.enc]? with
+  | some fi => a.push (new fi) a.k a.s
+  | none =>
+    if maxFonts ≤ a.k then a
+    else
+      let (fi, s') := build a.s o
+      a.push (new fi) (a.k + 1) s'
+
+/-- **Build a keyed table** from the table `t0` and the entries `es` (each object built once,
+at most `maxFonts` new objects): `O(n log n)` with the ordered index; equal to the list-scan
+specification `es.foldl (tableStep build)` (`loadTable_eq`). -/
+def loadTable {α σ : Type} (build : σ → PdfObject → α × σ) (t0 : KeyTable α)
+    (es : List FontEntry) (s : σ) : KeyTable α × σ :=
+  let a := es.foldl (tableStepFast build)
+    ⟨t0.entries.reverse, t0.idx, by rw [List.reverse_reverse]; exact t0.idx_eq, 0, s⟩
+  (a.table, a.s)
+
+/-- The index of an accumulator finds the first entry of its table. -/
+private theorem TableAcc.idx_get {α σ : Type} (a : TableAcc α σ) (key : FontKey) :
+    a.idx[key.enc]? = a.rev.reverse.lookup key := by
+  rw [a.inv, keyIdx_get]
+
+/-- A step keeps the fast table equal to the specification's. -/
+private theorem tableStep_rel {α σ : Type} (build : σ → PdfObject → α × σ) (a : TableAcc α σ)
+    (e : FontEntry) :
+    (tableStepFast build a e).rev.reverse = (tableStep build (a.rev.reverse, a.k, a.s) e).1 ∧
+    (tableStepFast build a e).k = (tableStep build (a.rev.reverse, a.k, a.s) e).2.1 ∧
+    (tableStepFast build a e).s = (tableStep build (a.rev.reverse, a.k, a.s) e).2.2 := by
+  obtain ⟨key, keys, o⟩ := e
+  have hf : ∀ fi : α, (keys.filter fun k' => (a.idx[k'.enc]?).isNone).map (fun k' => (k', fi)) =
+      (keys.filter fun k' => (a.rev.reverse.lookup k').isNone).map (fun k' => (k', fi)) := by
+    intro fi
+    congr 1
+    apply List.filter_congr
+    intro k' _
+    rw [TableAcc.idx_get]
+  have hp : ∀ (new : List (FontKey × α)) (k : Nat) (s : σ),
+      (a.push new k s).rev.reverse = a.rev.reverse ++ new := by
+    intro new k s
+    simp only [TableAcc.push, List.reverse_append, List.reverse_reverse]
+  have h2 := TableAcc.idx_get a key
+  unfold tableStepFast tableStep
+  simp only []
+  cases hl : a.rev.reverse.lookup key with
+  | some fi =>
+    rw [hl] at h2
+    simp only [h2]
+    refine ⟨?_, rfl, rfl⟩
+    rw [hp, hf]
+  | none =>
+    rw [hl] at h2
+    simp only [h2]
+    by_cases hm : maxFonts ≤ a.k
+    · simp only [hm, ↓reduceIte]
+      refine ⟨?_, ?_, ?_⟩ <;> first | trivial | rfl
+    · simp only [hm, ↓reduceIte]
+      refine ⟨?_, rfl, rfl⟩
+      rw [hp, hf]
+
+private theorem tableFold_rel {α σ : Type} (build : σ → PdfObject → α × σ) :
+    ∀ (es : List FontEntry) (a : TableAcc α σ),
+      (es.foldl (tableStepFast build) a).rev.reverse =
+          (es.foldl (tableStep build) (a.rev.reverse, a.k, a.s)).1 ∧
+      (es.foldl (tableStepFast build) a).s =
+          (es.foldl (tableStep build) (a.rev.reverse, a.k, a.s)).2.2
+  | [], _ => ⟨rfl, rfl⟩
+  | e :: rest, a => by
+      simp only [List.foldl_cons]
+      obtain ⟨h1, h2, h3⟩ := tableStep_rel build a e
+      have ih := tableFold_rel build rest (tableStepFast build a e)
+      rw [h1, h2, h3] at ih
+      exact ih
+
+/-- **`loadTable` is the list-scan specification**: the ordered index changes the cost, not
+the table (same entries, same order, first entry of a key wins, same source state). -/
+theorem loadTable_eq {α σ : Type} (build : σ → PdfObject → α × σ) (t0 : KeyTable α)
+    (es : List FontEntry) (s : σ) :
+    loadTable build t0 es s =
+      (KeyTable.ofList (es.foldl (tableStep build) (t0.entries, 0, s)).1,
+        (es.foldl (tableStep build) (t0.entries, 0, s)).2.2) := by
+  unfold loadTable
+  have h := tableFold_rel build es
+    ⟨t0.entries.reverse, t0.idx, by rw [List.reverse_reverse]; exact t0.idx_eq, 0, s⟩
+  simp only [List.reverse_reverse] at h
+  rw [← h.1, ← h.2]
+  exact Prod.ext (KeyTable.ext rfl) rfl
+
 /-- **Font table of a page**: every font collected by `scanFonts` from the page's resources
-(owner 0), each font object built once (`buildFont`); at most `maxFonts` objects. -/
+(owner 0), each font object built once (`buildFont`); at most `maxFonts` objects. Built with
+an ordered index (`Std.TreeMap`, `loadTable`), `O(n log n)` for `n` entries; equal to the
+list-scan specification `loadFontsSpec` (`loadFonts_eq`). The table keeps its index, so every
+lookup (`FontTable.get`) is `O(log n)` too (task 13.31). -/
 def loadFonts {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict) :
     FontTable × σ :=
   let (es, s) := scanFonts src (maxFormFonts + 1) [(0, res)] [] [] s
-  let (t, _, s) := es.foldl (fun (acc : FontTable × Nat × σ) (e : FontEntry) =>
-    let (t, k, s) := acc
-    let (key, keys, o) := e
-    let add (fi : FontInfo) : FontTable :=
-      t ++ (keys.filter fun k' => (t.lookup k').isNone).map fun k' => (k', fi)
-    match t.lookup key with
-    | some fi => (add fi, k, s)
-    | none =>
-      if maxFonts ≤ k then acc
-      else
-        let (fi, s') := buildFont limits src s o
-        (add fi, k + 1, s')) (([] : FontTable), 0, s)
-  (t, s)
+  loadTable (buildFont limits src) {} es s
+
+/-- **`loadFonts` is `loadFontsSpec`**: the ordered index changes the cost, not the table (same
+entries, same order, first entry of a key wins, same source state). -/
+theorem loadFonts_eq {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict) :
+    loadFonts limits src s res = loadFontsSpec limits src s res := by
+  unfold loadFonts loadFontsSpec
+  obtain ⟨es, s1⟩ := scanFonts src (maxFormFonts + 1) [(0, res)] [] [] s
+  simp only []
+  rw [loadTable_eq]
+  rfl
 
 /-! ## Glyphs -/
 
@@ -874,7 +1374,7 @@ theorem offsets_codes (fi : FontInfo) (ts : TextState) (size : Fixed) :
 /-- The bytes shown by the strings of a run, string by string. -/
 def strParts : List TextPart → List (List UInt8)
   | [] => []
-  | .str bs :: rest => bs :: strParts rest
+  | .str bs :: rest => byteList bs :: strParts rest
   | .adjust _ :: rest => strParts rest
 
 /-- Lay out the parts of a run: every code with its offset and advance. -/
@@ -882,7 +1382,7 @@ def layoutParts (fi : FontInfo) (ts : TextState) (size : Fixed) :
     Fixed → List TextPart → List (List UInt8 × Fixed × Fixed)
   | _, [] => []
   | tx, .str bs :: rest =>
-    let cs := fi.split.codes bs
+    let cs := fi.split.codesOf bs
     offsets fi ts size tx cs ++ layoutParts fi ts size (endTx fi ts size tx cs) rest
   | tx, .adjust a :: rest => layoutParts fi ts size (Fixed.add tx (Interp.adjustTx ts size a)) rest
 
@@ -892,7 +1392,8 @@ theorem layoutParts_codes (fi : FontInfo) (ts : TextState) (size : Fixed) :
       (layoutParts fi ts size tx ps).map (·.1) = (strParts ps).flatMap fi.split.codes
   | _, [] => rfl
   | tx, .str bs :: rest => by
-    simp [layoutParts, strParts, offsets_codes, layoutParts_codes fi ts size _ rest]
+    simp [layoutParts, strParts, SplitKind.codesOf, offsets_codes,
+      layoutParts_codes fi ts size _ rest]
   | tx, .adjust a :: rest => by
     simp [layoutParts, strParts, layoutParts_codes fi ts size _ rest]
 
@@ -1519,12 +2020,13 @@ def actGlyphs (st : ActState) : List Glyph → ActState × List Glyph
     (st, out ++ out2)
 
 /-- One display item under the `/ActualText` state: a glyph run's glyphs (`runGlyphs`) through
-`actGlyph`; `actualTextBegin` opens a sequence; `actualTextEnd` closes the innermost one,
+`actGlyph`; `actualTextBegin` opens a sequence (the characters of its payload's bytes);
+`actualTextEnd` closes the innermost one,
 placing its unused characters at the pen (`flushChars`; MuPDF `fz_stext_end_metatext`). -/
 def actItem (fonts : FontTable) (box : Option (Fixed × Fixed × Fixed × Fixed)) (i : Nat)
     (st : ActState) : DisplayItem → ActState × List Glyph
   | .glyphRun r _ => actGlyphs st (runGlyphs fonts i r)
-  | .actualTextBegin t => ({ st with open_ := actualChars t :: st.open_ }, [])
+  | .actualTextBegin t => ({ st with open_ := actualChars (byteList t) :: st.open_ }, [])
   | .actualTextEnd =>
     match st.open_ with
     | [] => (st, [])
@@ -1620,6 +2122,484 @@ theorem shownItems_eq_extract (fonts : FontTable) (box : Option (Fixed × Fixed 
   simp only at this
   obtain ⟨rfl, rfl⟩ := this
   simp [closeAll]
+
+/-! ### `/ActualText` from the payload (task 13.69)
+
+`shownItems` (with `actualChars` of the payload's byte list) is the specification. The compiler
+runs `shownItemsImpl` (`shownItems_eq_impl`, `shownAux_eq_impl`): an open sequence is a cursor
+over the payload (`ActCur`) that decodes the next character only when a glyph takes it
+(`ActCur.next?`, proved against `ActCur.chars` by `ActCur.chars_next?`), and the characters a
+closing sequence leaves are only decoded when they are placed (`flushCur`). So a long
+`/ActualText` is never turned into a byte or character list, and decoding runs in constant
+stack (`Font.CMap.utf16` recurses once per unit). -/
+
+/-- One byte of PDFDocEncoding text, as `actualChars` decodes it. -/
+def pdfDocChar (b : UInt8) : List Char :=
+  if b == 9 || b == 10 || b == 13 then [Char.ofNat b.toNat]
+  else match (Font.pdfDocEncoding.glyph b.toNat).bind glyphToUnicode with
+    | some t => t.toList
+    | none => [Font.CMap.replacement]
+
+/-- The byte pairs of a list swapped (UTF-16LE to UTF-16BE), as `actualChars` does. -/
+def swapPairs (bs : List UInt8) : List UInt8 :=
+  (pairs bs).flatMap fun p => match p with
+    | [a, b] => [b, a]
+    | q => q
+
+/-- The bytes of `a` from index `i` on as UTF-16BE: as they are, or with their pairs swapped
+when `le`. -/
+def viewU (a : ByteArray) (le : Bool) (i : Nat) : List UInt8 :=
+  if le then swapPairs ((byteList a).drop i) else (byteList a).drop i
+
+/-- The UTF-16 unit at byte `i` (`le`: low byte first). -/
+def unitAt (a : ByteArray) (le : Bool) (i : Nat) (h : i + 1 < a.size) : Nat :=
+  if le then a[i + 1].toNat * 256 + a[i].toNat else a[i].toNat * 256 + a[i + 1].toNat
+
+/-- Two bytes of `viewU`. -/
+theorem viewU_two (a : ByteArray) (le : Bool) (i : Nat) (h : i + 1 < a.size) :
+    viewU a le i = (if le then a[i + 1] else a[i]) :: (if le then a[i] else a[i + 1]) ::
+      viewU a le (i + 2) := by
+  have h0 := byteList_drop a i (by omega)
+  have h1 := byteList_drop a (i + 1) h
+  cases le <;> simp [viewU, h0, h1, swapPairs, pairs]
+
+/-- The last byte of `viewU`. -/
+theorem viewU_one (a : ByteArray) (le : Bool) (i : Nat) (h : i < a.size) (h1 : ¬ i + 1 < a.size) :
+    viewU a le i = [a[i]] := by
+  have h0 := byteList_drop a i h
+  have he : (byteList a).drop (i + 1) = [] := List.drop_of_length_le (by simp; omega)
+  cases le <;> simp [viewU, h0, he, swapPairs, pairs]
+
+/-- `viewU` past the end. -/
+theorem viewU_nil (a : ByteArray) (le : Bool) (i : Nat) (h : ¬ i < a.size) : viewU a le i = [] := by
+  have he : (byteList a).drop i = [] := List.drop_of_length_le (by simp; omega)
+  cases le <;> simp [viewU, he, swapPairs, pairs]
+
+/-- Where the characters of an open `/ActualText` come from. -/
+inductive ActSrc where
+  /-- PDFDocEncoding bytes of `a` from index `i`. -/
+  | doc (a : ByteArray) (i : Nat)
+  /-- UTF-16 of `a` from byte `i` (little-endian when `le`). -/
+  | u16 (a : ByteArray) (le : Bool) (i : Nat)
+  /-- A valid UTF-8 string. -/
+  | u8 (s : String.Slice)
+
+/-- The characters a source decodes (specification). -/
+def ActSrc.all : ActSrc → List Char
+  | .doc a i => ((byteList a).drop i).flatMap pdfDocChar
+  | .u16 a le i => Font.CMap.utf16 (viewU a le i)
+  | .u8 s => s.copy.toList
+
+/-- What a source has left (a termination measure). -/
+def ActSrc.left : ActSrc → Nat
+  | .doc a i | .u16 a _ i => a.size - i
+  | .u8 s => s.copy.toList.length
+
+/-- The next characters of a source and the rest: one byte of PDFDocEncoding, one UTF-16 unit
+or surrogate pair, one UTF-8 character. -/
+def ActSrc.step? : ActSrc → Option (List Char × ActSrc)
+  | .doc a i => if h : i < a.size then some (pdfDocChar a[i], .doc a (i + 1)) else none
+  | .u16 a le i =>
+    if h : i + 1 < a.size then
+      let u := unitAt a le i h
+      if 0xD800 ≤ u ∧ u ≤ 0xDBFF then
+        if h2 : i + 3 < a.size then
+          let u2 := unitAt a le (i + 2) h2
+          if 0xDC00 ≤ u2 ∧ u2 ≤ 0xDFFF then
+            some ([Char.ofNat (0x10000 + (u - 0xD800) * 1024 + (u2 - 0xDC00))], .u16 a le (i + 4))
+          else some ([Font.CMap.replacement], .u16 a le (i + 2))
+        else some ([Font.CMap.replacement], .u16 a le (i + 2))
+      else if 0xDC00 ≤ u ∧ u ≤ 0xDFFF then some ([Font.CMap.replacement], .u16 a le (i + 2))
+      else some ([Char.ofNat u], .u16 a le (i + 2))
+    else if h1 : i < a.size then some ([Char.ofNat a[i].toNat], .u16 a le (i + 1))
+    else none
+  | .u8 s => s.front?.map fun c => ([c], .u8 (s.drop 1))
+
+/-- A step leaves less. -/
+theorem ActSrc.left_step {s s' : ActSrc} {cs : List Char} (h : s.step? = some (cs, s')) :
+    s'.left < s.left := by
+  cases s with
+  | doc a i =>
+    simp only [ActSrc.step?] at h
+    split at h
+    · cases h; simp only [ActSrc.left]; omega
+    · cases h
+  | u16 a le i =>
+    simp only [ActSrc.step?] at h
+    repeat' split at h
+    all_goals (first | (cases h; simp only [ActSrc.left]; omega) | cases h)
+  | u8 t =>
+    simp only [ActSrc.step?, Option.map_eq_some_iff] at h
+    obtain ⟨c, hc, h⟩ := h
+    cases h
+    rw [String.Slice.front?_eq] at hc
+    simp only [ActSrc.left, String.Slice.toList_copy_drop, List.length_drop]
+    have : t.copy.toList ≠ [] := by intro he; simp [he] at hc
+    have := List.length_pos_iff.2 this
+    omega
+
+/-- **A step decodes the head of the source**: the characters of a source are the step's
+characters followed by those of the rest. -/
+theorem ActSrc.all_step (s : ActSrc) :
+    s.all = match s.step? with
+      | none => []
+      | some (cs, s') => cs ++ s'.all := by
+  cases s with
+  | doc a i =>
+    simp only [ActSrc.step?, ActSrc.all]
+    by_cases h : i < a.size
+    · rw [byteList_drop a i h]
+      simp [h]
+    · rw [List.drop_of_length_le (by simp; omega)]
+      simp [h]
+  | u16 a le i =>
+    by_cases h : i + 1 < a.size
+    · have e0 := viewU_two a le i h
+      have hu : (if le then a[i + 1] else a[i]).toNat * 256 + (if le then a[i] else a[i + 1]).toNat =
+          unitAt a le i h := by cases le <;> rfl
+      by_cases h2 : i + 3 < a.size
+      · have e := viewU_two a le (i + 2) h2
+        have hu2 : (if le then a[i + 2 + 1] else a[i + 2]).toNat * 256 +
+            (if le then a[i + 2] else a[i + 2 + 1]).toNat = unitAt a le (i + 2) h2 := by
+          cases le <;> rfl
+        rw [ActSrc.all, e0, e, Font.CMap.utf16.eq_3, hu, hu2]
+        simp only [ActSrc.step?, h, h2, ↓reduceDIte]
+        by_cases c1 : 55296 ≤ unitAt a le i h ∧ unitAt a le i h ≤ 56319 <;>
+        by_cases c2 : 56320 ≤ unitAt a le (i + 2) h2 ∧ unitAt a le (i + 2) h2 ≤ 57343 <;>
+        by_cases c3 : 56320 ≤ unitAt a le i h ∧ unitAt a le i h ≤ 57343 <;>
+        simp [c1, c2, c3, ActSrc.all, e, Nat.add_assoc]
+      · have hr : viewU a le (i + 2) = [] ∨ ∃ z, viewU a le (i + 2) = [z] := by
+          by_cases h1 : i + 2 < a.size
+          · exact Or.inr ⟨_, viewU_one a le (i + 2) h1 (by omega)⟩
+          · exact Or.inl (viewU_nil a le (i + 2) h1)
+        have hne : ∀ (h2 l2 : UInt8) (rest' : List UInt8),
+            viewU a le (i + 2) = h2 :: l2 :: rest' → False := by
+          intro h2 l2 rest' he
+          rcases hr with hr | ⟨z, hr⟩ <;> rw [hr] at he <;> simp at he
+        rw [ActSrc.all, e0, Font.CMap.utf16.eq_4 _ _ _ hne, hu]
+        simp only [ActSrc.step?, h, h2, ↓reduceDIte]
+        by_cases c1 : 55296 ≤ unitAt a le i h ∧ unitAt a le i h ≤ 56319 <;>
+        by_cases c3 : 56320 ≤ unitAt a le i h ∧ unitAt a le i h ≤ 57343 <;>
+        simp [c1, c3, ActSrc.all]
+    · by_cases h1 : i < a.size
+      · simp [ActSrc.step?, ActSrc.all, h, h1, viewU_one a le i h1 h,
+          viewU_nil a le (i + 1) (by omega), Font.CMap.utf16.eq_2, Font.CMap.utf16.eq_1]
+      · simp [ActSrc.step?, ActSrc.all, h, h1, viewU_nil a le i h1, Font.CMap.utf16.eq_1]
+  | u8 t =>
+    simp only [ActSrc.step?, ActSrc.all, String.Slice.front?_eq]
+    cases hl : t.copy.toList with
+    | nil => simp
+    | cons c rest => simp [String.Slice.toList_copy_drop, hl]
+
+/-- An open `/ActualText` sequence: characters already decoded (`pend`), then the source's.
+Decoding stops at the first NUL (as `actualChars`). -/
+structure ActCur where
+  /-- Characters decoded but not yet taken. -/
+  pend : List Char := []
+  /-- The rest of the payload. -/
+  src : ActSrc
+
+/-- The characters of a cursor still to place (specification). -/
+def ActCur.chars (c : ActCur) : List Char :=
+  (c.pend ++ c.src.all).takeWhile (· != Char.ofNat 0)
+
+/-- The next character of a cursor and the cursor after it; `none` when the characters are
+used up (or a NUL is reached). -/
+def ActCur.next? (c : ActCur) : Option (Char × ActCur) :=
+  match c.pend with
+  | ch :: rest => if ch != Char.ofNat 0 then some (ch, { c with pend := rest }) else none
+  | [] =>
+    match _h : c.src.step? with
+    | none => none
+    | some (cs, s') => ActCur.next? { pend := cs, src := s' }
+termination_by c.src.left
+decreasing_by exact ActSrc.left_step _h
+
+/-- **`next?` takes the head of `chars`.** -/
+theorem ActCur.chars_next? (c : ActCur) :
+    c.chars = match c.next? with
+      | none => []
+      | some (ch, c') => ch :: c'.chars := by
+  fun_induction ActCur.next? c with
+  | case1 c ch rest hp hc =>
+    simp only [ActCur.chars, hp, List.cons_append, List.takeWhile_cons, hc, ite_true]
+  | case2 c ch rest hp hc =>
+    simp only [ActCur.chars, hp, List.cons_append, List.takeWhile_cons]
+    simp_all
+  | case3 c hp h =>
+    have := ActSrc.all_step c.src
+    rw [h] at this
+    simp [ActCur.chars, hp, this]
+  | case4 c hp cs s' h ih =>
+    have := ActSrc.all_step c.src
+    rw [h] at this
+    rw [← ih]
+    simp [ActCur.chars, hp, this]
+
+/-- The cursor of an `/ActualText` payload: the byte-order mark picks UTF-16BE, UTF-16LE or
+UTF-8 (falling back to PDFDocEncoding when the UTF-8 is invalid), else PDFDocEncoding. -/
+def actualSrc (a : ByteArray) : ActCur :=
+  { src :=
+    if h : 2 ≤ a.size then
+      if a[0] = 0xFE ∧ a[1] = 0xFF then .u16 a false 2
+      else if a[0] = 0xFF ∧ a[1] = 0xFE then .u16 a true 2
+      else if h3 : 3 ≤ a.size then
+        if a[0] = 0xEF ∧ a[1] = 0xBB ∧ a[2] = 0xBF then
+          match String.fromUTF8? (a.extract 3 a.size) with
+          | some t => .u8 t.toSlice
+          | none => .doc a 3
+        else .doc a 0
+      else .doc a 0
+    else .doc a 0 }
+
+/-- **The cursor of a payload yields `actualChars` of its bytes.** -/
+theorem actualSrc_chars (a : ByteArray) : (actualSrc a).chars = actualChars (byteList a) := by
+  have hb2 : (h : 2 ≤ a.size) → byteList a = a[0] :: a[1] :: (byteList a).drop 2 := fun h => by
+    conv => lhs; rw [← List.drop_zero (l := byteList a), byteList_drop a 0 (by omega),
+      byteList_drop a 1 (by omega)]
+  have hb3 : (h : 3 ≤ a.size) → byteList a = a[0] :: a[1] :: a[2] :: (byteList a).drop 3 :=
+    fun h => by
+      conv => lhs; rw [← List.drop_zero (l := byteList a), byteList_drop a 0 (by omega),
+        byteList_drop a 1 (by omega), byteList_drop a 2 (by omega)]
+  unfold actualChars ActCur.chars actualSrc
+  simp only [List.nil_append]
+  congr 1
+  symm
+  split
+  · rename_i rest heq
+    have h2 : 2 ≤ a.size := by
+      have := congrArg List.length heq; simp at this; omega
+    have := hb2 h2
+    rw [heq] at this
+    simp only [List.cons.injEq, List.drop_succ_cons, List.drop_zero] at this
+    obtain ⟨ha0, ha1, -⟩ := this
+    simp [h2, ← ha0, ← ha1, ActSrc.all, viewU, heq, Font.CMap.ofUtf16]
+  · rename_i rest heq
+    have h2 : 2 ≤ a.size := by
+      have := congrArg List.length heq; simp at this; omega
+    have := hb2 h2
+    rw [heq] at this
+    simp only [List.cons.injEq, List.drop_succ_cons, List.drop_zero] at this
+    obtain ⟨ha0, ha1, -⟩ := this
+    simp [h2, ← ha0, ← ha1, ActSrc.all, viewU, heq, swapPairs, Font.CMap.ofUtf16]
+  · rename_i rest heq
+    have h3 : 3 ≤ a.size := by
+      have := congrArg List.length heq; simp at this; omega
+    have := hb3 h3
+    rw [heq] at this
+    simp only [List.cons.injEq, List.drop_succ_cons, List.drop_zero] at this
+    obtain ⟨ha0, ha1, ha2, -⟩ := this
+    have hr : (byteList a).drop 3 = rest := by rw [heq]; rfl
+    have hx : a.extract 3 a.size = ⟨rest.toArray⟩ := by
+      apply ByteArray.ext
+      rw [ByteArray.data_extract]
+      apply Array.ext'
+      rw [Array.toList_extract, ← hr]
+      simp only [List.extract, byteList]
+      rw [List.take_of_length_le (by simp)]
+    simp only [show 2 ≤ a.size by omega, h3, ← ha0, ← ha1, ← ha2, hx, ↓reduceDIte]
+    simp only [show ¬ ((239 : UInt8) = 254 ∧ (187 : UInt8) = 255) by decide,
+      show ¬ ((239 : UInt8) = 255 ∧ (187 : UInt8) = 254) by decide, and_self, ↓reduceIte]
+    cases String.fromUTF8? ⟨rest.toArray⟩ with
+    | some t => simp [ActSrc.all]
+    | none => simp only [ActSrc.all, hr]; rfl
+  · rename_i n1 n2 n3
+    have hs : (if h : 2 ≤ a.size then
+          if a[0] = 0xFE ∧ a[1] = 0xFF then ActSrc.u16 a false 2
+          else if a[0] = 0xFF ∧ a[1] = 0xFE then .u16 a true 2
+          else if h3 : 3 ≤ a.size then
+            if a[0] = 0xEF ∧ a[1] = 0xBB ∧ a[2] = 0xBF then
+              match String.fromUTF8? (a.extract 3 a.size) with
+              | some t => .u8 t.toSlice
+              | none => .doc a 3
+            else .doc a 0
+          else .doc a 0
+        else .doc a 0) = .doc a 0 := by
+      by_cases h2 : 2 ≤ a.size
+      · have hb := hb2 h2
+        have c1 : ¬ (a[0] = 0xFE ∧ a[1] = 0xFF) := fun ⟨x, y⟩ => n1 _ (by rw [hb, x, y])
+        have c2 : ¬ (a[0] = 0xFF ∧ a[1] = 0xFE) := fun ⟨x, y⟩ => n2 _ (by rw [hb, x, y])
+        simp only [h2, c1, c2, ↓reduceDIte, ↓reduceIte]
+        by_cases h3 : 3 ≤ a.size
+        · have hb' := hb3 h3
+          have c3 : ¬ (a[0] = 0xEF ∧ a[1] = 0xBB ∧ a[2] = 0xBF) :=
+            fun ⟨x, y, z⟩ => n3 _ (by rw [hb', x, y, z])
+          simp [h3, c3]
+        · simp [h3]
+      · simp [h2]
+    rw [hs]
+    rfl
+
+/-- The `/ActualText` extraction state with cursors: `ActState` with each open sequence's
+characters decoded on demand (`ActStateI.spec`). -/
+structure ActStateI where
+  /-- The open sequences, innermost first. -/
+  open_ : List ActCur := []
+  /-- The last glyph placed. -/
+  last : Option Glyph := none
+
+/-- The `ActState` a cursor state stands for. -/
+def ActStateI.spec (st : ActStateI) : ActState :=
+  { open_ := st.open_.map ActCur.chars, last := st.last }
+
+/-- `actGlyph` with cursors. -/
+def actGlyphI (st : ActStateI) (g : Glyph) : ActStateI × List Glyph :=
+  match st.open_ with
+  | [] => ({ st with last := some g }, [g])
+  | c :: rest =>
+    match c.next? with
+    | none => (st, [])
+    | some (ch, c') =>
+      let g' := { g with text := normalize (String.singleton ch) }
+      ({ open_ := c' :: rest, last := some g' }, [g'])
+
+/-- `actGlyphI` is `actGlyph`. -/
+theorem actGlyphI_spec (st : ActStateI) (g : Glyph) :
+    actGlyph st.spec g = ((actGlyphI st g).1.spec, (actGlyphI st g).2) := by
+  obtain ⟨op, last⟩ := st
+  cases op with
+  | nil => rfl
+  | cons c rest =>
+    have hc := c.chars_next?
+    simp only [actGlyphI, ActStateI.spec, actGlyph, List.map_cons]
+    cases h : c.next? with
+    | none => rw [h] at hc; simp [hc]
+    | some p => obtain ⟨ch, c'⟩ := p; rw [h] at hc; simp [hc]
+
+/-- `actGlyphs` with cursors. -/
+def actGlyphsI (st : ActStateI) : List Glyph → ActStateI × List Glyph
+  | [] => (st, [])
+  | g :: gs =>
+    let (st, out) := actGlyphI st g
+    let (st, out2) := actGlyphsI st gs
+    (st, out ++ out2)
+
+/-- `actGlyphsI` is `actGlyphs`. -/
+theorem actGlyphsI_spec (st : ActStateI) (gs : List Glyph) :
+    actGlyphs st.spec gs = ((actGlyphsI st gs).1.spec, (actGlyphsI st gs).2) := by
+  induction gs generalizing st with
+  | nil => rfl
+  | cons g gs ih =>
+    simp only [actGlyphs, actGlyphsI, actGlyphI_spec, ih]
+
+/-- `flushChars` of a cursor's characters, decoded only when they are placed. -/
+def flushCur (box : Option (Fixed × Fixed × Fixed × Fixed)) (last : Option Glyph) (c : ActCur) :
+    List Glyph :=
+  match last with
+  | none => []
+  | some g =>
+    if (match box with | some b => g.offPage b | none => false) then []
+    else flushChars box last c.chars
+
+/-- `flushCur` is `flushChars`. -/
+theorem flushCur_eq (box : Option (Fixed × Fixed × Fixed × Fixed)) (last : Option Glyph)
+    (c : ActCur) : flushCur box last c = flushChars box last c.chars := by
+  cases last with
+  | none => rfl
+  | some g =>
+    cases box <;> simp only [flushCur, flushChars] <;> split <;> simp_all
+
+/-- `actItem` with cursors. -/
+def actItemI (fonts : FontTable) (box : Option (Fixed × Fixed × Fixed × Fixed)) (i : Nat)
+    (st : ActStateI) : DisplayItem → ActStateI × List Glyph
+  | .glyphRun r _ => actGlyphsI st (runGlyphs fonts i r)
+  | .actualTextBegin t => ({ st with open_ := actualSrc t :: st.open_ }, [])
+  | .actualTextEnd =>
+    match st.open_ with
+    | [] => (st, [])
+    | c :: rest => ({ st with open_ := rest }, flushCur box st.last c)
+  | _ => (st, [])
+
+/-- `actItemI` is `actItem`. -/
+theorem actItemI_spec (fonts : FontTable) (box : Option (Fixed × Fixed × Fixed × Fixed)) (i : Nat)
+    (st : ActStateI) (it : DisplayItem) :
+    actItem fonts box i st.spec it = ((actItemI fonts box i st it).1.spec,
+      (actItemI fonts box i st it).2) := by
+  cases it with
+  | glyphRun r clip => exact actGlyphsI_spec st _
+  | actualTextBegin t => simp [actItem, actItemI, ActStateI.spec, actualSrc_chars]
+  | actualTextEnd =>
+    obtain ⟨op, last⟩ := st
+    cases op with
+    | nil => rfl
+    | cons c rest => simp [actItem, actItemI, ActStateI.spec, flushCur_eq]
+  | _ => rfl
+
+/-- `actualAux` with cursors. -/
+def actualAuxI (fonts : FontTable) (box : Option (Fixed × Fixed × Fixed × Fixed)) :
+    Nat → ActStateI → List DisplayItem → ActStateI × List Glyph
+  | _, st, [] => (st, [])
+  | i, st, it :: rest =>
+    let (st, out) := actItemI fonts box i st it
+    let (st, out2) := actualAuxI fonts box (i + 1) st rest
+    (st, out ++ out2)
+
+/-- `actualAuxI` is `actualAux`. -/
+theorem actualAuxI_spec (fonts : FontTable) (box : Option (Fixed × Fixed × Fixed × Fixed)) :
+    ∀ (i : Nat) (st : ActStateI) (items : List DisplayItem),
+      actualAux fonts box i st.spec items = ((actualAuxI fonts box i st items).1.spec,
+        (actualAuxI fonts box i st items).2)
+  | _, _, [] => rfl
+  | i, st, it :: rest => by
+    simp only [actualAux, actualAuxI, actItemI_spec, actualAuxI_spec fonts box (i + 1) _ rest]
+
+/-- `closeAll` with cursors. -/
+def closeAllI (box : Option (Fixed × Fixed × Fixed × Fixed)) :
+    List ActCur → Option Glyph → List Glyph
+  | [], _ => []
+  | c :: rest, last => flushCur box last c ++ closeAllI box rest last
+
+/-- `closeAllI` is `closeAll`. -/
+theorem closeAllI_eq (box : Option (Fixed × Fixed × Fixed × Fixed)) :
+    ∀ (cs : List ActCur) (last : Option Glyph),
+      closeAllI box cs last = closeAll box (cs.map ActCur.chars) last
+  | [], _ => rfl
+  | c :: rest, last => by
+    simp only [closeAllI, closeAll, List.map_cons, flushCur_eq, closeAllI_eq box rest last]
+
+/-- `shownItems.shownAux` with cursors. -/
+def shownAuxImpl (fonts : FontTable) (box : Option (Fixed × Fixed × Fixed × Fixed)) (i : Nat)
+    (items : List DisplayItem) : List Glyph :=
+  let (st, out) := actualAuxI fonts box i {} items
+  out ++ closeAllI box st.open_ st.last
+
+/-- `shownItems` with cursors. -/
+def shownItemsImpl (fonts : FontTable) (box : Option (Fixed × Fixed × Fixed × Fixed))
+    (items : List DisplayItem) : List Glyph :=
+  shownAuxImpl fonts box 0 items
+
+/-- **The compiler runs `shownAuxImpl` for `shownItems.shownAux`** (task 13.69). -/
+@[csimp] theorem shownAux_eq_impl : @shownItems.shownAux = @shownAuxImpl := by
+  funext fonts box i items
+  have h := actualAuxI_spec fonts box i {} items
+  have h0 : ({} : ActStateI).spec = {} := rfl
+  rw [h0] at h
+  simp only [shownItems.shownAux, shownAuxImpl, h, closeAllI_eq]
+  rfl
+
+/-- **The compiler runs `shownItemsImpl` for `shownItems`** (task 13.69). -/
+@[csimp] theorem shownItems_eq_impl : @shownItems = @shownItemsImpl := by
+  funext fonts box items
+  simp only [shownItems, shownItemsImpl, shownAux_eq_impl]
+
+/-- The characters of a cursor taken one by one with `next?` (at most `n`; for the checks
+below). -/
+private def drainCur : Nat → ActCur → List Char
+  | 0, _ => []
+  | n + 1, c =>
+    match c.next? with
+    | none => []
+    | some (ch, c') => ch :: drainCur n c'
+
+-- The compiled cursor yields `actualChars` of the payload's bytes: UTF-16BE with a surrogate
+-- pair and a NUL, UTF-16LE, valid and invalid UTF-8, PDFDocEncoding (with tab, NUL), a lone
+-- high surrogate, odd trailing bytes, empty and BOM-only payloads.
+#guard [[0xFE, 0xFF, 0, 0x41, 0xD8, 0x3D, 0xDE, 0, 0xDC, 0, 0x41, 0, 0, 0, 0x42],
+    [0xFF, 0xFE, 0x41, 0, 0x3D, 0xD8, 0, 0xDE, 0x42], [0xEF, 0xBB, 0xBF, 0xC3, 0xA9, 0x41],
+    [0xEF, 0xBB, 0xBF, 0xC3], [0x41, 0x93, 0x09, 0x42], [0x41, 0, 0x42], [0xFE, 0xFF, 0xD8, 0],
+    [0xFE, 0xFF, 0xD8, 0, 0x41], [0xFE, 0xFF, 0, 0x41, 0x42], [0xFF, 0xFE, 0x41], [], [0xFE],
+    [0xFE, 0xFF], [0xEF, 0xBB], [0xEF, 0xBB, 0xBF]].all fun l =>
+  drainCur 100 (actualSrc l.toByteArray) == actualChars l
 
 /-! ## Clipping (task 6.8f; as MuPDF's `FZ_STEXT_CLIP`) -/
 
@@ -1751,14 +2731,28 @@ theorem extractPage_items {σ : Type} (limits : Limits) (src : Source σ) (res :
 open SafePdf.Core.Doc
 open SafePdf.Core.Filter (Budget)
 
-/-- Document access for the runner: `OpenDoc.getObject`, and stream decoding under the
-document budget (`decodeBodyB`, rules D1–D2, as `Doc.decodeStreamOf` without a second fetch;
-an image codec is an error, rule D3). Shared with the inspector's `svg`/`ops` views. -/
-def docSource (limits : Limits) (doc : Doc) : Source Budget :=
-  ⟨fun b n g => (doc.file.getObject limits n g, b),
+/-- `docSource` on a document as given: fetches through the window `doc` holds. Not inlined
+(task 13.57), so that the window of `docSource`'s argument is made once per source and not
+once per fetch (the 13.28 rule: compiled code may rebuild a `let`-bound value a closure
+captures at every call). -/
+@[noinline] def docSourceW (limits : Limits) (doc : Doc) : Source Budget :=
+  ⟨fun b n g => (doc.getObjectV limits n g, b),
    fun b n st =>
      let r := decodeBodyB doc.file limits b (offsetOf doc.file n) (.stream st)
      (contentData (offsetOf doc.file n) r.1, r.2)⟩
+
+/-- Document access for the runner: the viewer fetch `Doc.getObjectV` (task 13.57:
+`OpenDoc.getObject` with an object-stream container decoded under its share of the call's
+decode budget, `Doc.getObjectV_eq`; through the document's container cache, task 13.37: an
+object-stream member no longer inflates its whole container on every fetch), and stream
+decoding under the document budget (`decodeBodyB`, rules D1–D2, as `Doc.decodeStreamOf`
+without a second fetch; an image codec is an error, rule D3). Shared with the inspector's
+`svg`/`ops` views. The source runs on the document with a call window (`Doc.withWindow`, task
+13.53; the windowed document is `doc`, `Doc.withWindow_eq`), the caller's when it opened one
+(task 13.57: one window per page call, whatever number of sources the call builds), so that a
+container is decoded once for all fetches of the call, not once per fetch. -/
+def docSource (limits : Limits) (doc : Doc) : Source Budget :=
+  docSourceW limits doc.withWindow
 
 /-- Concatenate decoded content parts with one space byte between them (§7.8.2). -/
 def joinParts : List ByteArray → ByteArray
@@ -1789,11 +2783,8 @@ def ocStateFor (limits : Limits) (doc : Doc) (budget : Budget) :
   | some st => (st, budget)
   | none => docOCState limits doc budget
 
-/-- Extract the text of a page of an opened document, charging `budget`. Lines and text leave
-out glyphs entirely outside the page's CropBox (`Options.forPage`); `glyphs` keeps them.
-Content hidden by optional content (task 9.r11a) is left out: under `oc` when given (a layers
-panel's state), else under the document's default configuration (`docOCState`). -/
-def extractDocPage (limits : Limits) (doc : Doc) (page : Page) (budget : Budget)
+/-- `extractDocPage` on a document as given (the window it holds; task 13.57). -/
+@[noinline] def extractDocPageW (limits : Limits) (doc : Doc) (page : Page) (budget : Budget)
     (o : Options := {}) (oc : Option OptionalContent.State := none) :
     (Except Error PageText) × Budget :=
   match doc.decodeContentsB limits budget page with
@@ -1803,6 +2794,25 @@ def extractDocPage (limits : Limits) (doc : Doc) (page : Page) (budget : Budget)
     let (pt, b) := extractPage limits (docSource limits doc) (page.resources.getD [])
       (joinParts parts) b (o.forPage page) st
     (.ok pt, b)
+
+/-- Extract the text of a page of an opened document, charging `budget`. Lines and text leave
+out glyphs entirely outside the page's CropBox (`Options.forPage`); `glyphs` keeps them.
+Content hidden by optional content (task 9.r11a) is left out: under `oc` when given (a layers
+panel's state), else under the document's default configuration (`docOCState`). Runs on the
+document with a call window (`Doc.withWindow`, task 13.57: the caller's when it opened one), so
+the content, the optional content state and the resources share one window
+(`extractDocPage_eq_W`). -/
+def extractDocPage (limits : Limits) (doc : Doc) (page : Page) (budget : Budget)
+    (o : Options := {}) (oc : Option OptionalContent.State := none) :
+    (Except Error PageText) × Budget :=
+  extractDocPageW limits doc.withWindow page budget o oc
+
+/-- The call window changes nothing (task 13.57). -/
+theorem extractDocPage_eq_W (limits : Limits) (doc : Doc) (page : Page) (budget : Budget)
+    (o : Options) (oc : Option OptionalContent.State) :
+    extractDocPage limits doc page budget o oc = extractDocPageW limits doc page budget o oc := by
+  unfold extractDocPage
+  rw [Doc.withWindow_eq]
 
 /-- The hidden runs (task 12.5, `hiddenRuns`) of a page extracted by `extractDocPage` with
 options `o`: its shown glyphs under the same options, page box included (`Options.forPage`). -/

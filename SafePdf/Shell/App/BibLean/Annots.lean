@@ -321,9 +321,46 @@ def isComment (s : Store) (m : Mark) : Bool :=
       (s.onPage m.page).any fun h => !h.isNote && h.quads == qs
   | _ => false
 
+/-- The comment text of a highlight over `qs` on `page`: the text of the newest note of the
+page anchored to exactly `qs` (`Store.noteOn`, then the first mark with its id), when not
+empty. One scan of the store (`neutralOfMark`); `CommentLookup.comment` is the indexed form. -/
+def commentText (s : Store) (page : Nat) (qs : List Box) : Option String :=
+  (s.noteOn page qs).bind s.find? |>.map Mark.text |>.filter (!·.isEmpty)
+
+/-- The lookups `neutralsOf` asks of every mark, built in one pass over the store (task 13.55:
+`commentText` and `isComment` scanned the store or the page per mark, so sending a set was
+quadratic in its marks). Keys are `Xfdf.noteOnKey` (page and quads, an injective flattening,
+ordered trees: `O(log n)` per lookup). -/
+structure CommentLookup where
+  /-- `noteOnKey` of a note's page and quads to the id of the newest such note (`noteOn`) and
+  an id to the first mark with it (`find?`): `Xfdf.CommentIndex`. -/
+  ix : Xfdf.CommentIndex
+  /-- `noteOnKey` of the page and quads of every non-note. -/
+  marked : Xfdf.KeySet
+
+/-- Builds the `CommentLookup` of a store. -/
+def CommentLookup.ofStore (s : Store) : CommentLookup where
+  ix := Xfdf.CommentIndex.ofStore s
+  marked := s.marks.foldl (fun t h => if h.isNote then t else t.insert (Xfdf.noteOnKey h.page h.quads)) ∅
+
+/-- `commentText s page qs` from the lookup. -/
+def CommentLookup.comment (l : CommentLookup) (page : Nat) (qs : List Box) : Option String :=
+  (l.ix.byAnchor.get? (Xfdf.noteOnKey page qs)).bind l.ix.byId.get? |>.map Mark.text
+    |>.filter (!·.isEmpty)
+
+/-- `isComment s m` from the lookup. -/
+def CommentLookup.isComment (l : CommentLookup) (m : Mark) : Bool :=
+  match m.kind with
+  | .note _ (.quads qs) =>
+    let k := Xfdf.noteOnKey m.page qs
+    l.ix.byAnchor.get? k == some m.id && l.marked.contains k
+  | _ => false
+
 /-- The neutral element of mark `m` (`none` for a comment note, which travels with its
-highlight, or a mark without rectangles), with its sort key. -/
-def neutralOfMark (info : Nat → PageInfo) (s : Store) (m : Mark) : Option (String × String) :=
+highlight, or a mark without rectangles), with its sort key; `comment page qs` is the comment
+text of a highlight (`commentText`), `isCmt` whether a note is a comment (`isComment`). -/
+def neutralOfMarkBy (info : Nat → PageInfo) (comment : Nat → List Box → Option String)
+    (isCmt : Mark → Bool) (m : Mark) : Option (String × String) :=
   let pi := info m.page
   let top := pi.box.ury
   match m.kind with
@@ -332,11 +369,11 @@ def neutralOfMark (info : Nat → PageInfo) (s : Store) (m : Mark) : Option (Str
     | none => none
     | some u =>
       let (text, off) := textUnder pi.cells qs
-      let comment := (s.noteOn m.page qs).bind s.find? |>.map Mark.text |>.filter (!·.isEmpty)
+      let comment := comment m.page qs
       let key := sortIndex m.page off top u.ury
       some (key, element m.nm "highlight" m.page qs text comment (hexOf m.color) key "null")
   | .note t a =>
-    if isComment s m then none
+    if isCmt m then none
     else match m.iconBox pi.box with
       | none => none
       | some ib =>
@@ -362,8 +399,22 @@ def neutralOfMark (info : Nat → PageInfo) (s : Store) (m : Mark) : Option (Str
       some (key, element m.nm "ink" m.page [b] none none (markHex m) key
         s!"\{\"inkList\":[{",".intercalate strokes}],\"width\":{w},\"opacity\":{o}}")
 
-/-- The elements of all marks, sorted by sort key (stable: creation order on ties). -/
+/-- The neutral element of mark `m` in store `s` (`neutralOfMarkBy` with `commentText` and
+`isComment`: scans of the store per mark; the specification `neutralsOfSpec` uses it). -/
+def neutralOfMark (info : Nat → PageInfo) (s : Store) (m : Mark) : Option (String × String) :=
+  neutralOfMarkBy info (commentText s) (isComment s) m
+
+/-- The elements of all marks, sorted by sort key (stable: creation order on ties). The
+comment lookups are built once (`CommentLookup`, task 13.55); `neutralsOfSpec` is the
+scan-based definition it agrees with. -/
 def neutralsOf (info : Nat → PageInfo) (s : Store) : List String :=
+  let l := CommentLookup.ofStore s
+  let xs := s.marks.toList.filterMap (neutralOfMarkBy info l.comment l.isComment)
+  (xs.mergeSort fun a b => decide (a.1 ≤ b.1)).map (·.2)
+
+/-- The specification of `neutralsOf` (the original definition: `neutralOfMark` per mark, each
+scanning the store). Kept for the equality guards. -/
+def neutralsOfSpec (info : Nat → PageInfo) (s : Store) : List String :=
   let xs := s.marks.toList.filterMap (neutralOfMark info s)
   (xs.mergeSort fun a b => decide (a.1 ≤ b.1)).map (·.2)
 
@@ -374,7 +425,8 @@ def idOf? (v : JVal) : Option String := v.get? "id" >>= JVal.str?
 verbatim (an element whose `id` a mark already uses is left out, ids stay unique). -/
 def bodyOf (info : Nat → PageInfo) (s : Store) (passthrough : Array JVal) : String :=
   let own := neutralsOf info s
-  let ids := s.marks.toList.map Mark.nm
+  -- Task 13.55: an ordered set, not a scan of the marks' ids per pass-through element.
+  let ids : Std.TreeSet String compare := s.marks.foldl (fun t m => t.insert m.nm) ∅
   let other := passthrough.toList.filter fun v => match idOf? v with
     | some i => !ids.contains i
     | none => true
@@ -460,8 +512,38 @@ def ownMark? (v : JVal) : Option (Mark × Option String) := do
 
 /-- **Merges the stored set into the store** (`fileStore`: the marks read back from the PDF):
 our elements become marks (a mark already in the store wins; a stored highlight comment the
-store lacks is added as a note on its quads), the rest is returned for pass-through. -/
+store lacks is added as a note on its quads), the rest is returned for pass-through. Task
+13.55: one pass with ordered sets (the ids present, `Xfdf.noteOnKey` of the notes' anchors)
+and one `Store.restoreAll` of the new marks (their ids are distinct and not in the store, so
+it equals `restore` one by one); `mergeStoredSpec` (`find?`, `restore` and `noteOn` per
+element, quadratic) is the definition it agrees with. -/
 def mergeStored (stored : Array JVal) (fileStore : Store) : Store × Array JVal := Id.run do
+  let mut ids := fileStore.idSet
+  let mut added : Array Mark := #[]
+  let mut other : Array JVal := #[]
+  let mut comments : Array (Mark × String) := #[]
+  for v in stored do
+    match ownMark? v with
+    | none => other := other.push v
+    | some (m, c) =>
+      if !ids.contains m.id then
+        ids := ids.insert m.id
+        added := added.push m
+      if let some t := c then comments := comments.push (m, t)
+  let mut s := fileStore.restoreAll added.toList
+  let mut anchored : Xfdf.KeySet := s.marks.foldl (fun t n => match n.kind with
+    | .note _ (.quads qs) => t.insert (Xfdf.noteOnKey n.page qs)
+    | _ => t) ∅
+  for (m, t) in comments do
+    let k := Xfdf.noteOnKey m.page m.quads
+    if !anchored.contains k then
+      s := (s.addNote m.page m.color t (.quads m.quads)).1
+      anchored := anchored.insert k
+  return (s, other)
+
+/-- The specification of `mergeStored` (the original definition). Kept for the equality
+guards. -/
+def mergeStoredSpec (stored : Array JVal) (fileStore : Store) : Store × Array JVal := Id.run do
   let mut s := fileStore
   let mut other : Array JVal := #[]
   let mut comments : Array (Mark × String) := #[]
@@ -596,6 +678,62 @@ private def storeEd : Store :=
     Raster.Geom.toScreen 1 .r90 crop ⟨q.llx, q.ury⟩ == ⟨642, 50⟩ &&
     rectOf q == "[100,690,160,702]"
 
+/-! ### Agreement with the scan-based definitions (task 13.55) -/
+
+/-- Step of a linear congruential generator (deterministic guard stores). -/
+private def lcg (x : Nat) : Nat := (x * 1103515245 + 12345) % 2147483648
+
+/-- A deterministic store of `n` marks from seed `k`: ids from a small range (duplicates),
+pages 0–2, highlights and notes over a few quad lists (one empty), notes with and without a
+text, point notes, free text and ink. -/
+private def genStore (k n : Nat) : Store := Id.run do
+  let quads : Array (List Box) := #[[q1], [q2], [q1, q2], []]
+  let texts : Array String := #["", "c", "d"]
+  let mut x := lcg (k + 1)
+  let mut ms : Array Mark := #[]
+  for _ in [0:n] do
+    x := lcg x
+    let id := x / 7 % (n / 2 + 2) + 1
+    let page := x / 11 % 3
+    let qs := quads.getD (x / 13 % quads.size) []
+    let t := texts.getD (x / 17 % texts.size) ""
+    let kind : Marks.Kind := match x / 19 % 6 with
+      | 0 | 1 => .highlight qs
+      | 2 | 3 => .note t (.quads qs)
+      | 4 => .note t (.point ⟨300, 400⟩)
+      | _ => if x / 23 % 2 == 0 then .freeText t ⟨72, 700⟩ 10 (1, 2, 3)
+        else .ink [[⟨10, 10⟩, ⟨20, 30⟩]] 2 50 (0, 0, 0)
+    ms := ms.push ⟨id, page, if x / 29 % 2 == 0 then .yellow else .red, kind⟩
+  return { marks := ms, nextId := n + 3, saved := (ms.toList.take (n / 2)).map (·.id) }
+
+/-- The fields of a store as text (`Store` has no `Repr`). -/
+private def storeText (s : Store) : String :=
+  s!"{reprStr s.marks} {s.nextId} {s.saved} {reprStr s.base}"
+
+/-- Every store the agreement guards check. -/
+private def agreeStores : List Store :=
+  [{}, store0, storeEd] ++ ((List.range 120).map fun k => genStore k (k % 15))
+
+-- `neutralsOf` and `bodyOf`'s own part agree with the scans per mark.
+#guard agreeStores.all fun s => neutralsOf info s == neutralsOfSpec info s
+-- The guard stores have comments, comment notes and notes on empty quads among them.
+#guard (agreeStores.filter fun s => s.marks.any (isComment s)).length > 10 &&
+  (agreeStores.filter fun s => s.marks.any fun m => m.isHighlight && (commentText s m.page m.quads).isSome).length > 10
+-- `mergeStored`: the stored set of every guard store (forwards, backwards and twice, plus a
+-- comment whose anchor the store already has) into the empty store, a loaded store and a store
+-- of its own, agrees with `find?` / `restore` / `noteOn` per element.
+#guard agreeStores.all fun s =>
+  let b := parsedBody s
+  let extra := JVal.obj #[("id", .str "safepdf-mark-1"), ("kind", .str "highlight"),
+    ("pageIndex", .num "0"), ("rects", .arr #[.arr #[.num "100", .num "698", .num "166", .num "708"]]),
+    ("comment", .str "late"), ("color", .str "#ffd400")]
+  [b, b.reverse, b ++ b, b.push extra].all fun st =>
+    [({} : Store), Store.load [⟨1, 0, .red, .highlight [q1]⟩, ⟨3, 2, .red, .note "x" (.quads [q1])⟩],
+      genStore 7 9].all fun fs =>
+      let (s1, o1) := mergeStored st fs
+      let (s2, o2) := mergeStoredSpec st fs
+      storeText s1 == storeText s2 && o1.map jtext == o2.map jtext
+
 /-! ## The background sync (IO) -/
 
 /-- Mutable state of a `Sync`, behind one `IO.Ref` (all updates are `modifyGet`s). -/
@@ -624,8 +762,10 @@ structure SyncState where
 structure Sync where
   /-- Server, key and token. -/
   session : Launch.Session
-  /-- The document as opened (page text, CropBoxes). -/
-  document : SafePdf.Api.Document
+  /-- The document worker session of the launch (task 13.14a; the page text index). -/
+  docWorker : Shell.Worker.Session
+  /-- The document facts of the launch (CropBoxes, page count). -/
+  facts : Shell.Worker.Protocol.DocFacts
   /-- The stored set of the launch (neutral elements, in the answer's order). -/
   stored : Array JVal
   /-- Debounce delay in milliseconds. -/
@@ -644,8 +784,8 @@ def putLimits : Http.Limits := { maxBodyBytes := 64 * 1024, timeoutMs := 120000 
 /-- The sync of an opened session (`stored`: the elements of `Opened.detail`). -/
 def Sync.create (o : Launch.Opened) : IO Sync := do
   let stored := (o.detail.map storedOf).getD #[]
-  let pages := Array.replicate o.document.pageCount none
-  return { session := o.session, document := o.document, stored,
+  let pages := Array.replicate o.pageCount none
+  return { session := o.session, docWorker := o.worker, facts := o.facts, stored,
            state := ← IO.mkRef { pages } }
 
 /-- **`loadInitial`**: the store to show, `fileStore` (the marks read back from the PDF)
@@ -655,14 +795,22 @@ def Sync.load (y : Sync) (fileStore : Store) : IO Store := do
   y.state.modify ({ · with passthrough := other })
   return s
 
-/-- The page info of page `i` (cached). -/
+/-- The number of pages. -/
+def Sync.pageCount (y : Sync) : Nat := y.facts.pages.length
+
+/-- The page info of page `i` (cached). Task 13.14a: the CropBox from the worker's facts (the
+`Box.ofRect page.cropBox` of `Save.pageBox`) and the cells from the worker's text index
+(`pageIndex i none`: `Select.cellsOf {}` of `Annot.extractDocPageAnnots` with the default
+options and layers, the cells `Api.pageTextCore` gave before), so this process never parses
+the PDF; no cells when the worker gives none. -/
 def Sync.pageInfo (y : Sync) (i : Nat) : IO PageInfo := do
   if let some (some pi) := (← y.state.get).pages[i]? then return pi
-  let d := y.document
-  let box := (Save.pageBox d.doc i).getD ⟨0, 0, 612, 792⟩
-  let cells := match SafePdf.Api.pageTextCore d i with
-    | .ok pt => Select.cellsOf {} pt.lines
-    | .error _ => #[]
+  let box := ((y.facts.pages[i]?).map (·.crop)).getD ⟨0, 0, 612, 792⟩
+  let (_, t) ← y.docWorker.submit Launch.docId (.pageIndex i none) 1
+  let cells := match ← IO.wait t with
+    | .response (.pageIndex cs _ _) _ =>
+      (cs.map fun c => ({ text := c.text, sep := c.sep, box := c.box, line := c.line } : Select.Cell)).toArray
+    | _ => #[]
   let pi : PageInfo := { box, cells }
   y.state.modify fun st => { st with pages := st.pages.setIfInBounds i (some pi) }
   return pi
@@ -688,8 +836,10 @@ def Sync.sendFile (y : Sync) (bytes : ByteArray) : IO Unit := do
 /-- Posts the set of `s` unless the server already has exactly this body. -/
 def Sync.sendSet (y : Sync) (s : Store) : IO Unit := do
   let mut infos : Array PageInfo := #[]
-  for i in [0:y.document.pageCount] do
-    if s.marks.any (·.page == i) then infos := infos.push (← y.pageInfo i)
+  -- Task 13.55: the marked pages once, not a scan of the marks per page.
+  let marked : Std.TreeSet Nat compare := s.marks.foldl (fun t m => t.insert m.page) ∅
+  for i in [0:y.pageCount] do
+    if marked.contains i then infos := infos.push (← y.pageInfo i)
     else infos := infos.push default
   let st ← y.state.get
   let body := bodyOf (fun i => infos.getD i default) s st.passthrough

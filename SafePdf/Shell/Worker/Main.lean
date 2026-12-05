@@ -31,6 +31,10 @@ fences; a startup failure, the watchdog, `SIGXCPU` and `SIGABRT` each leave one 
 oversized frame. Exits through `IO.Process.exit` (no dedicated tasks to join). The
 executable's `main` (`apps/SafePdfWorker.lean`) calls it. -/
 def SafePdf.Shell.Worker.main (args : List String) : IO UInt32 := do
+  -- Tasks 13.14a/13.15, test hook: `--test-stall-on=NAMES` picks the requests the stall applies
+  -- to (`Worker.TestHooks`); the startup configuration never sees the flag.
+  SafePdf.Shell.Worker.TestHooks.stallOnRef.set (SafePdf.Shell.Worker.TestHooks.stallOnOfArgs args)
+  let args := SafePdf.Shell.Worker.TestHooks.withoutStallOn args
   match SafePdf.Shell.Worker.Protocol.StartConfig.ofArgs args with
   | .error m =>
     IO.eprintln s!"safe-pdf worker: {m}"

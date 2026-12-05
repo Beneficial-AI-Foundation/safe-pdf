@@ -1,6 +1,7 @@
 // Rendering.swift — asynchronous page renders through safepdf_doc_render (task 11.3b).
 // Plan.md §6 Phase 11; docs/macos-design.md §3 decisions 3 and 4 (pixels: one memcpy in the
-// shim, then zero-copy into a CGImage; completion callbacks on the main queue).
+// shim, then zero-copy into a CGImage; completion callbacks on the main queue). Task 13.32: a
+// page the worker stopped at the render work allowance arrives as an image with `partial` set.
 
 import CoreGraphics
 import Foundation
@@ -15,6 +16,9 @@ struct RenderResult {
     let error: String?
     let cancelled: Bool
     let ms: Double
+    /// The worker stopped the page at the render work allowance (task 13.32,
+    /// `safepdf_image.partial`): `image` holds the pixels painted until then.
+    let partial: Bool
 }
 
 /// The exact render zoom of a request (pixels per point as a rational, as passed to the core).
@@ -86,7 +90,9 @@ enum Rendering {
             let ticket = Unmanaged<RenderTicket>.fromOpaque(ctx).takeRetainedValue()
             let image = UnsafeMutablePointer<safepdf_image>(bitPattern: imageBits)
             var cg: CGImage? = nil
+            var partial = false
             if status == SAFEPDF_STATUS_OK, let image {
+                partial = image.pointee.partial
                 cg = cgImage(taking: image)
             } else {
                 safepdf_free_image(image)
@@ -94,7 +100,7 @@ enum Rendering {
             ticket.deliver(RenderResult(id: requestId, page: ticket.page, key: ticket.key, image: cg,
                                         error: status == SAFEPDF_STATUS_ERROR ? (errorText ?? "render failed") : nil,
                                         cancelled: status == SAFEPDF_STATUS_CANCELLED,
-                                        ms: Core.nowMs() - ticket.started))
+                                        ms: Core.nowMs() - ticket.started, partial: partial))
         }
     }
 

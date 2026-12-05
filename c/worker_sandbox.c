@@ -37,6 +37,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+/* Before lean.h: a failed assert (lean.h's inline functions) aborts instead of asking for
+ * (C)ontinue on stdin, which is the request pipe here (task 13.62, docs/sanitizers.md §6). */
+#include "safepdf_assert.h"
 #include <lean/lean.h>
 #include <errno.h>
 #include <pthread.h>
@@ -436,7 +439,8 @@ lean_obj_res safepdf_worker_confine(void) {
   size_t n = 0;
 #define EMIT(...) do { struct sock_filter t_[] = { __VA_ARGS__ }; \
     for (size_t i_ = 0; i_ < sizeof t_ / sizeof t_[0]; i_++) { \
-      if (n >= SP_MAX) return safepdf_io_fail("seccomp filter too long"); f[n++] = t_[i_]; } } while (0)
+      if (n >= SP_MAX) { return safepdf_io_fail("seccomp filter too long"); } \
+      f[n++] = t_[i_]; } } while (0)
 
   /* Architecture check: anything but the native ABI is killed. */
   EMIT(SP_LD(offsetof(struct seccomp_data, arch)));

@@ -11,7 +11,8 @@ import SafePdf.Core.Write.Encrypt
 original bytes untouched (S8). `marks` lists, per page index, already-built annotation
 dictionaries (task 9.5b builds `/Highlight` and `/Text` ones). The update holds:
 
-* the new annotation objects, numbered from the old trailer's `/Size` upwards (W3);
+* the new annotation objects, numbered upwards from the old trailer's `/Size`, raised above
+  every object number the original defines or refers to (`firstNew`, W3);
 * superseded annotation objects under their own numbers, and page `/Annots` without removed
   references (W11, task 9.5g; `writeUpdate`);
 * each affected page dictionary, rewritten under its own object number and generation with
@@ -50,8 +51,18 @@ dictionaries (task 9.5b builds `/Highlight` and `/Text` ones). The update holds:
   canonical with in-range references (the printer's round-trip hypotheses,
   `Spec.RoundTripCore.parseObject_print`) and nests within `limits.maxObjectDepth`.
 * W3. Annotation `k` (in `marks` order, over all pages) gets object number `size + k`,
-  generation 0, where `size` is the newest trailer's `/Size`. The new `/Size` must stay within
-  `limits.maxObjects + 1` (else `limitExceeded .objects`).
+  generation 0, where `size` is `firstNew doc` (task 13.44): the newest trailer's `/Size`,
+  raised to one more than the highest object number the strict parser sees in the original
+  — the keys of the merged cross-reference section, the object-stream containers it names,
+  the references in the newest trailer, and the references in every object it fetches
+  (`doc.objs.limits`, the document's own open limits; a fetch that fails contributes
+  nothing). `/Size` alone is not enough: a file may refer to an object it does not define
+  (`Tests/golden/pages/tree.pdf`'s page tree has a dangling kid `99 0 R` with `/Size 11`);
+  such a reference reads as `null`, but once an update writes object 99 it resolves to the
+  new object, and the result no longer reopens strictly. `Spec.Write.writeUpdate_fresh`: no
+  new number is defined or referenced in the original (`RefOrDef`). The new `/Size` must stay
+  within `limits.maxObjects + 1` (else `limitExceeded .objects`; so a file with a dangling
+  reference at or above `limits.maxObjects` cannot take an update).
 * W4. **`/Annots` is rewritten on the page, never in a shared array object.** The page's old
   annotation list is its `/Annots` value: a direct array, or an indirect reference to an
   array (resolved one level, as `Core.Annot.collect` does); absent or `null` is empty. The
@@ -79,7 +90,7 @@ dictionaries (task 9.5b builds `/Highlight` and `/Text` ones). The update holds:
   pass stream objects (`AuxStream`: a dictionary and raw data), e.g. the annotations'
   appearance streams (`/AP /N`). Stream `j` gets object number `size + annotCount + j`,
   generation 0 (after all annotations, before an xref stream), so the caller, which knows
-  `size` (the trailer's `/Size`) and how many annotations it passes, can reference it from
+  `size` (`firstNew doc`, W3) and how many annotations it passes, can reference it from
   its annotation dictionaries. The writer sets the stream's `/Length` (`setKey`); the
   dictionary must satisfy the W2 conditions. They are written as stream objects (S1), listed
   in the section, and checked by the self-check (W8) to fetch back exactly.
@@ -194,6 +205,356 @@ def annotsOf (d : OpenDoc) (limits : Limits) (num gen : Nat) : Except Error (Lis
   | .ok _ => .error (.malformed 0 s!"page {num} {gen} is not a dictionary")
   | .error e => .error e
 
+/-- `annotItems` with the document's cached fetch (`Doc.getObjectC`, task 13.60): an indirect
+`/Annots` in an object stream reuses the container's decode instead of decoding it per page;
+equal to `annotItems` on the file (`annotItemsC_eq`). -/
+def annotItemsC (doc : Doc.Doc) (limits : Limits) (pd : Dict) : Except Error (List PdfObject) :=
+  match Dict.get? pd nameAnnots with
+  | none => .ok []
+  | some (.array xs) => .ok xs
+  | some (.ref n g) =>
+    match doc.getObjectC limits n g with
+    | .ok (.obj (.array xs)) => .ok xs
+    | .ok (.obj .null) => .ok []
+    | .ok _ => .error (.malformed 0 s!"/Annots {n} {g} R is not an array")
+    | .error e => .error e
+  | some _ => .error (.malformed 0 "/Annots is not an array")
+
+/-- **The cached annotation list is the file's** (`Doc.getObjectC_eq`). -/
+theorem annotItemsC_eq (doc : Doc.Doc) (limits : Limits) (pd : Dict) :
+    annotItemsC doc limits pd = annotItems doc.file limits pd := by
+  unfold annotItemsC annotItems
+  simp only [Doc.Doc.getObjectC_eq]
+
+/-! ## The first new object number (rule W3, task 13.44) -/
+
+mutual
+/-- The object numbers of the references `n g R` in an object, in order (the spec of
+`objRefMax`). -/
+def objRefs : PdfObject → List Nat
+  | .ref n _ => [n]
+  | .array xs => listRefs xs
+  | .dict es => dictRefs es
+  | _ => []
+
+/-- `objRefs` of every member of a list. -/
+def listRefs : List PdfObject → List Nat
+  | [] => []
+  | x :: xs => objRefs x ++ listRefs xs
+
+/-- `objRefs` of every value of a dictionary. -/
+def dictRefs : List (Name × PdfObject) → List Nat
+  | [] => []
+  | (_, v) :: es => objRefs v ++ dictRefs es
+end
+
+/-- The references of an object body: those of the object, or of the stream's dictionary
+(stream data holds no object references). -/
+def bodyRefs : IndirectBody → List Nat
+  | .obj o => objRefs o
+  | .stream s => dictRefs s.dict
+
+mutual
+/-- One more than the highest object number referenced in an object (`0` without
+references). -/
+def objRefMax : PdfObject → Nat
+  | .ref n _ => n + 1
+  | .array xs => listRefMax xs
+  | .dict es => dictRefMax es
+  | _ => 0
+
+/-- `objRefMax` over a list. -/
+def listRefMax : List PdfObject → Nat
+  | [] => 0
+  | x :: xs => max (objRefMax x) (listRefMax xs)
+
+/-- `objRefMax` over a dictionary's values. -/
+def dictRefMax : List (Name × PdfObject) → Nat
+  | [] => 0
+  | (_, v) :: es => max (objRefMax v) (dictRefMax es)
+end
+
+/-- `objRefMax` of an object body (`bodyRefs`). -/
+def bodyRefMax : IndirectBody → Nat
+  | .obj o => objRefMax o
+  | .stream s => dictRefMax s.dict
+
+mutual
+/-- Every reference of an object is below `objRefMax`. -/
+theorem lt_objRefMax : (o : PdfObject) → ∀ m ∈ objRefs o, m < objRefMax o
+  | .null, _, h => by simp [objRefs] at h
+  | .bool _, _, h => by simp [objRefs] at h
+  | .int _, _, h => by simp [objRefs] at h
+  | .real _, _, h => by simp [objRefs] at h
+  | .string _, _, h => by simp [objRefs] at h
+  | .name _, _, h => by simp [objRefs] at h
+  | .ref n _, m, h => by
+    simp only [objRefs, List.mem_singleton] at h
+    simp only [objRefMax]
+    omega
+  | .array xs, m, h => by
+    simp only [objRefs] at h
+    simp only [objRefMax]
+    exact lt_listRefMax xs m h
+  | .dict es, m, h => by
+    simp only [objRefs] at h
+    simp only [objRefMax]
+    exact lt_dictRefMax es m h
+
+/-- Every reference of a list's members is below `listRefMax`. -/
+theorem lt_listRefMax : (xs : List PdfObject) → ∀ m ∈ listRefs xs, m < listRefMax xs
+  | [], _, h => by simp [listRefs] at h
+  | x :: xs, m, h => by
+    simp only [listRefs, List.mem_append] at h
+    simp only [listRefMax]
+    rcases h with h | h
+    · have := lt_objRefMax x m h
+      omega
+    · have := lt_listRefMax xs m h
+      omega
+
+/-- Every reference of a dictionary's values is below `dictRefMax`. -/
+theorem lt_dictRefMax : (es : List (Name × PdfObject)) → ∀ m ∈ dictRefs es, m < dictRefMax es
+  | [], _, h => by simp [dictRefs] at h
+  | (_, v) :: es, m, h => by
+    simp only [dictRefs, List.mem_append] at h
+    simp only [dictRefMax]
+    rcases h with h | h
+    · have := lt_objRefMax v m h
+      omega
+    · have := lt_dictRefMax es m h
+      omega
+end
+
+/-- Every reference of a body is below `bodyRefMax`. -/
+theorem lt_bodyRefMax (b : IndirectBody) : ∀ m ∈ bodyRefs b, m < bodyRefMax b := by
+  cases b with
+  | obj o => exact lt_objRefMax o
+  | stream s => exact lt_dictRefMax s.dict
+
+/-- `bodyRefMax` of a fetch result; `0` for an error. -/
+def fetchRefMax (r : Except Error IndirectBody) : Nat :=
+  match r with
+  | .ok b => bodyRefMax b
+  | .error _ => 0
+
+/-- What one cross-reference entry `(n, e)` of `doc` contributes to `firstNew`: `n + 1`; for an
+object-stream member also its container's number + 1; for an in-use entry or a member, the
+references of its body, fetched (cached, `Doc.getObjectC`) under the limits the document was
+opened with (`doc.objs.limits`) and under the entry's own generation (any other generation
+fetches `null`). A fetch that fails contributes no references. -/
+def entryRefMax (doc : Doc.Doc) : Nat × XrefEntry → Nat
+  | (n, .inUse _ g) => max (n + 1) (fetchRefMax (doc.getObjectC doc.objs.limits n g))
+  | (n, .compressed c _) =>
+    max (max (n + 1) (c + 1)) (fetchRefMax (doc.getObjectC doc.objs.limits n 0))
+  | (n, .free _ _) => n + 1
+
+/-! ### The `firstNew` pass, one container decode at a time (task 13.60)
+
+`entryRefMax` fetches every object-stream member through `Doc.getObjectC`. A container over its
+share of the document's cache and of a call window (`objstm-overshare.pdf`: 8 containers of
+130 MiB against 1 GiB / 8) is not kept by either, so the pass decoded it again for every member
+(and twice more for the first, see below): 32 decodes, 17 s for that file. The pass now visits the entries ordered by container (`byContainer`, a stable
+sort, so the max-fold is unchanged: `Perm.foldl_eq'`) and holds the decode of the current
+container (`CSlot`) while it reads that container's members: one decode per container per pass,
+and at most one decode held beyond the document's cache and window. The slot decodes with the
+container stage itself (`Doc.containerOf`), not through the document's slots: finding a
+container over its share in the document's slot and then in the window's costs a decode each
+before the fetch decodes it a third time (`Doc.Doc.containerDec`; since task 13.66 the window
+is skipped for a container whose cost hint is over the window share, so twice), 24 decodes for
+the 8 containers of `objstm-overshare.pdf`; with the container stage the pass makes 8 (5 s).
+
+**Why the pass decodes whole containers (task 13.c6).** The pass needs more than a container's
+header (the `/N` pairs before `/First`): `entryRefMax` takes the references of every member's
+*body* (W3 must hold for a dangling reference inside an object-stream member:
+`Spec.Write.firstNew_getObject`), and the fetch of the last member is valid only if everything
+after it up to the end of the decoded data is white space (`ObjStm.getObject`), so the value
+`firstNew_eq_W` states depends on all the decoded bytes. A decode capped at `/First` would drop
+the members' references (a smaller number, which W3 forbids). Task 13.c6 made the decode itself cheaper instead: back-references
+copied as slices and Adler-32 by blocks (`Filter.Flate.copyBack_eq_fast`,
+`Filter.Flate.adler32_eq_fast`): `firstNew` on `objstm-overshare.pdf` 5.5 s → 2.1 s (release),
+about half of what is left being `Lex.skipWs` over the containers' white-space tails. -/
+
+/-- The document's cached container decoder is the container stage (`Doc.containerOf`), for
+every container and offset. -/
+theorem containerDec_eq (doc : Doc.Doc) (limits : Limits) (c off : Nat) :
+    doc.containerDec limits c off = Doc.containerOf doc.file limits c := by
+  unfold Doc.Doc.containerDec
+  cases ht : doc.objs.tbl.get[c]? with
+  | none => rfl
+  | some t =>
+    simp only
+    split
+    · rename_i hlim
+      subst hlim
+      obtain ⟨s, hs⟩ := doc.objs.h c t ht
+      rw [hs]
+      exact Doc.slotDec_admitSlot s _ _ (doc.objs.overDec_eq c)
+    · rfl
+
+/-- The decode of one container held by the `firstNew` pass (task 13.60): its number and its
+container stage under the document's open limits (`Doc.containerOf`), tied to it by the
+subtype. -/
+abbrev CSlot (doc : Doc.Doc) :=
+  { p : Nat × Except Error Xref.ObjStm.ObjStmIx // p.2 = Doc.containerOf doc.file doc.objs.limits p.1 }
+
+/-- The slot for container `c`: the held one when it is `c`'s, else a fresh decode of `c`. -/
+def CSlot.forC (doc : Doc.Doc) (s : Option (CSlot doc)) (c : Nat) : CSlot doc :=
+  match s with
+  | some s => if s.1.1 = c then s else ⟨(c, Doc.containerOf doc.file doc.objs.limits c), rfl⟩
+  | none => ⟨(c, Doc.containerOf doc.file doc.objs.limits c), rfl⟩
+
+/-- The container decoder with a held slot: the slot's decode for its container, else the
+document's decoder. -/
+def CSlot.dec {doc : Doc.Doc} (s : CSlot doc) (c off : Nat) : Except Error Xref.ObjStm.ObjStmIx :=
+  if c = s.1.1 then s.1.2 else doc.containerDec doc.objs.limits c off
+
+/-- **A held slot decodes as the document** (`containerDec_eq`). -/
+theorem CSlot.dec_eq {doc : Doc.Doc} (s : CSlot doc) : s.dec = doc.containerDec doc.objs.limits := by
+  funext c off
+  unfold CSlot.dec
+  split
+  · rename_i h
+    subst h
+    rw [s.2, containerDec_eq]
+  · rfl
+
+/-- `Doc.getObjectC` under the document's open limits, with the held slot as the container
+decoder. -/
+def CSlot.fetch {doc : Doc.Doc} (s : CSlot doc) (num gen : Nat) : Except Error IndirectBody :=
+  match doc.file.lookup num with
+  | some (.compressed _ _) =>
+    if gen = 0 then
+      (Xref.ObjStm.fetchCompressedVia doc.file.lookup doc.objs.limits s.dec num).map
+        IndirectBody.obj
+    else .ok Core.Open.nullBody
+  | _ => doc.file.getObject doc.objs.limits num gen
+
+/-- **The fetch with a held slot is the cached fetch** (so the file's, `Doc.getObjectC_eq`). -/
+theorem CSlot.fetch_eq {doc : Doc.Doc} (s : CSlot doc) (num gen : Nat) :
+    s.fetch num gen = doc.getObjectC doc.objs.limits num gen := by
+  unfold CSlot.fetch Doc.Doc.getObjectC
+  rw [s.dec_eq]
+  rcases doc.file.lookup num with _ | (⟨_, _⟩ | ⟨_, _⟩ | ⟨_, _⟩) <;> rfl
+
+/-- One step of the `firstNew` pass: the running maximum with entry `x`'s contribution
+(`entryRefMax`), a member read through the slot of its container (kept for the next step). -/
+def scanStep (doc : Doc.Doc) (st : Nat × Option (CSlot doc)) (x : Nat × XrefEntry) :
+    Nat × Option (CSlot doc) :=
+  match x with
+  | (n, .compressed c _) =>
+    let s := CSlot.forC doc st.2 c
+    (max st.1 (max (max (n + 1) (c + 1)) (fetchRefMax (s.fetch n 0))), some s)
+  | x => (max st.1 (entryRefMax doc x), st.2)
+
+/-- A step adds exactly the entry's contribution. -/
+theorem scanStep_fst (doc : Doc.Doc) (st : Nat × Option (CSlot doc)) (x : Nat × XrefEntry) :
+    (scanStep doc st x).1 = max st.1 (entryRefMax doc x) := by
+  obtain ⟨n, e⟩ := x
+  cases e with
+  | inUse _ _ => rfl
+  | free _ _ => rfl
+  | compressed c i =>
+    simp only [scanStep, entryRefMax, CSlot.fetch_eq]
+
+/-- **The pass is the max-fold of the contributions**, whatever slot it starts with. -/
+theorem foldl_scanStep (doc : Doc.Doc) :
+    ∀ (l : List (Nat × XrefEntry)) (st : Nat × Option (CSlot doc)),
+      (l.foldl (scanStep doc) st).1 = l.foldl (fun acc x => max acc (entryRefMax doc x)) st.1
+  | [], _ => rfl
+  | x :: xs, st => by
+    simp only [List.foldl_cons]
+    rw [foldl_scanStep doc xs, scanStep_fst]
+
+/-- The sort key of an entry: one more than its container for a member, `0` otherwise. -/
+def containerKey : XrefEntry → Nat
+  | .compressed c _ => c + 1
+  | _ => 0
+
+/-- The entries ordered by container (stable: the other entries first, in their order, then
+each container's members in their order). -/
+def byContainer (es : List (Nat × XrefEntry)) : List (Nat × XrefEntry) :=
+  es.mergeSort fun a b => decide (containerKey a.2 ≤ containerKey b.2)
+
+/-- The max-fold over the entries ordered by container is the max-fold over the entries. -/
+theorem foldl_byContainer (f : Nat × XrefEntry → Nat) (es : List (Nat × XrefEntry)) (init : Nat) :
+    (byContainer es).foldl (fun acc x => max acc (f x)) init =
+      es.foldl (fun acc x => max acc (f x)) init :=
+  (List.mergeSort_perm es _).foldl_eq' (fun _ _ _ _ z => by omega) init
+
+/-- The `firstNew` pass on the document it is given (task 13.60): the entries ordered by
+container, one container decode held at a time (`scanStep`). Not inlined, so that the windowed
+document `firstNew` passes is made once, before the call (13.28). -/
+@[noinline] def firstNewOn (doc : Doc.Doc) : Nat :=
+  ((byContainer doc.file.xref.entries).foldl (scanStep doc)
+    (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict), none)).1
+
+/-- **The first object number of an update** (rule W3, task 13.44): the old trailer's
+`/Size`, raised above every object number the strict parser sees in the original — every
+key of the merged cross-reference section, every object-stream container named by it, every
+reference in the newest trailer, and every reference in every object it fetches. A file may
+refer to an object that it does not define (a dangling `99 0 R`, read as `null`); numbering
+new objects from `/Size` alone could give such a reference a target. One pass over the
+section, one (cached) fetch per entry; the bound is `firstNew_getObject` and friends in
+`Spec.Write`. The pass runs on the document with a fresh object-stream call window
+(`Doc.Doc.withWindow`, task 13.53: a container over its share of the document's cache was
+decoded once per member) and visits the members container by container, holding one decode
+(`firstNewOn`, task 13.60: a container over the window's share too was still decoded once per
+member); `firstNew_eq_W`. -/
+def firstNew (doc : Doc.Doc) : Nat :=
+  firstNewOn doc.withWindow
+
+/-- `firstNew` is the pass on the document itself (the call window and the order of the pass
+change nothing: `Doc.Doc.withWindow_eq`, `foldl_scanStep`, `foldl_byContainer`). -/
+theorem firstNew_eq_W (doc : Doc.Doc) :
+    firstNew doc = doc.file.xref.entries.foldl (fun acc x => max acc (entryRefMax doc x))
+      (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict)) := by
+  unfold firstNew firstNewOn
+  rw [Doc.Doc.withWindow_eq, foldl_scanStep, foldl_byContainer]
+
+/-- A max-fold is at least its start. -/
+theorem le_foldl_max {α : Type} (f : α → Nat) :
+    ∀ (l : List α) (acc : Nat), acc ≤ l.foldl (fun a x => max a (f x)) acc
+  | [], _ => Nat.le_refl _
+  | x :: xs, acc => by
+    simp only [List.foldl_cons]
+    have := le_foldl_max f xs (max acc (f x))
+    omega
+
+/-- A max-fold is at least every value. -/
+theorem le_foldl_max_of_mem {α : Type} (f : α → Nat) :
+    ∀ (l : List α) (acc : Nat) {x : α}, x ∈ l → f x ≤ l.foldl (fun a x => max a (f x)) acc
+  | [], _, _, h => by cases h
+  | y :: ys, acc, x, h => by
+    simp only [List.foldl_cons]
+    rcases List.mem_cons.mp h with rfl | h
+    · have := le_foldl_max f ys (max acc (f x))
+      omega
+    · exact le_foldl_max_of_mem f ys _ h
+
+/-- `firstNew` is at least the old `/Size`. -/
+theorem size_le_firstNew (doc : Doc.Doc) : doc.file.trailer.size ≤ firstNew doc := by
+  have := le_foldl_max (entryRefMax doc) doc.file.xref.entries
+    (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict))
+  rw [firstNew_eq_W]
+  omega
+
+/-- Every reference of the newest trailer is below `firstNew`. -/
+theorem trailer_lt_firstNew (doc : Doc.Doc) :
+    ∀ m ∈ dictRefs doc.file.trailer.dict, m < firstNew doc := by
+  intro m hm
+  have h1 := lt_dictRefMax _ m hm
+  have := le_foldl_max (entryRefMax doc) doc.file.xref.entries
+    (max doc.file.trailer.size (dictRefMax doc.file.trailer.dict))
+  rw [firstNew_eq_W]
+  omega
+
+/-- An entry's contribution is at most `firstNew`. -/
+theorem entryRefMax_le_firstNew (doc : Doc.Doc) {x : Nat × XrefEntry}
+    (hx : x ∈ doc.file.xref.entries) : entryRefMax doc x ≤ firstNew doc := by
+  rw [firstNew_eq_W]
+  exact le_foldl_max_of_mem (entryRefMax doc) _ _ hx
+
 /-! ## The plan -/
 
 /-- Annotations to add: per page index, the annotation dictionaries, in order. -/
@@ -297,16 +658,19 @@ def markOk (limits : Limits) (m : Dict) : Bool :=
 
 /-- Plan one page edit (rules W4, W11): look the page up, read its dictionary and
 annotation list, check that the removed references occur in it, number the new annotations
-from `next`. -/
+from `next`. The page and an indirect `/Annots` are fetched through the document's cached
+fetch (`Doc.getObjectC`, `annotItemsC`; task 13.60: the file's plain fetch decoded a page's
+object stream once per page, 34 s for 7,500 pages of `Tests/adversarial/objstm-pages.pdf`),
+equal to the file's (`Doc.getObjectC_eq`, `annotItemsC_eq`). -/
 def planEditPage (limits : Limits) (doc : Doc.Doc) (next : Nat) (pe : PageEdit) :
     Except Error PagePlan :=
   match doc.pages[pe.index]? with
   | none => .error (.malformed 0 s!"page index {pe.index} out of range")
   | some p =>
     if pe.add.all (markOk limits) then
-      match doc.file.getObject limits p.num p.gen with
+      match doc.getObjectC limits p.num p.gen with
       | .ok (.obj (.dict pd)) =>
-        match annotItems doc.file limits pd with
+        match annotItemsC doc limits pd with
         | .ok old =>
           if (refObjs pe.remove).all (fun r => decide (r ∈ old)) then
             .ok { index := pe.index, num := p.num, gen := p.gen, dict := pd, old,
@@ -339,10 +703,11 @@ def planPages (limits : Limits) (doc : Doc.Doc) (next : Nat) (marks : Marks) :
   planEditPages limits doc next (marks.map PageEdit.ofMarks)
 
 /-- Whether a supersession is acceptable (rule W11): below `size`, not a page object, its new
-dictionary passes W2, and its old object is a dictionary under that generation. -/
+dictionary passes W2, and its old object is a dictionary under that generation (fetched
+through the cached fetch `Doc.getObjectC`, task 13.60). -/
 def supOk (limits : Limits) (doc : Doc.Doc) (size : Nat) (s : Supersede) : Bool :=
   decide (s.1 < size) && doc.pages.all (fun p => p.num != s.1) && markOk limits s.2.2 &&
-    match doc.file.getObject limits s.1 s.2.1 with
+    match doc.getObjectC limits s.1 s.2.1 with
     | .ok (.obj (.dict _)) => true
     | _ => false
 
@@ -352,7 +717,8 @@ structure Plan where
   start : Nat
   /-- Whether the update's section is an xref stream (rule W5). -/
   stream : Bool
-  /-- The original trailer's `/Size`. -/
+  /-- The first new object number (rule W3): `firstNew`, the original trailer's `/Size` raised
+  above every object number the original defines or refers to (task 13.44). -/
   size : Nat
   /-- The pages to rewrite. -/
   pages : List PagePlan
@@ -412,19 +778,68 @@ def wireAux (st : Option Crypt.State) (seed : ByteArray) (a : Nat × AuxStream) 
     | .ok (d, data) => .ok (a.1, setKey d nameLength (.int data.length), data)
     | .error e => .error e
 
-/-- **Planning** (rules W1–W3, W9–W11): checks the input and reads the pages. `ivSeed`
-feeds the AES IVs of an encrypted document (rule W10, `Encrypt` rule E3'). -/
-def planUpdate (limits : Limits) (doc : Doc.Doc) (edits : Edits) (sups : List Supersede)
-    (aux : List AuxStream := []) (ivSeed : ByteArray := ByteArray.empty) : Except Error Plan :=
+/-- Whether a list of numbers has no repetition, with the set `seen` of the numbers met so far
+(tail-recursive). -/
+def nodupAux (seen : Std.TreeMap Nat Unit compare) : List Nat → Bool
+  | [] => true
+  | x :: xs => if seen.contains x then false else nodupAux (seen.insert x ()) xs
+
+/-- `nodupAux` decides `Nodup` of the list together with its disjointness from `seen`. -/
+theorem nodupAux_iff : ∀ (l : List Nat) (seen : Std.TreeMap Nat Unit compare),
+    nodupAux seen l = true ↔ l.Nodup ∧ ∀ x ∈ l, seen.contains x = false
+  | [], _ => by simp [nodupAux]
+  | x :: xs, seen => by
+    unfold nodupAux
+    by_cases hx : seen.contains x = true
+    · simp only [hx, ↓reduceIte, Bool.false_eq_true, false_iff, not_and]
+      intro _ h
+      simp [hx] at h
+    · simp only [hx, Bool.false_eq_true, ↓reduceIte, nodupAux_iff xs, List.nodup_cons,
+        List.mem_cons, forall_eq_or_imp, Std.TreeMap.contains_insert]
+      simp only [Bool.not_eq_true] at hx
+      constructor
+      · rintro ⟨hn, hall⟩
+        refine ⟨⟨fun hm => ?_, hn⟩, trivial, fun a ha => ?_⟩
+        · have := hall x hm
+          simp at this
+        · have := hall a ha
+          simp only [Bool.or_eq_false_iff] at this
+          exact this.2
+      · rintro ⟨⟨hnm, hn⟩, -, hall⟩
+        refine ⟨hn, fun a ha => ?_⟩
+        simp only [Bool.or_eq_false_iff, hall a ha, and_true, beq_eq_false_iff_ne, ne_eq,
+          Nat.compare_eq_eq]
+        rintro rfl
+        exact hnm ha
+
+/-- **Whether a list of numbers has no repetition** (task 13.60): `decide l.Nodup` (quadratic,
+one membership test per element) in linear-logarithmic time (`nodupNat_eq`); the planning
+checks the page indices and the superseded numbers with it (32,768 page edits: 5 s before). -/
+def nodupNat (l : List Nat) : Bool := nodupAux ∅ l
+
+/-- `nodupNat` is `decide Nodup`. -/
+theorem nodupNat_eq (l : List Nat) : nodupNat l = decide l.Nodup := by
+  rw [Bool.eq_iff_iff, decide_eq_true_iff, nodupNat, nodupAux_iff]
+  simp [Std.TreeMap.contains_emptyc]
+
+/-- The planning of `planUpdate` on the document it is given, with the first new object number
+`base` already computed (`hb`: it is `firstNew doc`; task 13.60, so that `writeMarks` and
+`writeEdits` compute it once for their own numbering and the plan). Not inlined, so that the
+windowed document `planUpdate` passes is made once, before the call, and every fetch of the plan
+goes through the same window (a windowed document bound by `let` and captured by a closure can
+be rebuilt per fetch in compiled code, 13.28). -/
+@[noinline] def planUpdateAt (limits : Limits) (doc : Doc.Doc) (base : Nat)
+    (_hb : base = firstNew doc) (edits : Edits) (sups : List Supersede) (aux : List AuxStream)
+    (ivSeed : ByteArray) : Except Error Plan :=
   let d := doc.file
   if d.repaired then .error (.unsupported "incremental update of a repaired document")
   else if d.trailer.encrypted && d.crypt.isNone then
     .error (.unsupported "incremental update of an encrypted document without decryption state")
-  else if !(edits.map PageEdit.index).Nodup then
+  else if !nodupNat (edits.map PageEdit.index) then
     .error (.malformed 0 "a page index occurs twice in the marks")
   else if !aux.all (fun a => markOk limits a.fullDict) then
     .error (.malformed 0 "auxiliary stream dictionary is not canonical or nests too deep")
-  else if !(sups.map Prod.fst).Nodup then
+  else if !nodupNat (sups.map Prod.fst) then
     .error (.malformed 0 "an object is superseded twice")
   else if !sups.all (supOk limits doc d.trailer.size) then
     .error (.malformed 0 "a superseded object is not an existing non-page dictionary, or its new dictionary is not canonical")
@@ -432,11 +847,11 @@ def planUpdate (limits : Limits) (doc : Doc.Doc) (edits : Edits) (sups : List Su
     match Xref.findStartxref d.bytes with
     | .error e => .error e
     | .ok start =>
-      match planEditPages limits doc d.trailer.size edits with
+      match planEditPages limits doc base edits with
       | .error e => .error e
       | .ok pps =>
-        let n0 := d.trailer.size + (pps.map fun pp => pp.annots.length).sum
-        let p : Plan := ⟨start, !Xref.matchAt d.bytes start Xref.kwXref, d.trailer.size, pps,
+        let n0 := base + (pps.map fun pp => pp.annots.length).sum
+        let p : Plan := ⟨start, !Xref.matchAt d.bytes start Xref.kwXref, base, pps,
           d.trailer.dict, numberAux n0 aux, sups, d.crypt, [], []⟩
         if limits.maxObjects + 1 < p.newSize then .error (.limitExceeded .objects)
         else
@@ -445,6 +860,36 @@ def planUpdate (limits : Limits) (doc : Doc.Doc) (edits : Edits) (sups : List Su
           | .ok w, .ok wa => .ok { p with wire := w, auxWire := wa }
           | .error e, _ => .error e
           | _, .error e => .error e
+
+/-- `planUpdateAt` with `firstNew` of the document it is given (task 13.60). -/
+@[noinline] def planUpdateOn (limits : Limits) (doc : Doc.Doc) (edits : Edits)
+    (sups : List Supersede) (aux : List AuxStream) (ivSeed : ByteArray) : Except Error Plan :=
+  planUpdateAt limits doc (firstNew doc) rfl edits sups aux ivSeed
+
+/-- `planUpdateAt` is `planUpdateOn` for every `base` equal to `firstNew doc`. -/
+theorem planUpdateAt_eq (limits : Limits) (doc : Doc.Doc) (base : Nat) (hb : base = firstNew doc)
+    (edits : Edits) (sups : List Supersede) (aux : List AuxStream) (ivSeed : ByteArray) :
+    planUpdateAt limits doc base hb edits sups aux ivSeed =
+      planUpdateOn limits doc edits sups aux ivSeed := by
+  subst hb
+  rfl
+
+/-- **Planning** (rules W1–W3, W9–W11): checks the input and reads the pages. `ivSeed`
+feeds the AES IVs of an encrypted document (rule W10, `Encrypt` rule E3'). Runs on the
+document with a fresh object-stream call window (`Doc.Doc.withWindow`, tasks 13.53, 13.60), so
+the pages, the superseded objects and the `firstNew` pass share one window; equal to the plan
+on the document itself (`planUpdate_eq`). -/
+def planUpdate (limits : Limits) (doc : Doc.Doc) (edits : Edits) (sups : List Supersede)
+    (aux : List AuxStream := []) (ivSeed : ByteArray := ByteArray.empty) : Except Error Plan :=
+  planUpdateOn limits doc.withWindow edits sups aux ivSeed
+
+/-- `planUpdate` is the planning on the document itself (the call window changes nothing,
+`Doc.Doc.withWindow_eq`). -/
+theorem planUpdate_eq (limits : Limits) (doc : Doc.Doc) (edits : Edits) (sups : List Supersede)
+    (aux : List AuxStream) (ivSeed : ByteArray) :
+    planUpdate limits doc edits sups aux ivSeed = planUpdateOn limits doc edits sups aux ivSeed := by
+  unfold planUpdate
+  rw [Doc.Doc.withWindow_eq]
 
 /-- **Planning for `writeAnnots`** (rules W1–W3, W9): add-only page edits, no supersessions. -/
 def plan (limits : Limits) (doc : Doc.Doc) (marks : Marks) (aux : List AuxStream := [])
@@ -479,7 +924,7 @@ def sortEntries (es : List (Nat × Nat × Nat)) : List (Nat × Nat × Nat) :=
 def bumpId (d : Dict) (seed : List UInt8) : Dict :=
   match Dict.get? d nameID with
   | some (.array [.string a, .string b]) =>
-    setKey d nameID (.array [.string a, .string (Crypt.Md5.md5 ⟨(b ++ seed).toArray⟩).toList])
+    setKey d nameID (.array [.string a, .string (Crypt.Md5.md5 (b ++ seed.toByteArray))])
   | _ => d
 
 /-- Rule W6, classic: the old trailer without `/Size`, `/Prev`, `/XRefStm`. -/
@@ -614,6 +1059,34 @@ def writeUpdate (limits : Limits) (doc : Doc.Doc) (edits : Edits) (sups : List S
     then .ok out
     else .error (.malformed doc.file.bytes.size
       "incremental update failed its strict re-parse (internal writer error)")
+
+/-- `writeUpdate` with the first new object number `base` already computed (`hb`: it is
+`firstNew doc`; task 13.60): `Annots.writeMarks` and `Annots.writeEdits` number their
+annotations from it and pass it on, so the `firstNew` pass (one decode of every object-stream
+container) runs once per write. Equal to `writeUpdate` (`writeUpdateAt_eq`). -/
+def writeUpdateAt (limits : Limits) (doc : Doc.Doc) (base : Nat) (hb : base = firstNew doc)
+    (edits : Edits) (sups : List Supersede) (aux : List AuxStream) (ivSeed : ByteArray) :
+    Except Error ByteArray :=
+  match planUpdateAt limits doc.withWindow base (by rw [Doc.Doc.withWindow_eq]; exact hb) edits
+      sups aux ivSeed with
+  | .error e => .error e
+  | .ok p =>
+    let out := result doc.file.bytes p
+    if checkChain limits doc.file.bytes out p.start p.keys &&
+      checkObjects limits out p.objects p.auxExpected p.crypt
+    then .ok out
+    else .error (.malformed doc.file.bytes.size
+      "incremental update failed its strict re-parse (internal writer error)")
+
+/-- **`writeUpdateAt` is `writeUpdate`** for every `base` equal to `firstNew doc`. -/
+theorem writeUpdateAt_eq (limits : Limits) (doc : Doc.Doc) (base : Nat)
+    (hb : base = firstNew doc) (edits : Edits) (sups : List Supersede) (aux : List AuxStream)
+    (ivSeed : ByteArray) :
+    writeUpdateAt limits doc base hb edits sups aux ivSeed =
+      writeUpdate limits doc edits sups aux ivSeed := by
+  unfold writeUpdateAt writeUpdate
+  rw [planUpdateAt_eq]
+  rfl
 
 /-- **Entry point** (Plan.md C7). Append `marks` to the opened document `doc` as an
 incremental update: `doc.file.bytes ++ update`, self-checked by the strict parser (rule W8).

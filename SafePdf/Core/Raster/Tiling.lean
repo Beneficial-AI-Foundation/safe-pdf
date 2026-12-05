@@ -168,6 +168,17 @@ def header (d : Dict) : Option (Nat × (Fixed × Fixed × Fixed × Fixed) × Rat
     else none
   | _, _, _, _, _ => none
 
+/-- The frame a cell (pattern object `num`, resources `res`) runs in: the pattern on the
+nesting path and as owner, identity base, with the category cache of `res` over `src`
+resolved in state `s` (task 13.35). -/
+def cellFrame {σ : Type} (src : Source σ) (s : σ) (num : Nat) (res : Dict) : Frame :=
+  Content.Frame.mkC src s res [num] num 0 Matrix.identity
+
+/-- A cell frame's category cache is valid (`Frame.mkC_valid`). -/
+theorem cellFrame_valid {σ : Type} (src : Source σ) (s : σ) (num : Nat) (res : Dict) :
+    (cellFrame src s num res).cats.Valid src res :=
+  Content.Frame.mkC_valid src s res [num] num 0 Matrix.identity
+
 /-- Run a cell's content (`bytes`) with resources `res` under the budget `bud`: the runner's
 operator cap becomes `bud.ops`, its form cap `bud.forms`. Returns the items, the source and
 observer states and the remaining budget. -/
@@ -178,7 +189,7 @@ def runCell {σ ω : Type} (env : Env σ ω) (s : σ) (obs : ω) (bud : Budget) 
     { env with cfg := { env.cfg with limits := { lim with maxOpsPerPage := bud.ops } },
                maxForms := bud.forms }
   let t := Content.Ops.tokenize lim bytes
-  let r := Content.Run.runOps env' lim.maxXObjectDepth ⟨res, [num], num, 0, Matrix.identity⟩ (St.init s obs) t.ops
+  let r := Content.Run.runOps env' lim.maxXObjectDepth (cellFrame env.src s num res) (St.init s obs) t.ops
   (r.items, r.s, r.obs, { ops := bud.ops - r.ops, forms := bud.forms - r.forms })
 
 /-- **Load a tiling pattern** with a growing context (task 7.3h2): as `loadTiling`, but
@@ -673,7 +684,7 @@ with `style.color = .pattern _`): fill mask ∩ clip, then `renderTiling` with t
 def renderTilingFill (cfg : Config) (paint : CellPainter) (m : Aff) (W H : Nat)
     (st : Clip.RState) (pat : Tiling) (pm : Aff) (color : Color) (p : Path) (rule : FillRule)
     (alpha : Comp) (clip : Clip) : Clip.RState :=
-  let c := Clip.clipMaskC cfg m W H st.cache clip
+  let c := Clip.clipMaskC cfg m W H st.room st.cache clip
   let f := Clip.fillCounted cfg m p rule (Clip.itemWindow W H c.1)
   let mk := Clip.combine f.1 c.1
   renderTiling paint m W H
@@ -691,15 +702,20 @@ theorem renderTilingFill_size (cfg : Config) (paint : CellPainter) (m : Aff) (W 
 
 /-- **Paint a path stroked with a tiling pattern** (task 7.3h2; `DisplayItem.strokePath p style
 clip` with `style.color = .pattern _`): stroke mask (by `stroke`, as `Clip.renderItem`) ∩
-clip, then `renderTiling` with the stroke alpha. -/
+clip, then `renderTiling` with the stroke alpha. The outline of `stroke` is filled by
+`Clip.strokeFill` within what is left of the render work allowance and its fill steps are
+charged (task 13.46); since task 13.56 the outline is built against that room too
+(`Clip.strokeFillR`, `StrokeFn.edgesR`): a stroke whose construction stops paints nothing and
+counts `room + 1`, as in `Clip.renderItem`. -/
 def renderTilingStroke (cfg : Config) (paint : CellPainter) (stroke : Clip.StrokeFn) (m : Aff)
     (W H : Nat) (st : Clip.RState) (pat : Tiling) (pm : Aff) (color : Color) (p : Path)
     (style : Content.StrokeStyle) (clip : Clip) : Clip.RState :=
-  let c := Clip.clipMaskC cfg m W H st.cache clip
-  let fm := stroke cfg m (Clip.itemWindow W H c.1) p style
-  let mk := Clip.combine fm c.1
-  renderTiling paint m W H { st with cache := c.2.1, steps := st.steps + c.2.2 + mk.area } pat pm
-    color mk (Clip.compByte style.alpha)
+  let c := Clip.clipMaskC cfg m W H st.room st.cache clip
+  let win := Clip.itemWindow W H c.1
+  let f := Clip.strokeFillR cfg stroke (st.room - c.2.2) m win p style
+  let mk := Clip.combine f.1 c.1
+  renderTiling paint m W H { st with cache := c.2.1, steps := st.steps + c.2.2 + f.2 + mk.area }
+    pat pm color mk (Clip.compByte style.alpha)
 
 /-- Painting a tiling-pattern stroke preserves the buffer size. -/
 theorem renderTilingStroke_size (cfg : Config) (paint : CellPainter) (stroke : Clip.StrokeFn)
