@@ -222,9 +222,13 @@ def looksPdf (b : ByteArray) : Bool :=
 the file also opens as a document, `w` is that document with one object-stream window
 (`Doc.withWindow`, 13.53) and every fetch goes through it: a plain `OpenDoc.getObject` loop
 decodes a compressed object's container at every fetch (`objstm-redecode.pdf`: about 11 minutes
-in each of the `filters` and `fonts` targets). Same objects (`Doc.getObjectC_eq`,
-`Doc.withWindow_eq`), so the harvested streams are unchanged. `w` is an argument (evaluated once
-per file), not a `let` captured by a closure, which compiled code may rebuild per call (13.28). -/
+in each of the `filters` and `fonts` targets). The document comes from the session open
+(`Doc.openDocS`, the API's path, with the cached page-tree walk; `Doc.openDoc` walks the page tree
+with the uncached fetch, one container decode per page on `page-tree-kids.pdf`), and members are
+fetched as the viewer fetches them (`Doc.getObjectV`, 13.57: a container over its share of the
+call budget is refused, so `objstm-overshare.pdf`'s 130 MiB containers are not decoded once per
+member). `w` is an argument (evaluated once per file), not a `let` captured by a closure, which
+compiled code may rebuild per call (13.28). -/
 @[noinline] def harvestFile (lim : Limits) (perFile : Nat) (d : Core.Open.OpenDoc)
     (w : Option Core.Doc.Doc) : Array SafePdf.Stream := Id.run do
   let mut out := #[]
@@ -238,7 +242,7 @@ per file), not a `let` captured by a closure, which compiled code may rebuild pe
     | .free .. => pure ()
     | _ =>
       let r := match w with
-        | some doc => doc.getObjectC lim num gen
+        | some doc => doc.getObjectV lim num gen
         | none => d.getObject lim num gen
       if let .ok (.stream s) := r then
         out := out.push s
@@ -256,7 +260,7 @@ def harvestStreams (files : Array (System.FilePath × ByteArray)) (perFile : Nat
     match Core.Open.openFile lim b with
     | .error _ => pure ()
     | .ok d =>
-      out := out ++ harvestFile lim perFile d ((Core.Doc.openDoc lim b).toOption.map (·.withWindow))
+      out := out ++ harvestFile lim perFile d ((Core.Doc.openDocS lim b).toOption.map (·.1.withWindow))
   return out
 
 /-- The value of key `k` of a stream dictionary. -/
