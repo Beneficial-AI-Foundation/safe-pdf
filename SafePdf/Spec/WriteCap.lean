@@ -126,7 +126,7 @@ theorem writeMarks_cap {limits : Limits} {doc : Doc.Doc} {marks : List Write.Ann
         annotsOf d' limits pp.num pp.gen = .ok (pp.old ++ pp.refs) ∧
         (pp.annots ≠ [] → (pp.old ++ pp.refs).length ≤ Annot.maxAnnots) ∧
         ∀ r ∈ pp.refs, r ∈ (pp.old ++ pp.refs).take Annot.maxAnnots := by
-  unfold writeMarks at h
+  rw [Write.Annots.writeMarks_eq] at h
   split at h
   · cases h
   · rename_i ms aux hb
@@ -155,7 +155,7 @@ theorem writeMarks_refused {limits : Limits} {doc : Doc.Doc} {marks : List Write
     {ms : Marks} {aux : List AuxStream} {q : Nat × Nat} (hb : build doc marks = .ok (ms, aux))
     (hc : capProblem limits doc (ms.map PageEdit.ofMarks) = some q) :
     writeMarks limits doc marks ivSeed = .error (.limitExceeded .objects) := by
-  unfold writeMarks
+  rw [Write.Annots.writeMarks_eq]
   rw [hb]
   simp only [hc]
 
@@ -173,7 +173,7 @@ theorem writeEdits_cap {limits : Limits} {doc : Doc.Doc} {e : EditSet} {out : By
         annotsOf d' limits pp.num pp.gen = .ok (pp.kept ++ pp.refs) ∧
         (pp.kept ++ pp.refs).length ≤ Annot.maxAnnots ∧
         ∀ r ∈ pp.refs, r ∈ (pp.kept ++ pp.refs).take Annot.maxAnnots := by
-  unfold writeEdits at h
+  rw [Write.Annots.writeEdits_eq] at h
   split at h
   · cases h
   · rename_i pes sups aux hb
@@ -191,7 +191,7 @@ theorem writeEdits_refused {limits : Limits} {doc : Doc.Doc} {e : EditSet}
     {pes : Edits} {sups : List Supersede} {aux : List AuxStream} {q : Nat × Nat}
     (hb : buildEdits doc e = .ok (pes, sups, aux)) (hc : capProblem limits doc pes = some q) :
     writeEdits limits doc e ivSeed = .error (.limitExceeded .objects) := by
-  unfold writeEdits
+  rw [Write.Annots.writeEdits_eq]
   rw [hb]
   simp only [hc]
 

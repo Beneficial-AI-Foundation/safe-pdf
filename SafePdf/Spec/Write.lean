@@ -482,6 +482,7 @@ theorem planEditPage_ok {limits : Limits} {doc : Doc.Doc} {next : Nat} {pe : Pag
     PageOk limits doc next pp ∧ pp.index = pe.index ∧ pp.annots = numberFrom next pe.add ∧
       pp.removed = refObjs pe.remove ∧ ∀ r ∈ pp.removed, r ∈ pp.old := by
   unfold planEditPage at h
+  simp only [Doc.Doc.getObjectC_eq, annotItemsC_eq] at h
   split at h
   · cases h
   · rename_i pg hpg
@@ -583,6 +584,7 @@ theorem supOk_ok {limits : Limits} {doc : Doc.Doc} {size : Nat} {s : Supersede}
     s.1 < size ∧ (∀ pg ∈ doc.pages.toList, pg.num ≠ s.1) ∧
       ∃ od, doc.file.getObject limits s.1 s.2.1 = .ok (.obj (.dict od)) := by
   unfold supOk at h
+  rw [Doc.Doc.getObjectC_eq] at h
   simp only [Bool.and_eq_true, decide_eq_true_eq, Array.all_eq_true_iff_forall_mem,
     bne_iff_ne, ne_eq] at h
   obtain ⟨⟨⟨hlt, hpg⟩, _⟩, hget⟩ := h
@@ -603,7 +605,8 @@ theorem planUpdate_ok {limits : Limits} {doc : Doc.Doc} {edits : Edits} {sups : 
         aux ∧
       p.sups = sups ∧ (sups.map Prod.fst).Nodup ∧
       ∀ s ∈ sups, supOk limits doc doc.file.trailer.size s = true := by
-  unfold planUpdate at h
+  rw [planUpdate_eq] at h
+  unfold planUpdateOn planUpdateAt at h
   simp only at h
   split at h
   · cases h
@@ -631,7 +634,7 @@ theorem planUpdate_ok {limits : Limits} {doc : Doc.Doc} {edits : Edits} {sups : 
                   · split at h
                     · cases h
                       simp only [Bool.not_eq_true] at hrep
-                      simp only [Bool.not_eq_true', decide_eq_false_iff_not,
+                      simp only [nodupNat_eq, Bool.not_eq_true', decide_eq_false_iff_not,
                         Classical.not_not] at hnd
                       simp only [Bool.not_eq_true', Bool.not_eq_false, List.all_eq_true] at hsok
                       exact ⟨hrep, rfl, rfl, hpps, rfl, rfl, hnd, hsok⟩

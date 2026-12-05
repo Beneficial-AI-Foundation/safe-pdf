@@ -1913,3 +1913,41 @@ import SafePdf.Spec.WriteCap
 #print axioms SafePdf.Repair.r6Raw_decoded
 #print axioms SafePdf.Repair.r6Charge_le
 #print axioms SafePdf.Core.Open.repairOpen_decodes
+-- Task 13.60: the writer's per-page and per-object loops through the cached, windowed fetch;
+-- one container decode per container in `firstNew`; the cap check before `firstNew`; linear
+-- grouping and repetition checks (SafePdf/Core/Write/Incremental.lean, Annots.lean)
+#print axioms SafePdf.Core.Write.Incremental.annotItemsC_eq
+#print axioms SafePdf.Core.Write.Incremental.containerDec_eq
+#print axioms SafePdf.Core.Write.Incremental.CSlot.dec_eq
+#print axioms SafePdf.Core.Write.Incremental.CSlot.fetch_eq
+#print axioms SafePdf.Core.Write.Incremental.scanStep_fst
+#print axioms SafePdf.Core.Write.Incremental.foldl_scanStep
+#print axioms SafePdf.Core.Write.Incremental.foldl_byContainer
+#print axioms SafePdf.Core.Write.Incremental.nodupAux_iff
+#print axioms SafePdf.Core.Write.Incremental.nodupNat_eq
+#print axioms SafePdf.Core.Write.Incremental.planUpdateAt_eq
+#print axioms SafePdf.Core.Write.Incremental.planUpdate_eq
+#print axioms SafePdf.Core.Write.Incremental.writeUpdateAt_eq
+#print axioms SafePdf.Core.Write.Annots.dedupTR_eq
+#print axioms SafePdf.Core.Write.Annots.dedup_eq_dedupFast
+#print axioms SafePdf.Core.Write.Annots.pageOrder_eq_dedup
+#print axioms SafePdf.Core.Write.Annots.pageOrder_eq_pageOrderFast
+#print axioms SafePdf.Core.Write.Annots.foldl_buckets_getD
+#print axioms SafePdf.Core.Write.Annots.buckets_getD
+#print axioms SafePdf.Core.Write.Annots.grouped_eq_groupedFast
+#print axioms SafePdf.Core.Write.Annots.capStep_congr
+#print axioms SafePdf.Core.Write.Annots.capProblem_congr
+#print axioms SafePdf.Core.Write.Annots.map_ofMarks_editShape
+#print axioms SafePdf.Core.Write.Annots.buildPages_shape
+#print axioms SafePdf.Core.Write.Annots.buildAt_shape
+#print axioms SafePdf.Core.Write.Annots.buildPages_shapePages
+#print axioms SafePdf.Core.Write.Annots.buildAt_buildShape
+#print axioms SafePdf.Core.Write.Annots.shapeEdits_editShape
+#print axioms SafePdf.Core.Write.Annots.writeMarks_eq
+#print axioms SafePdf.Core.Write.Annots.numbered_length
+#print axioms SafePdf.Core.Write.Annots.supDicts_shape
+#print axioms SafePdf.Core.Write.Annots.allSups_shape
+#print axioms SafePdf.Core.Write.Annots.editPages_shape
+#print axioms SafePdf.Core.Write.Annots.buildEditsAt_shape
+#print axioms SafePdf.Core.Write.Annots.editCapProblem_eq
+#print axioms SafePdf.Core.Write.Annots.writeEdits_eq

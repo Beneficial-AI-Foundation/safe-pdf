@@ -1085,11 +1085,42 @@ def probes1358 : List Probe := [
   renderP "long-dashed-stroke" 500 1000000 (fun n =>
     paintPage ("0 0 1 RG [600 200] 0 d 5 5 m " ++ gen n (fun i => s!"{gx i} {gy i} l ") ++ "S"))]
 
+/-! ## Probe added by 13.60
+
+**The writer on pages in an object stream.** The writer's planning fetched each page through the
+file's plain fetch (`OpenDoc.getObject`), which decodes the page's object stream at every call:
+`writeMarks` with 16,000 marks over the 7,500 pages of `Tests/adversarial/objstm-pages.pdf`
+took 34 s (one container decode per page). The probe: `n` pages, the page tree and all pages
+in one object stream (the catalog, object 1, is a plain object; the page tree is object 3,
+pages `4 … n + 3`), one highlight on each page, so `writeMarks` plans `n` pages. -/
+
+/-- `n` pages in one object stream (catalog plain, page tree and pages packed). -/
+def objStmPagesDoc (n : Nat) : ByteArray :=
+  mkPdfXS #["<< /Type /Catalog /Pages 3 0 R >>".toUTF8]
+    (#[s!"<< /Type /Pages /MediaBox [0 0 200 200] /Count {n} /Kids [{gen n fun i => s!"{i + 4} 0 R "}] >>".toUTF8] ++
+      (Array.range n).map fun _ => "<< /Type /Page /Parent 3 0 R >>".toUTF8)
+
+/-- One highlight on each of the pages `0 … n - 1`. -/
+def marksPerPage (n : Nat) : List Write.Annots.Mark :=
+  (List.range n).map fun i =>
+    { page := i, kind := .highlight, quads := [Write.Annots.Quad.ofBox 10 10 20 20],
+      rect := ⟨10, 10, 20, 20⟩, color := (1, 1, 0), id := i + 1, date := "D:20260101000000Z" }
+
+/-- The probe of task 13.60: `writeMarks` with one mark on each of `n` pages held in one object
+stream. -/
+def writeMarksObjStmP : Probe :=
+  onDoc "write-marks-objstm" "Annots.writeMarks" 256 65536 objStmPagesDoc fun n d =>
+    if d.doc.pages.size == n then
+      match Write.Annots.writeMarks d.limits d.doc (marksPerPage n) with
+      | .ok b => (b.size > 0, b.size)
+      | .error _ => (false, 0)
+    else (false, 0)
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
     cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP,
-    longNumberP] ++ probes1358
+    longNumberP] ++ probes1358 ++ [writeMarksObjStmP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do
