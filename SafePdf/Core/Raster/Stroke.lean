@@ -114,6 +114,11 @@ that are handed, all together, to 7.2a's scanline filler with the **nonzero** ru
   `mkSegW` (that its formulas are `mkSegExact`'s) is tested, not proven: `raster-stroke-spec`
   compares `mkSeg`, `mkSegExact` and `mkSegSpec` on 16000 chords.
 * **Totality** by construction (folds, structural recursion, fuel with proven bounds).
+* **Built within an allowance** (task 13.54, section 9b): `strokeDPathC` builds the same
+  outline while charging every edge to a room and stops once the charge exceeds it;
+  `strokeDPathC_eq` (not stopped: exactly `strokeDPath`'s edges), `strokeDPathC_held_le` /
+  `strokeDPathC_held_le'` (the edges held are at most `room / S + 3·polyCap`), with
+  `strokeDPathR`/`strokeEdgesR` (`none` when stopped; `strokeDPathR_some`, `strokeEdgesR_some`).
 
 ## Tested (`#guard`s below, suites `Tests/RasterStroke.lean`, `Tests/RasterStrokeSpec.lean`)
 
@@ -2542,6 +2547,662 @@ theorem strokeEdges_size_le (view : Aff) (path : Content.Path) (style : Content.
   rw [hs] at h2
   refine Nat.le_trans h1 (Nat.mul_le_mul_left _ ?_)
   omega
+
+/-! ## 9b. Building the outline within a work allowance (task 13.54)
+
+`strokeDPath` builds the whole outline before anything looks at it; the caller's fill
+(`Clip.strokeFill`, task 13.46) is measured against the render work allowance only afterwards.
+One stroked glyph run of 250,000 overlapping 700-pt glyphs held about 11 GB of outline edges
+before the page stopped. `strokeDPathC` builds **the same outline in the same order** but
+charges every edge as it is built and stops as soon as the charge exceeds the remaining room.
+An edge is charged `S · max 1 rows` (`edgeCharge`): `rows` is the number of pixel rows of the
+window on which the fill has the edge active (`⌊y0/256⌋ ≤ r < ⌈y1/256⌉`, as `Fill.fastSteps`
+counts them), and an edge on no row of the window still costs one, since holding it costs
+memory. The charge is updated after every chord of a solid subpath, every dash step, and the
+end (caps, closing join or dot) of every subpath. Each of these adds at most `3·polyCap` edges.
+So:
+
+* `strokeDPathC_eq`: when the construction does not stop, the edges are exactly `strokeDPath`'s;
+* `strokeDPathC_held_le`: the edges held at the stop (or at the end) satisfy
+  `S · held ≤ room + S · 3·polyCap`, that is at most `room / S + 3·polyCap` edges
+  (`strokeDPathC_held_le'`), whatever the path.
+
+A solid path is flattened and its chords made one subpath at a time, as the path is walked
+(`streamC`, `streamC_subpaths`). Before, every subpath was flattened (`subpaths`) and given its
+chords (`mkSegs`) first. A dashed path still does both first, because it needs every subpath's
+dash estimate.
+
+**Sharing.** The loops carry the edge count `n` next to the edges and never read the size of an
+array after handing it to the next step: the compiler moves such a read to its use, after the
+step, so the array was still referenced while the step pushed to it, and every push copied the
+whole array (a first version took minutes on 32,000 glyphs). -/
+
+/-- What a checked stroke may spend: the remaining room, the sample rows per pixel `S`, and the
+window's pixel rows `[wy0, wy1)`. -/
+structure Budget where
+  /-- Remaining render work allowance. -/
+  room : Nat
+  /-- Sample rows per pixel (`Config.samples`). -/
+  S : Nat
+  /-- Top pixel row of the window. -/
+  wy0 : Int
+  /-- Bottom pixel row of the window (exclusive). -/
+  wy1 : Int
+
+/-- The budget of a stroke filled over the window `win` within `room`. -/
+def Budget.ofWin (cfg : Config) (room : Nat) (win : IRect) : Budget :=
+  ⟨room, cfg.samples, win.y0, win.y1⟩
+
+/-- The charge of one outline edge: `S · max 1 rows` (see above). -/
+@[inline] def edgeCharge (b : Budget) (e : Edge) : Nat :=
+  b.S * max 1 (min ((e.y1 + 255) / 256) b.wy1 - max (e.y0 / 256) b.wy0).toNat
+
+/-- `acc` plus the charges of the edges `es[i …]` (at most `fuel` of them). -/
+def chargeFrom (b : Budget) (es : Array Edge) : (fuel i acc : Nat) → Nat
+  | 0, _, acc => acc
+  | fuel + 1, i, acc =>
+    if h : i < es.size then chargeFrom b es fuel (i + 1) (acc + edgeCharge b es[i]) else acc
+
+/-- Every edge is charged at least `S`. -/
+private theorem chargeFrom_ge (b : Budget) (es : Array Edge) :
+    ∀ fuel i acc, acc + b.S * min fuel (es.size - i) ≤ chargeFrom b es fuel i acc
+  | 0, i, acc => by simp [chargeFrom]
+  | fuel + 1, i, acc => by
+    simp only [chargeFrom]
+    split
+    · rename_i h
+      have ih := chargeFrom_ge b es fuel (i + 1) (acc + edgeCharge b es[i])
+      have hc : b.S ≤ edgeCharge b es[i] := Nat.le_mul_of_pos_right _ (by omega)
+      have hm : min (fuel + 1) (es.size - i) = min fuel (es.size - (i + 1)) + 1 := by omega
+      rw [hm, Nat.mul_add, Nat.mul_one]
+      omega
+    · have hm : min (fuel + 1) (es.size - i) = 0 := by omega
+      rw [hm, Nat.mul_zero]
+      omega
+
+/-- A checked outline under construction: its edges, their number, their charge so far, and
+whether the charge exceeded the room (the construction stopped). -/
+structure Chk where
+  /-- Edges so far. -/
+  es : Array Edge
+  /-- `es.size`, read when the state was made (see the section doc). -/
+  n : Nat
+  /-- Their charge (at least `S` per edge). -/
+  est : Nat
+  /-- Stopped: the charge exceeded the room. -/
+  stop : Bool
+
+/-- Charge the edges `es'[n …]` added since the last check (`n` edges then, charged `est`): the
+new state, stopped when the charge exceeds the room. -/
+@[inline] def Budget.step (b : Budget) (est n : Nat) (es' : Array Edge) : Chk :=
+  let m := es'.size
+  let est' := chargeFrom b es' (m - n) n est
+  ⟨es', m, est', decide (b.room < est')⟩
+
+/-- The invariant of a checked outline whose steps add at most `K` edges each: the count is the
+size; the charge covers `S` per edge; while it runs the charge is within the room; once stopped,
+`S · edges ≤ room + S · K`. -/
+def Chk.Ok (b : Budget) (K : Nat) (c : Chk) : Prop :=
+  c.n = c.es.size ∧ b.S * c.es.size ≤ c.est ∧ (c.stop = false → c.est ≤ b.room) ∧
+    (c.stop = true → b.S * c.es.size ≤ b.room + b.S * K)
+
+/-- A step of at most `K` edges from a running state keeps the invariant. -/
+theorem Budget.step_ok (b : Budget) (K est n : Nat) (es' : Array Edge)
+    (h0 : b.S * n ≤ est) (h1 : est ≤ b.room) (hs : es'.size ≤ n + K) :
+    (b.step est n es').Ok b K := by
+  have hc := chargeFrom_ge b es' (es'.size - n) n est
+  rw [Nat.min_self] at hc
+  have hm : b.S * es'.size ≤ b.S * n + b.S * (es'.size - n) := by
+    rw [← Nat.mul_add]; exact Nat.mul_le_mul_left _ (by omega)
+  have hk : b.S * es'.size ≤ b.S * n + b.S * K := by
+    rw [← Nat.mul_add]; exact Nat.mul_le_mul_left _ hs
+  unfold Budget.step Chk.Ok
+  dsimp only
+  generalize chargeFrom b es' (es'.size - n) n est = E at *
+  refine ⟨rfl, by omega, fun h => ?_, fun _ => by omega⟩
+  simp only [decide_eq_false_iff_not, Nat.not_lt] at h
+  exact h
+
+/-- A finished (not stopped) state within the room satisfies the invariant. -/
+theorem Chk.ok_run (b : Budget) (K : Nat) (es : Array Edge) (n est : Nat) (hn : n = es.size)
+    (h0 : b.S * es.size ≤ est) (h1 : est ≤ b.room) : (Chk.mk es n est false).Ok b K :=
+  ⟨hn, h0, fun _ => h1, fun h => nomatch h⟩
+
+/-- One chord of a solid subpath: the step of `solidSub`'s fold (the join to the previous
+chord, then the chord's parallelogram). -/
+def solidStep (jn : LineJoin) (dm : Int) (pen : Pen) (acc : Array Edge × Option SegG)
+    (g : SegG) : Array Edge × Option SegG :=
+  (emit pen (match acc.2 with
+    | none => acc.1
+    | some g0 => join jn dm pen acc.1 g0 g) (quadPts g (.ofFPt g.p) (.ofFPt g.q)), some g)
+
+/-- A chord adds at most `2·pen.polyCap` edges. -/
+theorem solidStep_size (jn : LineJoin) (dm : Int) (pen : Pen) (acc : Array Edge × Option SegG)
+    (g : SegG) : (solidStep jn dm pen acc g).1.size ≤ acc.1.size + 2 * pen.polyCap := by
+  unfold solidStep
+  dsimp only
+  generalize hE : (match acc.2 with
+    | none => acc.1
+    | some g0 => join jn dm pen acc.1 g0 g) = e1
+  have h1 : e1.size ≤ acc.1.size + pen.polyCap := by
+    rw [← hE]; split
+    · omega
+    · exact join_size _ _ _ _ _ _
+  have h2 := emit_size pen e1 (quadPts g (.ofFPt g.p) (.ofFPt g.q))
+  omega
+
+/-- The end of a solid subpath: the closing join, or the two caps (the tail of `solidSub`). -/
+def solidEnd (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG) (closed : Bool)
+    (es : Array Edge) : Array Edge :=
+  match segs[0]?, segs.back? with
+  | some g0, some gl =>
+    if closed then join line.join dm pen es gl g0
+    else capEnd line.cap pen (capStart line.cap pen es g0 (.ofFPt g0.p)) gl (.ofFPt gl.q)
+  | _, _ => es
+
+/-- The end of a solid subpath adds at most `2·pen.polyCap` edges. -/
+theorem solidEnd_size (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (closed : Bool) (es : Array Edge) :
+    (solidEnd line dm pen segs closed es).size ≤ es.size + 2 * pen.polyCap := by
+  unfold solidEnd
+  split
+  · next g0 gl _ _ =>
+    split
+    · have := join_size line.join dm pen es gl g0; omega
+    · have h1 := capStart_size line.cap pen es g0 (.ofFPt g0.p)
+      have h2 := capEnd_size line.cap pen (capStart line.cap pen es g0 (.ofFPt g0.p)) gl
+        (.ofFPt gl.q)
+      omega
+  · omega
+
+/-- `solidSub` is its fold of `solidStep` followed by `solidEnd`. -/
+theorem solidSub_eq_end (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (closed : Bool) (es : Array Edge) :
+    solidSub line dm pen segs closed es =
+      solidEnd line dm pen segs closed
+        (segs.toList.foldl (solidStep line.join dm pen) (es, none)).1 := by
+  unfold solidSub solidEnd
+  rw [Array.foldl_toList]
+  rfl
+
+/-- `solidSub`'s fold over the chords `l`, checked after every chord (`Budget.step`; `n` is the
+number of edges in `acc`): the checked edges and the last chord. -/
+def solidFoldC (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) :
+    List SegG → Array Edge × Option SegG → Nat → Nat → Chk × Option SegG
+  | [], acc, n, est => (⟨acc.1, n, est, false⟩, acc.2)
+  | g :: rest, acc, n, est =>
+    let acc' := solidStep jn dm pen acc g
+    let c := b.step est n acc'.1
+    if c.stop then (c, acc'.2) else solidFoldC b jn dm pen rest acc' c.n c.est
+
+/-- Not stopped: the checked fold is the plain fold. -/
+theorem solidFoldC_eq (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) :
+    ∀ (l : List SegG) (acc : Array Edge × Option SegG) (n est : Nat),
+    (solidFoldC b jn dm pen l acc n est).1.stop = false →
+      ((solidFoldC b jn dm pen l acc n est).1.es, (solidFoldC b jn dm pen l acc n est).2) =
+        l.foldl (solidStep jn dm pen) acc
+  | [], acc, n, est, _ => rfl
+  | g :: rest, acc, n, est, h => by
+    simp only [solidFoldC, List.foldl_cons] at h ⊢
+    by_cases hs : (b.step est n (solidStep jn dm pen acc g).1).stop = true
+    · simp only [hs, ↓reduceIte, Bool.true_eq_false] at h
+    · simp only [hs, Bool.false_eq_true, ↓reduceIte] at h ⊢
+      exact solidFoldC_eq b jn dm pen rest _ _ _ h
+
+/-- The checked fold keeps the invariant (each chord adds at most `2·pen.polyCap` edges). -/
+theorem solidFoldC_ok (b : Budget) (jn : LineJoin) (dm : Int) (pen : Pen) (K : Nat)
+    (hK : 2 * pen.polyCap ≤ K) :
+    ∀ (l : List SegG) (acc : Array Edge × Option SegG) (n est : Nat), n = acc.1.size →
+    b.S * acc.1.size ≤ est → est ≤ b.room → (solidFoldC b jn dm pen l acc n est).1.Ok b K
+  | [], acc, n, est, hn, h0, h1 => Chk.ok_run b K acc.1 n est hn h0 h1
+  | g :: rest, acc, n, est, hn, h0, h1 => by
+    subst hn
+    have hs := solidStep_size jn dm pen acc g
+    have hok := b.step_ok K est acc.1.size (solidStep jn dm pen acc g).1 h0 h1 (by omega)
+    simp only [solidFoldC]
+    split
+    · exact hok
+    · rename_i hst
+      exact solidFoldC_ok b jn dm pen K hK rest _ _ _ hok.1 hok.2.1
+        (hok.2.2.1 (by simpa using hst))
+
+/-- `solidSub`, checked after every chord and after the end (`solidEnd`). -/
+def solidSubC (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (closed : Bool) (es : Array Edge) (n est : Nat) : Chk :=
+  let r := solidFoldC b line.join dm pen segs.toList (es, none) n est
+  if r.1.stop then r.1 else b.step r.1.est r.1.n (solidEnd line dm pen segs closed r.1.es)
+
+/-- Not stopped: `solidSubC` gives `solidSub`'s edges. -/
+theorem solidSubC_eq (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (closed : Bool) (es : Array Edge) (n est : Nat)
+    (h : (solidSubC b line dm pen segs closed es n est).stop = false) :
+    (solidSubC b line dm pen segs closed es n est).es = solidSub line dm pen segs closed es := by
+  rw [solidSub_eq_end]
+  unfold solidSubC at h ⊢
+  dsimp only at h ⊢
+  by_cases hs : (solidFoldC b line.join dm pen segs.toList (es, none) n est).1.stop = true
+  · simp only [hs, ↓reduceIte, Bool.true_eq_false] at h
+  · simp only [hs, Bool.false_eq_true, ↓reduceIte]
+    have he := solidFoldC_eq b line.join dm pen segs.toList (es, none) n est (by simpa using hs)
+    rw [← he]
+    rfl
+
+/-- `solidSubC` keeps the invariant. -/
+theorem solidSubC_ok (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (closed : Bool) (es : Array Edge) (n est : Nat) (K : Nat) (hK : 2 * pen.polyCap ≤ K)
+    (hn : n = es.size) (h0 : b.S * es.size ≤ est) (h1 : est ≤ b.room) :
+    (solidSubC b line dm pen segs closed es n est).Ok b K := by
+  have hok := solidFoldC_ok b line.join dm pen K hK segs.toList (es, none) n est hn h0 h1
+  unfold solidSubC
+  dsimp only
+  split
+  · exact hok
+  · rename_i hst
+    have := solidEnd_size line dm pen segs closed
+      (solidFoldC b line.join dm pen segs.toList (es, none) n est).1.es
+    rw [hok.1]
+    exact b.step_ok K _ _ _ hok.2.1 (hok.2.2.1 (by simpa using hst)) (by omega)
+
+/-- `dashLoop`, checked after every step that draws (`Budget.step`; `n` is `es.size`). -/
+def dashLoopC (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (arr : Array Rat) : Nat → DashSt → Array Edge → Nat → Nat → Chk
+  | 0, _, es, n, est => ⟨es, n, est, false⟩
+  | fuel + 1, d, es, n, est =>
+    match segs[d.i]? with
+    | none => ⟨es, n, est, false⟩
+    | some g =>
+      let left := g.len - d.s
+      if d.rem ≤ left then
+        let es' := if d.idx % 2 = 0 then dashEnd line pen es g d else es
+        let idx' := if d.idx + 1 < arr.size then d.idx + 1 else 0
+        let c := b.step est n es'
+        if c.stop then c else
+        dashLoopC b line dm pen segs arr fuel
+          { d with s := d.s + d.rem, idx := idx', rem := arr[idx']?.getD 0, fresh := true } es'
+          c.n c.est
+      else if left ≤ 0 then
+        dashLoopC b line dm pen segs arr fuel { d with i := d.i + 1, s := 0 } es n est
+      else
+        let es' := if d.idx % 2 = 0 then dashThrough line dm pen segs es g d else es
+        let c := b.step est n es'
+        if c.stop then c else
+        dashLoopC b line dm pen segs arr fuel
+          { d with i := d.i + 1, s := 0, rem := d.rem - left, fresh := false } es' c.n c.est
+
+/-- Not stopped: `dashLoopC` gives `dashLoop`'s edges. -/
+theorem dashLoopC_eq (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (arr : Array Rat) : ∀ (fuel : Nat) (d : DashSt) (es : Array Edge) (n est : Nat),
+    (dashLoopC b line dm pen segs arr fuel d es n est).stop = false →
+      (dashLoopC b line dm pen segs arr fuel d es n est).es =
+        dashLoop line dm pen segs arr fuel d es
+  | 0, _, _, _, _, _ => rfl
+  | fuel + 1, d, es, n, est, h => by
+    simp only [dashLoopC, dashLoop] at h ⊢
+    cases hg : segs[d.i]? with
+    | none => simp only [hg] at h ⊢
+    | some g =>
+      simp only [hg] at h ⊢
+      by_cases h1 : d.rem ≤ g.len - d.s
+      · simp only [h1, ↓reduceIte] at h ⊢
+        generalize (if d.idx % 2 = 0 then dashEnd line pen es g d else es) = e1 at h ⊢
+        by_cases hs : (b.step est n e1).stop = true
+        · simp only [hs, ↓reduceIte, Bool.true_eq_false] at h
+        · simp only [hs, Bool.false_eq_true, ↓reduceIte] at h ⊢
+          exact dashLoopC_eq b line dm pen segs arr fuel _ _ _ _ h
+      · simp only [h1, ↓reduceIte] at h ⊢
+        by_cases h2 : g.len - d.s ≤ 0
+        · simp only [h2, ↓reduceIte] at h ⊢
+          exact dashLoopC_eq b line dm pen segs arr fuel _ _ _ _ h
+        · simp only [h2, ↓reduceIte] at h ⊢
+          generalize (if d.idx % 2 = 0 then dashThrough line dm pen segs es g d else es) = e1 at h ⊢
+          by_cases hs : (b.step est n e1).stop = true
+          · simp only [hs, ↓reduceIte, Bool.true_eq_false] at h
+          · simp only [hs, Bool.false_eq_true, ↓reduceIte] at h ⊢
+            exact dashLoopC_eq b line dm pen segs arr fuel _ _ _ _ h
+
+/-- `dashLoopC` keeps the invariant (each step adds at most `3·pen.polyCap` edges). -/
+theorem dashLoopC_ok (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen) (segs : Array SegG)
+    (arr : Array Rat) (K : Nat) (hK : 3 * pen.polyCap ≤ K) :
+    ∀ (fuel : Nat) (d : DashSt) (es : Array Edge) (n est : Nat), n = es.size →
+    b.S * es.size ≤ est → est ≤ b.room →
+      (dashLoopC b line dm pen segs arr fuel d es n est).Ok b K
+  | 0, _, es, n, est, hn, h0, h1 => Chk.ok_run b K es n est hn h0 h1
+  | fuel + 1, d, es, n, est, hn, h0, h1 => by
+    subst hn
+    simp only [dashLoopC]
+    split
+    · exact Chk.ok_run b K es _ est rfl h0 h1
+    · rename_i g _
+      split
+      · generalize hE : (if d.idx % 2 = 0 then dashEnd line pen es g d else es) = e1
+        have hs : e1.size ≤ es.size + K := by
+          rw [← hE]; split
+          · have := dashEnd_size line pen es g d; omega
+          · omega
+        have hok := b.step_ok K est es.size e1 h0 h1 hs
+        split
+        · exact hok
+        · rename_i hst
+          exact dashLoopC_ok b line dm pen segs arr K hK fuel _ _ _ _ hok.1 hok.2.1
+            (hok.2.2.1 (by simpa using hst))
+      · split
+        · exact dashLoopC_ok b line dm pen segs arr K hK fuel _ _ _ _ rfl h0 h1
+        · generalize hE : (if d.idx % 2 = 0 then dashThrough line dm pen segs es g d else es) = e1
+          have hs : e1.size ≤ es.size + K := by
+            rw [← hE]; split
+            · have := dashThrough_size line dm pen segs es g d; omega
+            · omega
+          have hok := b.step_ok K est es.size e1 h0 h1 hs
+          split
+          · exact hok
+          · rename_i hst
+            exact dashLoopC_ok b line dm pen segs arr K hK fuel _ _ _ _ hok.1 hok.2.1
+              (hok.2.2.1 (by simpa using hst))
+
+/-- The edges of a subpath without chords (the first branch of `strokeSub`): a round dot when
+it was drawn and the cap is round. -/
+def degenSub (line : LineStyle) (pen : Pen) (sub : Sub) (es : Array Edge) : Array Edge :=
+  match sub.pts[0]?, line.cap with
+  | some (p, _), .round =>
+    if sub.drawn then dot .round pen es (mkSeg pen .pen p ⟨p.x + 1, p.y⟩ false) (.ofFPt p)
+    else es
+  | _, _ => es
+
+/-- `strokeSub`, checked (`solidSubC`, `dashLoopC`; a subpath without chords after its dot;
+`n` is `es.size`). -/
+def strokeSubC (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (segs : Array SegG) (sub : Sub) (dest : Nat)
+    (es : Array Edge) (n est : Nat) : Chk :=
+  if segs.size = 0 then b.step est n (degenSub line pen sub es)
+  else
+    match dash with
+    | none => solidSubC b line dm pen segs sub.closed es n est
+    | some (arr, _, ph) =>
+      let st := dashStartGo arr ph arr.size 0 0
+      dashLoopC b line dm pen segs arr (segs.size + dest + 1) { idx := st.1, rem := st.2 } es
+        n est
+
+/-- Not stopped: `strokeSubC` gives `strokeSub`'s edges. -/
+theorem strokeSubC_eq (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (segs : Array SegG) (sub : Sub) (dest : Nat)
+    (es : Array Edge) (n est : Nat)
+    (h : (strokeSubC b line dm pen dash segs sub dest es n est).stop = false) :
+    (strokeSubC b line dm pen dash segs sub dest es n est).es =
+      strokeSub line dm pen dash segs sub dest es := by
+  unfold strokeSubC at h ⊢
+  unfold strokeSub
+  split
+  · rfl
+  · rename_i hz
+    simp only [hz, ↓reduceIte] at h
+    split
+    · exact solidSubC_eq b line dm pen segs sub.closed es n est h
+    · exact dashLoopC_eq b line dm pen segs _ _ _ _ _ _ h
+
+/-- `strokeSubC` keeps the invariant with steps of `3·pen.polyCap` edges. -/
+theorem strokeSubC_ok (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (segs : Array SegG) (sub : Sub) (dest : Nat)
+    (es : Array Edge) (n est : Nat) (hn : n = es.size) (h0 : b.S * es.size ≤ est)
+    (h1 : est ≤ b.room) :
+    (strokeSubC b line dm pen dash segs sub dest es n est).Ok b (3 * pen.polyCap) := by
+  unfold strokeSubC
+  split
+  · subst hn
+    refine b.step_ok _ est es.size _ h0 h1 ?_
+    unfold degenSub
+    split
+    · split
+      · exact Nat.le_trans (dot_size _ _ _ _ _) (by omega)
+      · omega
+    · omega
+  · split
+    · exact solidSubC_ok b line dm pen segs sub.closed es n est _ (by omega) hn h0 h1
+    · exact dashLoopC_ok b line dm pen segs _ _ (Nat.le_refl _) _ _ _ _ _ hn h0 h1
+
+/-- `strokeSubs` over the planned subpaths `l.map f`, checked; `f` makes a subpath's chords,
+so a solid path makes them one subpath at a time. -/
+def strokeSubsC {α : Type} (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (f : α → Array SegG × Sub × Nat) :
+    List α → Array Edge → Nat → Nat → Chk
+  | [], es, n, est => ⟨es, n, est, false⟩
+  | x :: rest, es, n, est =>
+    let y := f x
+    let c := strokeSubC b line dm pen dash y.1 y.2.1 y.2.2 es n est
+    if c.stop then c else strokeSubsC b line dm pen dash f rest c.es c.n c.est
+
+/-- Not stopped: `strokeSubsC` gives `strokeSubs`'s edges. -/
+theorem strokeSubsC_eq {α : Type} (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (f : α → Array SegG × Sub × Nat) :
+    ∀ (l : List α) (es : Array Edge) (n est : Nat),
+    (strokeSubsC b line dm pen dash f l es n est).stop = false →
+      (strokeSubsC b line dm pen dash f l es n est).es = strokeSubs line dm pen dash (l.map f) es
+  | [], _, _, _, _ => rfl
+  | x :: rest, es, n, est, h => by
+    simp only [strokeSubsC, List.map_cons, strokeSubs] at h ⊢
+    by_cases hs : (strokeSubC b line dm pen dash (f x).1 (f x).2.1 (f x).2.2 es n est).stop = true
+    · simp only [hs, ↓reduceIte, Bool.true_eq_false] at h
+    · simp only [hs, Bool.false_eq_true, ↓reduceIte] at h ⊢
+      rw [strokeSubsC_eq b line dm pen dash f rest _ _ _ h,
+        strokeSubC_eq b line dm pen dash _ _ _ es n est (by simpa using hs)]
+
+/-- `strokeSubsC` keeps the invariant. -/
+theorem strokeSubsC_ok {α : Type} (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (f : α → Array SegG × Sub × Nat) :
+    ∀ (l : List α) (es : Array Edge) (n est : Nat), n = es.size → b.S * es.size ≤ est →
+      est ≤ b.room → (strokeSubsC b line dm pen dash f l es n est).Ok b (3 * pen.polyCap)
+  | [], es, n, est, hn, h0, h1 => Chk.ok_run b _ es n est hn h0 h1
+  | x :: rest, es, n, est, hn, h0, h1 => by
+    have hok := strokeSubC_ok b line dm pen dash (f x).1 (f x).2.1 (f x).2.2 es n est hn h0 h1
+    simp only [strokeSubsC]
+    split
+    · exact hok
+    · rename_i hst
+      exact strokeSubsC_ok b line dm pen dash f rest _ _ _ hok.1 hok.2.1
+        (hok.2.2.1 (by simpa using hst))
+
+/-- `strokeSubsC` over an appended list: the first part, then (unless stopped) the second. -/
+theorem strokeSubsC_append {α : Type} (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (f : α → Array SegG × Sub × Nat) (l2 : List α) :
+    ∀ (l1 : List α) (es : Array Edge) (n est : Nat),
+    strokeSubsC b line dm pen dash f (l1 ++ l2) es n est =
+      (let c := strokeSubsC b line dm pen dash f l1 es n est
+       if c.stop then c else strokeSubsC b line dm pen dash f l2 c.es c.n c.est)
+  | [], es, n, est => rfl
+  | x :: rest, es, n, est => by
+    simp only [List.cons_append, strokeSubsC]
+    split
+    · rfl
+    · exact strokeSubsC_append b line dm pen dash f l2 rest _ _ _
+
+/-- A path segment touches the finished subpaths only by pushing to them. -/
+theorem pSeg_done (cfg : Config) (st : PState) (sg : DSeg) :
+    pSeg cfg st sg = { pSeg cfg { st with done := #[] } sg with
+      done := st.done ++ (pSeg cfg { st with done := #[] } sg).done } := by
+  cases sg <;> simp [pSeg]
+
+/-- The subpaths finished by a fold are the ones before it followed by those of the fold from no
+finished subpaths; the rest of the state does not depend on them. -/
+theorem foldl_pSeg_done (cfg : Config) : ∀ (l : List DSeg) (st : PState),
+    l.foldl (pSeg cfg) st = { l.foldl (pSeg cfg) { st with done := #[] } with
+      done := st.done ++ (l.foldl (pSeg cfg) { st with done := #[] }).done }
+  | [], st => by simp
+  | sg :: rest, st => by
+    simp only [List.foldl_cons]
+    rw [pSeg_done cfg st sg, foldl_pSeg_done cfg rest, foldl_pSeg_done cfg rest
+      (pSeg cfg { st with done := #[] } sg)]
+    simp [Array.append_assoc]
+
+/-- **Solid strokes, streamed**: the subpaths of the device path (`l`, its segments) are made as
+the path is walked (`pSeg`) and each is stroked (`strokeSubsC`) as soon as it is finished, so
+the flattened points of the whole path are never held at once. Same result as stroking
+`subpaths` (`streamC_subpaths`). -/
+def streamC (cfg : Config) (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (f : Sub → Array SegG × Sub × Nat) :
+    List DSeg → PState → Array Edge → Nat → Nat → Chk
+  | [], st, es, n, est => strokeSubsC b line dm pen dash f (st.done.toList ++ [st.cur]) es n est
+  | sg :: rest, st, es, n, est =>
+    let st' := pSeg cfg st sg
+    let c := strokeSubsC b line dm pen dash f st'.done.toList es n est
+    if c.stop then c
+    else streamC cfg b line dm pen dash f rest { st' with done := #[] } c.es c.n c.est
+
+/-- `streamC` strokes the subpaths of the fold, finished ones then the current one. -/
+theorem streamC_eq (cfg : Config) (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (f : Sub → Array SegG × Sub × Nat) :
+    ∀ (l : List DSeg) (st : PState) (es : Array Edge) (n est : Nat),
+    streamC cfg b line dm pen dash f l st es n est =
+      strokeSubsC b line dm pen dash f
+        ((l.foldl (pSeg cfg) st).done.toList ++ [(l.foldl (pSeg cfg) st).cur]) es n est
+  | [], st, es, n, est => rfl
+  | sg :: rest, st, es, n, est => by
+    simp only [streamC, List.foldl_cons]
+    rw [foldl_pSeg_done cfg rest (pSeg cfg st sg)]
+    simp only [Array.toList_append, List.append_assoc]
+    rw [strokeSubsC_append]
+    dsimp only
+    split
+    · rfl
+    · exact streamC_eq cfg b line dm pen dash f rest _ _ _ _
+
+/-- Streaming a path's segments from the empty state strokes its `subpaths`. -/
+theorem streamC_subpaths (cfg : Config) (b : Budget) (line : LineStyle) (dm : Int) (pen : Pen)
+    (dash : Option (Array Rat × Rat × Rat)) (f : Sub → Array SegG × Sub × Nat) (p : DPath)
+    (es : Array Edge) (n est : Nat) :
+    streamC cfg b line dm pen dash f p.toList {} es n est =
+      strokeSubsC b line dm pen dash f (subpaths cfg p).toList es n est := by
+  rw [streamC_eq]
+  unfold subpaths
+  rw [Array.toList_push, Array.foldl_toList]
+
+/-- **Stroke a device path within a budget** (task 13.54): `strokeDPath`'s outline, built in the
+same order, every edge charged as it is built (`edgeCharge`); the construction stops once the
+charge exceeds `b.room` (`Chk.stop`). -/
+def strokeDPathC (cfg : Config) (b : Budget) (geo : Geo) (line : LineStyle) (p : DPath) : Chk :=
+  let dm := dminOf (miterOf line)
+  let dash := match geo.metric with
+    | .none => none
+    | _ => dashSetup line.dash
+  match dash with
+  | none =>
+    streamC cfg b line dm geo.pen none (fun s => (mkSegs geo.pen geo.metric s.pts, s, 0))
+      p.toList {} #[] 0 0
+  | some dp =>
+    let subs := (subpaths cfg p).toList
+    let sg := subs.map fun s => (mkSegs geo.pen geo.metric s.pts, s)
+    let ests := sg.map fun x => (x.1, x.2, dashEstimate dp.1 dp.2.1 x.1)
+    if (ests.map (·.2.2)).sum ≤ cfg.maxDashSteps then
+      strokeSubsC b line dm geo.pen (some dp) id ests #[] 0 0
+    else strokeSubsC b line dm geo.pen none id (sg.map fun x => (x.1, x.2, 0)) #[] 0 0
+
+/-- **Same outline when not stopped**: a checked stroke that runs to the end has exactly
+`strokeDPath`'s edges. -/
+theorem strokeDPathC_eq (cfg : Config) (b : Budget) (geo : Geo) (line : LineStyle) (p : DPath)
+    (h : (strokeDPathC cfg b geo line p).stop = false) :
+    (strokeDPathC cfg b geo line p).es = strokeDPath cfg geo line p := by
+  unfold strokeDPathC at h ⊢
+  unfold strokeDPath
+  dsimp only at h ⊢
+  simp only [streamC_subpaths] at h ⊢
+  generalize (subpaths cfg p).toList = subs at h ⊢
+  have hsolid : ∀ mt : Metric, ((subs.map fun s => (mkSegs geo.pen mt s.pts, s)).map
+      fun x => (x.1, x.2, 0)) = subs.map fun s => (mkSegs geo.pen mt s.pts, s, 0) := by
+    intro mt; rw [List.map_map]; rfl
+  cases hm : geo.metric <;> simp only [hm] at h ⊢
+  rotate_left 2
+  · rw [hsolid]
+    exact strokeSubsC_eq b line _ geo.pen none _ subs #[] 0 0 h
+  all_goals
+    cases hd : dashSetup line.dash <;> simp only [hd] at h ⊢
+    · rw [hsolid]
+      exact strokeSubsC_eq b line _ geo.pen none _ subs #[] 0 0 h
+    · split
+      · rename_i hb
+        simp only [hb, ↓reduceIte] at h
+        have := strokeSubsC_eq b line _ geo.pen _ id _ #[] 0 0 h
+        rw [List.map_id] at this
+        exact this
+      · rename_i hb
+        simp only [hb, ↓reduceIte] at h
+        have := strokeSubsC_eq b line _ geo.pen none id _ #[] 0 0 h
+        rw [List.map_id] at this
+        exact this
+
+/-- The checked stroke keeps the invariant with steps of `3·pen.polyCap` edges. -/
+theorem strokeDPathC_ok (cfg : Config) (b : Budget) (geo : Geo) (line : LineStyle) (p : DPath) :
+    (strokeDPathC cfg b geo line p).Ok b (3 * geo.pen.polyCap) := by
+  have h0 : b.S * (#[] : Array Edge).size ≤ 0 := by simp
+  unfold strokeDPathC
+  dsimp only
+  split
+  · rw [streamC_subpaths]
+    exact strokeSubsC_ok b line _ geo.pen none _ _ #[] 0 0 rfl h0 (Nat.zero_le _)
+  · split
+    · exact strokeSubsC_ok b line _ geo.pen _ id _ #[] 0 0 rfl h0 (Nat.zero_le _)
+    · exact strokeSubsC_ok b line _ geo.pen none id _ #[] 0 0 rfl h0 (Nat.zero_le _)
+
+/-- **Held edges are bounded by the room**: whether the checked stroke stopped or not, its edges
+satisfy `S · held ≤ room + S · 3·polyCap` (with `S = Config.samples ≥ 1` for `Budget.ofWin`). -/
+theorem strokeDPathC_held_le (cfg : Config) (b : Budget) (geo : Geo) (line : LineStyle)
+    (p : DPath) :
+    b.S * (strokeDPathC cfg b geo line p).es.size ≤ b.room + b.S * (3 * geo.pen.polyCap) := by
+  have h := strokeDPathC_ok cfg b geo line p
+  cases hs : (strokeDPathC cfg b geo line p).stop
+  · have h1 := h.2.1
+    have h2 := h.2.2.1 hs
+    omega
+  · exact h.2.2.2 hs
+
+/-- `Config.samples ≥ 1`. -/
+theorem samples_pos (cfg : Config) : 0 < cfg.samples := by
+  unfold Config.samples; omega
+
+/-- **Held edges, counted**: a stroke checked against the window `win` and the room `room`
+holds at most `room / S + 3·polyCap` edges (`S = Config.samples`). -/
+theorem strokeDPathC_held_le' (cfg : Config) (room : Nat) (win : IRect) (geo : Geo)
+    (line : LineStyle) (p : DPath) :
+    (strokeDPathC cfg (.ofWin cfg room win) geo line p).es.size ≤
+      room / cfg.samples + 3 * geo.pen.polyCap := by
+  have h := strokeDPathC_held_le cfg (.ofWin cfg room win) geo line p
+  have hS := samples_pos cfg
+  generalize (strokeDPathC cfg (.ofWin cfg room win) geo line p).es.size = n at h ⊢
+  simp only [Budget.ofWin] at h
+  have h2 : cfg.samples * (n - 3 * geo.pen.polyCap) ≤ room := by
+    rw [Nat.mul_sub]; omega
+  have h3 := (Nat.le_div_iff_mul_le hS).2 (by rw [Nat.mul_comm]; exact h2)
+  omega
+
+/-- **Stroke a device path within the room** `room` of a fill over `win` (task 13.54): the
+outline of `strokeDPath`, or `none` when its construction stopped (its charge exceeded the
+room). -/
+def strokeDPathR (cfg : Config) (room : Nat) (win : IRect) (geo : Geo) (line : LineStyle)
+    (p : DPath) : Option (Array Edge) :=
+  let c := strokeDPathC cfg (.ofWin cfg room win) geo line p
+  if c.stop then none else some c.es
+
+/-- An outline `strokeDPathR` returns is `strokeDPath`'s. -/
+theorem strokeDPathR_some (cfg : Config) (room : Nat) (win : IRect) (geo : Geo)
+    (line : LineStyle) (p : DPath) (es : Array Edge)
+    (h : strokeDPathR cfg room win geo line p = some es) : es = strokeDPath cfg geo line p := by
+  unfold strokeDPathR at h
+  dsimp only at h
+  split at h
+  · contradiction
+  · rename_i hs
+    cases h
+    exact strokeDPathC_eq cfg _ geo line p (by simpa using hs)
+
+/-- **Stroke a page-space path within the room** (`strokeEdges`, checked as `strokeDPathR`). -/
+def strokeEdgesR (view : Aff) (path : Content.Path) (style : Content.StrokeStyle) (room : Nat)
+    (win : IRect) (cfg : Config := {}) : Option (Array Edge) :=
+  let geo := Geo.make (userToSub view style.ctm) (Fixed.toRat style.line.width) cfg
+  strokeDPathR cfg room win geo style.line (ofContentPath view path cfg)
+
+/-- An outline `strokeEdgesR` returns is `strokeEdges`'s. -/
+theorem strokeEdgesR_some (view : Aff) (path : Content.Path) (style : Content.StrokeStyle)
+    (room : Nat) (win : IRect) (cfg : Config) (es : Array Edge)
+    (h : strokeEdgesR view path style room win cfg = some es) :
+    es = strokeEdges view path style cfg :=
+  strokeDPathR_some cfg room win _ style.line _ es h
 
 /-! ## 10. Reference stroker (`Rat`, task 7.2i)
 

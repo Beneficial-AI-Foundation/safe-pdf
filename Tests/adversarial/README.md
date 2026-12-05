@@ -50,6 +50,7 @@ object stream's header and the SHA-256 table `MANIFEST` in `generate.py`.
 |---|---|---|---|
 | `long-path.pdf` | One fill of a path of 1,000,000 `l` segments (Flate, 71 KB) | 13.1 | Opens, interprets, extracts; render ends in `limitExceeded .renderWork` |
 | `long-stroke.pdf` | The long-path zig-zag stroked once (Flate, 71 KB) | 13.46 | Opens, interprets, extracts; render ends in `limitExceeded .renderWork` |
+| `long-stroked-text.pdf` | One `1 Tr` text run of 32,000 glyphs `A` of the embedded `Tests/fonts/tiny.ttf`, 700 pt, all on one spot (Flate, 1.2 KB) | 13.51, 13.54 | Opens, interprets, extracts 32,000 glyphs; render ends in `limitExceeded .renderWork` (the stroke outline is built against the allowance and stops early); the partial render returns the page marked incomplete |
 | `wide-dict.pdf` | Catalog with 100,000 distinct keys, in an object stream | 13.2 | Opens and renders |
 | `wide-inline-dict.pdf` | Inline image whose dictionary has 100,000 distinct keys | 13.2 | Opens and renders |
 | `clip-stack.pdf` | 2,000 nested clips (quadrilaterals) under one `q`, then a full-page fill | 13.4b, 13.4c | Render ends in `limitExceeded .renderWork`; the partial render returns the page marked incomplete |

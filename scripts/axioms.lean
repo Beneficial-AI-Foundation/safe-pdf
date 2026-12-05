@@ -1666,6 +1666,36 @@ import SafePdf.Spec.FixedFast
 #print axioms SafePdf.Core.Raster.Glyph.runStroke_room_eq
 #print axioms SafePdf.Core.Raster.Glyph.runStroke_eq
 #print axioms SafePdf.Core.Raster.Clip.renderItem_steps_le
+-- Phase 13, task 13.54: stroke outlines built against the render work allowance (SafePdf/Core/Raster/Stroke.lean, Clip.lean, Glyph.lean)
+#print axioms SafePdf.Core.Raster.Stroke.Budget.step_ok
+#print axioms SafePdf.Core.Raster.Stroke.solidStep_size
+#print axioms SafePdf.Core.Raster.Stroke.solidEnd_size
+#print axioms SafePdf.Core.Raster.Stroke.solidSub_eq_end
+#print axioms SafePdf.Core.Raster.Stroke.solidFoldC_eq
+#print axioms SafePdf.Core.Raster.Stroke.solidFoldC_ok
+#print axioms SafePdf.Core.Raster.Stroke.solidSubC_eq
+#print axioms SafePdf.Core.Raster.Stroke.solidSubC_ok
+#print axioms SafePdf.Core.Raster.Stroke.dashLoopC_eq
+#print axioms SafePdf.Core.Raster.Stroke.dashLoopC_ok
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubC_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubC_ok
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_ok
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_append
+#print axioms SafePdf.Core.Raster.Stroke.pSeg_done
+#print axioms SafePdf.Core.Raster.Stroke.foldl_pSeg_done
+#print axioms SafePdf.Core.Raster.Stroke.streamC_eq
+#print axioms SafePdf.Core.Raster.Stroke.streamC_subpaths
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathC_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathC_ok
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathC_held_le
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathC_held_le'
+#print axioms SafePdf.Core.Raster.Stroke.samples_pos
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathR_some
+#print axioms SafePdf.Core.Raster.Stroke.strokeEdgesR_some
+#print axioms SafePdf.Core.Raster.Clip.strokeFillR_steps_le
+#print axioms SafePdf.Core.Raster.Clip.strokeFillR_eq_of_le
+#print axioms SafePdf.Core.Raster.Glyph.runStrokeEdgesR_some
 
 
 -- Task 13.47: literal-end table (SafePdf/Core/Lex.lean) and the lexer callers that resume

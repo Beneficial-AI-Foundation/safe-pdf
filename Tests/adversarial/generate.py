@@ -648,6 +648,28 @@ def long_stroke(n=LONG_STROKE_SEGMENTS):
     content = (b"0 0 1 RG\n6 6 m\n" + period * (n // LONG_PATH_PERIOD) + b"S\n")
     return page_doc(content, resources="<< >>", hints=(len(period),))
 
+LONG_TEXT_GLYPHS = 32_000
+
+
+def long_stroked_text(n=LONG_TEXT_GLYPHS):
+    # One `1 Tr` text run of n glyphs `A` of Tests/fonts/tiny.ttf (embedded /FontFile2), 700 pt
+    # with Tc -420 (zero advance: every glyph on one spot), stroked (13.51): the fill of the
+    # stroke outline is charged to the render work allowance, and the outline is built against
+    # what is left of it (13.54), so the render ends in `limitExceeded .renderWork` without
+    # building or rasterizing the whole outline.
+    with open(os.path.join(HERE, "..", "fonts", "tiny.ttf"), "rb") as f:
+        ttf = f.read()
+    content = b"BT /F1 700 Tf -420 Tc 1 Tr 2 w 0 0 1 RG 100 100 Td (" + b"A" * n + b") Tj ET\n"
+    packed = [(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+              (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+              (3, "<< /Type /Page /Parent 2 0 R /MediaBox %s /Contents 4 0 R "
+                  "/Resources << /Font << /F1 5 0 R >> >> >>" % LETTER),
+              (5, "<< /Type /Font /Subtype /TrueType /BaseFont /SafePdfTiny /FirstChar 65"
+                  " /LastChar 65 /Widths [600] /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>"),
+              (6, "<< /Type /FontDescriptor /FontName /SafePdfTiny /Flags 32 /FontFile2 7 0 R >>")]
+    return xs_doc([(4, zstream(4, "", content, (1,))),
+                   (7, zstream(7, "/Length1 %d" % len(ttf), ttf))], packed)
+
 
 WIDE_KEYS = 100_000
 
@@ -969,6 +991,7 @@ FILES = {
 LONG_FILES = {
     "long-path.pdf": long_path,
     "long-stroke.pdf": long_stroke,
+    "long-stroked-text.pdf": long_stroked_text,
     "wide-dict.pdf": wide_dict,
     "wide-inline-dict.pdf": wide_inline_dict,
     "clip-stack.pdf": clip_stack,
@@ -1006,6 +1029,7 @@ e7c184941a0dd9325b50c3a7a6c306ed75ad916ce73df6ed28855dcbf68d08ec  1614  full-fil
 842b85a6b99e09eb976766fb1858841e1eb4eb2d89d1dc7488d00e09029a9465  590  length-self-ref.pdf
 68cf4debd248b76b3123a9b1a24615b540764aed779c7b390833332c1a077a6d  71284  long-path.pdf
 8a1830b0c01a285c9def4c1a458ee1925ee813b218c1ee70eac82667a70e225c  71284  long-stroke.pdf
+648567032b65cd62420d16206417aa1808ea3a95ac4160d6cca9b286ed623f2d  1232  long-stroked-text.pdf
 46012538664dbe371e0e2cd637a5f4374361b8634c8832741230854d57a691cf  155221  lookups-colorspace.pdf
 6c459ce94ae7997f7a512b889dea8119789b00f2548c56714b2f617b692b659b  160130  lookups-extgstate.pdf
 f71d9a0a8c4f924fd16c31a8378ac80e2bbb60ce7af33a42a6000a726a7e8294  4830  lookups-font-indirect.pdf

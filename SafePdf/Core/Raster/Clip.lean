@@ -124,6 +124,15 @@ CMYK → RGB conversion), §11.3.7.2 (constant alpha `CA`/`ca`).
   (`strokeEdgeCapN` of a segment count): glyph-run strokes use it (task 13.51,
   `Glyph.runStroke`). Glyph runs are not painted by `renderItem`, so the glyph-run arms of
   `itemCost` (0) and `ItemUnit` (`True`) stay as they are.
+  Since task 13.54 a stroker also builds its outline within the room (`StrokeFn.edgesR`;
+  `defaultStroke`/`tableStroke`: `Stroke.strokeEdgesR`/`strokeDPathR`, which stop once the charge
+  of the edges built so far exceeds the room and hold at most `room / S + 3·polyCap` edges,
+  `Stroke.strokeDPathC_held_le'`), and `strokeMask` uses it (`strokeFillR`): a stopped
+  construction paints nothing and counts `room + 1`. It may stop only below the fill's bound
+  (`StrokeFn.edgesR_none`) and returns the outline itself otherwise (`edgesR_some`), so
+  `strokeFillR_steps_le` and `strokeFillR_eq_of_le` keep the statements of
+  `strokeMask_steps_le` and `strokeMask_room_eq`. Pattern strokes (`Shading`, `Tiling`) still
+  apply the stroker as a function (the whole outline, then `strokeFill`).
 -/
 
 namespace SafePdf.Core.Raster.Clip
@@ -1012,17 +1021,80 @@ theorem composite_size (b : ByteArray) (W : Nat) (fm : Mask) (cm : Option Mask) 
 
 /-! ## 6. Strokes (parameter) -/
 
+/-- Most outline edges the stroke of a path of `n` segments may have:
+`Stroke.strokeEdges_size_le`'s bound `3 · polyCap · (max 2 segCap · n + maxDashSteps + n + 1)`
+(also the bound of `Stroke.strokeDPath` on a device path of `n` segments, used for glyph runs,
+task 13.51). -/
+def strokeEdgeCapN (cfg : Config) (n : Nat) : Nat :=
+  3 * cfg.polyCap * (max 2 cfg.segCap * n + cfg.maxDashSteps + n + 1)
+
+/-- Most outline edges a stroke of `p` may have: `strokeEdgeCapN` for its segment count. -/
+def strokeEdgeCap (cfg : Config) (p : Path) : Nat := strokeEdgeCapN cfg p.segs.size
+
+/-- The outline function of a stroker: raster configuration (caps), page → device matrix,
+device window, page-space path, stroke style ↦ the outline polygon edges in device subpixel
+units. -/
+abbrev StrokeEdges := Config → Aff → IRect → Path → StrokeStyle → Array Edge
+
 /-- A stroker: raster configuration (caps), page → device matrix, device window, page-space
 path, stroke style ↦ the **outline polygon edges** of the stroke in device subpixel units, to be
 filled with the nonzero rule (task 7.2b; since task 13.46 the stroker returns the outline and the
 caller fills it, `strokeFill`, so the fill is counted and checked against the render work
 allowance like a path fill). The edges must depend on the style's `line` and `ctm` only (not on
 its colour, alpha, blend mode or soft mask): `renderItem` reuses the last mask
-(`RState.smemo`). -/
-abbrev StrokeFn := Config → Aff → IRect → Path → StrokeStyle → Array Edge
+(`RState.smemo`). A stroker is applied as a function (`edges`, through `CoeFun`).
+
+Since task 13.54 a stroker also has `edgesR room`, the outline built against the remaining room
+of the fill: `none` when its construction stopped early (7.2b's stroker charges every edge as it
+builds it, `Stroke.strokeDPathC`), else the outline itself (`edgesR_some`). It may stop only when
+`room` is below the bound of the stroke's fill (`edgesR_none`), so with enough room the stroke is
+the old one. -/
+structure StrokeFn where
+  /-- The outline edges. -/
+  edges : StrokeEdges
+  /-- The outline built within `room`, or `none` when its construction stopped. -/
+  edgesR : Nat → Config → Aff → IRect → Path → StrokeStyle → Option (Array Edge)
+  /-- An outline `edgesR` returns is `edges`'s. -/
+  edgesR_some : ∀ room cfg m win p s es, edgesR room cfg m win p s = some es →
+    es = edges cfg m win p s
+  /-- `edgesR` stops only below the bound of the stroke's fill (`strokeFill_steps_le`). -/
+  edgesR_none : ∀ room cfg m win p s, edgesR room cfg m win p s = none →
+    room < win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1)
+
+/-- A stroker is applied as its outline function. -/
+instance : CoeFun StrokeFn (fun _ => StrokeEdges) := ⟨StrokeFn.edges⟩
+
+/-- A stroker that never stops early: `edgesR` is always the outline. -/
+def StrokeFn.ofEdges (f : StrokeEdges) : StrokeFn where
+  edges := f
+  edgesR := fun _ cfg m win p s => some (f cfg m win p s)
+  edgesR_some := fun _ _ _ _ _ _ _ h => (Option.some.inj h).symm
+  edgesR_none := fun _ _ _ _ _ _ h => nomatch h
+
+/-- A stroker whose outline is built within the room by `fr` (which returns, when it does not
+stop, the outline `f`), used only when the room is below the bound of the stroke's fill. -/
+def StrokeFn.withRoom (f : StrokeEdges)
+    (fr : Nat → Config → Aff → IRect → Path → StrokeStyle → Option (Array Edge))
+    (h : ∀ room cfg m win p s es, fr room cfg m win p s = some es → es = f cfg m win p s) :
+    StrokeFn where
+  edges := f
+  edgesR := fun room cfg m win p s =>
+    if room < win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) then
+      fr room cfg m win p s
+    else some (f cfg m win p s)
+  edgesR_some := by
+    intro room cfg m win p s es he
+    split at he
+    · exact h _ _ _ _ _ _ _ he
+    · exact (Option.some.inj he).symm
+  edgesR_none := by
+    intro room cfg m win p s he
+    split at he
+    · assumption
+    · exact nomatch he
 
 /-- A stroker that paints nothing. -/
-def noStroke : StrokeFn := fun _ _ _ _ _ => #[]
+def noStroke : StrokeFn := .ofEdges fun _ _ _ _ _ => #[]
 
 /-- A 1-pixel band around the device segment `a → b` (sorted so all bands have the same
 orientation, hence never cancel under nonzero). -/
@@ -1048,17 +1120,25 @@ def hairlineEdges (p : DPath) : Array Edge :=
 
 /-- **Placeholder stroker** until 7.2b: every segment as a 1-pixel-wide band (width, caps,
 joins and dashes ignored). -/
-def hairlineStroke : StrokeFn := fun cfg m _ p _ => hairlineEdges (ofContentPath m p cfg)
+def hairlineStroke : StrokeFn := .ofEdges fun cfg m _ p _ => hairlineEdges (ofContentPath m p cfg)
 
 /-- The stroker `renderPaths` uses by default: 7.2b's `Stroke.strokeEdges`, with the render
 configuration (so its caps come from the same `Limits`). Filled by `strokeFill`, its mask is
-`Stroke.strokePath`'s (`strokeFill_default_eq`). -/
-def defaultStroke : StrokeFn := fun cfg m _ p s => Stroke.strokeEdges m p s cfg
+`Stroke.strokePath`'s (`strokeFill_default_eq`). Below the bound of the fill its outline is
+built against the room (`Stroke.strokeEdgesR`, task 13.54). -/
+def defaultStroke : StrokeFn :=
+  .withRoom (fun cfg m _ p s => Stroke.strokeEdges m p s cfg)
+    (fun room cfg m win p s => Stroke.strokeEdgesR m p s room win cfg)
+    (fun room cfg m win p s es h => Stroke.strokeEdgesR_some m p s room win cfg es h)
 
 /-- `defaultStroke` with the page's precomputed stroke geometries (task 7.9: the edges of
-`Stroke.strokePathT`; same masks). -/
-def tableStroke (t : Stroke.GeoTable) : StrokeFn := fun cfg m _ p s =>
-  Stroke.strokeDPath cfg (t.geo m s cfg) s.line (ofContentPath m p cfg)
+`Stroke.strokePathT`; same masks), built against the room as `defaultStroke` (task 13.54). -/
+def tableStroke (t : Stroke.GeoTable) : StrokeFn :=
+  .withRoom (fun cfg m _ p s => Stroke.strokeDPath cfg (t.geo m s cfg) s.line (ofContentPath m p cfg))
+    (fun room cfg m win p s =>
+      Stroke.strokeDPathR cfg room win (t.geo m s cfg) s.line (ofContentPath m p cfg))
+    (fun room cfg m win p s es h =>
+      Stroke.strokeDPathR_some cfg room win (t.geo m s cfg) s.line (ofContentPath m p cfg) es h)
 
 /-! ### Filling a stroke outline (task 13.46)
 
@@ -1071,17 +1151,10 @@ fill's counted steps are charged, and an outline whose fill alone exceeds the re
 is not rasterized (all-zero mask, the same count). The bound of a stroke's fill uses the
 stroker's edge bound (`Stroke.strokeEdges_size_le`): `strokeEdgeCap`. An outline with more
 edges than that (never for `defaultStroke`, `defaultStroke_size_le`) paints nothing and counts
-nothing, so the bound holds for every `StrokeFn`. -/
-
-/-- Most outline edges the stroke of a path of `n` segments may have:
-`Stroke.strokeEdges_size_le`'s bound `3 · polyCap · (max 2 segCap · n + maxDashSteps + n + 1)`
-(also the bound of `Stroke.strokeDPath` on a device path of `n` segments, used for glyph runs,
-task 13.51). -/
-def strokeEdgeCapN (cfg : Config) (n : Nat) : Nat :=
-  3 * cfg.polyCap * (max 2 cfg.segCap * n + cfg.maxDashSteps + n + 1)
-
-/-- Most outline edges a stroke of `p` may have: `strokeEdgeCapN` for its segment count. -/
-def strokeEdgeCap (cfg : Config) (p : Path) : Nat := strokeEdgeCapN cfg p.segs.size
+nothing, so the bound holds for every `StrokeFn`. Since task 13.54 `renderItem` asks the
+stroker for the outline within the room (`strokeFillR`): when its construction stops, nothing
+is filled and the stroke counts `room + 1` (the page is then over its allowance, as it would
+have been after the fill). -/
 
 /-- The default stroker's outline is within `strokeEdgeCap`. -/
 theorem defaultStroke_size_le (cfg : Config) (m : Aff) (win : IRect) (p : Path)
@@ -1230,17 +1303,53 @@ def paintMask (W H : Nat) (st : RState) (cm : Option Mask) (fm : Mask) (color : 
   let nb := composite st.buf W fm cm r (deviceRGB color) (compByte alpha)
   { st with buf := nb, cache := cc, steps := st.steps + s + r.width * r.height, smemo := none }
 
+/-- **Fill a stroke within the room, its outline built within the room too** (task 13.54): the
+stroker's outline within `room` (`StrokeFn.edgesR`) filled by `strokeFill`; when its construction
+stopped, nothing is painted (the empty mask) and the stroke counts `room + 1`, so the page is over
+its allowance (as it would have been after building and measuring the whole outline). -/
+def strokeFillR (cfg : Config) (stroke : StrokeFn) (room : Nat) (m : Aff) (win : IRect) (p : Path)
+    (style : StrokeStyle) : Mask × Nat :=
+  match stroke.edgesR room cfg m win p style with
+  | some es => strokeFill cfg room p es win
+  | none => ({}, room + 1)
+
+/-- The counted steps of `strokeFillR` are within `strokeFill_steps_le`'s bound. -/
+theorem strokeFillR_steps_le (cfg : Config) (stroke : StrokeFn) (room : Nat) (m : Aff)
+    (win : IRect) (p : Path) (style : StrokeStyle) :
+    (strokeFillR cfg stroke room m win p style).2 ≤
+      win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) := by
+  unfold strokeFillR
+  split
+  · exact strokeFill_steps_le ..
+  · rename_i h
+    have := stroke.edgesR_none room cfg m win p style h
+    exact this
+
+/-- With `room` covering the bound, `strokeFillR` is the fill of the whole outline. -/
+theorem strokeFillR_eq_of_le (cfg : Config) (stroke : StrokeFn) (room : Nat) (m : Aff)
+    (win : IRect) (p : Path) (style : StrokeStyle)
+    (h : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ room) :
+    strokeFillR cfg stroke room m win p style = strokeFill cfg room p (stroke cfg m win p style) win := by
+  unfold strokeFillR
+  split
+  · rename_i es he
+    rw [stroke.edgesR_some room cfg m win p style es he]
+  · rename_i he
+    have := stroke.edgesR_none room cfg m win p style he
+    omega
+
 /-- The coverage mask of a stroke and the counted steps of its fill (task 13.46): the last
 stroke's mask when the memo `memo` (`RState.smemo`) holds the same key (nothing is filled: 0
-steps), else the stroker's outline filled by `strokeFill` within `room`. -/
+steps), else the stroker's outline filled within `room` (`strokeFillR`: since task 13.54 the
+outline is built within `room` too). -/
 def strokeMask (cfg : Config) (m : Aff) (stroke : StrokeFn)
     (memo : Option ((Aff × IRect × Path × Content.LineStyle × Content.Matrix) × Mask))
     (room : Nat) (win : IRect) (p : Path) (style : StrokeStyle) : Mask × Nat :=
   match memo with
   | some (k, mk) =>
     if k = (m, win, p, style.line, style.ctm) then (mk, 0)
-    else strokeFill cfg room p (stroke cfg m win p style) win
-  | none => strokeFill cfg room p (stroke cfg m win p style) win
+    else strokeFillR cfg stroke room m win p style
+  | none => strokeFillR cfg stroke room m win p style
 
 /-- The counted steps of a stroke's mask are within `strokeFill_steps_le`'s bound. -/
 theorem strokeMask_steps_le (cfg : Config) (m : Aff) (stroke : StrokeFn)
@@ -1252,8 +1361,8 @@ theorem strokeMask_steps_le (cfg : Config) (m : Aff) (stroke : StrokeFn)
   split
   · split
     · exact Nat.zero_le _
-    · exact strokeFill_steps_le ..
-  · exact strokeFill_steps_le ..
+    · exact strokeFillR_steps_le ..
+  · exact strokeFillR_steps_le ..
 
 /-- With both rooms covering the bound, a stroke's mask does not depend on the room. -/
 theorem strokeMask_room_eq (cfg : Config) (m : Aff) (stroke : StrokeFn)
@@ -1263,7 +1372,9 @@ theorem strokeMask_room_eq (cfg : Config) (m : Aff) (stroke : StrokeFn)
     (h2 : win.height * (cfg.samples * strokeEdgeCap cfg p + win.width + 1) ≤ r2) :
     strokeMask cfg m stroke memo r1 win p style = strokeMask cfg m stroke memo r2 win p style := by
   unfold strokeMask
-  rw [strokeFill_room_eq cfg r1 r2 p (stroke cfg m win p style) win h1 h2]
+  rw [strokeFillR_eq_of_le cfg stroke r1 m win p style h1,
+    strokeFillR_eq_of_le cfg stroke r2 m win p style h2,
+    strokeFill_room_eq cfg r1 r2 p (stroke cfg m win p style) win h1 h2]
 
 /-- Render one display item (fills and strokes; everything else is skipped). A stroke's outline
 is filled within what is left of the allowance and its fill steps are charged (task 13.46,
@@ -1932,7 +2043,9 @@ private def px (img : Image) (x y : Nat) : Nat × Nat × Nat :=
       (renderItems {} idm 8 8 #[it, it, it]).data
 -- Task 13.46: a stroke charges its outline's fill (more than the compositing of the page),
 -- paints `Stroke.strokePath`'s mask when the allowance covers it, and with an allowance below
--- its fill is not rasterized (white page) but counted the same.
+-- its fill is not rasterized (white page). Since task 13.54 its outline is built against the
+-- room as well: below the fill's count the construction stops and the stroke counts `room + 1`
+-- (101 here), no longer the fill's count.
 #guard
   let p := polyP [(2, 3), (37, 8), (4, 20), (36, 36), (3, 37)]
   let st : StrokeStyle := { color := gray 0, alpha := Comp.one, line := { width := Content.Fixed.ofInt 2 },
@@ -1943,7 +2056,7 @@ private def px (img : Image) (x y : Nat) : Nat × Nat × Nat :=
   let cut := renderItemsCountedAt 100 {} idm 40 40 #[it]
   let win : IRect := ⟨0, 0, 40, 40⟩
   full.steps > 40 * 40 && fit.buf == full.buf && fit.steps == full.steps &&
-    full.buf != whiteBuf 40 40 && cut.buf == whiteBuf 40 40 && cut.steps == full.steps &&
+    full.buf != whiteBuf 40 40 && cut.buf == whiteBuf 40 40 && cut.steps == 101 &&
     (strokeFill {} noLimit p (defaultStroke {} idm win p st) win).1.data ==
       (Stroke.strokePath idm p st win {}).data &&
     (strokeFill {} 0 p (defaultStroke {} idm win p st) win).1.data.toList.all (· == 0)
