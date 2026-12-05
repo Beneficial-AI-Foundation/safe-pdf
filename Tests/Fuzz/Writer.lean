@@ -37,10 +37,15 @@ and the strict re-parse are linear in both. With `--long`,
 `many-marks`, `many-points`, `long-texts` picks one shape).
 
 Findings (`Tests/Fuzz/findings/README.md`), left out of the gating run unless `--findings` is
-given: F4 (`Save.build` is cubic in the marks of a page) by giving `save` at most 200 marks
-(`saveGateMarks`); F5 (`writeMarks` puts more annotations on a page than the readers read) by
-counting a mark that does not read back on a page with more than `Annot.maxAnnots` annotations
-as known.
+given: F5 (`writeMarks` puts more annotations on a page than the readers read) by counting a
+mark that does not read back on a page with more than `Annot.maxAnnots` annotations as known,
+and by giving `save` at most `saveGateMarks` (`Annot.maxAnnots / 2`) marks, so that its own
+annotations stay within the readers' cap. F4 (`Save.build` was cubic in the marks of a page;
+fixed by task 13.40) had capped `save` at 200 marks.
+
+Task 13.40 also checks, on every store of at most `specMarks` marks, that the indexed save plan
+(`Save.normalize`, `Save.edits` with and without additions, `Save.marksOf`, `Save.verify`)
+equals its scan-based specification (`…Spec`): a difference is a violation.
 -/
 
 namespace SafePdf.Fuzz.Writer
@@ -273,9 +278,52 @@ def checkFailures : List String :=
   ["internal", "does not reopen strictly", "is missing after the write", "reads back differently",
    "is in the written file", "is still in the written file"]
 
+/-- Stores of at most this many marks (and `specBytes` of marks) are also planned by the
+scan-based definitions (task 13.40; they are cubic, so only small stores). -/
+def specMarks : Nat := 64
+
+/-- The mark bytes (`markSize`) up to which `specMismatch` runs. -/
+def specBytes : Nat := 65536
+
+/-- A save plan as text (edits, ids written, ids deleted), or its error. -/
+def planText (p : Except String Save.Plan) : String :=
+  match p with
+  | .ok pl => s!"ok {reprStr pl.edits} {pl.written} {pl.gone}"
+  | .error e => s!"error {e}"
+
+/-- Task 13.40: the first difference between the indexed save plan of store `s` over `doc`
+and its scan-based specification (`Save.normalizeSpec`, `Save.editsSpec` with and without
+additions, `Save.marksOfSpec` of the file's entries); `none` when they agree or the store is
+too large for the specification. -/
+def specMismatch (doc : Doc.Doc) (s : Store) (date : String) : Option String :=
+  if s.marks.size > specMarks || (s.marks.toList.map markSize).sum > specBytes then none
+  else
+    let file := Save.scan doc lim
+    if reprStr (Save.normalize s) != reprStr (Save.normalizeSpec s) then
+      some "Save.normalize differs from Save.normalizeSpec"
+    else if reprStr (Save.marksOf file) != reprStr (Save.marksOfSpec file) then
+      some "Save.marksOf differs from Save.marksOfSpec"
+    else if [true, false].any fun a =>
+        planText (Save.edits doc file s date a) != planText (Save.editsSpec doc file s date a) then
+      some "Save.edits differs from Save.editsSpec"
+    else none
+
+/-- `Save.verify` and `Save.verifySpec` on the read-back `got` (task 13.40): the indexed check
+must give the same answer as the scan-based one (also on the read-back doubled, so that the
+"written twice" branch runs); `none` when they agree or the lists are too long for the
+specification. -/
+def verifyMismatch (box : Nat → Option Box) (want : List Mark) (fresh : List Nat)
+    (got : List Mark) (gone : List Nat) : Option String :=
+  if want.length > specMarks || got.length > 2 * specMarks then none
+  else if Save.verify box want fresh got gone != Save.verifySpec box want fresh got gone ||
+      Save.verify box want fresh (got ++ got) gone != Save.verifySpec box want fresh (got ++ got) gone then
+    some "Save.verify differs from Save.verifySpec"
+  else none
+
 /-- One save: the property, and the written document (for a second save). -/
 def saveOnce (orig : ByteArray) (doc : Doc.Doc) (s : Store) (date : String) (seed : ByteArray) :
     Except String (Option (ByteArray × Doc.Doc)) :=
+  if let some why := specMismatch doc s date then .error why else
   match Save.build lim doc s date seed with
   | .error msg =>
     if checkFailures.any (fun f => (msg.splitOn f).length > 1) then .error s!"save refused by its check: {msg}"
@@ -286,9 +334,15 @@ def saveOnce (orig : ByteArray) (doc : Doc.Doc) (s : Store) (date : String) (see
     else match extendsAndReopens orig out with
       | .error why => .error why
       | .ok d =>
-        match Save.verify (Save.pageBox d.doc) (Save.normalize s) [] (Save.readMarks d.doc lim) with
+        let back := Save.readMarks d.doc lim
+        let want := Save.normalize s
+        match Save.verify (Save.pageBox d.doc) want [] back with
         | some why => .error s!"read-back: {why} ({got.length} marks read)"
-        | none => .ok (some (out, d.doc))
+        | none =>
+          match verifyMismatch (Save.pageBox d.doc) want (want.map (·.id)) back
+              (s.marks.toList.map fun m => m.id + 1) with
+          | some why => .error why
+          | none => .ok (some (out, d.doc))
 
 /-- The most `/Annots` elements on any page of a host. -/
 def maxPageAnnots (doc : Doc.Doc) : Nat :=
@@ -324,10 +378,14 @@ def runSave (findings : Bool) (h : Host) (s : Store) (g : Rng) (date : String) (
 /-- Long-input shapes (`--recipe`). -/
 def shapes : Array String := #["many-marks", "many-points", "long-texts"]
 
-/-- Gating run (finding F4 excluded, `Tests/Fuzz/findings/README.md`): the `save` entry gets
-at most this many marks; `Save.build` is super-linear in the number of marks of a page (F4).
-`writeMarks` still gets all of them. `--findings` lifts the cap. -/
-def saveGateMarks : Nat := 200
+/-- Gating run (finding F5 excluded, `Tests/Fuzz/findings/README.md`): the `save` entry gets
+at most this many marks, half the readers' annotation cap `Annot.maxAnnots`, so that a save's
+own annotations (at most one per mark: a comment note becomes its highlight's popup; up to
+about an eighth more marks in the second save; plus the host's own) stay within what `Save.readMarks` reads on a page; past
+it `Save.build` correctly refuses the save (F5, task 13.42). `writeMarks` still gets all of
+them. `--findings` lifts the cap. (Until task 13.40 the cap was 200 marks, for F4: `Save.build`
+was cubic in the marks of a page.) -/
+def saveGateMarks : Nat := Annot.maxAnnots / 2
 
 /-- One case. -/
 def genCase (cfg : Config) (hosts : Array Host) (g : Rng) : Case × Rng :=

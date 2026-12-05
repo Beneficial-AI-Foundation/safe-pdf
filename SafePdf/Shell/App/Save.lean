@@ -1,4 +1,7 @@
+import Std.Data.TreeMap
+import Std.Data.TreeSet
 import SafePdf.Shell.App.Marks
+import SafePdf.Shell.App.Xfdf
 import SafePdf.Shell.Views.Common
 import SafePdf.Core.Write.Annots
 import SafePdf.Core.Doc.Nav
@@ -44,7 +47,11 @@ checks and stores.
   is gone (deleted, or a comment now written into its highlight) is **removed** from its
   page's `/Annots` together with its popup. Unchanged marks are not written again. Marks
   stored as direct dictionaries in `/Annots` (not written by us) cannot be changed: Save
-  refuses with a message.
+  refuses with a message. The plan (`edits`, `normalize`), the read-back (`marksOf`) and its
+  check (`verify`) look marks up in ordered indexes built once and collect their output in
+  arrays, `O(n log n)` in the marks (task 13.40, fuzz finding F4: they were cubic in the marks
+  of a page); the scan-based definitions are kept as `editsSpec`, `normalizeSpec`,
+  `marksOfSpec` and `verifySpec`, and guards check that both agree.
 * **Preview** (`preview`): while saved marks are edited, the viewer renders the document as
   the next save would write it with only those edits (no additions — new marks are drawn
   by the viewer itself), built in memory by the same writer and reopened strictly, so a
@@ -361,8 +368,25 @@ def scan (doc : Doc.Doc) (limits : Limits) : List Entry :=
         | _ => []
 
 /-- The marks of scanned entries: each highlight followed by its comment note (rule A11;
-comments without an id get fresh ids after every other id, in order). -/
+comments without an id get fresh ids after every other id, in order). Linear (task 13.40: the
+marks are pushed onto an array, not appended to the end of a list per entry); `marksOfSpec` is
+the list-append definition it agrees with. -/
 def marksOf (es : List Entry) : List Mark :=
+  let top := es.foldl (fun t e => max t (max e.mark.id (e.commentId.getD 0))) 0
+  let step (acc : Array Mark × Nat) (e : Entry) : Array Mark × Nat :=
+    let (ms, next) := acc
+    if e.mark.isNote || e.comment.isEmpty then (ms.push e.mark, next)
+    else
+      let (cid, next) := match e.commentId with
+        | some c => (c, next)
+        | none => (next, next + 1)
+      ((ms.push e.mark).push ⟨cid, e.mark.page, e.mark.color, .note e.comment (.quads e.mark.quads)⟩,
+        next)
+  (es.foldl step (#[], top + 1)).1.toList
+
+/-- The specification of `marksOf` (the original definition, quadratic: one list append per
+entry). Kept for the equality guards. -/
+def marksOfSpec (es : List Entry) : List Mark :=
   let top := es.foldl (fun t e => max t (max e.mark.id (e.commentId.getD 0))) 0
   let step (acc : List Mark × Nat) (e : Entry) : List Mark × Nat :=
     let (ms, next) := acc
@@ -410,10 +434,38 @@ def sameMark (pb : Box) (m got : Mark) : Bool :=
   close (editorNums m.kind).1 (editorNums got.kind).1 &&
   (editorNums m.kind).2 == (editorNums got.kind).2
 
+/-- The read-back marks by id (task 13.40): the first mark with each id and how many marks
+carry it. -/
+def gotIndex (got : List Mark) : Std.TreeMap Nat (Mark × Nat) compare :=
+  got.foldl (fun t g =>
+    match t.get? g.id with
+    | some (f, k) => t.insert g.id (f, k + 1)
+    | none => t.insert g.id (g, 1)) ∅
+
 /-- The first problem of a read-back: `got` must contain every mark of `want` (`sameMark`),
 the ones in `fresh` (the ids just written) exactly once, and none of `gone` (the ids just
-deleted). `none` when all is well. -/
+deleted). `none` when all is well. `O(n log n)` (task 13.40: `got` and `fresh` are indexed by
+id once instead of scanned per mark); `verifySpec` is the scan-based definition it agrees
+with. -/
 def verify (box : Nat → Option Box) (want : List Mark) (fresh : List Nat) (got : List Mark)
+    (gone : List Nat := []) : Option String :=
+  let ix := gotIndex got
+  let freshIds : Std.TreeSet Nat compare := fresh.foldl (fun t i => t.insert i) ∅
+  (gone.findSome? fun id =>
+    if ix.contains id then some s!"deleted mark {id} is still in the written file"
+    else none) <|>
+  want.findSome? fun m =>
+    match ix.get? m.id with
+    | none => some s!"mark {m.id} is missing after the write"
+    | some (g, k) =>
+      if freshIds.contains m.id && k != 1 then
+        some s!"mark {m.id} is in the written file {k} times"
+      else if sameMark ((box m.page).getD ⟨0, 0, 612, 792⟩) m g then none
+      else some s!"mark {m.id} reads back differently"
+
+/-- The specification of `verify` (the original definition, quadratic: `got` filtered and
+`fresh` scanned per mark). Kept for the equality guards. -/
+def verifySpec (box : Nat → Option Box) (want : List Mark) (fresh : List Nat) (got : List Mark)
     (gone : List Nat := []) : Option String :=
   (gone.findSome? fun id =>
     if got.any (·.id == id) then some s!"deleted mark {id} is still in the written file"
@@ -744,9 +796,50 @@ structure Outcome where
 def isPrefix (pre bs : ByteArray) : Bool :=
   pre.size ≤ bs.size && (bs.extract 0 pre.size).data == pre.data
 
+/-! ### Ordered indexes of the store and the file (task 13.40)
+
+`normalize` and `edits` used to look up, for every mark, the highlights of the store, each
+highlight's comment (`Store.commentOf`, itself a scan of the store) and the file's entries by
+list scans, and to append to the end of lists: cubic in the marks of a page (fuzz finding F4).
+They now look marks up in ordered trees built once (`O(log n)` per lookup in the worst case;
+no hash maps, whose keys a document could choose to collide): the comments through
+`Xfdf.CommentIndex` (task 13.28: `noteOnKey` of a note's page and quads to the newest such
+note, an id to its first mark — exactly `Store.commentOf`), the file's entries and the store's
+marks by `kindKey` (id and whether it is a note), and they collect their output in arrays.
+`normalizeSpec` and `editsSpec` are the scan-based definitions they agree with (guards at the
+end of this section; the `writer` fuzz target compares them on random stores and files). -/
+
+/-- An id with the note flag, as one natural number (injective): the key of "the entry or mark
+with this id and of this note-ness" that `edits` matches the file's entries and the store's
+marks by. -/
+def kindKey (id : Nat) (isNote : Bool) : Nat := 2 * id + (if isNote then 1 else 0)
+
+/-- The colours `normalize` gives to comment notes: `[c, p]` maps to the colour of the first
+non-note mark of the store (store order) on page `p` whose comment (`Store.commentOf`) has id
+`c`. -/
+def commentColors (ix : Xfdf.CommentIndex) (store : Store) :
+    Std.TreeMap (List Nat) Color compare :=
+  store.marks.foldl (fun t h =>
+    if h.isNote then t
+    else match ix.commentOf h with
+      | some c =>
+        let k := [c.id, h.page]
+        if t.contains k then t else t.insert k h.color
+      | none => t) ∅
+
 /-- The store as Save writes it: a comment note takes its highlight's colour (the popup
-form has none of its own). -/
+form has none of its own). `O(n log n)` (task 13.40); `normalizeSpec` is the scan-based
+definition. -/
 def normalize (store : Store) : List Mark :=
+  let colors := commentColors (Xfdf.CommentIndex.ofStore store) store
+  store.marks.toList.map fun m =>
+    match colors.get? [m.id, m.page] with
+    | some c => { m with color := c }
+    | none => m
+
+/-- The specification of `normalize` (the original definition, cubic: for every mark a scan of
+the highlights, each with `Store.commentOf`). Kept for the equality guards. -/
+def normalizeSpec (store : Store) : List Mark :=
   let hs := store.marks.toList.filter (!·.isNote)
   store.marks.toList.map fun m =>
     match hs.find? fun h => h.page == m.page && ((store.commentOf h).map (·.id)) == some m.id with
@@ -764,8 +857,73 @@ structure Plan where
   gone : List Nat := []
 
 /-- **The edits that bring the file `doc` (its entries `file`) to the store** (see the module
-doc); with `adds := false` only the changes of saved marks (the preview). -/
+doc); with `adds := false` only the changes of saved marks (the preview). `O(n log n)` in the
+marks and entries (task 13.40: comments, folded notes, the file's entries and the kept marks
+are looked up in ordered indexes built once; the edit lists are collected in arrays);
+`editsSpec` is the scan-based definition it agrees with, errors included. -/
 def edits (doc : Doc.Doc) (file : List Entry) (store : Store) (date : String)
+    (adds : Bool := true) : Except String Plan := do
+  let ms := store.marks.toList
+  let ix := Xfdf.CommentIndex.ofStore store
+  -- the ids of the comment notes (written into their highlights, not on their own)
+  let folded : Std.TreeSet Nat compare := ms.foldl (fun t m =>
+    if m.isNote then t
+    else match ix.commentOf m with
+      | some c => t.insert c.id
+      | none => t) ∅
+  -- the first entry of the file with each id and note-ness
+  let fileIx : Std.TreeMap Nat Entry compare := file.foldl (fun t e =>
+    let k := kindKey e.mark.id e.mark.isNote
+    if t.contains k then t else t.insert k e) ∅
+  let mut addsA : Array Write.Annots.Mark := #[]
+  let mut supsA : Array Write.Annots.SupMark := #[]
+  let mut writtenA : Array Nat := #[]
+  for m in ms do
+    if m.isNote && folded.contains m.id then continue
+    let some pb := pageBox doc m.page
+      | throw s!"mark {m.id}: page {m.page + 1} is not in the document"
+    let comment := if m.isNote then none else ix.commentOf m
+    let some c := toCore pb date m comment
+      | throw s!"mark {m.id} cannot be written (no quads or icon)"
+    match fileIx.get? (kindKey m.id m.isNote) with
+    | none =>
+      if adds then
+        addsA := addsA.push c
+        writtenA := writtenA.push m.id
+        if let some n := comment then writtenA := writtenA.push n.id
+    | some e =>
+      let fileComment := if e.comment.isEmpty then none else some (e.commentId, e.comment)
+      let wantComment := comment.map fun n => (some n.id, n.text)
+      let same := if m.isEditor then e.mark.kind.same m.kind
+        else e.mark.color == m.color && e.mark.text == m.text &&
+          (m.isNote || fileComment == wantComment)
+      if !same then
+        let some ref := e.ref
+          | throw s!"mark {m.id} is stored directly in the page's /Annots and cannot be changed"
+        supsA := supsA.push ⟨{ c with created := e.created }, ref, e.popup⟩
+        writtenA := writtenA.push m.id
+        if let some n := comment then writtenA := writtenA.push n.id
+  -- Our annotations whose mark is gone (deleted, or a comment now in its highlight).
+  let kept : Std.TreeSet Nat compare := ms.foldl (fun t m =>
+    if m.isNote && folded.contains m.id then t else t.insert (kindKey m.id m.isNote)) ∅
+  let ids : Std.TreeSet Nat compare := ms.foldl (fun t m => t.insert m.id) ∅
+  let mut removesA : Array (Nat × Nat × Nat) := #[]
+  let mut goneA : Array Nat := #[]
+  for e in file do
+    if !kept.contains (kindKey e.mark.id e.mark.isNote) then
+      let some ref := e.ref
+        | throw s!"mark {e.mark.id} is stored directly in the page's /Annots and cannot be deleted"
+      removesA := (Write.Annots.removeMark e.mark.page ref e.popup).foldl Array.push removesA
+      if !ids.contains e.mark.id then goneA := goneA.push e.mark.id
+      if let some c := e.commentId then
+        if !ids.contains c then goneA := goneA.push c
+  return { edits := { adds := addsA.toList, sups := supsA.toList, removes := removesA.toList },
+           written := writtenA.toList, gone := goneA.toList }
+
+/-- The specification of `edits` (the original definition: `Store.commentOf` and scans of the
+store and the file per mark, list appends per edit; cubic in the marks of a page). Kept for
+the equality guards. -/
+def editsSpec (doc : Doc.Doc) (file : List Entry) (store : Store) (date : String)
     (adds : Bool := true) : Except String Plan := do
   let ms := store.marks.toList
   let comments := ms.filterMap fun m => if m.isNote then none else store.commentOf m
@@ -818,6 +976,107 @@ def edits (doc : Doc.Doc) (file : List Entry) (store : Store) (date : String)
 /-- Whether an edit set changes nothing. -/
 def Plan.isEmpty (p : Plan) : Bool :=
   p.edits.adds.isEmpty && p.edits.sups.isEmpty && p.edits.removes.isEmpty
+
+/-! ### Task 13.40: the indexed versions agree with the scan-based definitions -/
+
+/-- A two-page document (a Letter page and a 300 × 400 page; for `pageBox` in the guards below): objects `1 …` are
+the catalog, the page tree and two pages, with a classic cross-reference table. -/
+private def guardDoc : Option Doc.Doc :=
+  let bodies := ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>"]
+  let (body, offs) := bodies.foldl (fun (s, offs) b =>
+    (s ++ s!"{offs.length + 1} 0 obj\n{b}\nendobj\n", offs ++ [s.utf8ByteSize])) ("%PDF-1.7\n", [])
+  let xref := String.join (offs.map fun o => s!"{pad 10 o} 00000 n \n")
+  let pdf := body ++ s!"xref\n0 5\n0000000000 65535 f \n{xref}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{body.utf8ByteSize}\n%%EOF\n"
+  match Api.openBytes pdf.toUTF8 { allowRepair := false } with
+  | .ok d => some d.doc
+  | .error _ => none
+
+/-- A plan as text (edits, ids written, ids deleted), or the error: what the guards compare. -/
+private def planText (p : Except String Plan) : String :=
+  match p with
+  | .ok pl => s!"ok {reprStr pl.edits} {pl.written} {pl.gone}"
+  | .error e => s!"error {e}"
+
+/-- Two boxes for the guards. -/
+private def ga : Box := ⟨100, 698, 166, 708⟩
+private def gb : Box := ⟨100, 600, 200, 612⟩
+
+/-- Stores that exercise the comment lookup and the matching with the file: comments, older
+notes on the same quads, an empty newest note, a comment before its highlight, two highlights
+over the same quads (on one page and on two), point notes, free text and ink, duplicate ids, a
+mark on a page that is not in the document, a highlight without quads. -/
+private def guardStores : List Store :=
+  let m (id page : Nat) (c : Color) (k : Marks.Kind) : Mark := ⟨id, page, c, k⟩
+  let base := [m 1 0 .yellow (.highlight [ga]), m 2 0 .green (.note "comment" (.quads [ga])),
+    m 3 0 .blue (.note "free" (.point ⟨10, 20⟩)), m 4 1 .red (.highlight [ga, gb]),
+    m 5 1 .pink (.note "c4" (.quads [ga, gb])), m 6 0 .yellow (.freeText "ft" ⟨5, 6⟩ 12 (1, 2, 3)),
+    m 7 1 .yellow (.ink [[⟨1, 2⟩, ⟨3, 4⟩]] 2 50 (9, 9, 9))]
+  let st (ms : List Mark) : Store := { marks := ms.toArray, nextId := 100 }
+  [st [], st base, st base.reverse,
+    -- an older and a newer note on the same quads; then an empty newest one
+    st (base ++ [m 8 0 .red (.note "newer" (.quads [ga]))]),
+    st (base ++ [m 8 0 .red (.note "newer" (.quads [ga])), m 9 0 .red (.note "" (.quads [ga]))]),
+    -- two highlights over the same quads, on the same page and on another page
+    st (base ++ [m 10 0 .pink (.highlight [ga]), m 11 1 .green (.highlight [ga]),
+      m 12 1 .blue (.note "on 1" (.quads [ga]))]),
+    -- duplicate ids (a highlight and a note with id 1; two notes with id 2)
+    st (base ++ [m 1 0 .red (.note "dup" (.quads [gb])), m 2 1 .blue (.note "dup2" (.quads [ga]))]),
+    st (base ++ [m 20 0 .yellow (.highlight [gb]), m 20 0 .green (.note "self" (.quads [gb]))]),
+    -- a page out of range, a highlight without quads
+    st (base ++ [m 30 5 .yellow (.highlight [ga])]),
+    st (base ++ [m 31 0 .yellow (.highlight [])])]
+
+/-- Files for the guards (scanned entries; no document needed): our annotations with the same,
+other or no colour and comment, directly stored ones (`ref := none`), entries whose mark is
+gone, comment ids of gone and kept notes, and an entry twice. -/
+private def guardFiles : List (List Entry) :=
+  let m (id page : Nat) (c : Color) (k : Marks.Kind) : Mark := ⟨id, page, c, k⟩
+  let e (mk : Mark) (r : Nat) (comment := "") (cid : Option Nat := none) : Entry :=
+    { mark := mk, ref := some (r, 0), popup := if comment.isEmpty then none else some (r + 1, 0),
+      comment, commentId := cid, created := "D:2026" }
+  let same := [e (m 1 0 .yellow (.highlight [ga])) 10 "comment" (some 2),
+    e (m 3 0 .blue (.note "free" (.point ⟨10, 20⟩))) 12, e (m 6 0 .yellow (.freeText "ft" ⟨5, 6⟩ 12 (1, 2, 3))) 14]
+  [[], same,
+    -- recoloured, other text, other comment, moved free text
+    [e (m 1 0 .red (.highlight [ga])) 10, e (m 3 0 .blue (.note "old" (.point ⟨1, 2⟩))) 12,
+      e (m 4 1 .red (.highlight [ga, gb])) 16 "other" (some 5), e (m 6 0 .yellow (.freeText "ft" ⟨0, 6⟩ 12 (1, 2, 3))) 14],
+    -- gone marks, a comment note saved on its own (older format), comment ids gone and kept
+    same ++ [e (m 40 0 .yellow (.highlight [gb])) 20 "gone" (some 41), e (m 2 0 .green (.note "comment" (.quads [ga]))) 22,
+      e (m 42 1 .blue (.highlight [gb])) 24 "kept" (some 3), e (m 43 0 .yellow (.highlight [gb])) 26 "" none],
+    -- an entry twice; a directly stored one that is kept unchanged
+    same ++ same ++ [{ mark := m 7 1 .yellow (.ink [[⟨1, 2⟩, ⟨3, 4⟩]] 2 50 (9, 9, 9)), ref := none }],
+    -- a directly stored one that would have to change, and one that would have to go
+    [{ mark := m 1 0 .green (.highlight [ga]), ref := none }],
+    [{ mark := m 50 0 .green (.highlight [ga]), ref := none }]]
+
+#guard guardDoc.isSome
+
+#guard guardStores.all fun s => reprStr (normalize s) == reprStr (normalizeSpec s)
+
+#guard match guardDoc with
+  | none => false
+  | some d => guardStores.all fun s => guardFiles.all fun f =>
+    [true, false].all fun a =>
+      planText (edits d f s "D:1" a) == planText (editsSpec d f s "D:1" a)
+
+-- the read-back of scanned entries: the files above, with and without comment ids
+#guard guardFiles.all fun f =>
+  reprStr (marksOf f) == reprStr (marksOfSpec f) &&
+  reprStr (marksOf (f.map fun e => { e with commentId := none })) ==
+    reprStr (marksOfSpec (f.map fun e => { e with commentId := none }))
+
+-- the read-back check: complete, missing, duplicated, deleted and differing marks
+#guard
+  let box : Nat → Option Box := fun p => if p < 2 then some ⟨0, 0, 612, 792⟩ else none
+  guardStores.all fun s => guardStores.all fun g =>
+    let want := normalize s
+    let got := normalize g
+    let ids := want.map (·.id)
+    [([], []), (ids, []), (ids.take 2, ids.drop 3), ([1, 2, 99], [1, 4, 99]), ([], [5, 6])].all
+      fun (fresh, gone) => verify box want fresh got gone == verifySpec box want fresh got gone &&
+        verify box want fresh (got ++ got) gone == verifySpec box want fresh (got ++ got) gone
 
 /-! ## Protection policy (task 12.4) -/
 

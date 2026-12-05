@@ -101,7 +101,9 @@ over-budget sizes are the same recipe with more entries (tables below).
   (or in an `Array`) with a counter for the cap (F2); sort the ranges once by their low bound and
   binary-search them, with the bound values precomputed (F3).
 
-## F4 — `Save.build` is cubic in the number of marks on a page
+## F4 — `Save.build` was cubic in the number of marks on a page (fixed, task 13.40)
+
+**Status: fixed** by task 13.40 (below, after the original report); the filter is gone.
 
 * Target and entry point: `writer` / `save` (`Tests/Fuzz/Writer.lean`, `runSave`).
 * Found by the long profile: `lake exe fuzz --long --seed 20260128 --target writer` spent 27.9 s
@@ -132,11 +134,56 @@ over-budget sizes are the same recipe with more entries (tables below).
 * Reach: the viewer's Save and Save As… (`Save.write` → `buildNow` → `build`) and the preview
   of edits (`Save.preview` → `edits`). A page with a few hundred highlights and notes (an
   annotated paper) already costs seconds.
-* Filter: in the gating run the `save` entry gets at most 200 marks (`Writer.saveGateMarks`);
-  `writeMarks` still gets all of them (it is linear). `--findings` lifts the cap.
-* Possible fixes (for the owner of `SafePdf/Shell/App/Save.lean`): index the notes by
-  `(page, quads)` once (as `Xfdf.CommentIndex` does for export, task 13.28) and use it in
-  `normalize` and `edits`; build `adds` / `written` in reverse or as arrays; index `file` by id.
+* Filter (until task 13.40): in the gating run the `save` entry got at most 200 marks
+  (`Writer.saveGateMarks`); `writeMarks` still got all of them (it is linear). `--findings`
+  lifted the cap.
+* **Fix (task 13.40).** `Save.normalize` and `Save.edits` look marks up in ordered trees built
+  once (`Std.TreeMap`/`TreeSet`, `O(log n)` per lookup in the worst case; no hash maps): the
+  comments through `Xfdf.CommentIndex` (task 13.28, exactly `Store.commentOf`), the colours of
+  comment notes by `[comment id, page]` (`Save.commentColors`, first highlight in store
+  order), the file's entries and the store's marks by id and note flag (`Save.kindKey`), and
+  they collect the edit lists in arrays. The read-back on the same path got the same treatment:
+  `Save.marksOf` pushes onto an array instead of appending to the end of a list per entry, and
+  `Save.verify` indexes the read-back by id instead of filtering it per mark. The output is
+  unchanged: the scan-based definitions are kept as `normalizeSpec`, `editsSpec`,
+  `marksOfSpec` and `verifySpec`; `#guard`s in `Save.lean` compare both on ten stores × seven
+  files (comments, older and empty newer notes on the same quads, two highlights over one
+  quads, duplicate ids, a page out of range, directly stored entries, gone marks and comment
+  ids), and the `writer` fuzz target compares them on every store of at most 64 marks
+  (`Writer.specMismatch`, `Writer.verifyMismatch`; a difference is a violation). `verify`'s
+  checks and messages are the same; C7 (output = bytes ++ update, strict reopen, marks read
+  back) is checked by `build` as before.
+* Compiled timings (scratch executable, Letter page of
+  `Tests/golden/header/minimal-valid.pdf`, `n` marks on page 0 in groups of four — a
+  highlight, its comment, a point note, free text; "second save" = the read-back store with
+  every fifth mark recoloured, every fifth removed and every fifth retexted):
+
+  | marks | `normalize` before | after | `Save.build` before | after | second save before | after |
+  |---:|---:|---:|---:|---:|---:|---:|
+  | 250 | 29.4 ms | 0.0 ms | 43.9 ms | 21.2 ms | 29.6 ms | 16.8 ms |
+  | 500 | 188.1 ms | 0.1 ms | 233.6 ms | 35.4 ms | 163.8 ms | 33.4 ms |
+  | 1,000 | 1,551.7 ms | 0.2 ms | 1,830.3 ms | 66.8 ms | 1,071.7 ms | 66.0 ms |
+  | 2,000 | 13,960.9 ms | 0.4 ms | 14,811.9 ms | 136.1 ms | 8,973.5 ms | 144.6 ms |
+  | 4,000 | > 240 s (killed) | 0.9 ms | > 240 s | 274.2 ms | — | 337.3 ms |
+
+  `Save.edits` alone: 0.5 / 1.7 / 6.3 / 27.1 ms before, 0.3 / 0.5 / 1.1 / 2.3 / 4.8 ms after.
+* Scaling probe `save-marks` (`Tests/Scaling.lean`, `Save.build` of `n` marks on one page in
+  the same groups of four, `n ≤ 2048` so that `2n` stays within `Annot.maxAnnots`):
+  `save-marks [Save.build] n=1024 t(n)=69.8 ms t(2n)=142.0 ms ratio=2.03 ok`.
+* Cap: the `save` entry now gets up to `Annot.maxAnnots / 2` (2,048) marks, a cap kept only
+  for F5 (a save's own annotations must stay within the readers' cap; task 13.42). Runs with
+  the 200-mark cap lifted: `scripts/fuzz.sh` (smoke) `failures=0` (`writer`: 300 iterations);
+  `FUZZ_LONG_TARGET_SECONDS=120 scripts/fuzz.sh long --target writer --recipe many-marks`:
+  27 iterations, `save` ok=26 with stores of up to 2,048 marks on one page (two saves each in
+  0.58–0.87 s), over-budget=0, violations=0, `failures=0`.
+  A long run with `--seed 7` fails on the host `Tests/golden/pages/tree.pdf` in **both** entries
+  (iteration 17: "page tree node 99 has an unexpected /Type"): not F4 but a separate writer
+  problem — `Core.Write.Annots` numbers new objects from the trailer's `/Size` (11) up, and the
+  host's page tree refers to the undefined object `99 0 R` (a dangling kid, skipped on open),
+  so the 89th new object becomes a page-tree kid and the update no longer reopens strictly.
+  `writeMarks` of 45 highlights on that host already reproduces it (44 do not); `Save.build`
+  refuses such a save through its strict-reopen check. Left for a new task (owner of
+  `SafePdf/Core/Write/`).
 
 ## F5 — the writer puts more annotations on a page than the readers read
 
