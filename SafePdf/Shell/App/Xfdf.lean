@@ -39,8 +39,14 @@ shrinking index), checked by `#guard`s and the suite `Tests/Xfdf.lean`.
   annotation attributes `page`, `rect`, `color`, `name`, `flags`, `date`, `opacity`;
   `highlight` `coords`; `text` `icon`) as written by Adobe's "XML Forms Data Format
   Specification" 3.0 examples.
-* A note's `rect` is its icon box inside the page box (`Mark.rect`, as Save writes the
-  `/Rect`). A note anchored to a selection keeps its quads in a `coords` attribute on the
+* A note anchored at a point has as `rect` the `Marks.noteSize` square whose upper-left
+  corner is that point (`exportRect`), **not** moved into the page box (task 13.41, finding
+  F1): the import reads the point back from `rect`'s upper-left corner, so a note within 20 pt
+  of the right or bottom edge (or off the page, from another tool's file) comes back at the same
+  point and a re-import finds it. Only the icon's display is clamped (`Mark.iconBox`, the
+  viewer and Save's `/Rect`). A note anchored to a selection has its icon box inside the page
+  box (`Mark.rect`, as Save writes the `/Rect`): only other viewers place the note by it, since
+  the anchor itself travels in `coords`. Such a note keeps its quads in a `coords` attribute on the
   `<text>` element — not part of the `text` element in ISO 19444-1, ignored by other readers,
   read back by us — exactly as 9.5b keeps them in a non-standard `/QuadPoints` on the `/Text`
   annotation.
@@ -715,12 +721,28 @@ def daText (size : Nat) (c : Marks.Rgb) : String :=
 /-- One stroke as a `<gesture>` text: `x,y;x,y;…`. -/
 def gestureXml (st : List Pt) : String := ";".intercalate (st.map fun p => numsXml [p.x, p.y])
 
+/-- The `rect` the export writes for mark `m` on a page with page box `pb`: for a note anchored
+at a point `p`, the `Marks.noteSize` square with upper-left corner `p`, unclamped (task 13.41:
+`itemsOf` reads `p` back from the upper-left corner, so export → import keeps the point, F1);
+otherwise `Mark.rect` (a quad note's icon box inside `pb`, its anchor travels in `coords`). -/
+def exportRect (pb : Box) (m : Mark) : Option Box :=
+  match m.kind with
+  | .note _ (.point p) => some ⟨p.x, p.y - Marks.noteSize, p.x + Marks.noteSize, p.y⟩
+  | _ => m.rect pb
+
+-- A note clicked within 20 pt of the right or bottom edge keeps its point; the icon the
+-- viewer and Save draw is still moved inside the page box.
+#guard exportRect letter ⟨1, 0, .yellow, .note "" (.point ⟨600, 15⟩)⟩ == some ⟨600, -5, 620, 15⟩ &&
+  Mark.iconBox letter ⟨1, 0, .yellow, .note "" (.point ⟨600, 15⟩)⟩ == some ⟨592, 0, 612, 20⟩
+#guard exportRect letter ⟨1, 0, .yellow, .note "" (.quads [⟨600, 10, 611, 15⟩])⟩ ==
+  some ⟨592, 0, 612, 20⟩
+
 /-- The XFDF element of mark `m` on a page with page box `pb`, dated `date`; `none` for a
 highlight without quads. A highlight's `comment` (`Store.commentOf`) goes into its element as
-`<contents>` and a `<popup>` named `popupName` (task 9.11). -/
+`<contents>` and a `<popup>` named `popupName` (task 9.11). The `rect` is `exportRect`. -/
 def markXml (pb : Box) (date : String) (m : Mark) (comment : Option Mark := none) :
     Option String :=
-  (m.rect pb).map fun r =>
+  (exportRect pb m).map fun r =>
     let common := [("page", toString m.page), ("rect", boxXml r), ("color", m.color.hex),
       ("name", m.nm), ("flags", "print")] ++ (if date.isEmpty then [] else [("date", date)])
     let coords := if m.quads.isEmpty then [] else [("coords", numsXml m.quadPoints)]
@@ -1340,6 +1362,28 @@ private def roundTrip (s : Store) : Option Store :=
     let (s, ids, _) := importItems base r.items
     ids == [3, 4, 5, 6, 7] && s.nextId == 8
   | .error _ => false
+/-- Point notes whose icon box is not inside the page box (task 13.41, finding F1): within
+20 pt of the right edge, of the bottom edge, both, and off the page (another tool's file). -/
+private def edgeNotes : Store :=
+  let s : Store := {}
+  let (s, _) := s.addNote 0 .yellow "right" (.point ⟨600, 400⟩)
+  let (s, _) := s.addNote 0 .green "bottom" (.point ⟨300, 7.5⟩)
+  let (s, _) := s.addNote 0 .yellow "corner" (.point ⟨605, 5⟩)
+  let (s, _) := s.addNote 1 .blue "off" (.point ⟨700, 120⟩)
+  let (s, _) := s.addNote 1 .pink "" (.point ⟨-71.5, 900⟩)
+  s
+
+-- They come back at the same points, and re-importing the export adds nothing (F1).
+#guard match roundTrip edgeNotes with
+  | some s => sameMarks s edgeNotes
+  | none => false
+#guard match readXfdf {} (toXfdf edgeNotes (fun _ => some pb) "").toUTF8 with
+  | .ok r => let (s, ids, dups) := importItems edgeNotes r.items
+    ids.isEmpty && dups == 5 && s.marks.size == 5
+  | .error _ => false
+#guard (toXfdf edgeNotes (fun _ => some pb) "").splitOn "\n" |>.contains
+  ("<text page=\"0\" rect=\"600,380,620,400\" color=\"#FFFF98\" name=\"safepdf-mark-1\" " ++
+   "flags=\"print\" icon=\"Comment\"><contents>right</contents></text>")
 -- Ids at or above `nextId` are kept; a duplicate id in the file gets a fresh one.
 #guard let x := "<xfdf><annots><highlight page='0' coords='0,1,1,1,0,0,1,0' name='safepdf-mark-9'/>" ++
     "<highlight page='0' coords='0,2,1,2,0,0,1,0' name='safepdf-mark-9'/></annots></xfdf>"
@@ -1402,7 +1446,7 @@ private def indexStores : List Store :=
   let emptyNewest := older.addNote 0 .yellow "" (.quads [q1]) |>.1
   let before := ((({} : Store).addNote 0 .yellow "first" (.quads [q1])).1.add 0 .yellow
     (.highlight [q1])).1
-  [{}, sample, sample.remove 5, sampleEd, older, emptyNewest, before,
+  [{}, sample, sample.remove 5, sampleEd, older, emptyNewest, before, edgeNotes,
     sample.remove 4, (sample.remove 3).addNote 2 .green "comment" (.quads [q2]) |>.1]
 
 #guard indexStores.all fun s =>

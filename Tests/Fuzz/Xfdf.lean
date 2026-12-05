@@ -12,9 +12,9 @@ store).
 
 **Property** (`import-export`): the export of what was imported reads back, and importing it
 again into the store adds nothing (every item is already there: the import–export–import cycle
-is idempotent, as `Tests/Xfdf.lean` checks on fixed samples). Finding F1
-(`Tests/Fuzz/findings/README.md`: the export moves a note whose icon box is not inside the page)
-is counted as known, not as a failure (`isF1`), unless `--findings` is given.
+is idempotent, as `Tests/Xfdf.lean` checks on fixed samples). Any addition is a violation:
+finding F1 (`Tests/Fuzz/findings/README.md`: the export moved a note whose icon box is not
+inside the page) is fixed (task 13.41) and no longer filtered.
 
 Inputs: the files of `Tests/xfdf` and generated XFDF documents (random highlights, notes with
 point or quad anchors, free text, ink, popups, unknown elements, entities and character
@@ -139,27 +139,8 @@ def builtinSeeds : Array ByteArray :=
 
 /-! ## Entry points -/
 
-/-- A note anchored at a point whose icon box (`Marks.noteSize` square, upper-left corner at
-the point) is not inside the Letter page box the export uses. -/
-def offPageNote (m : Marks.Mark) : Bool :=
-  match m.kind with
-  | .note _ (.point p) =>
-    !(0 ≤ p.x && p.x + Marks.noteSize ≤ 612 && Marks.noteSize ≤ p.y && p.y ≤ 792)
-  | _ => false
-
-/-- Finding F1 (`Tests/Fuzz/findings/xfdf-offpage-note.md`): the export moves the icon box of
-an off-page note inside the page box, so importing the export adds the note again at the new
-place. A cycle whose only additions are point notes, in a store with an off-page note, is that
-finding. -/
-def isF1 (s s2 : Marks.Store) : Bool :=
-  s.marks.any offPageNote &&
-    (s2.marks.extract s.marks.size s2.marks.size).all fun m =>
-      match m.kind with
-      | .note _ (.point _) => true
-      | _ => false
-
 /-- The import–export–import cycle (see the module doc). -/
-def cycle (findings : Bool) (input : ByteArray) : Outcome :=
+def cycle (input : ByteArray) : Outcome :=
   match Xfdf.readXfdf xlim input (some pages) with
   | .error _ => ⟨1, none, none⟩
   | .ok rep =>
@@ -171,13 +152,11 @@ def cycle (findings : Bool) (input : ByteArray) : Outcome :=
       let (s2, ids2, _) := Xfdf.importItems s rep2.items
       if ids2.isEmpty && s2.marks.size == s.marks.size then ⟨0, none, none⟩
       else
-        let why := s!"re-importing the export of {s.marks.size} marks adds {ids2.length} \
-          (ids {ids2.take 5})"
-        if !findings && isF1 s s2 then ⟨0, none, some s!"F1 (off-page note moved by the export): {why}"⟩
-        else ⟨0, some why, none⟩
+        ⟨0, some s!"re-importing the export of {s.marks.size} marks adds {ids2.length} \
+          (ids {ids2.take 5})", none⟩
 
-/-- The case of `input`. -/
-def caseOf (cfg : Config) (input : ByteArray) (desc : String) : Case :=
+/-- The case of `input` (the configuration is not needed since task 13.41 removed the F1 filter). -/
+def caseOf (_cfg : Config) (input : ByteArray) (desc : String) : Case :=
   let run (k : Nat) : Option Outcome :=
     some <| match k with
     | 0 => match Xfdf.parse xlim input with
@@ -186,7 +165,7 @@ def caseOf (cfg : Config) (input : ByteArray) (desc : String) : Case :=
     | 1 => match Xfdf.readXfdf xlim input (some pages) with
       | .ok r => ⟨if r.count > 0 then 0 else 1, none, none⟩
       | .error _ => ⟨1, none, none⟩
-    | _ => cycle cfg.findings input
+    | _ => cycle input
   { input, work := input.size, desc, run }
 
 /-- One case. -/
