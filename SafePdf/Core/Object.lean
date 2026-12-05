@@ -24,6 +24,10 @@ ISO 32000-2 §7.3 defines nine basic object types plus the indirect reference `n
   still differs from an integer (it is `real`, not `int`); the printer must spell it with a
   `.` (e.g. `5.0` or `5.`), which the parser normalizes back. The literal's original spelling
   is not kept: the model is the value, the printer chooses one canonical spelling.
+* **Number tokens are at most `maxNumberLen` bytes** (task 13.61). The model's `Int` and
+  `Decimal` are unbounded, but the lexer refuses a longer number token, so every parsed number
+  has fewer than `maxNumberLen` digits (`Decimal.normalize_le`: normalizing never raises the
+  scale or the mantissa).
 * **Strings and names are `List UInt8`.** Proofs about lexing/printing (1.2–1.8) are
   structural over lists; `ByteArray` would force every lemma through `.data.toList`. Direct
   strings and names are short in practice; the large payloads (stream data) are `ByteArray`.
@@ -159,7 +163,36 @@ theorem normalize_of_isCanonical (d : Decimal) (h : d.IsCanonical) : d.normalize
 theorem normalize_normalize (d : Decimal) : d.normalize.normalize = d.normalize :=
   normalize_of_isCanonical _ (normalize_isCanonical d)
 
+/-- `normalizeAux` never raises the scale nor the magnitude of the mantissa (task 13.61). -/
+theorem normalizeAux_le (m : Int) (s : Nat) :
+    (normalizeAux m s).scale ≤ s ∧ (normalizeAux m s).mantissa.natAbs ≤ m.natAbs := by
+  induction s generalizing m with
+  | zero => simp [normalizeAux]
+  | succ s ih =>
+    unfold normalizeAux
+    split
+    · have h := ih (m / 10)
+      have hd : (m / 10).natAbs ≤ m.natAbs := Int.natAbs_ediv_le_natAbs m 10
+      exact ⟨by omega, Nat.le_trans h.2 hd⟩
+    · simp
+
+/-- `normalize` never raises the scale nor the magnitude of the mantissa (task 13.61). -/
+theorem normalize_le (d : Decimal) :
+    d.normalize.scale ≤ d.scale ∧ d.normalize.mantissa.natAbs ≤ d.mantissa.natAbs :=
+  normalizeAux_le _ _
+
 end Decimal
+
+/-- **Longest number token** (task 13.61): a regular run that starts like a number (`+ - .` or
+a digit) and is longer than this many bytes (sign and `.` included) is a `badNumber` error,
+in the spec lexer (`Spec.Lex.lexNumber`) and in the efficient one (`Core.Lex.parseNumber`,
+which reports it after reading at most this many bytes of the run). So every lexed integer
+has `|i| < 10 ^ maxNumberLen` and every lexed real `scale ≤ maxNumberLen` and
+`|mantissa| < 10 ^ maxNumberLen` (`Core.Lex.parseNumber_bounds`): before the bound a run of
+`n` digits cost `O(n²)` (the mantissa grows digit by digit) and `10 ^ scale` an unbounded
+power. 255 matches the word buffers of MuPDF and pdfium; the longest number token in the
+corpus and the test fixtures has 13 bytes. -/
+def maxNumberLen : Nat := 255
 
 /-! ## Direct objects -/
 

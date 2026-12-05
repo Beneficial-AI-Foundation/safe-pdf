@@ -23,6 +23,7 @@ recurses on the rest of the input and terminates because `next` consumes at leas
    `unexpectedDelimiter` errors.
 3. Any other maximal run of regular bytes (`regularRun`) is a number if it starts with
    `+ - .` or a digit (`lexNumber`, §7.3.3; malformed → `badNumber`), else a keyword.
+   A number run longer than `maxNumberLen` (255) bytes is a `badNumber` too (task 13.61).
 4. Literal strings (§7.3.4.2): `litBody`, with balanced parentheses, escapes, octal escapes
    (mod 256), line continuations, and CR LF / CR read as LF.
 5. Hex strings (§7.3.4.3): `hexBody` collects nibbles skipping whitespace; `packNibbles`
@@ -109,8 +110,10 @@ def digitsVal (ds : List UInt8) : Nat :=
 /-- Interpret a regular run that starts with `+ - .` or a digit as a number (ISO 32000-2
 §7.3.3): it must match `[+-]?(digits)?(\.(digits)?)?` with at least one digit. Without a
 `.` it is an integer; with one it is a real, `Decimal.normalize`d, whose mantissa is the
-signed value of all digits and whose scale is the number of digits after the `.`. -/
+signed value of all digits and whose scale is the number of digits after the `.`. A run
+longer than `maxNumberLen` bytes is not a number (task 13.61). -/
 def lexNumber (run : List UInt8) : Option Token :=
+  if maxNumberLen < run.length then none else
   let (neg, body) : Bool × List UInt8 :=
     match run with
     | b :: r => if b == 43 then (false, r) else if b == 45 then (true, r) else (false, run)
@@ -571,6 +574,15 @@ private def all (s : String) : Option (List Token) :=
 #guard err "." == some ⟨0, .badNumber⟩
 #guard err "1.2.3" == some ⟨0, .badNumber⟩
 #guard err "12abc" == some ⟨0, .badNumber⟩
+#guard tok (String.ofList (List.replicate 255 '7')) ==
+  some (some (.int (7 * (10 ^ 255 - 1) / 9 : Nat), []))
+#guard err (String.ofList (List.replicate 256 '7')) == some ⟨0, .badNumber⟩
+#guard (match lexAll (bs ("x -0." ++ String.ofList (List.replicate 252 '0') ++ "1")) with
+  | .error e => e == ⟨2, .badNumber⟩
+  | .ok _ => false)
+#guard (match next (bs ("-0." ++ String.ofList (List.replicate 251 '0') ++ "1")) with
+  | .ok (some (.real d, [])) => d == ⟨-1, 252⟩
+  | _ => false)
 #guard all "1 0 R obj T* '" == some [.int 1, .int 0, .keyword (bs "R"), .keyword (bs "obj"), .keyword (bs "T*"), .keyword (bs "'")]
 #guard tok "true/x" == some (some (.keyword (bs "true"), bs "/x"))
 -- 4. literal strings

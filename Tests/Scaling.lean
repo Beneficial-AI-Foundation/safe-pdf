@@ -1030,10 +1030,47 @@ def patternCellP : Probe :=
       (extra := #[xobjCellPattern n, s!"<< {gen n fun i => s!"/R{i} 8 0 R "}>>".toUTF8,
         streamBody "/Type /XObject /Subtype /Form /BBox [0 0 1 1]" "0 0 1 1 re f".toUTF8])
 
+/-! ## Probe added by 13.61
+
+One number token of `n` digits (`0.777…7`). Before task 13.61 the lexer built its mantissa digit
+by digit (`O(n²)`: `inspect pages` 3.6 s at 100k digits, 66 s at 400k); now a number run longer
+than `maxNumberLen` bytes is a `badNumber` after at most `maxNumberLen + 1` bytes of it
+(`Lex.tokenOfF`), and a caller that resumes after the error jumps over the run's too-long
+suffixes at once (`Lex.badEnd`). -/
+
+/-- The probe of task 13.61: an `n`-digit number in a page's `/CropBox` (`Api.openBytes`
+refuses the document with the lexer error; the `objects` view's scan reports the one failed
+object), as a content stream operand (`Ops.tokenize`: one warning, the three operators kept) and
+in a CMap program (`CMap.tokenize`: the run's last `maxNumberLen` digits are a number; one token
+of fuel is charged per skipped position, so `2n` stays below `CMap.maxTokens`). -/
+def longNumberP : Probe where
+  name := "long-number"
+  entry := "Api.openBytes, Objects.discover, Ops.tokenize, CMap.tokenize"
+  n0 := 20000
+  maxN := 400000
+  setup n :=
+    let num := "0." ++ String.ofList (List.replicate n '7')
+    let doc := page1 "[0 0 612 792]" "q 10 10 m Q" (pageExtra := s!"/CropBox [0 0 612 {num}]")
+    let content := s!"q {num} 10 m Q".toUTF8
+    let cmap := s!"begincmap {num} endcmap".toUTF8
+    let tail := String.ofList (List.replicate maxNumberLen '7')
+    prep (doc, content, cmap) fun (doc, content, cmap) =>
+      let refused := match Api.openBytes doc {} with
+        | .error (.pdf (.malformed _ _)) => true
+        | _ => false
+      let ds := Shell.Views.Objects.discover {} doc
+      let errs := ds.foldl (fun k f => match f.outcome with | .err _ => k + 1 | .ok _ => k) 0
+      let r := Content.Ops.tokenize {} content
+      let t := Font.CMap.tokenize cmap
+      (refused && ds.size == 5 && errs == 1 && r.ops.size == 3 && r.warnings == 1 &&
+          t.length == 3 && t[1]? == some (.int tail.toNat!),
+        ds.size + errs + r.ops.size + t.length)
+
 /-- Every probe. -/
 def probes : List Probe :=
   baseline ++ newProbes ++ probes1333 ++ [saveMarksP, cmapEntriesP, unterminatedP,
-    cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP]
+    cmapDuplicatesP, cmapSectionsP, storeLoadP, badRunsP, failedHeadersP, marksPageP] ++ probes1356 ++ [patternCellP,
+    longNumberP]
 
 /-- Runs the suite: the number of failing probes. -/
 def run : IO Nat := do
