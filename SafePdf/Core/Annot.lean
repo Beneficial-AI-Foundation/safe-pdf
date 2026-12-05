@@ -2595,10 +2595,9 @@ theorem withAnnots_glyphs (o : Text.Options) (pt : Text.PageText) (ap : AnnotPag
     (withAnnots o pt ap).glyphs =
       pt.glyphs ++ Text.extractAux ap.fonts pt.items.size ap.items.toList := rfl
 
-/-- **Text of a page with its annotations** (the text view's entry point, task 8.3b): the page
-run (`Text.extractDocPage`), then the annotations under the shared budget, combined by
-`withAnnots`. -/
-def extractDocPageAnnots (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
+/-- `extractDocPageAnnots` on the document as given (the object-stream window it holds, task
+13.57). -/
+@[noinline] def extractDocPageAnnotsW (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
     (budget : Filter.Budget) (o : Text.Options := {})
     (oc : Option Doc.OptionalContent.State := none) :
     (Except Error Text.PageText) × Filter.Budget :=
@@ -2608,6 +2607,16 @@ def extractDocPageAnnots (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
   | (.ok pt, b) =>
     let (ap, b) := docAnnots limits doc page pt.fonts (Budget.after limits pt) b (some st)
     (.ok (withAnnots (o.forPage page) pt ap), b)
+
+/-- **Text of a page with its annotations** (the text view's entry point, task 8.3b): the page
+run (`Text.extractDocPage`), then the annotations under the shared budget, combined by
+`withAnnots`; on the document with an object-stream call window (`Doc.Doc.withWindow`, task
+13.57: the caller's when it opened one), so that both passes share one window. -/
+def extractDocPageAnnots (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
+    (budget : Filter.Budget) (o : Text.Options := {})
+    (oc : Option Doc.OptionalContent.State := none) :
+    (Except Error Text.PageText) × Filter.Budget :=
+  extractDocPageAnnotsW limits doc.withWindow page budget o oc
 
 /-! ## 6. Checks -/
 

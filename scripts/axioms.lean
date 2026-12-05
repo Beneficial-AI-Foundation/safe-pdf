@@ -1834,3 +1834,27 @@ import SafePdf.Spec.WriteCap
 #print axioms SafePdf.Shell.Worker.Serve.editCount_add
 #print axioms SafePdf.Shell.Worker.Serve.capStep_add
 #print axioms SafePdf.Shell.Worker.Serve.factsOf_annots
+-- Task 13.57: object streams in the viewer paths decoded under their share of a call's decode
+-- budget; one call window per page call (SafePdf/Core/Doc.lean, SafePdf/Core/Doc/Nav.lean,
+-- SafePdf/Core/Text.lean)
+#print axioms SafePdf.Core.Doc.shareLimits_mul_le
+#print axioms SafePdf.Core.Doc.decodeObjStm_data_le
+#print axioms SafePdf.Core.Doc.containerOf_le
+#print axioms SafePdf.Core.Doc.objStmCost_le_share
+#print axioms SafePdf.Core.Doc.objStmTableS_held_le
+#print axioms SafePdf.Core.Doc.objStmTableS_get
+#print axioms SafePdf.Core.Doc.objStmTableS_size
+#print axioms SafePdf.Core.Doc.windowTableS_held_le
+#print axioms SafePdf.Core.Doc.windowTableS_get
+#print axioms SafePdf.Core.Doc.windowTableS_kept
+#print axioms SafePdf.Core.Doc.ObjStmWin.decS_eq
+#print axioms SafePdf.Core.Doc.ObjStmWin.over_decodes
+#print axioms SafePdf.Core.Doc.ObjStmWin.over_heldS_le
+#print axioms SafePdf.Core.Doc.ObjStmIdx.winDecS_eq
+#print axioms SafePdf.Core.Doc.ObjStmIdx.renew_eq
+#print axioms SafePdf.Core.Doc.Doc.getObjectV_eq
+#print axioms SafePdf.Core.Doc.Doc.resolveV_eq
+#print axioms SafePdf.Core.Doc.Doc.objsS_held_le
+#print axioms SafePdf.Core.Doc.Doc.withWindow_decodes
+#print axioms SafePdf.Core.Doc.Nav.labelTable_eq_W
+#print axioms SafePdf.Core.Text.extractDocPage_eq_W

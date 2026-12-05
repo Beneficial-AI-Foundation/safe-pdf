@@ -60,8 +60,10 @@ inline image), 2,000 stacked clips, 10,000 full-page fills, and one file per sup
 of the scaling suite (`Tests/Scaling.lean`): page-tree kids, revisions (each adding an object),
 `/Font`, `/XObject`, `/ExtGState` and `/ColorSpace` lookups, catalog `/Dests` and `/Names /Dests`
 destinations, object-stream annotations, a flat outline, distinct fonts, and unclosed brackets in
-content streams (13.29), and 4,097 annotations alternating between two over-share object streams
-(13.53). They skip the per-object entry points above and run, through the public
+content streams (13.29), 4,097 annotations alternating between two over-share object streams
+(13.53), and eight object streams over their window share (13.57; `objstm-overshare.pdf`, in
+`Tests/adversarial-heavy`: it decodes 1 GiB from 40 KB in the plain paths, the repair scan and
+the writer, so it is kept out of the fuzzers' seed directories). They skip the per-object entry points above and run, through the public
 API, the stages
 * `open`: `Api.openBytes` (summary: pages, repaired);
 * `interpret`: every page's content through `Core.Content.runBytes` (`interpretDoc`);
@@ -100,6 +102,7 @@ running, load 5–8), as `stage min-ms/budget-ms`:
 | `objstm-pages.pdf` | open 18.9/2000 · interpret 0.66/2000 · text 17.6/2000 · render 78.6/2000 (13.37, one run) |
 | `objstm-cache.pdf` | open 0.38/2000 · interpret 0.25/2000 · text 488.6/4000 · render 981.3/4000 (13.43, 2026-12-05; a single run's text, which also decodes the 32 kept containers, takes 1.0 s) |
 | `objstm-redecode.pdf` | open 1.7/2000 · interpret 0.01/2000 · text 336.3/2000 · render 326.9/2000 · links 336.9/2000 (13.53, 2026-12-05, min of 3; before 13.53 inspector text 663 s, raster 647 s, pages 632 s: one decode of a 40 MiB container per annotation) |
+| `objstm-overshare.pdf` | open 1.3/2000 · interpret 0.18/2000 · text 1488.2/6000 · render 2.0/2000 · links 1.2/2000 (13.57, 2026-12-05, one run; text decodes the eight containers up to their 96 MiB cap, the later stages find the failures kept; before 13.57 inspector text 56 s, raster 30 s, pages over 180 s) |
 | `flat-outline.pdf` | open 7.7/2000 · interpret 0.07/2000 · text 2.6/2000 · render 4.9/2000 · outline 249.0/2000 |
 | `unclosed-brackets.pdf` | open 0.19/2000 · interpret 245.2/2000 · text 229.4/2000 · render 222.2/2000 |
 
@@ -163,8 +166,19 @@ stays within the same budgets for every file and view (`summary`, `objects`, `pa
   writer's `firstNew` pass and the viewer's `Save.scan` likewise, found by the writer fuzzer). A
   container whose cost exceeds its window share `maxDecodedTotalBytes / N` (`N` containers in
   the file, so more than 1 GiB decoded among them at the defaults, e.g. eight containers of
-  130 MiB) is still decoded at each fetch (row for a follow-up: a per-call budget threaded
-  through `Content.Source` and navigation).
+  130 MiB) was still decoded at each fetch (fixed by 13.57, next item).
+* *Fixed by 13.57.* Object streams over their window share (`objstm-overshare.pdf`: eight
+  containers of 130 MiB decoded, over the 128 MiB share of each): every fetch decoded 130 MiB
+  (0.5 s; the first from a container 1.2 s) — inspector `text` 56 s, `raster` 30 s, `pages` over
+  180 s, `Api.pageAnnotations` and `Api.pageLinks` about 34 minutes (4,096 fetches). The viewer
+  paths (`Doc.getObjectV`: navigation, text, rendering, annotations) now decode a container
+  under its share of the call's decode budget (`Doc.shareLimits`: 96 MiB here), so every decode
+  fits its window slot and a call decodes each container at most once (plus once per document
+  for the document's own table); here each decode stops at 96 MiB with `limitExceeded`, the
+  members read as fetch errors, and text, render and links take about 1.5 s on a fresh document
+  (inspector 1.6 s each), then milliseconds (the failures are kept per document). The nested
+  entry points of a call share one window (`Doc.withWindow` keeps an open one), so a render no
+  longer opens one per `Text.docSource`.
 * `Api.pageLinks` with string-named destinations (`dests-name-tree.pdf`): one name-tree walk
   per link; 4,096 links into trees of 7,500 / 15,000 / 30,000 names take 10 / 21 / 42 s. The
   13.31 node cache serves `Core.Doc.Nav.pageLinks` (the scaling probe), not this path.
@@ -759,6 +773,21 @@ def longFiles : List (String × List StageRow) := [
        ⟨"text", .okEq "pages=2 glyphs=10", 2000⟩,
        ⟨"render", .okEq "pages=2", 2000⟩])]
 
+/-- Directory of the heavy adversarial files (task 13.57): written by the same generator, kept
+out of `Tests/adversarial` because every file there seeds the fuzzers, whose per-call budgets
+scale with the input size, while these decode far more than their size in the plain paths
+(the strict parser's fetch, the repair scan, the writer). -/
+def heavyDir : System.FilePath := "Tests" / "adversarial-heavy"
+
+/-- **The heavy long-structure files** (task 13.57), run as the long-structure table. -/
+def heavyFiles : List (String × List StageRow) := [
+    ("objstm-overshare.pdf",
+      [⟨"open", .okEq "pages=1 repaired=false", 2000⟩,
+       ⟨"interpret", .okEq "pages=1 forms=0 ops=320 items=64 warnings=0 truncated=false", 2000⟩,
+       ⟨"text", .okEq "pages=1 glyphs=182", 6000⟩,
+       ⟨"render", .okEq "pages=1", 2000⟩,
+       ⟨"links", .okEq "links=0 toPage=0", 2000⟩])]
+
 /-- The stages of a file run in this order (`open` first: the others need the document). -/
 def stageOrder : List String :=
   ["interpret", "text", "render", "partial", "links", "outline"]
@@ -919,6 +948,71 @@ def runWindow (bytes : ByteArray) : IO Nat := do
       IO.println s!"  FAIL objstm-redecode.pdf / window: 4,096 fetches took {fmtMs (t1 - t0)} (bound {fmtMs bound})"
       bad := bad + 1
     IO.println s!"  objstm-redecode.pdf / window: document cache kept, over, failed = {counts}; 4,096 fetches through one window {fmtMs (t1 - t0)}, window holds {held} of {lim.maxDecodedTotalBytes} bytes; {bad} failures"
+    return bad
+
+/-- **No call decodes an object stream more than once** (task 13.57) on
+`objstm-overshare.pdf`, opened with the default limits: eight containers of 130 MiB decoded,
+together more than `Limits.maxDecodedTotalBytes`, so each is over its 128 MiB share of a call
+window. The viewer fetch (`Doc.getObjectV`) decodes a container under its share
+(`Doc.shareLimits`, 96 MiB here), so all eight end in `limitExceeded` (the document's viewer
+slots, forced through the debug accessor, hold 8 failures) and every member fetched through it
+is a `limitExceeded` error, while the plain fetch (`Doc.getObjectC`, the strict parser's view,
+used by the writer) still reads them (one font, one annotation). On a freshly opened document,
+4,097 annotation fetches through one window, then `Api.pageAnnotations` (4,096 entries),
+`Api.pageLinks`, `Api.pageText` and `Api.renderPage` of the page together decode each
+container once (before 13.57 each fetch decoded 130 MiB: about 0.5 s each), within three
+times `callBoundNs` (the budget rule of the long-structure table: four times the 1.5 s
+measured, rounded). Returns the number of failures. -/
+def runOvershare (bytes : ByteArray) : IO Nat := do
+  match Api.openBytes bytes, Api.openBytes bytes with
+  | .error e, _ | _, .error e =>
+    IO.println s!"  FAIL objstm-overshare.pdf / overshare: does not open ({errS (apiErr e)})"
+    return 1
+  | .ok d, .ok d0 =>
+    let lim := d.doc.objs.limits
+    let t0 ← IO.monoNanosNow
+    let w := d.doc.withWindow
+    let refused := (List.range 4097).all fun i =>
+      match w.getObjectV lim (13 + i % 8) 0 with
+      | .error (.limitExceeded _) => true
+      | _ => false
+    let t1 ← IO.monoNanosNow
+    let annots := match Api.pageAnnotations d 0 with
+      | .ok as => as.length
+      | .error _ => 9999
+    let links := match Api.pageLinks d 0 with
+      | .ok ls => ls.length
+      | .error _ => 9999
+    let text := match Api.pageText d 0 with
+      | .ok t => t.glyphs.size
+      | .error _ => 9999
+    let render := match Api.renderPage d 0 1 with
+      | .ok img => img.w
+      | .error _ => 0
+    let t2 ← IO.monoNanosNow
+    let countsS := d.doc.objs.slotCountsS
+    let plain := [5, 13].all fun n =>
+      match d0.doc.getObjectC lim n 0 with
+      | .ok (.obj (.dict _)) => true
+      | _ => false
+    let bound := 3 * callBoundNs * (← timeScale)
+    let mut bad := 0
+    if !refused then
+      IO.println s!"  FAIL objstm-overshare.pdf / overshare: a member fetched through the window is not limitExceeded"
+      bad := bad + 1
+    if annots != 0 || links != 0 || text == 9999 || render == 0 then
+      IO.println s!"  FAIL objstm-overshare.pdf / overshare: annotations {annots}, links {links}, text glyphs {text}, render width {render}; expected 0, 0, a text, an image"
+      bad := bad + 1
+    if countsS != (0, 0, 8) then
+      IO.println s!"  FAIL objstm-overshare.pdf / overshare: viewer slots kept, over, failed = {countsS}, expected (0, 0, 8)"
+      bad := bad + 1
+    if !plain then
+      IO.println s!"  FAIL objstm-overshare.pdf / overshare: the plain fetch of a member failed"
+      bad := bad + 1
+    if t2 - t0 > bound then
+      IO.println s!"  FAIL objstm-overshare.pdf / overshare: took {fmtMs (t2 - t0)} (bound {fmtMs bound})"
+      bad := bad + 1
+    IO.println s!"  objstm-overshare.pdf / overshare: 4,097 fetches through one window {fmtMs (t1 - t0)} (all limitExceeded), then annotations, links, text, render {fmtMs (t2 - t1)}; viewer slots kept, over, failed = {countsS}; {bad} failures"
     return bad
 
 /-! ## Mutations -/
@@ -1100,6 +1194,14 @@ def run : IO Nat := do
       if name == "objstm-cache.pdf" then failures := failures + (← runCacheCap bytes)
       if name == "objstm-redecode.pdf" then failures := failures + (← runWindow bytes)
     | none => failures := failures + (← runFile name bytes)
+  for (name, rows) in heavyFiles do
+    if !(← (heavyDir / name).pathExists) then
+      IO.println s!"  FAIL {name}: listed in the heavy table but missing from {heavyDir}"
+      failures := failures + 1
+    else
+      let bytes ← IO.FS.readBinFile (heavyDir / name)
+      failures := failures + (← runLong name rows bytes)
+      if name == "objstm-overshare.pdf" then failures := failures + (← runOvershare bytes)
   -- mutations of the cyclic files
   for (name, minCycles) in [("xref-prev-cycle.pdf", 4), ("xref-prev-self.pdf", 1)] do
     if names.contains name then

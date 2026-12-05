@@ -2061,21 +2061,28 @@ theorem extractPage_items {σ : Type} (limits : Limits) (src : Source σ) (res :
 open SafePdf.Core.Doc
 open SafePdf.Core.Filter (Budget)
 
-/-- Document access for the runner: `OpenDoc.getObject` through the document's container
-cache (`Doc.getObjectC`, equal to it by `Doc.getObjectC_eq`; task 13.37: an object-stream
-member no longer inflates its whole container on every fetch), and stream decoding under the
-document budget (`decodeBodyB`, rules D1–D2, as `Doc.decodeStreamOf` without a second fetch;
-an image codec is an error, rule D3). Shared with the inspector's `svg`/`ops` views. Each
-source carries its own call window (`Doc.withWindow`, task 13.53; the windowed document is
-`doc`, `Doc.withWindow_eq`): a container over its share of the document's cache is decoded once
-for all fetches through this source, not once per fetch, when it fits its share of the call's
-decode budget. -/
-def docSource (limits : Limits) (doc : Doc) : Source Budget :=
-  let doc := doc.withWindow
-  ⟨fun b n g => (doc.getObjectC limits n g, b),
+/-- `docSource` on a document as given: fetches through the window `doc` holds. Not inlined
+(task 13.57), so that the window of `docSource`'s argument is made once per source and not
+once per fetch (the 13.28 rule: compiled code may rebuild a `let`-bound value a closure
+captures at every call). -/
+@[noinline] def docSourceW (limits : Limits) (doc : Doc) : Source Budget :=
+  ⟨fun b n g => (doc.getObjectV limits n g, b),
    fun b n st =>
      let r := decodeBodyB doc.file limits b (offsetOf doc.file n) (.stream st)
      (contentData (offsetOf doc.file n) r.1, r.2)⟩
+
+/-- Document access for the runner: the viewer fetch `Doc.getObjectV` (task 13.57:
+`OpenDoc.getObject` with an object-stream container decoded under its share of the call's
+decode budget, `Doc.getObjectV_eq`; through the document's container cache, task 13.37: an
+object-stream member no longer inflates its whole container on every fetch), and stream
+decoding under the document budget (`decodeBodyB`, rules D1–D2, as `Doc.decodeStreamOf`
+without a second fetch; an image codec is an error, rule D3). Shared with the inspector's
+`svg`/`ops` views. The source runs on the document with a call window (`Doc.withWindow`, task
+13.53; the windowed document is `doc`, `Doc.withWindow_eq`), the caller's when it opened one
+(task 13.57: one window per page call, whatever number of sources the call builds), so that a
+container is decoded once for all fetches of the call, not once per fetch. -/
+def docSource (limits : Limits) (doc : Doc) : Source Budget :=
+  docSourceW limits doc.withWindow
 
 /-- Concatenate decoded content parts with one space byte between them (§7.8.2). -/
 def joinParts : List ByteArray → ByteArray
@@ -2106,11 +2113,8 @@ def ocStateFor (limits : Limits) (doc : Doc) (budget : Budget) :
   | some st => (st, budget)
   | none => docOCState limits doc budget
 
-/-- Extract the text of a page of an opened document, charging `budget`. Lines and text leave
-out glyphs entirely outside the page's CropBox (`Options.forPage`); `glyphs` keeps them.
-Content hidden by optional content (task 9.r11a) is left out: under `oc` when given (a layers
-panel's state), else under the document's default configuration (`docOCState`). -/
-def extractDocPage (limits : Limits) (doc : Doc) (page : Page) (budget : Budget)
+/-- `extractDocPage` on a document as given (the window it holds; task 13.57). -/
+@[noinline] def extractDocPageW (limits : Limits) (doc : Doc) (page : Page) (budget : Budget)
     (o : Options := {}) (oc : Option OptionalContent.State := none) :
     (Except Error PageText) × Budget :=
   match doc.decodeContentsB limits budget page with
@@ -2120,6 +2124,25 @@ def extractDocPage (limits : Limits) (doc : Doc) (page : Page) (budget : Budget)
     let (pt, b) := extractPage limits (docSource limits doc) (page.resources.getD [])
       (joinParts parts) b (o.forPage page) st
     (.ok pt, b)
+
+/-- Extract the text of a page of an opened document, charging `budget`. Lines and text leave
+out glyphs entirely outside the page's CropBox (`Options.forPage`); `glyphs` keeps them.
+Content hidden by optional content (task 9.r11a) is left out: under `oc` when given (a layers
+panel's state), else under the document's default configuration (`docOCState`). Runs on the
+document with a call window (`Doc.withWindow`, task 13.57: the caller's when it opened one), so
+the content, the optional content state and the resources share one window
+(`extractDocPage_eq_W`). -/
+def extractDocPage (limits : Limits) (doc : Doc) (page : Page) (budget : Budget)
+    (o : Options := {}) (oc : Option OptionalContent.State := none) :
+    (Except Error PageText) × Budget :=
+  extractDocPageW limits doc.withWindow page budget o oc
+
+/-- The call window changes nothing (task 13.57). -/
+theorem extractDocPage_eq_W (limits : Limits) (doc : Doc) (page : Page) (budget : Budget)
+    (o : Options) (oc : Option OptionalContent.State) :
+    extractDocPage limits doc page budget o oc = extractDocPageW limits doc page budget o oc := by
+  unfold extractDocPage
+  rw [Doc.withWindow_eq]
 
 /-- The hidden runs (task 12.5, `hiddenRuns`) of a page extracted by `extractDocPage` with
 options `o`: its shown glyphs under the same options, page box included (`Options.forPage`). -/
