@@ -49,6 +49,7 @@ object stream's header and the SHA-256 table `MANIFEST` in `generate.py`.
 | File | Structure | Probe / task | Expected outcome |
 |---|---|---|---|
 | `long-path.pdf` | One fill of a path of 1,000,000 `l` segments (Flate, 71 KB) | 13.1 | Opens, interprets, extracts; render ends in `limitExceeded .renderWork` |
+| `long-stroke.pdf` | The long-path zig-zag stroked once (Flate, 71 KB) | 13.46 | Opens, interprets, extracts; render ends in `limitExceeded .renderWork` |
 | `wide-dict.pdf` | Catalog with 100,000 distinct keys, in an object stream | 13.2 | Opens and renders |
 | `wide-inline-dict.pdf` | Inline image whose dictionary has 100,000 distinct keys | 13.2 | Opens and renders |
 | `clip-stack.pdf` | 2,000 nested clips (quadrilaterals) under one `q`, then a full-page fill | 13.4b, 13.4c | Render ends in `limitExceeded .renderWork`; the partial render returns the page marked incomplete |

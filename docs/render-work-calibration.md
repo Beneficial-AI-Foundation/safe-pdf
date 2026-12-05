@@ -1,5 +1,13 @@
 # Render work allowance: calibration (task 13.4a)
 
+
+> **Update 2026-12-05 (task 13.46):** strokes are now charged their outline fill, so the per-page step
+> counts in the tables below (measured before 13.46) understate stroke-heavy pages. Re-measured with
+> `scripts/corpus/render-work.py` after 13.46: the heaviest corpus page is still arxiv-2307.09288 p25,
+> now about **29.08M steps at 72 dpi** (was 15,288,090) and about **55.8M at 144 dpi** (was 35,904,099); the
+> default allowance (128 steps per page pixel, floor 2^20) still leaves **2.13×** headroom at 72 dpi
+> (Letter: 62,042,112) and **4.44×** at 144 dpi, and **0 corpus pages hit it** at either dpi.
+
 Read-only spike for row 13.4: what the renderer's counted work is over the corpus, in the two
 candidate units, and what that says about the unit, the default and the caller's view of a
 stopped page. Nothing under `SafePdf/` changed. No time is measured: counted work is
