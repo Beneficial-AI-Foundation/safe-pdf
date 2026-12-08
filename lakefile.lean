@@ -124,9 +124,61 @@ lean_exe extract where
   srcDir := "examples"
   root := `Extract
 
-/-- Test suites: every module under `Tests/` (TOML `globs = ["Tests.+"]`). -/
+/-- Test suites: every module under `Tests/` except the executable roots `Tests.Main` (`tests`)
+and `Tests.Fuzz.Main` (`fuzz`). A module that is both a `lean_lib` module and a `lean_exe` root
+is ambiguous (the library and the executable build write the same .olean), and VeriLib's
+analysis (probe-lean) refuses it, so the library names its modules instead of
+`globs := #[.submodules `Tests]`. A new test file goes into this list. -/
 lean_lib Tests where
-  globs := #[.submodules `Tests]
+  roots := #[]
+  globs := #[
+    .one `Tests.Adversarial,
+    .one `Tests.Annot,
+    .one `Tests.Attachments,
+    .one `Tests.Bombs,
+    .one `Tests.CFFText,
+    .one `Tests.CappedRead,
+    .one `Tests.Crypt,
+    .one `Tests.DCT,
+    .one `Tests.FlateRoundTrip,
+    .one `Tests.FontIdentity,
+    .one `Tests.Golden,
+    .one `Tests.JPX,
+    .one `Tests.JPXTint,
+    .one `Tests.ObjRender,
+    .one `Tests.OpenSettings,
+    .one `Tests.OptionalContent,
+    .one `Tests.PagesView,
+    .one `Tests.RasterClip,
+    .one `Tests.RasterComposite,
+    .one `Tests.RasterDCTScale,
+    .one `Tests.RasterFill,
+    .one `Tests.RasterFillSpec,
+    .one `Tests.RasterGeom,
+    .one `Tests.RasterGlyph,
+    .one `Tests.RasterGlyphSpec,
+    .one `Tests.RasterImage,
+    .one `Tests.RasterShading,
+    .one `Tests.RasterStroke,
+    .one `Tests.RasterStrokeSpec,
+    .one `Tests.RasterSubst,
+    .one `Tests.RasterTiling,
+    .one `Tests.RasterTransparency,
+    .one `Tests.RasterTxFast,
+    .one `Tests.RasterType3Fax,
+    .one `Tests.RunCache,
+    .one `Tests.StreamsView,
+    .one `Tests.SvgView,
+    .one `Tests.TextLayout,
+    .one `Tests.TextUnicode,
+    .one `Tests.TextView,
+    .one `Tests.Worker,
+    .one `Tests.WorkerConfinement,
+    .one `Tests.WriteAnnots,
+    .one `Tests.WriteConfidentiality,
+    .one `Tests.WriteIncremental,
+    .one `Tests.Xfdf,
+    .one `Tests.XrefViews]
 
 /-- The inspector CLI. -/
 lean_exe inspect where
