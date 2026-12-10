@@ -1531,3 +1531,8 @@ import SafePdf.Shell.Worker.ClientApp
 #print axioms SafePdf.Shell.Worker.Serve.answer_cache_transparent
 #print axioms SafePdf.Shell.Worker.Serve.answer_region_fresh
 #print axioms SafePdf.Shell.Worker.ClientApp.region_fits_pool
+-- Phase 16, task 16.9b: tile-exact painters
+#print axioms SafePdf.Core.Raster.Image.rowLoopAt_size
+#print axioms SafePdf.Core.Raster.Tiling.fillRect_eq
+#print axioms SafePdf.Core.Raster.Tiling.strokeRect_eq
+#print axioms SafePdf.Core.Raster.Tiling.clipRectIn_eq
