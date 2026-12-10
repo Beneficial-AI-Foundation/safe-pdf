@@ -122,4 +122,38 @@ import SafePdfC
     }
 
     static func double(_ q: safepdf_rat) -> Double { q.den > 0 ? Double(q.num) / Double(q.den) : 0 }
+
+    // MARK: deep zoom (task 16.13, issue #38)
+
+    /// View.tileSide (512 page-image pixels), as safepdf_view_tiling reports it; 512 when the
+    /// call fails.
+    static let tileSide: UInt32 = {
+        let zero = safepdf_rat(num: 0, den: 1), one = safepdf_rat(num: 1, den: 1)
+        var box = safepdf_rat_box(llx: zero, lly: zero, urx: one, ury: one)
+        var t = safepdf_tiling()
+        return safepdf_view_tiling(1, one, 0, &box, &t) == 0 && t.tile_side > 0 ? t.tile_side : 512
+    }()
+
+    /// View.tiled / pageImageSize / backdropZoom of a page box at zoom `z` and rotation `rot`
+    /// (degrees), at the pixel cap `maxPixels` (constants.page_pixels).
+    static func tiling(maxPixels: UInt64, z: safepdf_rat, rot: UInt32, box: safepdf_rat_box) -> safepdf_tiling? {
+        var b = box
+        var t = safepdf_tiling()
+        return safepdf_view_tiling(maxPixels, z, rot, &b, &t) == 0 ? t : nil
+    }
+
+    /// View.tilesFor: the grid tiles of a `width` x `height` page image meeting `band` (page-image
+    /// pixels), clipped to the page, then a `ring` tiles wide around them — the visible tiles
+    /// first (row-major), then the ring. nil when the call fails.
+    static func tiles(width: UInt64, height: UInt64, band: safepdf_band, side: UInt32,
+                      ring: UInt32) -> [safepdf_tile]? {
+        let n = safepdf_view_tiles(width, height, band, side, ring, nil, 0)
+        guard n >= 0 else { return nil }
+        if n == 0 { return [] }
+        var buf = [safepdf_tile](repeating: safepdf_tile(), count: Int(n))
+        let got = buf.withUnsafeMutableBufferPointer { p in
+            safepdf_view_tiles(width, height, band, side, ring, p.baseAddress, p.count)
+        }
+        return got == n ? buf : nil
+    }
 }

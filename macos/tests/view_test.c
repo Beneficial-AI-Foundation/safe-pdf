@@ -160,6 +160,47 @@ static void test_spreads_layout(void) {
     safepdf_free_layout(&l);
     CHECK(safepdf_view_layout(NULL, 0, &la, &l) == 0 && l.count == 0);
     safepdf_free_layout(&l);
+
+    /* Deep zoom (task 16.13, issue #38; FfiView.lean #guards): a Letter page at 800 % on a 2x
+       screen keeps the real zoom 16 (not capped), is tiled, is placed at its whole image
+       (9792 x 12672, safepdf_view_tiling's size) and carries safepdf_view_tiling's backdrop
+       zoom; at 100 % it is untiled and its backdrop zoom is its zoom. */
+    safepdf_page_geom up = { box(612, 792), 0 };
+    safepdf_layout_params ld = { SAFEPDF_SCROLL_VERTICAL, SAFEPDF_SPREAD_NONE, 0,
+                                 { SAFEPDF_ZOOM_PERCENT, 800 }, R(2, 1), 1400, 1800, 0, false };
+    safepdf_view_constants k;
+    safepdf_tiling tl;
+    CHECK(safepdf_view_get_constants(&k) == 0);
+    CHECK(safepdf_view_tiling(k.page_pixels, R(16, 1), 0, &up.box, &tl) == 0 && tl.tiled);
+    CHECK(safepdf_view_layout(&up, 1, &ld, &l) == 0 && l.count == 1 &&
+          req(l.base_zoom, 16, 1) && req(l.places[0].zoom, 16, 1) && l.places[0].tiled &&
+          !l.places[0].capped && !l.places[0].cropped && l.places[0].w == 9792 &&
+          l.places[0].h == 12672 && l.places[0].w == tl.width && l.places[0].h == tl.height &&
+          l.places[0].backdrop_zoom.num == tl.backdrop_zoom.num &&
+          l.places[0].backdrop_zoom.den == tl.backdrop_zoom.den &&
+          safepdf_rat_to_double(l.places[0].backdrop_zoom) < 16 && l.region_h > 12672);
+    safepdf_free_layout(&l);
+    /* Rotated a quarter turn: the place is the rotated image (12672 wide). */
+    ld.user_rotation = 90;
+    CHECK(safepdf_view_layout(&up, 1, &ld, &l) == 0 && l.count == 1 && l.places[0].tiled &&
+          l.places[0].w == 12672 && l.places[0].h == 9792 && l.places[0].rotation == 90);
+    safepdf_free_layout(&l);
+    ld.user_rotation = 0;
+    ld.zoom.pct = 100;
+    CHECK(safepdf_view_layout(&up, 1, &ld, &l) == 0 && l.count == 1 && !l.places[0].tiled &&
+          req(l.places[0].zoom, 2, 1) && req(l.places[0].backdrop_zoom, 2, 1) &&
+          l.places[0].w == 1224 && l.places[0].h == 1584);
+    safepdf_free_layout(&l);
+    /* 300 % at 2x (zoom 6): 3672 x 4752 > 10 Mpx, tiled; the four pages of a vertical layout
+       each keep the real zoom. */
+    safepdf_page_geom four[4];
+    for (int i = 0; i < 4; i++) four[i] = up;
+    ld.zoom.pct = 300;
+    CHECK(safepdf_view_layout(four, 4, &ld, &l) == 0 && l.count == 4);
+    for (size_t i = 0; i < l.count; i++)
+        CHECK(l.places[i].tiled && req(l.places[i].zoom, 6, 1) && l.places[i].w == 3672 &&
+              l.places[i].h == 4752);
+    safepdf_free_layout(&l);
 }
 
 static void test_zoom_choices(void) {

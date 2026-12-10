@@ -301,9 +301,11 @@ def spread (a : ByteArray) : ByteArray :=
 
 /-! ## Layout (View, composed as `Viewer.computeLayout`) -/
 
-/-- Per-page view parameters of a layout: zoom (capped per page), rotation (page `/Rotate`
-plus the user's), box, whether the zoom was lowered by the pixel cap, whether the renderer
-crops the page. -/
+/-- Per-page view parameters of a layout: zoom (the layout's real zoom, never capped since task
+16.13), rotation (page `/Rotate` plus the user's), box, whether the zoom was lowered by the
+pixel cap (always `false` since 16.13: kept on the wire for the C struct's compatibility),
+whether the renderer crops the page, whether the page is tiled and its backdrop zoom
+(Decisions 16.8 (a), (c)). -/
 structure PageView where
   /-- Zoom of the page (pixels per page unit). -/
   zoom : Rat
@@ -311,20 +313,29 @@ structure PageView where
   rot : Doc.Rotation
   /-- The page box. -/
   box : Box
-  /-- `View.capZoom` lowered the zoom. -/
+  /-- The pixel cap lowered the zoom: always `false` since task 16.13 (tiled pages keep it). -/
   capped : Bool
-  /-- `View.cropped` at `Limits.maxPageSide`. -/
+  /-- `View.cropped` at `Limits.maxPageSide` (never for a tiled page: tiles are not cropped). -/
   cropped : Bool
+  /-- `View.tiled` at `Budget.ceilings.pagePixels`: the page is drawn from tiles. -/
+  tiled : Bool
+  /-- `View.backdropZoom` at `Budget.ceilings.pagePixels`: the zoom of the whole-page image
+  drawn scaled under the tiles (the zoom itself for an untiled page). -/
+  backdrop : Rat
 
 /-- The layout of a document whose pages have boxes and `/Rotate` values `pages`, as the Tk
 viewer computes it (`Viewer.layoutRowsOf`, `baseZoom`, `viewParamsAt`, `computeLayout`): the
 rows are the current spread in the page scroll mode, every spread in the vertical one; the
 zoom is `ZoomChoice.zoomWith` for the current page (its size, or the `View.fitBox` spread box
-in a canvas `View.fitCanvasW` wide); each laid-out page gets that zoom capped by
-`View.capZoom` at `Budget.ceilings.pagePixels`, image size `Clip.pageSize` at
-`Limits.maxPageSide`; `View.layoutRows` places them (centred vertically in the page scroll
-mode) and right-to-left documents mirror the spreads (`View.mirrorPlace`). Returns the base
-zoom, the places with their page parameters (page order) and the scroll region's size. -/
+in a canvas `View.fitCanvasW` wide); each laid-out page gets that zoom. Since task 16.13
+(issue #38, Decisions 16.8 (a)) the zoom is not capped: a page whose image exceeds
+`Budget.ceilings.pagePixels` is *tiled* (`View.tiled`), its place has the uncropped size
+`View.pageImageSize` and it carries its backdrop zoom (`View.backdropZoom`, `capZoom`'s); an
+untiled page has the image size `Clip.pageSize` at `Limits.maxPageSide`, as before.
+`View.layoutRows` places them (centred vertically in the page scroll mode) and right-to-left
+documents mirror the spreads (`View.mirrorPlace`). Returns the base zoom, the places with
+their page parameters (page order) and the scroll region's size. (The Tk viewer's own layout
+follows in task 16.12.) -/
 def layout (pages : Array (Box × Doc.Rotation)) (scroll : View.ScrollMode)
     (spreadM : View.SpreadMode) (userRot : Doc.Rotation) (zc : Toolbar.ZoomChoice)
     (scaling : Rat) (cw ch page : Nat) (rtl : Bool) :
@@ -345,11 +356,16 @@ def layout (pages : Array (Box × Doc.Rotation)) (scroll : View.ScrollMode)
     if scroll == .vertical || rows.any (·.contains p) then
       pages[p]?.map fun (bx, pr) =>
         let r := rotAdd pr userRot
-        let (z, capped) := View.capZoom Budget.ceilings.pagePixels z0 r bx
-        ⟨z, r, bx, capped, View.cropped side z r bx⟩
+        let px := Budget.ceilings.pagePixels
+        let t := View.tiled px z0 r bx
+        { zoom := z0, rot := r, box := bx, capped := false,
+          cropped := !t && View.cropped side z0 r bx, tiled := t,
+          backdrop := View.backdropZoom px z0 r bx : PageView }
     else none
   let sizes := vps.map fun o => match o with
-    | some v => Raster.Clip.pageSize side v.zoom v.rot v.box
+    | some v =>
+      if v.tiled then View.pageImageSize v.zoom v.rot v.box
+      else Raster.Clip.pageSize side v.zoom v.rot v.box
     | none => (0, 0)
   let (ps, rw, rh) := View.layoutRows sizes rows cw ch (scroll == .page)
   let ps := if rtl && spreadM != .none then ps.map (View.mirrorPlace rw) else ps
@@ -359,13 +375,13 @@ def layout (pages : Array (Box × Doc.Rotation)) (scroll : View.ScrollMode)
 def pageInts : Nat := 9
 
 /-- Integers per place in `layoutW`'s output. -/
-def placeInts : Nat := 10
+def placeInts : Nat := 13
 
 /-- `layout` on the wire. In: scroll mode, spread mode, user rotation degrees, zoom kind,
 zoom percent, `scaling` (2), `cw`, `ch`, current page, right-to-left flag, then per page
 (`pageInts`): box (8) and `/Rotate` degrees. Out: base zoom (2), region width, region height,
 place count, then per place (`placeInts`): page, `x`, `y`, `w`, `h`, zoom (2), rotation
-degrees, capped flag, cropped flag. -/
+degrees, capped flag, cropped flag, tiled flag, backdrop zoom (2). -/
 @[export safepdf_lean_view_layout]
 def layoutW (a : ByteArray) : ByteArray :=
   let hdr := 11
@@ -377,7 +393,7 @@ def layoutW (a : ByteArray) : ByteArray :=
     (getNat a 8) (getNat a 9) (getBool a 10)
   enc (ratW z0 ++ ([rw, rh, ps.size] : List Nat).map Int.ofNat ++ ps.toList.flatMap fun (pl, v) =>
     ([pl.page, pl.x, pl.y, pl.w, pl.h] : List Nat).map Int.ofNat ++ ratW v.zoom ++ [degW v.rot, boolW v.capped,
-      boolW v.cropped])
+      boolW v.cropped, boolW v.tiled] ++ ratW v.backdrop)
 
 -- Four 100 × 200 pages at 100 % (scaling 1) stacked in a 300 × 300 canvas: the places of
 -- `View.layoutRows`' own `#guard` (y 8, 218, 428, …), region 300 wide.
@@ -401,6 +417,26 @@ def layoutW (a : ByteArray) : ByteArray :=
   false).2.1.map (·.2.rot)) == #[.r180]
 #guard getI64 (layoutW (enc ([1, 0, 0, 4, 100, 1, 1, 300, 300, 0, 0] ++
   [0, 1, 0, 1, 100, 1, 200, 1, 0]))) 4 == 1
+-- Deep zoom (task 16.13, issue #38): a Letter page at 800 % on a 2× screen keeps the real zoom
+-- 16 (not capped), is tiled, is placed at its whole image size 9792 × 12672 and carries the
+-- backdrop zoom `View.backdropZoom` (at most `pagePixels` pixels); at 100 % it is untiled.
+#guard
+  let (_, ps, _, _) := layout #[(⟨0, 0, 612, 792⟩, .r0)] .vertical .none .r0 (.pct 800) 2 1400
+    1800 0 false
+  ps.map (fun (pl, v) => (pl.w, pl.h, v.zoom, v.capped, v.cropped, v.tiled)) ==
+    #[(9792, 12672, 16, false, false, true)] &&
+  ps.all (fun (_, v) => v.backdrop == View.backdropZoom Budget.ceilings.pagePixels 16 .r0
+    ⟨0, 0, 612, 792⟩ && v.backdrop < 16)
+#guard
+  let (_, ps, _, _) := layout #[(⟨0, 0, 612, 792⟩, .r0)] .vertical .none .r0 (.pct 100) 2 1400
+    1800 0 false
+  ps.map (fun (pl, v) => (pl.w, pl.h, v.zoom, v.tiled, v.backdrop)) == #[(1224, 1584, 2, false, 2)]
+-- On the wire: 13 integers per place, the tiled flag at 10 and the backdrop zoom at 11–12.
+#guard
+  let r := layoutW (enc ([1, 0, 0, 4, 800, 2, 1, 1400, 1800, 0, 0] ++
+    [0, 1, 0, 1, 612, 1, 792, 1, 0]))
+  r.size == 8 * (5 + 13) && getI64 r 4 == 1 && getI64 r 5 == 0 && getI64 r (5 + 5) == 16 && getI64 r (5 + 6) == 1 &&
+  getI64 r (5 + 8) == 0 && getI64 r (5 + 10) == 1 && getI64 r (5 + 11) < 16 * getI64 r (5 + 12)
 
 /-- Integers per place in the input of `visible`, `wanted` and `pageAtW`. -/
 def placeInInts : Nat := 5

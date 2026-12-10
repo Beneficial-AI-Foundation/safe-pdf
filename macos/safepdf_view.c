@@ -452,7 +452,7 @@ int safepdf_view_zoom_with(safepdf_zoom_choice c, uint32_t cw, uint32_t ch, safe
 
 /* ---------------------------------------------------------------- layout */
 
-#define PLACE_INTS 10
+#define PLACE_INTS 13
 
 void safepdf_free_layout(safepdf_layout *l) {
     if (!l) return;
@@ -488,6 +488,10 @@ int safepdf_view_layout(const safepdf_page_geom *pages, size_t n,
         pl->rotation = (uint32_t)unum(r, o + 7);
         pl->capped = num(r, o + 8) != 0;
         pl->cropped = num(r, o + 9) != 0;
+        pl->tiled = num(r, o + 10) != 0;
+        if (rat_at(r, o + 11, &pl->backdrop_zoom)) {
+            lean_dec(r); safepdf_free_layout(out); return -1;
+        }
     }
     out->count = count;
     lean_dec(r);
