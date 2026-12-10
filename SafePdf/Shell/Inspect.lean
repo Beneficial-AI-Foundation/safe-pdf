@@ -1,5 +1,6 @@
 import SafePdf.Shell.Views.Common
-import SafePdf.Shell.Read
+import SafePdf.Shell.Fonts
+import SafePdf.Shell.Run
 import SafePdf.Shell.Views.Summary
 import SafePdf.Shell.Views.Objects
 import SafePdf.Shell.Views.Resolve
@@ -24,6 +25,19 @@ bytes, times `SafePdf.parseWith`, then runs the selected view (default `summary`
 
 **Adding a view.** Write `SafePdf/Shell/Views/<Name>.lean` defining a `View`, import it here
 and append it to `views`. Nothing else changes.
+
+**Effects** (task 17.4c, Plan.md §6 "Phase 17 — Capability theorems"). The inspector is an
+`Effect.App` program (`main`), run by the interpreter `Run.run` with the monitor configured
+with the command line and `cliOutputs` (`Shell.inspectMain`). Its grant flow:
+* each input path is a command-line argument; `Op.cliGrant path false` mints its read grant,
+  then the size and folder queries and the capped `Op.readFile` name that grant (a trailing
+  argument is tested with `query .pathExists` after its own `cliGrant`);
+* the output paths come from the output variables `SAFEPDF_RASTER_DIR`, `SAFEPDF_SVG_DIR`
+  and `SAFEPDF_STREAM_OUT`: the value read by `Op.getEnv` is the only path `Op.cliGrant p true`
+  may name, and writes go only to that file or directly inside that folder (`Cli.childGrant`);
+* the substitute fonts (the `raster` view, `View.fonts`) are read once, by the startup
+  exception `Op.startupFonts`, before any input; then `Op.endStartup`.
+Everything else is stdout/stderr, the fixed environment variables and the clock.
 
 **Exit codes.** 0 ok; 1 parse error; 2 usage or I/O error. With several files the exit code
 is the maximum over the files.
@@ -95,33 +109,46 @@ def parseArgs : List String → Args → Except String Args
     if arg.startsWith "-" && arg != "-" then .error s!"unknown option '{arg}'"
     else parseArgs rest { a with positionals := arg :: a.positionals }
 
-/-- Load one file: check its size, read it through the shared capped read
-(`Shell.Read.readFile`, task 12.1: at most `maxInputBytes + 1` bytes through a handle, so a file
-that grew since `metadata` is still caught), time the parse. `.error msg` on an I/O error. -/
-def load (cfg : Config) (path : String) : IO (Except String Input) := do
-  try
-    let p : System.FilePath := path
-    let md ← p.metadata
-    if md.type == .dir then return .error "is a directory"
-    let size := md.byteSize.toNat
-    match ← Read.readFile p cfg.limits.maxInputBytes .inputBytes with
-    | .error e =>
-      return .ok { path, size, bytes := ByteArray.empty, result := .error e, parseNanos := 0 }
-    | .ok bytes =>
-      let t0 ← IO.monoNanosNow
-      -- `lazyPure` evaluates the parse when this action runs, between the two clock reads,
-      -- so the compiler cannot float the pure call past either of them.
-      let result ← IO.lazyPure fun _ => SafePdf.parseWith cfg.limits bytes
-      let t1 ← IO.monoNanosNow
-      return .ok { path, size := max size bytes.size, bytes, result, parseNanos := t1 - t0 }
-  catch e =>
-    return .error (toString e)
+open SafePdf.Shell.Effect in
+/-- Load the file of the read grant `g`: its size and whether it is a folder (metadata queries
+on the granted path), then the shared capped read (`Op.readFile`, `Shell.Read.readFile`, task
+12.1: at most `maxInputBytes + 1` bytes through a handle, so a file that grew since the size
+query is still caught), and time the parse. `.error msg` on an I/O error. -/
+def loadGrant (cfg : Config) (g : Grant) : App (Except String Input) :=
+  App.tryCatch body fun e => pure (.error (toString e))
+where
+  /-- `loadGrant` without the error handler. -/
+  body : App (Except String Input) := do
+    let path := g.path
+    let size : Nat ← App.perform (.query .size path)
+    let dir : Bool ← App.perform (.query .isDir path)
+    if dir then pure (.error "is a directory")
+    else
+      match ← App.perform (.readFile g cfg.limits.maxInputBytes .inputBytes) with
+      | .error e =>
+        pure (.ok { path, size, bytes := ByteArray.empty, result := .error e, parseNanos := 0 })
+      | .ok bytes =>
+        -- `App.lazy` evaluates the parse when the program reaches it, between the two clock
+        -- reads, so the pure call cannot float past either of them.
+        let (result, nanos) ← Cli.timed fun _ => SafePdf.parseWith cfg.limits bytes
+        pure (.ok { path, size := max size bytes.size, bytes, result, parseNanos := nanos })
+
+/-- Load the command-line input `path` (its read grant `Op.cliGrant path false`, then
+`loadGrant`). -/
+def loadApp (cfg : Config) (path : String) : Effect.App (Except String Input) := do
+  loadGrant cfg (← Effect.App.perform (.cliGrant path false))
+
+/-- **`IO` form of `loadApp`, for the viewer until task 17.4b ports it** (`Viewer.openPath`,
+`Tests/CappedRead`): runs `loadApp` through the interpreter with a monitor whose command line
+is `[path]`, so even this entry point reads only through a grant. -/
+def load (cfg : Config) (path : String) : IO (Except String Input) :=
+  Run.run Run.Backend.default { args := [path] } (loadApp cfg path)
 
 /-- Run `view` on one file; returns that file's exit code. -/
-def runFile (cfg : Config) (view : View) (path : String) : IO UInt32 := do
-  match ← load cfg path with
+def runFile (cfg : Config) (view : View) (path : String) : Effect.App UInt32 := do
+  match ← loadApp cfg path with
   | .error msg =>
-    IO.eprintln s!"inspect: {path}: {msg}"
+    Cli.eprintln s!"inspect: {path}: {msg}"
     return 2
   | .ok input =>
     view.run cfg input
@@ -129,25 +156,32 @@ def runFile (cfg : Config) (view : View) (path : String) : IO UInt32 := do
       | .ok _ => 0
       | .error _ => 1
 
-/-- Does the last positional argument name a view rather than a file? -/
-def isViewArg (arg : String) : IO Bool := do
-  if (findView arg).isSome then
-    return !(← (arg : System.FilePath).pathExists)
-  if arg.any (fun c => c == '/' || c == '.') then return false
-  return !(← (arg : System.FilePath).pathExists)
+/-- Whether the command-line argument `arg` names an existing path (a metadata query on its
+command-line grant). -/
+def argExists (arg : String) : Effect.App Bool := do
+  discard <| Effect.App.perform (.cliGrant arg false)
+  let b : Bool ← Effect.App.perform (.query .pathExists arg)
+  return b
 
-/-- Run the inspector CLI. -/
-def run (argv : List String) : IO UInt32 := do
+/-- Does the last positional argument name a view rather than a file? -/
+def isViewArg (arg : String) : Effect.App Bool := do
+  if (findView arg).isSome then
+    return !(← argExists arg)
+  if arg.any (fun c => c == '/' || c == '.') then return false
+  return !(← argExists arg)
+
+/-- **The inspector CLI**, an effect-layer program (run by `Shell.inspectMain`). -/
+def main (argv : List String) : Effect.App UInt32 := do
   let args ← match parseArgs argv {} with
     | .ok a => pure a
     | .error msg =>
-      IO.eprintln s!"inspect: {msg}\n{usage}"
+      Cli.eprintln s!"inspect: {msg}\n{usage}"
       return 2
   if args.help then
-    IO.println usage
+    Cli.println usage
     return 0
   if args.listViews then
-    IO.println viewListing
+    Cli.println viewListing
     return 0
   -- Split off a trailing view name.
   let (files, trailing) ← do
@@ -157,25 +191,29 @@ def run (argv : List String) : IO UInt32 := do
       else pure (args.positionals, none)
     | _ => pure (args.positionals, none)
   if files.isEmpty then
-    IO.eprintln usage
+    Cli.eprintln usage
     return 2
   let viewName ← match args.view, trailing with
     | some v, some t =>
       if v != t then
-        IO.eprintln s!"inspect: conflicting views '{v}' and '{t}'"
+        Cli.eprintln s!"inspect: conflicting views '{v}' and '{t}'"
         return 2
       pure v
     | some v, none => pure v
     | none, some t => pure t
     | none, none => pure defaultView
   let some view := findView viewName
-    | IO.eprintln s!"inspect: unknown view '{viewName}'; available views:\n{viewListing}"
+    | Cli.eprintln s!"inspect: unknown view '{viewName}'; available views:\n{viewListing}"
       return 2
   let cfg : Config := { json := args.json, all := args.all }
+  -- The startup exception: the substitute fonts, before any input file.
+  let cfg ← if view.fonts then do pure { cfg with subst := ← Fonts.substFontsApp cfg.limits }
+    else pure cfg
+  Effect.App.perform .endStartup
   let mut code : UInt32 := 0
   let mut first := true
   for path in files do
-    if !first && !cfg.json then IO.println ""
+    if !first && !cfg.json then Cli.println ""
     first := false
     let c ← runFile cfg view path
     code := max code c

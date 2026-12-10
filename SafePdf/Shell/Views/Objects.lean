@@ -373,12 +373,12 @@ def view : View where
     let errs := errorCount shown
     let ok := shown.length - errs
     if cfg.json then
-      for f in shown do IO.println (jsonLine f)
-      IO.println (jsonObject [("summary", jsonObject [("objects", toString ok),
+      for f in shown do Cli.println (jsonLine f)
+      Cli.println (jsonObject [("summary", jsonObject [("objects", toString ok),
                                                       ("errors", toString errs)])])
     else
       for f in shown do
-        (textBlock f).forM IO.println
-      IO.println s!"objects: {ok} found, {errs} errors"
+        (textBlock f).forM Cli.println
+      Cli.println s!"objects: {ok} found, {errs} errors"
 
 end SafePdf.Shell.Views.Objects

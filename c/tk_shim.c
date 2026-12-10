@@ -14,8 +14,14 @@
  * photo image, and runs the event loop. No data is spliced into script text here: the
  * photo's pixels go through `Tk_PhotoPutBlock`, its name is looked up with
  * `Tk_FindPhoto`, and `emit` hands its argument words to Lean as separate strings.
- * `safepdf_close_fd3` (task 10.1b) is not Tk: it closes bib-lean's token pipe on file
- * descriptor 3; it lives here because this is the `viewer` executable's only C object.
+ *
+ * The belt (task 17.6): right after Tk starts, `safepdf_tk_init` deletes the Tcl commands
+ * `exec`, `socket` and `send` (the last also withdraws the application from the display's
+ * registry, task 8.7), so no script can start a process, open a socket or take Tcl from
+ * another client of the display. `open` and `file` stay (Tk's own file dialog uses them).
+ * The shim reads no environment variable: the test-only options (keep `send`, the macOS
+ * background smoke mode) are set by `viewer-test` through `safepdf_tk_test_options`, which the
+ * shipped viewer never calls (task 17.4a/17.6).
  *
  * Lean calling conventions used here (Lean 4.36):
  *   - the IO world token is erased from compiled signatures: an `IO α` extern takes only
@@ -33,7 +39,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 #ifndef TCL_SIZE_MAX /* Tcl 8.6 has no Tcl_Size; lengths are int there */
 typedef int Tcl_Size;
@@ -57,14 +62,6 @@ __attribute__((constructor)) static void safepdf_keep_main_thread(void) {
 }
 
 #include <dlfcn.h>
-/* Background smoke mode (task 10.11, macOS only): whether this is a smoke run
- * (`SAFEPDF_VIEWER_SMOKE` set) without `SAFEPDF_SMOKE_FOREGROUND=1`. Such a run must never
- * activate the application or show a window over the user's work. */
-static int safepdf_smoke_background(void) {
-  const char *s = getenv("SAFEPDF_VIEWER_SMOKE");
-  const char *f = getenv("SAFEPDF_SMOKE_FOREGROUND");
-  return s != NULL && s[0] != 0 && !(f != NULL && strcmp(f, "1") == 0);
-}
 
 /* `[[TKApplication sharedApplication] setActivationPolicy:policy]` through the Objective-C
  * runtime (looked up with dlsym: libobjc is already loaded with Tk, so no link flag is
@@ -97,8 +94,9 @@ static void safepdf_prohibit_activation(void) {
  * on Tk's NSApplication subclass `setActivationPolicy:` (every policy becomes Prohibited) and
  * the activation methods `activateIgnoringOtherApps:`, `activate` and `unhide:` (no-ops), and
  * on NSWindow `toggleFullScreen:` (a no-op: full screen never happens, as without a window
- * manager). With SAFEPDF_SMOKE_TRACE_ACTIVATION=1 each blocked call is logged to stderr with
- * a millisecond timestamp. Normal launches never reach this code. */
+ * manager). With the trace option (`viewer-test` under SAFEPDF_SMOKE_TRACE_ACTIVATION=1) each
+ * blocked call is logged to stderr with a millisecond timestamp. Normal launches never reach
+ * this code. */
 static signed char (*safepdf_orig_set_policy)(void *, void *, long) = NULL;
 static int safepdf_trace_activation = 0;
 
@@ -140,8 +138,6 @@ static void safepdf_block_activation(void) {
     (void *(*)(void *, void *, void *, const char *))dlsym(RTLD_DEFAULT, "class_replaceMethod");
   if (getClass == NULL || selName == NULL || getMethod == NULL || getImp == NULL ||
       replace == NULL) return;
-  const char *t = getenv("SAFEPDF_SMOKE_TRACE_ACTIVATION");
-  safepdf_trace_activation = t != NULL && strcmp(t, "1") == 0;
   void *cls = getClass("TKApplication");
   if (cls == NULL) cls = getClass("NSApplication");
   if (cls == NULL) return;
@@ -165,6 +161,29 @@ static Tcl_Interp *interp = NULL;
 static int quit_requested = 0;
 
 static lean_obj_res io_ok_unit(void) { return lean_io_result_mk_ok(lean_box(0)); }
+
+/* Test-only options (task 17.6), set by `safepdf_tk_test_options` before `safepdf_tk_init`:
+ * keep Tk's `send` (the corpus driver's drive mode), and on macOS the background smoke mode
+ * (task 10.11: the run never activates the application or shows a window over the user's
+ * work) with its activation trace. All off in the shipped viewer. */
+static int keep_send = 0;
+static int smoke_background = 0;
+
+/* safepdf_tk_test_options (keepSend background traceActivation : Bool) : IO Unit
+ * Test executable only (`Shim.setTestOptions`). `background` and `traceActivation` matter only
+ * on macOS. */
+LEAN_EXPORT lean_obj_res safepdf_tk_test_options(uint8_t keepSend, uint8_t background,
+                                                 uint8_t traceActivation) {
+  keep_send = keepSend != 0;
+  smoke_background = background != 0;
+#ifdef __APPLE__
+  safepdf_trace_activation = traceActivation != 0;
+#else
+  (void)traceActivation;
+#endif
+  return io_ok_unit();
+}
+
 
 static lean_obj_res io_error(const char *msg) {
   return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
@@ -202,14 +221,14 @@ static lean_obj_res interp_result(void) {
 
 /* safepdf_tk_init (argv0 : @& String) : IO Unit
  * Creates the interpreter and loads Tcl's and Tk's init scripts (this creates the main
- * window "."). Idempotent. */
+ * window "."), then deletes `exec`, `socket` and (unless kept for a test) `send`. Idempotent. */
 LEAN_EXPORT lean_obj_res safepdf_tk_init(b_lean_obj_arg argv0) {
   if (interp != NULL) return io_ok_unit();
   Tcl_FindExecutable(lean_string_cstr(argv0));
   interp = Tcl_CreateInterp();
   if (interp == NULL) return io_error("Tcl_CreateInterp failed");
 #ifdef __APPLE__
-  int background = safepdf_smoke_background();
+  int background = smoke_background;
   if (background) {
     safepdf_block_activation();
     safepdf_prohibit_activation();
@@ -221,6 +240,13 @@ LEAN_EXPORT lean_obj_res safepdf_tk_init(b_lean_obj_arg argv0) {
     interp = NULL;
     return lean_io_result_mk_error(lean_mk_io_user_error(msg));
   }
+  /* The belt (task 17.6). Deleting a command that does not exist (Tk on Windows has no
+   * `send`) does nothing. Tk's delete callback of `send` withdraws the application from the
+   * display's interpreter registry (`winfo interps`), so a `send` to it fails with "no
+   * application named ...". */
+  Tcl_DeleteCommand(interp, "::exec");
+  Tcl_DeleteCommand(interp, "::socket");
+  if (!keep_send) Tcl_DeleteCommand(interp, "::send");
 #ifdef __APPLE__
   if (background) {
     safepdf_prohibit_activation();
@@ -331,16 +357,5 @@ LEAN_EXPORT lean_obj_res safepdf_tk_mainloop(void) {
 /* safepdf_tk_quit : IO Unit — makes safepdf_tk_mainloop return after the current event. */
 LEAN_EXPORT lean_obj_res safepdf_tk_quit(void) {
   quit_requested = 1;
-  return io_ok_unit();
-}
-
-/* safepdf_close_fd3 : IO Unit — closes file descriptor 3 (task 10.1b; bib-lean's reader
- * contract §2: the viewer "SHOULD close fd 3 after" reading the token from it). Lean can only
- * open `/dev/fd/3` as a new descriptor, so the inherited one needs this call. Called by
- * `BibLean.Launch.openFromBibLean` only after a valid token was read from fd 3, i.e. while
- * fd 3 is known to be the inherited pipe and not a descriptor of the runtime. A failure
- * (fd 3 already closed) is not an error. */
-LEAN_EXPORT lean_obj_res safepdf_close_fd3(void) {
-  (void)close(3);
   return io_ok_unit();
 }

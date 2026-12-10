@@ -207,6 +207,19 @@ extension SelfTest {
         say("save: \(st1)")
         check(st1.hasPrefix("saved 2 new, changed or deleted mark(s) as an incremental update") &&
               st1.contains("the original bytes unchanged at its start"), "the saved status")
+        // Task 17.8: the Files Touched log (a Swift-side log) lists the open and the save of the
+        // copy, opened then saved, and its window shows one line per entry.
+        let touched = FilesTouched.entries
+        let openedAt = touched.firstIndex { $0.kind == .opened && SaveController.samePath($0.path, copy) }
+        let savedAt = touched.lastIndex { $0.kind == .saved && SaveController.samePath($0.path, copy) }
+        if let o = openedAt, let s = savedAt {
+            check(o < s, "files touched: the copy opened (\(o + 1)) before it was saved (\(s + 1))")
+        } else {
+            check(false, "files touched: the open and the save of copy.pdf are logged (\(touched.count) entries)")
+        }
+        check(FilesTouched.lines().count == touched.count && FilesTouchedWindow.text().contains("copy.pdf"),
+              "files touched: the window lists every entry")
+        say("files touched: \(touched.count) entries after the first save")
         if doc0.encrypted {
             let rc4 = path.contains("rc4")
             check(st1.contains("legacy RC4") == rc4, "the RC4 note \(rc4 ? "shown" : "absent")")
@@ -412,6 +425,10 @@ extension SelfTest {
         dialogs.openURLs = []
         saver.importXfdf()
         check(saver.lastStatus == "import cancelled", "a cancelled import panel")
+        // Task 17.8: the export and the import are in the Files Touched log too.
+        check(FilesTouched.entries.contains { $0.kind == .exported && SaveController.samePath($0.path, xfdf) }
+              && FilesTouched.entries.contains { $0.kind == .imported && SaveController.samePath($0.path, xfdf) },
+              "files touched: the XFDF export and import are logged")
         say("save: \(dialogs.asked.count) questions and panels answered by script")
         pv.show(nil)
     }

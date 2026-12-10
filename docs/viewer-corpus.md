@@ -8,7 +8,7 @@ running viewer already offers (its Tk interpreter, its menus, key and mouse bind
 
 ## Running it
 
-    lake build viewer
+    lake build viewer-test             # the viewer plus its test hooks (task 17.4a)
     scripts/viewer-corpus.sh [--no-build] [--json OUT] [--out DIR] [--timeout SEC] \
                              [--no-session] [--no-corpus] [--pdfjs DIR] [FILE.pdf ...]
 
@@ -103,7 +103,9 @@ takes about 5 minutes on the sandbox (8 cores, one file at a time).
 
 * `send` must work: Tk refuses it when the X server's access control is off (`xhost +`); the
   private Xvfb started here has it on. Since task 8.7 the viewer deletes `send` at start-up
-  unless the test hook `SAFEPDF_VIEWER_DRIVE=1` is set, which this script sets.
+  unless the test hook `SAFEPDF_VIEWER_DRIVE=1` is set, which this script sets. Since task
+  17.4a that hook exists only in the test executable `viewer-test`, which this script runs; the
+  shipped `viewer` always deletes `send`.
 * Times are wall-clock on a shared machine (the sandbox: 8 cores, one viewer at a time); they
   are rendering times of the verified core plus Tk's photo upload, not frame timings.
 * Pages are visited front to back with Next page; scrolling with the wheel inside a page

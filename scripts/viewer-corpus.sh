@@ -8,7 +8,8 @@
 # 1. Corpus pass: for every PDF (default: corpus/files/*.pdf) the compiled viewer is started
 #    under its own Xvfb (window 1600x1000, continuous mode: SAFEPDF_VIEWER_VIEW=continuous) and
 #    a driver (wish, talking to the viewer's Tk interpreter with Tk `send`, which the viewer keeps
-#    only under the test hook SAFEPDF_VIEWER_DRIVE=1 set here, task 8.7) re-opens the file
+#    only under the test hook SAFEPDF_VIEWER_DRIVE=1 set here, task 8.7; since task 17.4a the
+#    hook exists only in the test executable `viewer-test`, which this script runs) re-opens the file
 #    through File > Open (tk_getOpenFile answered by the driver) and goes through every page
 #    with Go > Next page, waiting after each step until the page is on screen and no deferred
 #    render is pending. The driver wraps `::safepdf::emit` (the one entry point of every Tk
@@ -25,8 +26,10 @@
 #    pdf.js reads: the two /Text notes and the comment's /Popup at the moved places.
 # Output: a table and a summary on stdout; --json OUT writes everything as JSON; --out DIR keeps
 # the raw driver logs (default: a temporary directory, removed at the end).
-# Needs: the viewer (lake build viewer), Xvfb, wish (Tk 8.6/9.0), python3; qpdf, node optional.
-# Exit status: 0 when M8 holds under the thresholds of docs/viewer-corpus.md, else 1.
+# Needs: the viewer's test executable (lake build viewer-test), Xvfb, wish (Tk 8.6/9.0), python3; qpdf, node optional.
+# Exit status: 0 when M8 holds under the thresholds of docs/viewer-corpus.md, else 1. Task 17.4b
+# adds the threshold zero_refusals: every viewer run reports its capability monitor at exit
+# (SAFEPDF_SMOKE_REFUSALS) with no refusal and a forged grant refused.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,7 +47,7 @@ while [ $# -gt 0 ]; do
     --no-session) do_session=0 ;;
     --no-corpus) do_corpus=0 ;;
     --pdfjs) pdfjs="$2"; shift ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) files+=("$1") ;;
   esac
   shift
@@ -55,8 +58,9 @@ if [ ${#files[@]} -eq 0 ]; then
   shopt -u nullglob
 fi
 
-if [ "$build" = 1 ]; then lake build viewer; fi
-viewer="$repo/.lake/build/bin/viewer"
+# Task 17.4a: the drive hook (Tk `send`) is only in `viewer-test`, the viewer plus its test hooks.
+if [ "$build" = 1 ]; then lake build viewer-test; fi
+viewer="$repo/.lake/build/bin/viewer-test"
 [ -x "$viewer" ] || { echo "viewer-corpus: $viewer not built" >&2; exit 1; }
 command -v Xvfb >/dev/null || { echo "viewer-corpus: Xvfb missing" >&2; exit 1; }
 wish=""
@@ -791,7 +795,7 @@ run_one() {
   local t0 t1 vrc drc
   t0=$(date +%s.%N)
   env -u DISPLAY DISPLAY="$disp" SAFEPDF_VIEWER_DRIVE=1 SAFEPDF_VIEWER_GEOMETRY=1600x1000 \
-    SAFEPDF_VIEWER_VIEW=continuous \
+    SAFEPDF_VIEWER_VIEW=continuous SAFEPDF_SMOKE_REFUSALS="$log.refusals" \
     "$viewer" "$abs" >"$log.stdout" 2>"$log.stderr" &
   viewer_pid=$!
   drc=0
@@ -1025,6 +1029,17 @@ for row in records(slst):
                               "max_event_ms": max(events) if events else None,
                               "peak_rss_mib": round(hwm / 1024, 1) if hwm else None})
 
+# Task 17.4b: every viewer-test run reports its capability monitor at exit (`refusals N forged
+# refused`, `Viewer.Smoke.refusalReport`): no refusal, and a forged grant refused.
+mon_logs = [os.path.join(work, "corpus", f["file"] + ".log.refusals") for f in result["files"]] + \
+    [os.path.join(work, "session", s["file"] + ".log.refusals") for s in result["session"]]
+mon_lines = []
+for path in mon_logs:
+    try:
+        mon_lines += [l for l in open(path, encoding="utf-8").read().splitlines() if l]
+    except FileNotFoundError:
+        pass
+
 files = result["files"]
 all_ms = [p["ms"] for f in files for p in f["page_ms"]]
 waits = [w for f in files for w in f["wait_ms"] if w >= 0]
@@ -1051,6 +1066,8 @@ summ = {
     "peak_rss_mib_median": statistics.median([f["peak_rss_mib"] or 0 for f in files]) if files else None,
     "session_ok": sum(1 for s in result["session"] if s["result"] == "ok"),
     "session_runs": len(result["session"]),
+    "monitor_reports": len(mon_lines),
+    "monitor_refusals": sum(1 for l in mon_lines if not l.startswith("refusals 0 forged refused ")),
 }
 thr = {"all_open": summ["files_opened"] == summ["files"],
        "all_displayed": summ["pages_displayed"] == summ["pages"],
@@ -1058,7 +1075,9 @@ thr = {"all_open": summ["files_opened"] == summ["files"],
        "no_hang": summ["hangs"] == 0 and (summ["ttd_max_ms"] or 0) <= HANG_MS,
        "p95_le_500ms": (summ["ttd_p95_ms"] or 0) <= 500,
        "rss_le_1gib": (summ["peak_rss_mib_max"] or 0) <= 1024,
-       "session": summ["session_ok"] == summ["session_runs"]}
+       "session": summ["session_ok"] == summ["session_runs"],
+       "zero_refusals": summ["monitor_refusals"] == 0 and
+           summ["monitor_reports"] == len(mon_logs)}
 result["summary"] = summ
 result["thresholds"] = thr
 result["m8"] = all(thr.values())

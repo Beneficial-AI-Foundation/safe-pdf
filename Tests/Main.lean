@@ -47,6 +47,9 @@ import Tests.Worker
 import Tests.WorkerConfinement
 import Tests.NoteModes
 import Tests.FfiMarksNotes
+import Tests.Effect
+import Tests.WorkerEffect
+import Tests.InspectEffect
 
 /-!
 # Test runner
@@ -113,7 +116,10 @@ def suites : List Suite :=
     { name := "worker", run := SafePdf.Tests.Worker.run },
     { name := "worker-confinement", run := SafePdf.Tests.WorkerConfinement.run },
     { name := "note-modes", run := SafePdf.Tests.NoteModes.run },
-    { name := "ffi-marks-notes", run := SafePdf.Tests.FfiMarksNotes.run } ]
+    { name := "ffi-marks-notes", run := SafePdf.Tests.FfiMarksNotes.run },
+    { name := "effect", run := SafePdf.Tests.Effect.run },
+    { name := "worker-effect", run := SafePdf.Tests.WorkerEffect.run },
+    { name := "inspect-effect", run := SafePdf.Tests.InspectEffect.run } ]
 
 end SafePdf.Tests
 
