@@ -1292,6 +1292,50 @@ def Event.tclNumericEscape : Event → Bool
   | .issue o => o.tclNumericEscape
   | _ => false
 
+/-- An environment value enters `envOutputs` only as the answer to a `getEnv` of an output
+variable. -/
+theorem mem_envOutputs {path : String} {e : Event} (h : path ∈ e.envOutputs) :
+    ∃ k, k.isOutput = true ∧ e = .ret (.getEnv k) (some path) := by
+  cases e with
+  | ret o r =>
+    cases o <;> simp [Event.envOutputs, Op.retEnv] at h
+    case getEnv k =>
+      cases r with
+      | none => simp at h
+      | some v =>
+        by_cases hk : k.isOutput = true
+        · simp [hk] at h; subst h; exact ⟨k, hk, rfl⟩
+        · simp [hk] at h
+  | _ => simp [Event.envOutputs] at h
+
+/-- **Command-line grants name only command-line paths** (the rule `Monitor.cliNamed` that
+`fs_ops_user_justified`'s `UserMint.cli` leaves to the monitor). In every reachable trace of
+every program, an issued `cliGrant path out` names a command-line argument (`path` itself or
+an argument ending in `=path`), or a value that an earlier `getEnv` of an output variable
+returned; and a writable one (`out`) needs a monitor configured for outputs (the
+inspector). -/
+theorem cliGrant_named {α : Type} (mc : MonitorConfig) (p : App α) (c : Config)
+    (hr : App.Reach mc p c) (pre post : List Event) (path : String) (out : Bool)
+    (he : c.trace = pre ++ Event.issue (Op.cliGrant path out) :: post) :
+    ((∃ a ∈ mc.args, a = path ∨ a.endsWith ("=" ++ path) = true) ∨
+      ∃ e' ∈ pre, ∃ k, k.isOutput = true ∧ e' = .ret (.getEnv k) (some path)) ∧
+    (out = true → mc.cliOutputs = true) := by
+  have hc := Decision.need_allow (reach_issue_checked hr he)
+  obtain ⟨hcfg, -, -, henv, -, -⟩ := foldl_after (Monitor.init mc) pre
+  simp only [Monitor.cliNamed, hcfg, henv, Bool.and_eq_true, Bool.or_eq_true,
+    List.any_eq_true, beq_iff_eq] at hc
+  obtain ⟨hn, ho⟩ := hc
+  refine ⟨?_, fun hout => ?_⟩
+  · rcases hn with ⟨a, ha, h⟩ | h
+    · exact .inl ⟨a, ha, h⟩
+    · right
+      have h' : path ∈ (Monitor.init mc).envOutputs ++ pre.flatMap Event.envOutputs :=
+        List.contains_iff_mem.1 h
+      simp only [Monitor.init, List.nil_append, List.mem_flatMap] at h'
+      obtain ⟨e', he', hm⟩ := h'
+      exact ⟨e', he', mem_envOutputs hm⟩
+  · simp [hout] at ho; simpa [Monitor.init] using ho
+
 /-- **The Tcl stream is safe**: in every reachable trace of every program, no issued `tcl` or
 `tclScript` operation contains `socket`, `open`, `exec`, `file` or `send` among its Tcl words
 (`Tcl.wordsTokens`, `Tcl.scriptTokens`), nor a numeric backslash escape where Tcl would

@@ -1439,6 +1439,8 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Shell.Effect.no_microphone_trace
 #print axioms SafePdf.Shell.Effect.no_network_trace
 #print axioms SafePdf.Shell.Effect.fs_ops_user_justified
+#print axioms SafePdf.Shell.Effect.cliGrant_named
+#print axioms SafePdf.Shell.Effect.mem_envOutputs
 #print axioms SafePdf.Shell.Effect.fs_ops_covered
 #print axioms SafePdf.Shell.Effect.tclStream_safe
 #print axioms SafePdf.Shell.Effect.tcl_words_checked
