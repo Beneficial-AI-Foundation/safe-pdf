@@ -22,6 +22,7 @@ import SafePdf.Shell.App.Budget
 import SafePdf.Shell.Worker.Serve
 import SafePdf.Shell.Worker.Protocol
 import SafePdf.Shell.Effect
+import SafePdf.Shell.App.Menu
 import SafePdf.Shell.Worker.Startup
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
@@ -1451,3 +1452,7 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Shell.Worker.Serve.serveLoop_allOps
 #print axioms SafePdf.Shell.Worker.Serve.worker_ops_stdio_only
 #print axioms SafePdf.Shell.Worker.Startup.worker_program_ops
+#print axioms SafePdf.Shell.Effect.filesTouched_log_unchanged
+#print axioms SafePdf.Shell.App.Menu.panelRows_length
+#print axioms SafePdf.Shell.App.Menu.panelRows_getElem
+#print axioms SafePdf.Shell.App.Menu.panel_eq_fsOps
