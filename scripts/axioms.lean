@@ -22,6 +22,7 @@ import SafePdf.Shell.App.Budget
 import SafePdf.Shell.Worker.Serve
 import SafePdf.Shell.Worker.Protocol
 import SafePdf.Shell.Effect
+import SafePdf.Shell.Worker.Startup
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -1449,3 +1450,4 @@ import SafePdf.Shell.Effect
 #print axioms SafePdf.Shell.Effect.App.reach_caps
 #print axioms SafePdf.Shell.Worker.Serve.serveLoop_allOps
 #print axioms SafePdf.Shell.Worker.Serve.worker_ops_stdio_only
+#print axioms SafePdf.Shell.Worker.Startup.worker_program_ops
