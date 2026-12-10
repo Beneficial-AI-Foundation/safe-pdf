@@ -221,20 +221,20 @@ def view : View where
   description := "extracted page text (SAFEPDF_PAGE=N for one page; SAFEPDF_TEXT_GLYPHS=1 adds per-glyph positions)"
   run cfg i := do
     match Pages.docOf cfg.limits i.result with
-    | .error e => (errorLines cfg i.path i.result e).forM IO.println
+    | .error e => (errorLines cfg i.path i.result e).forM Cli.println
     | .ok doc =>
-      let glyphs := (← IO.getEnv "SAFEPDF_TEXT_GLYPHS") == some "1"
-      let page ← match ← IO.getEnv "SAFEPDF_PAGE" with
+      let glyphs := (← Cli.env .textGlyphs) == some "1"
+      let page ← match ← Cli.env .page with
         | none => pure none
         | some s =>
           match s.trimAscii.toString.toNat? with
           | some n => pure (some n)
           | none =>
-            IO.eprintln s!"inspect: SAFEPDF_PAGE='{s}' is not a page number; showing all pages"
+            Cli.eprintln s!"inspect: SAFEPDF_PAGE='{s}' is not a page number; showing all pages"
             pure none
       match render cfg i.path i.result doc page glyphs with
-      | some ls => ls.forM IO.println
+      | some ls => ls.forM Cli.println
       | none =>
-        IO.eprintln s!"inspect: {i.path}: page {page.getD 0} out of range (1..{doc.pages.size})"
+        Cli.eprintln s!"inspect: {i.path}: page {page.getD 0} out of range (1..{doc.pages.size})"
 
 end SafePdf.Shell.Views.Text

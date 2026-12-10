@@ -96,12 +96,10 @@ def view : View where
   run cfg i := do
     let (c, nanos) ← match i.result with
       | .ok d => do
-        let t0 ← IO.monoNanosNow
-        let c ← IO.lazyPure fun _ => resolveAll cfg.limits d
-        let t1 ← IO.monoNanosNow
-        pure (some c, t1 - t0)
+        let (c, nanos) ← Cli.timed fun _ => resolveAll cfg.limits d
+        pure (some c, nanos)
       | .error _ => pure (none, 0)
-    if cfg.json then IO.println (json i c nanos)
-    else (text i c nanos).forM IO.println
+    if cfg.json then Cli.println (json i c nanos)
+    else (text i c nanos).forM Cli.println
 
 end SafePdf.Shell.Views.Resolve

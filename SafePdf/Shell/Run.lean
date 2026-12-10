@@ -1,6 +1,6 @@
 import SafePdf.Shell.Effect
-import SafePdf.Shell.Read
-import SafePdf.Shell.Fonts
+import SafePdf.Shell.Run.Read
+import SafePdf.Shell.Run.Fonts
 import SafePdf.Shell.App.Tcl
 
 /-!
@@ -265,6 +265,7 @@ partial def runPrim {α : Type} (c : Ctx) : Op α → IO α
   | .query .isDir p => System.FilePath.isDir p
   | .query .realPath p => return (← IO.FS.realPath p).toString
   | .query .writable p => c.backend.writable p
+  | .query .size p => return (← System.FilePath.metadata p).byteSize.toNat
   | .startupFonts req => do
     if req.noSubst then return []
     let cfg ← Fonts.listVersions

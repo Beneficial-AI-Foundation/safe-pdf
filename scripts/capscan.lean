@@ -130,19 +130,7 @@ def allowlist : List (Name × String) := [
   (`SafePdf.Shell.App.Viewer, "17.4a/17.4b"),       -- 125 (viewer)
   (`SafePdf.Shell.App.Xfdf, "17.4b"),               -- 1 (viewer)
   (`SafePdf.Shell.Worker.Client, "17.4b"),          -- 17 (viewer)
-  (`SafePdf.Shell.Worker.Stream, "17.4b"),          -- 1 (viewer; the client's readExact)
-  (`SafePdf.Shell.Fonts, "17.4c"),                  -- 8 (all three)
-  (`SafePdf.Shell.Inspect, "17.4c"),                -- 6 (inspect, viewer)
-  (`SafePdf.Shell.Read, "17.4c"),                   -- 3 (all three)
-  (`SafePdf.Shell.Views.Objects, "17.4c"),          -- 1 (inspect)
-  (`SafePdf.Shell.Views.Pages, "17.4c"),            -- 2 (inspect)
-  (`SafePdf.Shell.Views.Raster, "17.4c"),           -- 9 (inspect)
-  (`SafePdf.Shell.Views.Resolve, "17.4c"),          -- 2 (inspect)
-  (`SafePdf.Shell.Views.Streams, "17.4c"),          -- 5 (inspect)
-  (`SafePdf.Shell.Views.Summary, "17.4c"),          -- 1 (inspect)
-  (`SafePdf.Shell.Views.Svg, "17.4c"),              -- 8 (inspect)
-  (`SafePdf.Shell.Views.Text, "17.4c"),             -- 3 (inspect)
-  (`SafePdf.Shell.Views.Xref, "17.4c")              -- 4 (inspect)
+  (`SafePdf.Shell.Worker.Stream, "17.4b")           -- 1 (viewer; the client's readExact)
   -- ALLOWLIST-END
 ]
 
