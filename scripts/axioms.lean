@@ -21,6 +21,7 @@ import SafePdf.Shell.App.Toolbar
 import SafePdf.Shell.App.Budget
 import SafePdf.Shell.Worker.Serve
 import SafePdf.Shell.Worker.Protocol
+import SafePdf.Shell.Effect
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -1429,3 +1430,18 @@ import SafePdf.Shell.Worker.Protocol
 #print axioms SafePdf.Shell.Worker.Serve.answerDocB_init
 #print axioms SafePdf.Shell.Worker.Serve.pageTextB_init
 #print axioms SafePdf.Shell.Worker.Serve.pageIndexB_init
+#print axioms SafePdf.Shell.Effect.no_camera
+#print axioms SafePdf.Shell.Effect.no_microphone
+#print axioms SafePdf.Shell.Effect.no_network
+#print axioms SafePdf.Shell.Effect.no_camera_trace
+#print axioms SafePdf.Shell.Effect.no_microphone_trace
+#print axioms SafePdf.Shell.Effect.no_network_trace
+#print axioms SafePdf.Shell.Effect.fs_ops_user_justified
+#print axioms SafePdf.Shell.Effect.fs_ops_covered
+#print axioms SafePdf.Shell.Effect.tclStream_safe
+#print axioms SafePdf.Shell.Effect.tcl_words_checked
+#print axioms SafePdf.Shell.Effect.filesTouched_eq_fsOps
+#print axioms SafePdf.Shell.Effect.refusals_eq
+#print axioms SafePdf.Shell.Effect.passive_transparent
+#print axioms SafePdf.Shell.Effect.reach_inv
+#print axioms SafePdf.Shell.Effect.simulate_reach
