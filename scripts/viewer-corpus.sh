@@ -8,7 +8,8 @@
 # 1. Corpus pass: for every PDF (default: corpus/files/*.pdf) the compiled viewer is started
 #    under its own Xvfb (window 1600x1000, continuous mode: SAFEPDF_VIEWER_VIEW=continuous) and
 #    a driver (wish, talking to the viewer's Tk interpreter with Tk `send`, which the viewer keeps
-#    only under the test hook SAFEPDF_VIEWER_DRIVE=1 set here, task 8.7) re-opens the file
+#    only under the test hook SAFEPDF_VIEWER_DRIVE=1 set here, task 8.7; since task 17.4a the
+#    hook exists only in the test executable `viewer-test`, which this script runs) re-opens the file
 #    through File > Open (tk_getOpenFile answered by the driver) and goes through every page
 #    with Go > Next page, waiting after each step until the page is on screen and no deferred
 #    render is pending. The driver wraps `::safepdf::emit` (the one entry point of every Tk
@@ -21,7 +22,7 @@
 #    of the saved file.
 # Output: a table and a summary on stdout; --json OUT writes everything as JSON; --out DIR keeps
 # the raw driver logs (default: a temporary directory, removed at the end).
-# Needs: the viewer (lake build viewer), Xvfb, wish (Tk 8.6/9.0), python3; qpdf optional.
+# Needs: the viewer's test executable (lake build viewer-test), Xvfb, wish (Tk 8.6/9.0), python3; qpdf optional.
 # Exit status: 0 when M8 holds under the thresholds of docs/viewer-corpus.md, else 1.
 set -euo pipefail
 
@@ -39,7 +40,7 @@ while [ $# -gt 0 ]; do
     --timeout) timeout_s="$2"; shift ;;
     --no-session) do_session=0 ;;
     --no-corpus) do_corpus=0 ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) files+=("$1") ;;
   esac
   shift
@@ -50,8 +51,9 @@ if [ ${#files[@]} -eq 0 ]; then
   shopt -u nullglob
 fi
 
-if [ "$build" = 1 ]; then lake build viewer; fi
-viewer="$repo/.lake/build/bin/viewer"
+# Task 17.4a: the drive hook (Tk `send`) is only in `viewer-test`, the viewer plus its test hooks.
+if [ "$build" = 1 ]; then lake build viewer-test; fi
+viewer="$repo/.lake/build/bin/viewer-test"
 [ -x "$viewer" ] || { echo "viewer-corpus: $viewer not built" >&2; exit 1; }
 command -v Xvfb >/dev/null || { echo "viewer-corpus: Xvfb missing" >&2; exit 1; }
 wish=""

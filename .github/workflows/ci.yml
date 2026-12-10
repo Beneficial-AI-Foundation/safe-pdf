@@ -108,9 +108,11 @@ jobs:
             fonts-urw-base35 qpdf mupdf-tools
           dpkg-query -W -f '${Package} ${Version}\n' 'tk*-dev' fonts-urw-base35  || true
 
-      # The smoke test's 1d case compares against the inspector's text.
-      - name: Build viewer and inspector
-        run: lake build viewer inspect worker
+      # The smoke test's 1d case compares against the inspector's text. Task 17.4a: the smoke,
+      # interleave and corpus scripts drive `viewer-test` (the viewer plus its test hooks, never
+      # shipped); the smoke test checks the shipped `viewer` from outside.
+      - name: Build viewer, viewer-test and inspector
+        run: lake build viewer viewer-test inspect worker
 
       # Task 17.7: no camera, microphone or network symbol referenced by our code in the
       # built viewer and worker (object and call-site level; the static Lean runtime's own
