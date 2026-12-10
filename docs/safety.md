@@ -175,6 +175,71 @@ For the unverified layers (C shims, Swift, the linked runtime, the bundle) CI ru
 library or framework may be linked, and no plist may carry a camera/microphone usage key or
 a device/network entitlement.
 
+### 2.6 Capability guarantees: camera, microphone, network, files (Phase 17)
+
+The shipped Lean executables (`viewer`, `worker`, `inspect`) are written over an effect
+type whose values are data. `SafePdf.Shell.Effect` defines `Capability`, the operation
+signature `Op` (one constructor per primitive the programs may perform), the deep monad
+`App`, and a pure **reference monitor** `Policy.check`. Each executable's `main` is
+`Run.run backend cfg program`. The interpreter `SafePdf.Shell.Run` matches on `Op`, runs
+`Policy.check` before every operation, and maps each allowed operation to one `IO`
+primitive. The model semantics `App.Reach` applies the same check, so the theorems below
+hold **for every `App` program**, whatever the event order or Tk callback nesting, and
+therefore for ours. Each claim is labelled with the level at which it holds.
+
+| Claim | Level | Where |
+|---|---|---|
+| No operation uses the camera, the microphone or the network: `Capability` has `.camera`, `.microphone` and `.network`, and no `Op` maps to them | **Proven** | `no_camera`, `no_microphone`, `no_network` (`∀ o : Op α, o.cap ≠ …`) and the trace forms `no_*_trace` |
+| Every file operation in every reachable trace is justified by the user. A read needs a grant minted earlier by the open dialog or the command line, or is a startup-font read before the first event. A write needs a grant minted by the save dialog, the overwrite confirmation, or an inspector output named on the command line. A metadata query names a granted path or its folder | **Proven** | `fs_ops_user_justified` |
+| There is no delete: the only file operations are read, write, create-folder, query and the startup font read. An atomic save's temp file is created, renamed and cleaned up inside the one write primitive | **Proven** | `fs_ops_covered` |
+| The files-touched list is complete. The monitor's log equals the trace's file projection, and the Tk panel shows exactly those rows | **Proven** | `filesTouched_eq_fsOps`, `filesTouched_log_unchanged`, `Menu.panel_eq_fsOps` |
+| No Tcl command the Lean side emits contains `socket`, `open`, `exec`, `file` or `send` as a word, and none uses a numeric escape to spell one. Every constant script the viewer defines passes this check by `#guard` | **Proven** (stream); `#guard` (scripts) | `tclStream_safe`, `tcl_words_checked`; `Menu.scriptPasses` |
+| The worker's serve loop, for every input, issues only stdin/stdout/stderr, clock and lifecycle operations. Before confinement it reads fonts, applies its fences and confines itself | **Proven** | `worker_ops_stdio_only`, `Startup.worker_program_ops` |
+| The only process the shipped code can start is our own worker binary. Its path is fixed by the interpreter, not taken as an argument | **Proven** (no other spawn `Op`) + interpreter | `Op.workerSpawn`; `Run.lean` |
+| No shipped Lean code performs raw effectful IO outside the interpreter modules `SafePdf.Shell.Run*`. This covers the file system, processes, environment, stdio, clock, randomness, sockets and every `@[extern]` | **CI-enforced** | `scripts/capscan.lean`, run by `scripts/check-hygiene.sh`; the allowlist is empty; planted violations fail it |
+| Our objects and call sites in the built `viewer`, `worker` and `SafePdf.app` reference no camera, microphone or network API. No such framework is linked. No plist carries a camera/microphone usage key or a device/network entitlement | **CI-enforced** | `scripts/capability-scan.py` (§2.5) |
+| Tk's own `exec`, `socket` and `send` commands are deleted before any Lean-emitted Tcl runs | **Belt** (runtime) | `safepdf_tk_init` in `c/tk_shim.c`; smoke case 1l |
+| A compromised worker cannot open files or reach the network | **Kernel-contained** | §2.4 (seatbelt / seccomp) |
+| The macOS app's Files Touched window lists what the Swift shell opened, saved, exported and imported | **CI-enforced** (Swift-side log, not proven) | `macos/App/FilesTouched.swift`, the app selftest |
+
+**What stays trusted, said plainly.**
+* The interpreter. `Run.lean` (≈360 lines) and its backends `Run/Tk.lean`,
+  `Run/Worker.lean`, `Run/Read.lean` and `Run/Fonts.lean` (≈340 lines together) are the
+  audited residue. One `match` arm per `Op` performs the primitive it names, after the
+  monitor allows it.
+* Tcl/Tk. Tk's file dialog uses Tcl's own `file`/`glob`/`open` internally, which is why
+  only `exec`, `socket` and `send` are deleted. Tk 9's start-up on X11 runs `exec ps`/`xrdb`
+  before the deletion.
+* AppKit, Swift and the OS. The macOS app's own file access is Swift code, covered by the
+  binary scan and the Files Touched log, not by a proof.
+* The Lean runtime and compiler (§4).
+
+**Honest exceptions, named in the statements.**
+* Startup font reads: the viewer and inspector before the first event, the worker before
+  confinement.
+* The worker's font read lives in the worker's own monitor, so the viewer's panel does not
+  list it.
+* The bytes the Swift shell hands to the C API.
+* `randomBytes` reads `/dev/urandom` inside its primitive.
+* A data word that is exactly a forbidden Tcl word in a plain widget command, such as an
+  outline entry titled `open`, is refused rather than sent. The viewer shows the refusal.
+  Titles and copied text go through Tcl variables and are not affected.
+
+**Removed for these claims.**
+* The bib-lean loopback client (2026-12-10), so `no_network` has no exception.
+* The smoke, drive and screenshot hooks, which now live only in the test executable
+  `viewer-test`. The shipped `viewer` binary contains none of their strings (smoke case
+  "17.4a shipped viewer").
+
+**Cost (17.11, measured 2026-12-10 on one machine, base `d963f97` = main vs the phase tip,
+five alternating rounds).**
+* Viewer time-to-display median: 16.67 ms → 16.61 ms.
+* Open median: 31.4 → 30.5 ms.
+* 60 inspector runs (raster + text): 865 → 871 ms. The raster outputs are byte-identical.
+* `lake exe tests`: 76.2 s → 76.4 s, with three more suites.
+* Peak viewer RSS: 77.8 → 82.5 MiB. The deep effect layer costs no measurable time; the
+  memory difference is about 5 MiB.
+
 ## 3. How this compares
 
 Four groups attack the "hostile PDF" problem (full tables in [comparison.md](comparison.md)):
@@ -207,6 +272,9 @@ provenance (C6), a repair path proven total and bounded that never overrides a s
 * **The Lean kernel and compiler.** Theorems are checked by Lean's kernel (small, but
   trusted); the Lean→C compiler and runtime are entirely unverified — a miscompilation
   could break a "proven" property at runtime.
+* **The capability interpreter** (§2.6): `SafePdf.Shell.Run` and its backends perform each
+  monitor-approved operation with one `IO` primitive. They are audited, not proven, and the
+  capability theorems are about the model they implement.
 * **The C shim and Tk.** `c/tk_shim.c` and the Tcl/Tk libraries are C in the shell process.
   They never parse document bytes, but they share the address space with everything else.
 * **The OS sandboxes.** The worker's confinement (§2.4) trusts the macOS seatbelt (a
