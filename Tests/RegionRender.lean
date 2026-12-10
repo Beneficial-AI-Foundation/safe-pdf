@@ -5,7 +5,7 @@ import Tests.RasterGlyph
 import Tests.RasterTiling
 
 /-!
-# Region render: every tile equals the same crop of the whole page (task 16.9)
+# Region render: every tile equals the same crop of the whole page (tasks 16.9, 16.9b)
 
 Plan.md §6 Phase 16 ("Deep zoom", issue #38), ledger Decisions "16.8" (d). For each page
 (golden and adversarial files on disk, plus hand-built pages for the painters the files do not
@@ -13,16 +13,22 @@ reach), at several zooms and all four rotations, the page is prepared once
 (`Region.prepareDocPage`, with the system's substitute fonts when found), painted whole
 (`Region.renderWindow pp 0 0 W H` over the uncropped box), and cut into a grid of tiles
 rendered by `Region.renderRegion` from the same preparation. Every tile must equal the same
-crop of the whole render **byte for byte**. A differing tile passes only when every differing
-pixel lies in the bound of an item drawn by a painter known to depend on where its rectangle
-starts (images, shadings, tiling patterns: `variantReason`); those are summed per page and
-printed with their reasons. Any other difference fails with its tile, the number of differing
-pixels, the first one and its two values. Tiles go through `Region.renderRegion`, so item
-culling (`PreparedPage.windowItems`) is checked too.
+crop of the whole render **byte for byte**; a difference fails with its tile, the number of
+differing pixels (and the largest channel delta), the first one and its two values. Since task
+16.9b the painters that step from their rectangle's corner (images, axial and radial shadings,
+tiling-pattern instance origins and instance caps) start where the whole page does
+(`Fill.Config.page`). Two narrow cases are still recorded, not failed, because their fix needs
+`Glyph.lean` (`knownReason`): a shading pattern painted through a **glyph-run mask** (text in a
+shading-pattern colour: `Glyph.paintAll` does not pass the run mask's page rectangle on), and a
+tiling pattern whose cell is larger than `Tiling.maxCellPixels` (mode B: the cell is rendered
+over its visible part only, and the cell painter has no page box). A tile passes with a known
+difference only when every differing pixel lies in the bound of such an item; the count is
+printed per page. Tiles go through `Region.renderRegion`, so item culling
+(`PreparedPage.windowItems`) is checked too.
 
 Corpus pages join when present (`corpus/files`, git-ignored): two arXiv papers by default; with
-`SAFEPDF_REGION_CORPUS=<dir>` the first page of every PDF there, also at zoom 4 (2026-12-10:
-81 corpus pages, 18474 tiles, 206 with a known difference, none unexplained).
+`SAFEPDF_REGION_CORPUS=<dir>` the first page of every PDF there, also at zoom 4 (2026-12-10,
+task 16.9b: 81 corpus pages, 18474 tiles, all byte-equal; before it, 206 differed).
 
 Also checked: the whole-page window equals `Glyph.renderDocPage` (the actual function, at
 the first configuration of each file); `Region.renderDocPageRegion` equals the prepared
@@ -110,52 +116,44 @@ def compareTile (full t : Clip.Image) (x y : Nat) : Option TileDiff := Id.run do
   | none => return none
   | some (a, b) => return some ⟨px, d, a, b⟩
 
-/-- **Known differences** (recorded with their reason, not failures): items painted by a
-painter whose output depends on where the painted rectangle starts, not only on page pixels.
-A window moves that start, so where such an item paints a tile can differ from the same crop of
-the whole render.
+/-- **The two cases task 16.9b leaves open** (both need `Glyph.lean`; see the module doc):
+`none` for every other item, which must paint byte-equal tiles.
 
-* Images (`Image.place`): each row's source position is exact at the visited rectangle's
-  left edge, then advances per pixel by a step rounded to 2⁻³²: a sample weight can end one
-  level off (a channel delta of 1).
-* Shadings, `sh` and shading-pattern fills, strokes and text (`Shading.axialRows`,
-  `Shading.paintRadial`): rows start exactly at the visited rectangle's left edge and step by
-  a rounded fixed-point increment (2⁻²⁴ for axial); the radial shading also normalises its
-  integer units over the visited rectangle and seeds its square roots with the previous
-  pixel's: a pixel near a lookup-table step lands one level off, and a pixel on a non-extended
-  circle's edge may flip in or out.
-* Tiling patterns (`Tiling` mode A): an instance is blitted at `trunc(origin)`, truncation
-  toward zero as MuPDF's float → int; an instance whose device origin is fractional and lies
-  on the page but left of or above the window (negative in the window's coordinates) is
-  truncated the other way and lands one pixel off.
-
-`none`: the item must paint byte-equal tiles. -/
-def variantReason (pf : Glyph.PageFonts) : Content.DisplayItem → Option String
-  | .image .. => some "image: rows step from the visited rectangle (Image.place)"
-  | .shading .. => some "shading: rows step from the visited rectangle (Shading)"
-  | .fillPath _ _ st _ => styleReason st.color st.pattern
-  | .strokePath _ st _ => styleReason st.color st.pattern
-  | .glyphRun r _ => (styleReason r.fill.color r.fill.pattern).orElse fun _ =>
-      styleReason r.stroke.color r.stroke.pattern
+* A glyph run whose fill or stroke colour is a shading pattern: `Glyph.paintAll` calls
+  `Shading.paintPattern` without the run mask's page rectangle (`mkp`), so the shading is
+  anchored at the window's mask rectangle (one lookup level; a radial circle's edge pixel).
+* A fill, stroke or glyph run with a tiling pattern whose cell covers more than
+  `Tiling.maxCellPixels` device pixels (mode B): each instance is rendered over its visible
+  part, so images and shadings inside the cell step from the window's cut. -/
+def knownReason (pp : PreparedPage) : Content.DisplayItem → Option String
+  | .fillPath _ _ st _ => bigCell st.color st.pattern
+  | .strokePath _ st _ => bigCell st.color st.pattern
+  | .glyphRun r _ =>
+    if (pp.fonts.shadings.patternOf r.fill.color r.fill.pattern).isSome ||
+        (pp.fonts.shadings.patternOf r.stroke.color r.stroke.pattern).isSome then
+      some "shading pattern through a glyph-run mask (Glyph.paintAll passes no page rectangle)"
+    else (bigCell r.fill.color r.fill.pattern).orElse fun _ => bigCell r.stroke.color r.stroke.pattern
   | _ => none
 where
-  /-- The reason for a pattern colour. -/
-  styleReason (c : Content.Color) (u : Option Content.PatternUse) : Option String :=
-    if (pf.shadings.patternOf c u).isSome then
-      some "shading pattern: rows step from the visited rectangle (Shading)"
-    else if (pf.tilings.tileOf c u).isSome then
-      some "tiling pattern: instance origin truncated toward zero (Tiling mode A, MuPDF parity)"
-    else none
+  /-- A tiling-pattern colour whose cell is painted in mode B. -/
+  bigCell (c : Content.Color) (u : Option Content.PatternUse) : Option String :=
+    match pp.fonts.tilings.tileOf c u with
+    | some (pat, pm, _) =>
+      let cr := Tiling.devRect (pm * pp.view) (Tiling.bboxQ pat)
+      if Tiling.maxCellPixels < cr.width * cr.height then
+        some "tiling cell above maxCellPixels (mode B: cell rendered over its visible part)"
+      else none
+    | none => none
 
-/-- The items of a prepared page whose tiles may differ, with their bounds and reasons. -/
-def variantItems (pp : PreparedPage) : Array (Fill.IRect × String) := Id.run do
+/-- The items of a prepared page with a known difference, with their bounds and reasons. -/
+def knownItems (pp : PreparedPage) : Array (Fill.IRect × String) := Id.run do
   let mut out := #[]
   for (it, i) in pp.items.zipIdx do
-    if let some why := variantReason pp.fonts it then
+    if let some why := knownReason pp it then
       out := out.push ((pp.bounds[i]?.getD none).getD (Clip.pageRect pp.fullSize.1 pp.fullSize.2), why)
   return out
 
-/-- The reason a differing page pixel may differ: a variant item whose bound holds it. -/
+/-- The reason a differing page pixel may differ: a known item whose bound holds it. -/
 def explain (vs : Array (Fill.IRect × String)) (p : Nat × Nat) : Option String :=
   (vs.find? fun (b, _) => b.x0 ≤ p.1 && (p.1 : Int) < b.x1 && b.y0 ≤ p.2 && (p.2 : Int) < b.y1).map (·.2)
 
@@ -165,7 +163,7 @@ structure Stats where
   tiles : Nat := 0
   /-- Failures (tiles differing, errors). -/
   fails : Nat := 0
-  /-- Tiles whose every differing pixel is explained by a known difference. -/
+  /-- Tiles whose every differing pixel is explained by `knownReason`. -/
   known : Nat := 0
 
 /-- Add two statistics. -/
@@ -173,19 +171,16 @@ def Stats.add (a b : Stats) : Stats :=
   { tiles := a.tiles + b.tiles, fails := a.fails + b.fails, known := a.known + b.known }
 
 /-- Check one prepared page at one configuration: whole page, then every tile of the grid.
-`docRender`: also compare the whole window with `Glyph.renderDocPage`'s image. A tile that
-differs passes only when every differing pixel lies in the bound of an item of a known
-difference (`variantReason`); the differences are summed per page and reported with their
-reasons. -/
+`docRender`: also compare the whole window with `Glyph.renderDocPage`'s image. Every tile must
+equal the same crop of the whole page byte for byte, except where `knownReason` applies. -/
 def checkPage (name : String) (pp : PreparedPage) (c : Conf) (docRender : Option Clip.Image) :
     IO Stats := do
   let report (s : String) : IO Unit := IO.println s!"  FAIL region-render: {name} {s}"
   let (W, H) := pp.fullSize
   let full := renderWindow pp 0 0 W H
-  let vs := variantItems pp
+  let vs := knownItems pp
   let mut st : Stats := {}
   let mut kPix := 0
-  let mut kDelta := 0
   let mut whys : List String := []
   if let some img := docRender then
     if !(img.w == W && img.h == H && img.data == full.data) then
@@ -207,21 +202,19 @@ def checkPage (name : String) (pp : PreparedPage) (c : Conf) (docRender : Option
           report s!"tile ({x}, {y}) has shape {t.w}×{t.h}, {t.data.size} bytes"
           st := { st with fails := st.fails + 1 }
         else if let some dd := compareTile full t x y then
-          match dd.pixels.find? (explain vs · |>.isNone) with
-          | some p =>
-            report s!"zoom {c.zoom} rot {repr c.rot}: tile ({x}, {y}, {w}, {h}): {dd.pixels.size} pixels differ (max delta {dd.delta}), first {dd.pixels[0]?} tile {dd.tileV} vs page {dd.pageV}; pixel {p} not explained by a known difference"
+          if vs.isEmpty || dd.pixels.any (explain vs · |>.isNone) then
+            report s!"zoom {c.zoom} rot {repr c.rot}: tile ({x}, {y}, {w}, {h}): {dd.pixels.size} pixels differ (max delta {dd.delta}), first {dd.pixels[0]?} tile {dd.tileV} vs page {dd.pageV}"
             st := { st with fails := st.fails + 1 }
-          | none =>
+          else
             st := { st with known := st.known + 1 }
             kPix := kPix + dd.pixels.size
-            kDelta := max kDelta dd.delta
             for p in dd.pixels do
               if let some why := explain vs p then
                 if !whys.contains why then whys := whys ++ [why]
       x := x + c.side
     y := y + c.side
   if st.known > 0 then
-    IO.println s!"  region-render: known difference: {name} zoom {c.zoom} rot {repr c.rot}: {st.known} of {st.tiles} tiles, {kPix} pixels, max channel delta {kDelta} ({", ".intercalate whys})"
+    IO.println s!"  region-render: known difference: {name} zoom {c.zoom} rot {repr c.rot}: {st.known} of {st.tiles} tiles, {kPix} pixels ({", ".intercalate whys})"
   return st
 
 /-- Prepare page `p` of `d` at `c` (substitute fonts `subst`). -/
@@ -287,10 +280,17 @@ def files : List (String × List Conf) :=
 /-- Hand-built 200 × 200 pages for painters the files above do not reach: shadings (axial
 `sh` with alpha and a blend mode, a radial shading pattern), images scaled up at fractional
 and rotated placements, a dashed stroke with round caps and curves, a luminosity soft mask,
-Type 3 glyphs (paths, stencils, the bitmap cache), and the tiling-pattern fixtures. -/
+Type 3 glyphs (paths, stencils, the bitmap cache), and the tiling-pattern fixtures. Task 16.9b
+adds the cases where the whole page's rectangle starts left of or above a tile and is cut by
+a clip: images off the page's left edge and under curved clips, radial `sh` under a curved
+clip, shading-pattern strokes, and text filled with shading patterns. -/
 def builtPages (ttf : ByteArray) : List (String × ByteArray) :=
   let rp := RasterGlyph.resPage
   let fn := "<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>"
+  let img3 := "BI /W 3 /H 3 /CS /RGB /BPC 8 /F /AHx ID " ++
+    "ff0000 00ff00 0000ff ffff00 00ffff ff00ff 000000 808080 ffffff> EI"
+  let radial := s!"<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [100 100 0 110 90 87.5] /Function {fn} /Extend [true false] >>"
+  let axial := s!"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [3.7 0 187.2 41] /Function {fn} /Extend [true true] >>"
   [ ("axial-sh", rp
       ("<< /ExtGState << /G << /ca 0.6 /BM /Multiply >> >> /Shading << /Sh << /ShadingType 2 " ++
         s!"/ColorSpace /DeviceRGB /Coords [13.7 0 187.2 41] /Function {fn} /Extend [true true] >> >> >>")
@@ -319,6 +319,30 @@ def builtPages (ttf : ByteArray) : List (String × ByteArray) :=
       "/M gs 1 0 0 rg 0 0 200 200 re f"
       [strmObj "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency >>"
         "0.5 g 0 0 100.5 200 re f 1 g 100.5 0 99.5 200 re f 0.2 g 50 50 m 150 50 l 100 170 l f"]),
+    ("images-clipped", rp "<< >>"
+      ("q 30 20.3 m 190 40 l 170.7 180 l 40 160 l h W n q 170.3 0 0 150.7 -12.25 20.5 cm " ++
+        img3 ++ " Q Q q 60.2 10 m 120 30 100 150 60 190.4 c 10 190 l 10 10 l h W n " ++
+        "q 150 35 -35 150 20.4 30.1 cm " ++ img3 ++ " Q Q " ++
+        "q 120.5 5 m 199 5 l 199 195 l 140 120 160 60 120.5 5 c W n " ++
+        "q 0 -90.3 -80.6 0 210.2 160.7 cm BI /W 2 /H 2 /CS /G /BPC 8 /F /AHx ID 00 ff 80 40> EI Q Q") []),
+    ("radial-sh-clipped", rp s!"<< /Shading << /Sh {radial} /Ax {axial} >> >>"
+      ("q 100 12.5 m 190 100 190 180 100 190.3 c 20.7 100 l h W n /Sh sh Q " ++
+        "q 5.5 150 m 60 120 120 199 150 199 c 3 199 l h W n /Ax sh Q") []),
+    ("pattern-stroke", rp "<< /Pattern << /P 5 0 R /Q 6 0 R >> >>"
+      ("/Pattern CS /P SCN 12.5 w 1 j 15.5 20 m 185 60.3 l 30 180 l S " ++
+        "/Q SCN 7 w [9 4] 0 d 1 J 10 100 m 60 190 140 10 195 110 c S")
+      [s!"<< /PatternType 2 /Shading {radial} >>",
+       s!"<< /PatternType 2 /Matrix [0.9 0.2 -0.3 1.1 5 3] /Shading {axial} >>"]),
+    ("pattern-text", rp "<< /Font << /F1 7 0 R >> /Pattern << /P 5 0 R /Q 6 0 R >> >>"
+      ("BT /F1 150 Tf /Pattern cs /P scn 3.5 30.2 Td (A) Tj ET " ++
+        "BT /F1 90 Tf /Q scn 2 Tr /Pattern CS /Q SCN 4 w 95.3 110.6 Td (A) Tj ET")
+      ([s!"<< /PatternType 2 /Shading {radial} >>",
+        s!"<< /PatternType 2 /Shading {axial} >>"] ++ RasterTiling.ttObjs ttf 7)),
+    ("tiling-big-cell", rp "<< /Pattern << /P0 5 0 R >> >>"
+      "/Pattern cs /P0 scn 10.5 10.5 180 180 re f"
+      [RasterTiling.patObj 1 "0 0 250 250" 250
+        ("q 0.5 0 0 0.5 0 0 cm /Sh sh Q q 200.3 0 0 180.7 20.2 30.4 cm " ++ img3 ++ " Q")
+        s!"/Resources << /Shading << /Sh {axial} >> >>"]),
     ("type3", RasterGlyph.type3Page "BT /F3 30 Tf 0 1 0 rg 10.3 20.6 Td [(ABC) -1000 (A)] TJ ET q 0 0.5 -0.5 0 150 20 cm BT /F3 100 Tf (BC) Tj ET Q"),
     ("type3-bitmap", RasterGlyph.bitmapPage) ] ++
   RasterTiling.docCases ttf
@@ -395,7 +419,7 @@ def run : IO Nat := do
       st := st.add s
   let fa ← checkApi subst
   let t1 ← IO.monoMsNow
-  IO.println s!"  region-render: {st.tiles} tiles compared byte for byte, {st.tiles - st.known - st.fails} equal, {st.known} with a known difference, {st.fails + fa} failures ({t1 - t0} ms)"
+  IO.println s!"  region-render: {st.tiles} tiles compared byte for byte, {st.tiles - st.known - st.fails} equal, {st.known} with a known difference (text in shading patterns, mode-B tiling cells), {st.fails + fa} failures ({t1 - t0} ms)"
   return st.fails + fa
 
 end SafePdf.Tests.RegionRender
