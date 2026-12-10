@@ -165,6 +165,11 @@ testing against qpdf (71,854/71,854 objects, 2,450/2,450 pages agree), MuPDF and
 fuzzing (no panics — as the totality proofs predict), the adversarial suite (Bogk cycles,
 bombs, hostile names), a corpus dashboard where regressions block merge, and CI that greps
 the core for forbidden constructs and audits axioms on every build.
+For the unverified layers (C shims, Swift, the linked runtime, the bundle) CI runs
+`scripts/capability-scan.py` (task 17.7): our objects and call sites in the built `viewer`,
+`worker` and `SafePdf.app` may reference no camera, microphone or network API, no such
+library or framework may be linked, and no plist may carry a camera/microphone usage key or
+a device/network entitlement.
 
 ## 3. How this compares
 
