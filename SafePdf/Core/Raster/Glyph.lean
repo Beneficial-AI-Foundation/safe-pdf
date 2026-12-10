@@ -116,6 +116,12 @@ left (`loadType3`), and loads the images and shadings of their glyphs. `renderIt
 glyph run whose source has a loaded Type 3 font with `Type3.renderRun`, each glyph painted by
 the item's cell painter `paint` (so nested Type 3 glyphs and tiling cells share the depth cap
 `Tiling.maxTileDepth`; depth 0 paints paths only).
+
+Task 16.9c (windows of a page, `Fill.Config.page`): a pattern-painted run mask carries the
+rectangle the whole page's mask has (`runMasks`), which `paintAll` gives the shading and tiling
+painters; a cell painter receives the page box of its buffer (`Tiling.CellPainter`), set as
+`Fill.Config.page` for the cell's items (`cellRender`, `cellPainterD`), when the buffer is a
+window's part of a larger layer (mode-B tiling cells, Type 3 glyph layers).
 -/
 
 namespace SafePdf.Core.Raster.Glyph
@@ -1012,35 +1018,83 @@ structure PageFonts where
 def PageFonts.source (pf : PageFonts) (f : FontRef) : Option GlyphSource :=
   (pf.sources.get f).orElse fun _ => pf.fallback
 
+/-- Does a run colour with its pattern use name a loaded shading or tiling pattern? -/
+def PageFonts.isPattern (pf : PageFonts) (c : Color) (u : Option Content.PatternUse) : Bool :=
+  (pf.shadings.patternOf c u).isSome || (pf.tilings.tileOf c u).isSome
+
 /-- **Per-run hook**: the coverage masks of a glyph run inside the device window `win`, in
 painting order, each with its colour, alpha and counted work: the fill (modes 0, 2, 4, 6) then
-the stroke (modes 1, 2, 5, 6); nothing for modes 3 and 7 or a font without outlines. -/
+the stroke (modes 1, 2, 5, 6); nothing for modes 3 and 7 or a font without outlines. Task
+16.9c: in a window of a page (`cfg.page`), a mask painted with a loaded pattern also carries
+the rectangle the whole page's mask ∩ clip (`clip`) has, computed from geometry with the page
+box as the window (`Tiling.clipRectIn`, `Tiling.edgesRect`), so the pattern is anchored as on
+the whole page (`paintAll`); `none` otherwise. -/
 def runMasks (cfg : Fill.Config) (view : Aff) (win : IRect) (pf : PageFonts) (cache : Cache)
-    (r : GlyphRun) : List (Mask × Color × Comp × Nat) × Cache :=
+    (r : GlyphRun) (clip : Content.Clip := []) :
+    List (Mask × Color × Comp × Nat × Option IRect) × Cache :=
   if !r.renderMode.paints then ([], cache) else
   match pf.source r.font with
   | .none => ([], cache)
   | some gs =>
     let (dp, cache) := runPath cfg view (pf.fonts.get r.font) (Text.fontKey r.font) gs r cache
     if dp.size = 0 then ([], cache) else
-    let fillM : List (Mask × Color × Comp × Nat) :=
+    -- the whole page's clip rectangle and clip window (in window coordinates)
+    let pc : Option (Option IRect × IRect) := cfg.page.map fun P =>
+      let c := Tiling.clipRectIn cfg view P clip
+      (c, Tiling.clipWindowIn P c)
+    let fillM : List (Mask × Color × Comp × Nat × Option IRect) :=
       if TextRenderMode.fills r.renderMode then
-        let groups :=
-          if (pf.shadings.patternOf r.fill.color r.fill.pattern).isNone &&
-              (pf.tilings.tileOf r.fill.color r.fill.pattern).isNone then columnGroups dp
-          else #[dp]
-        groups.toList.map fun g =>
-          let f := fillEdgesCounted (flatten cfg win g) .nonzero win cfg
-          (f.1, r.fill.color, r.fill.alpha, f.2)
+        if !pf.isPattern r.fill.color r.fill.pattern then
+          (columnGroups dp).toList.map fun g =>
+            let f := fillEdgesCounted (flatten cfg win g) .nonzero win cfg
+            (f.1, r.fill.color, r.fill.alpha, f.2, none)
+        else
+          let f := fillEdgesCounted (flatten cfg win dp) .nonzero win cfg
+          let mkp := pc.map fun (c, w) =>
+            Tiling.combineRect (Tiling.edgesRect (flatten cfg w dp) w) c
+          [(f.1, r.fill.color, r.fill.alpha, f.2, mkp)]
       else []
-    let strokeM : List (Mask × Color × Comp × Nat) :=
+    let strokeM : List (Mask × Color × Comp × Nat × Option IRect) :=
       if TextRenderMode.strokes r.renderMode then
         let geo := Stroke.Geo.make (Stroke.userToSub view r.stroke.ctm)
           (Fixed.toRat r.stroke.line.width) cfg
         let es := Stroke.strokeDPath cfg geo r.stroke.line dp
-        [(fillEdges es .nonzero win cfg, r.stroke.color, r.stroke.alpha, 0)]
+        let mkp := if !pf.isPattern r.stroke.color r.stroke.pattern then none else
+          pc.map fun (c, w) => Tiling.combineRect (Tiling.edgesRect es w) c
+        [(fillEdges es .nonzero win cfg, r.stroke.color, r.stroke.alpha, 0, mkp)]
       else []
     (fillM ++ strokeM, cache)
+
+/-- **Whole pages are untouched by task 16.9c**: without a page box (a whole page, or a buffer
+of its own), no run mask carries a page rectangle, so `paintAll` calls the pattern painters
+exactly as before. -/
+theorem runMasks_page_none (cfg : Fill.Config) (view : Aff) (win : IRect) (pf : PageFonts)
+    (cache : Cache) (r : GlyphRun) (clip : Content.Clip) (h : cfg.page = none) :
+    ∀ x ∈ (runMasks cfg view win pf cache r clip).1, x.2.2.2.2 = none := by
+  intro x hx
+  unfold runMasks at hx
+  simp only [h, Option.map_none] at hx
+  split at hx
+  · simp at hx
+  · split at hx
+    · simp at hx
+    · split at hx
+      · simp at hx
+      · simp only [List.mem_append] at hx
+        rcases hx with hx | hx
+        · split at hx
+          · split at hx
+            · simp only [List.mem_map] at hx
+              obtain ⟨_, _, rfl⟩ := hx
+              rfl
+            · simp only [List.mem_singleton] at hx
+              subst hx; rfl
+          · simp at hx
+        · split at hx
+          · simp only [List.mem_singleton] at hx
+            subst hx
+            split <;> rfl
+          · simp at hx
 
 /-! ## 5. Pages -/
 
@@ -1062,19 +1116,23 @@ mask whose colour is a pattern colour that `look` resolves to a loaded shading p
 7.3f: pattern-coloured text) is painted with the pattern through mask ∩ clip
 (`Shading.paintPattern`); one that `tl` resolves to a loaded tiling pattern (task 7.3h2) is
 painted with the tiling through mask ∩ clip (`Tiling.paintTilingMask`, cells by `paint`);
-every other mask with its flat colour. -/
+every other mask with its flat colour. A mask's rectangle on the whole page (`runMasks`, task
+16.9c; `none` for a whole page) goes to both pattern painters, so a window paints what the
+page does. -/
 def paintAll (cfg : Fill.Config) (m : Aff) (W H : Nat)
     (look : Color → Option (Shading.Pattern × Matrix))
     (tl : Color → Option (Tiling.Tiling × Aff × Color)) (paint : Tiling.CellPainter)
     (cm : Option Mask) (cc : Clip.ClipCache)
-    (s : Nat) (st : Clip.RState) : List (Mask × Color × Comp × Nat) → Clip.RState
+    (s : Nat) (st : Clip.RState) : List (Mask × Color × Comp × Nat × Option IRect) → Clip.RState
   | [] => { st with cache := cc, steps := st.steps + s }
-  | (mk, col, a, w) :: rest =>
+  | (mk, col, a, w, mkp) :: rest =>
     let st' := match look col with
-      | some (pat, base) => Shading.paintPattern cfg m W H st pat base (Clip.combine mk cm) a cc (s + w)
+      | some (pat, base) =>
+        Shading.paintPattern cfg m W H st pat base (Clip.combine mk cm) a cc (s + w) mkp
       | none =>
         match tl col with
-        | some (tp, pm, uc) => Tiling.paintTilingMask paint m W H st tp pm uc cm mk a cc (s + w) cfg.page
+        | some (tp, pm, uc) =>
+          Tiling.paintTilingMask paint m W H st tp pm uc cm mk a cc (s + w) cfg.page mkp
         | none => Clip.paintMask W H st cm mk col a cc (s + w)
     paintAll cfg m W H look tl paint cm cc 0 st' rest
 
@@ -1102,7 +1160,7 @@ def renderItemWith (cfg : Fill.Config) (m : Aff) (W H : Nat) (stroke : Clip.Stro
       { st with rs := q.1, t3 := q.2 }
     | .none =>
     let c := Clip.clipMaskC cfg m W H st.rs.cache clip
-    let (ms, cache) := runMasks cfg m (Clip.itemWindow W H c.1) pf st.cache r
+    let (ms, cache) := runMasks cfg m (Clip.itemWindow W H c.1) pf st.cache r clip
     let rs := paintAll cfg m W H (runPattern pf.shadings r) (runTiling pf.tilings r) paint
       c.1 c.2.1 c.2.2 st.rs ms
     { st with rs, cache }
@@ -1128,16 +1186,16 @@ theorem paintAll_size (cfg : Fill.Config) (m : Aff) (W H : Nat)
     (look : Color → Option (Shading.Pattern × Matrix))
     (tl : Color → Option (Tiling.Tiling × Aff × Color)) (paint : Tiling.CellPainter)
     (cm : Option Mask) (cc : Clip.ClipCache) :
-    ∀ (s : Nat) (st : Clip.RState) (l : List (Mask × Color × Comp × Nat)),
+    ∀ (s : Nat) (st : Clip.RState) (l : List (Mask × Color × Comp × Nat × Option IRect)),
       (paintAll cfg m W H look tl paint cm cc s st l).buf.size = st.buf.size
   | _, _, [] => rfl
-  | s, st, (mk, col, a, w) :: rest => by
+  | s, st, (mk, col, a, w, mkp) :: rest => by
     simp only [paintAll]
     rw [paintAll_size cfg m W H look tl paint cm cc 0 _ rest]
     split
-    · exact Shading.paintPattern_size _ _ _ _ _ _ _ _ _ _ _
+    · exact Shading.paintPattern_size _ _ _ _ _ _ _ _ _ _ _ _
     · split
-      · exact Tiling.paintTilingMask_size _ _ _ _ _ _ _ _ _ _ _ _ _ _
+      · exact Tiling.paintTilingMask_size _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
       · simp only [Clip.paintMask, Clip.composite_size]
 
 /-- One item preserves the buffer size, whatever the cell painter. -/
@@ -1209,22 +1267,28 @@ def painterWith (cfg : Fill.Config) (m : Aff) (W H : Nat) (paintItem : TState �
 /-- **A full cell painter** (task 7.3h2) from an item painter: the cell's items (shadings
 lifted, as on the page) through the transparency driver (`Transparency.renderTx`, a fresh
 `TState` on the given buffer, the cell's own `w × h` layers and soft masks), each item painted
-by `paintItem Tc w h`. Returns the buffer and the counted work. -/
-def cellRender (cfg : Fill.Config) (paintItem : Aff → Nat → Nat → TState → DisplayItem → TState) :
-    Tiling.CellPainter := fun Tc w h b items =>
+by `paintItem pb Tc w h`, `pb` the buffer's page box (task 16.9c, `Tiling.CellPainter`).
+Returns the buffer and the counted work. -/
+def cellRender (cfg : Fill.Config)
+    (paintItem : Option IRect → Aff → Nat → Nat → TState → DisplayItem → TState) :
+    Tiling.CellPainter := fun pb Tc w h b items =>
   let st := (liftSh Transparency.maxMaskDepth items).foldl
-    (Transparency.renderTx (painterWith cfg Tc w h (paintItem Tc w h)) w h Transparency.maxMaskDepth)
+    (Transparency.renderTx (painterWith { cfg with page := pb } Tc w h (paintItem pb Tc w h)) w h
+      Transparency.maxMaskDepth)
     { rs := { buf := b } }
   (st.rs.buf, st.rs.steps)
 
 /-- **The cell painter at tiling depth `d`** (task 7.3h2): at depth `k + 1`, the cell's items
 are painted with the full item painter (`renderItemWith`: paths, text, images, shadings,
 transparency), whose own tiling patterns are painted at depth `k`; at depth 0, paths only
-(`Tiling.pathPainter`: patterns there paint mid grey). Structural recursion on the depth. -/
+(`Tiling.pathPainter`: patterns there paint mid grey). Structural recursion on the depth. The
+cell's items are painted with the buffer's page box as `Fill.Config.page` (task 16.9c: a part of
+a larger layer, mode-B tiling cells and Type 3 glyph layers cut by a window). -/
 def cellPainterD (cfg : Fill.Config) (stroke : Clip.StrokeFn) (pf : PageFonts) :
     Nat → Tiling.CellPainter
   | 0 => Tiling.pathPainter cfg
-  | k + 1 => cellRender cfg fun Tc w h => renderItemWith cfg Tc w h stroke pf (cellPainterD cfg stroke pf k)
+  | k + 1 => cellRender cfg fun pb Tc w h =>
+    renderItemWith { cfg with page := pb } Tc w h stroke pf (cellPainterD cfg stroke pf k)
 
 /-- Render one display item (`renderItemWith`, tiling cells painted at depth
 `Tiling.maxTileDepth`). -/
@@ -1262,8 +1326,9 @@ theorem painterG_lawful (cfg : Fill.Config) (m : Aff) (W H : Nat) (stroke : Clip
 /-- **A cell painter keeps the cell buffer's size** (task 7.3h2; `4 · w · h` in, `4 · w · h`
 out), at every depth. -/
 theorem cellPainterD_size (cfg : Fill.Config) (stroke : Clip.StrokeFn) (pf : PageFonts) (d : Nat)
-    (Tc : Aff) (w h : Nat) (b : ByteArray) (items : DisplayList) (hb : b.size = 4 * w * h) :
-    (cellPainterD cfg stroke pf d Tc w h b items).1.size = 4 * w * h := by
+    (pb : Option IRect) (Tc : Aff) (w h : Nat) (b : ByteArray) (items : DisplayList)
+    (hb : b.size = 4 * w * h) :
+    (cellPainterD cfg stroke pf d pb Tc w h b items).1.size = 4 * w * h := by
   cases d with
   | zero =>
     simp only [cellPainterD, Tiling.pathPainter]
@@ -1272,9 +1337,11 @@ theorem cellPainterD_size (cfg : Fill.Config) (stroke : Clip.StrokeFn) (pf : Pag
     simp only [cellPainterD, cellRender]
     exact Transparency.renderTx_items_size _
       ({ buf_setBuf := fun _ _ => rfl, tx_setBuf := fun _ _ => rfl, buf_setTx := fun _ _ => rfl,
-         tx_setTx := fun _ _ => rfl, paint_size := renderItemWith_size cfg Tc w h stroke pf _,
-         paint_tx := renderItemWith_tx cfg Tc w h stroke pf _ } :
-        (painterWith cfg Tc w h (renderItemWith cfg Tc w h stroke pf (cellPainterD cfg stroke pf k))).Lawful)
+         tx_setTx := fun _ _ => rfl,
+         paint_size := renderItemWith_size { cfg with page := pb } Tc w h stroke pf _,
+         paint_tx := renderItemWith_tx { cfg with page := pb } Tc w h stroke pf _ } :
+        (painterWith { cfg with page := pb } Tc w h
+          (renderItemWith { cfg with page := pb } Tc w h stroke pf (cellPainterD cfg stroke pf k))).Lawful)
       _ _ _ _ _ (by simp [painterWith]; exact hb) rfl
 
 /-- Render a display list (paths and glyph runs) onto a white `W × H` page through `m`. -/

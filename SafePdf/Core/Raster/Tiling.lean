@@ -63,7 +63,9 @@ opacity mean α) — the perceptual average of a tiny, dense pattern.
 or a few times; MuPDF also draws such cells instance by instance): each instance is rendered
 separately at its exact position into a layer covering only its visible part
 (`devRect ∩ wr`), at most `maxDirectTiles` instances; beyond that, mid grey (the pre-7.3g
-fallback).
+fallback). In a window of a page (task 16.9c) the visible part is a part of the layer the whole
+page renders: the cell painter gets that layer's rectangle as its page box (`CellPainter`,
+`cellLayer`), and the cap counts the whole page's instances.
 
 Nothing is painted for a singular matrix, a zero step, an empty `/BBox` or an empty cell.
 
@@ -433,13 +435,17 @@ structure Layer where
   /-- Premultiplied RGBA bytes. -/
   data : ByteArray
 
-/-- A cell renderer: pattern space → cell-buffer matrix, buffer width and height, the
-initial opaque RGBA buffer, the cell items ↦ the painted buffer and the counted work. -/
-abbrev CellPainter := Aff → Nat → Nat → ByteArray → DisplayList → ByteArray × Nat
+/-- A cell renderer: the buffer's page box (task 16.9c: `Fill.Config.page` for the cell's
+items; `none` when the buffer is the whole layer, `some P` when it is a part of the layer the
+whole page renders, `P` that layer's rectangle in the buffer's coordinates), pattern space →
+cell-buffer matrix, buffer width and height, the initial opaque RGBA buffer, the cell items ↦
+the painted buffer and the counted work. -/
+abbrev CellPainter := Option IRect → Aff → Nat → Nat → ByteArray → DisplayList → ByteArray × Nat
 
 /-- The path-only cell painter (`Clip.renderItem` with the default stroker). -/
-def pathPainter (cfg : Config) : CellPainter := fun m W H b items =>
-  let st := items.foldl (Clip.renderItem cfg m W H Clip.defaultStroke) { buf := b }
+def pathPainter (cfg : Config) : CellPainter := fun pb m W H b items =>
+  let st := items.foldl (Clip.renderItem { cfg with page := pb } m W H Clip.defaultStroke)
+    { buf := b }
   (st.buf, st.steps)
 
 /-- An opaque black RGBA buffer. -/
@@ -465,16 +471,35 @@ def layerLoop (wb bb : ByteArray) (uc : Option (Nat × Nat × Nat)) :
       |>.push (UInt8.ofNat a)
     layerLoop wb bb uc n (i + 1) acc
 
+/-- The page box a cell painter gets for the part `r` of a layer whose whole rectangle is
+`rp` (`cellLayer`): `rp` in `r`'s coordinates, `none` when there is no larger layer or `r` is
+all of it. -/
+def layerBox (r : IRect) : Option IRect → Option IRect
+  | none => none
+  | some rp => if rp = r then none else
+    some ⟨rp.x0 - r.x0, rp.y0 - r.y0, rp.x1 - r.x0, rp.y1 - r.y0⟩
+
+/-- Without a larger layer, the painter gets no page box (a buffer of its own). -/
+theorem layerBox_none (r : IRect) : layerBox r none = none := rfl
+
+/-- A part that is the whole layer gets no page box either. -/
+theorem layerBox_self (r : IRect) : layerBox r (some r) = none := by
+  simp [layerBox]
+
 /-- **Render a cell layer** over the device rectangle `r` through `T` (pattern space →
 device): two renders (white and black backdrops); the layer's rectangle is the only clip
-(as MuPDF's tile pixmap). Returns the layer and the counted work. -/
+(as MuPDF's tile pixmap). `rp` (task 16.9c): the rectangle the whole page's layer has, when
+`r` is only the part of it a window shows (`none`: `r` is the whole layer); the painter is
+then given that rectangle in the buffer's coordinates as its page box, so the part is the
+same crop of the whole layer. Returns the layer and the counted work. -/
 def cellLayer (paint : CellPainter) (T : Aff) (pat : Tiling)
-    (uc : Option (Nat × Nat × Nat)) (r : IRect) : Layer × Nat :=
+    (uc : Option (Nat × Nat × Nat)) (r : IRect) (rp : Option IRect := none) : Layer × Nat :=
   let w := r.width
   let h := r.height
   let Tc := T * Aff.translate (-(r.x0 : Rat)) (-(r.y0 : Rat))
-  let wb := paint Tc w h (Clip.whiteBuf w h) pat.items
-  let bb := paint Tc w h (blackBuf w h) pat.items
+  let pb := layerBox r rp
+  let wb := paint pb Tc w h (Clip.whiteBuf w h) pat.items
+  let bb := paint pb Tc w h (blackBuf w h) pat.items
   let data := layerLoop wb.1 bb.1 uc (w * h) 0 (ByteArray.mk (Array.mkEmpty (4 * w * h)))
   (⟨r.x0, r.y0, w, h, data⟩, wb.2 + bb.2 + w * h)
 
@@ -687,17 +712,27 @@ theorem modeA_size (paint : CellPainter) (W : Nat) (T : Aff) (pat : Tiling)
       (fun acc i j h => by simp only [blit_size]; exact h) _ rfl
   · simp only [meanFill_size]
 
-/-- Mode B: render each instance (at most `maxDirectTiles`) over its visible part. -/
+/-- Mode B: render each instance (at most `maxDirectTiles`) over its visible part. `cnt`:
+the instance count the cap is checked against (the whole page's, task 16.9c; `rng`'s own for a
+whole page). `wrp` (task 16.9c): in a window, the whole page's paint window (its mask
+rectangle ∩ the page box) in the window's coordinates; an instance is then rendered over its
+visible part of the whole page's layer (`cellLayer`'s `rp`), so its images and shadings step
+as on the whole page. -/
 def modeB (paint : CellPainter) (W : Nat) (T : Aff) (pat : Tiling)
     (uc : Option (Nat × Nat × Nat)) (wr : IRect) (mk : Mask) (al : Nat)
-    (rng : Int × Nat × Int × Nat) (b : ByteArray) : ByteArray × Nat :=
+    (rng : Int × Nat × Int × Nat) (cnt : Nat) (wrp : Option IRect) (b : ByteArray) :
+    ByteArray × Nat :=
   let (i0, ni, j0, nj) := rng
-  if ni * nj ≤ maxDirectTiles then
+  if cnt ≤ maxDirectTiles then
     forTiles i0 j0 ni nj (fun (acc : ByteArray × Nat) i j =>
       let Tij := Aff.translate (i * pat.xstep) (j * pat.ystep) * T
-      let r := (devRect Tij (bboxQ pat)).inter wr
+      let dr := devRect Tij (bboxQ pat)
+      let rp := wrp.map dr.inter
+      let r := match rp with
+        | some q => (dr.inter wr).inter q
+        | none => dr.inter wr
       if r.width = 0 ∨ r.height = 0 then acc else
-      let (L, s) := cellLayer paint Tij pat uc r
+      let (L, s) := cellLayer paint Tij pat uc r rp
       let q := blit W wr mk al L 0 0 acc.1
       (q.1, acc.2 + s + q.2)) (b, 0)
   else
@@ -706,15 +741,14 @@ def modeB (paint : CellPainter) (W : Nat) (T : Aff) (pat : Tiling)
 /-- `modeB` preserves the buffer size. -/
 theorem modeB_size (paint : CellPainter) (W : Nat) (T : Aff) (pat : Tiling)
     (uc : Option (Nat × Nat × Nat)) (wr : IRect) (mk : Mask) (al : Nat)
-    (rng : Int × Nat × Int × Nat) (b : ByteArray) :
-    (modeB paint W T pat uc wr mk al rng b).1.size = b.size := by
+    (rng : Int × Nat × Int × Nat) (cnt : Nat) (wrp : Option IRect) (b : ByteArray) :
+    (modeB paint W T pat uc wr mk al rng cnt wrp b).1.size = b.size := by
   unfold modeB; simp only
   split
   · refine forTiles_inv (fun acc : ByteArray × Nat => acc.1.size = b.size) _ _ _ _ _ ?_ _ rfl
     intro acc i j h
-    split
-    · exact h
-    · simp only [blit_size]; exact h
+    repeat' split
+    all_goals first | exact h | (simp only [blit_size]; exact h)
   · exact Clip.composite_size _ _ _ _ _ _ _
 
 /-- The instance count of a tile range. -/
@@ -739,14 +773,17 @@ def renderTiling (paint : CellPainter) (m : Aff) (W H : Nat) (st : Clip.RState)
   let ca := cr.width * cr.height
   if ca = 0 then st else
   let uc := uncolored pat color
-  let cnt := match P, mkp with
-    | some pb, some r => rangeCount (tileRange T pat (r.inter pb))
-    | _, _ => rangeCount rng
+  let wrp : Option IRect := match P, mkp with
+    | some pb, some r => some (r.inter pb)
+    | _, _ => none
+  let cnt := match wrp with
+    | some q => rangeCount (tileRange T pat q)
+    | none => rangeCount rng
   let (ox, oy) : Int × Int := match P with
     | some pb => (-pb.x0, -pb.y0)
     | none => (0, 0)
   let r := if ca ≤ maxCellPixels then modeA paint W T pat uc cr wr mk alpha rng cnt ox oy st.buf
-    else modeB paint W T pat uc wr mk alpha rng st.buf
+    else modeB paint W T pat uc wr mk alpha rng cnt wrp st.buf
   { st with buf := r.1, steps := st.steps + r.2 }
 
 /-- Painting a tiling pattern preserves the buffer size. -/
@@ -763,7 +800,7 @@ theorem renderTiling_size (paint : CellPainter) (m : Aff) (W H : Nat)
       · rfl
       · split
         · exact modeA_size _ _ _ _ _ _ _ _ _ _ _ _ _ _
-        · exact modeB_size _ _ _ _ _ _ _ _ _ _
+        · exact modeB_size _ _ _ _ _ _ _ _ _ _ _ _
 
 /-- The whole page's rectangle of a fill mask `fill ∩ clip` in a window with page box `P`
 (task 16.9b; `Clip.combine (Clip.fillCounted …) (Clip.clipMaskC …)` on the page). -/
@@ -826,20 +863,22 @@ theorem renderTilingStroke_size (cfg : Config) (paint : CellPainter) (stroke : C
 
 /-- **Paint a coverage mask with a tiling pattern** (task 7.3h2: pattern-coloured text): the
 mask `mk` ∩ the clip mask `cm`, then `renderTiling`; `cc`/`s`: the clip cache and the work
-already counted (as `Clip.paintMask`). `P`: the window's page box (`Fill.Config.page`); the
-whole page's mask rectangle is not known here, so the caps use the window's instance count. -/
+already counted (as `Clip.paintMask`). `P`: the window's page box (`Fill.Config.page`); `mkp`
+(task 16.9c): the rectangle the whole page's `mk ∩ cm` has (`Glyph.runMasks`), so the caps
+and mode B's layers follow the whole page (`none`: the window's own). -/
 def paintTilingMask (paint : CellPainter) (m : Aff) (W H : Nat) (st : Clip.RState) (pat : Tiling)
     (pm : Aff) (color : Color) (cm : Option Mask) (mk : Mask) (alpha : Comp) (cc : Clip.ClipCache)
-    (s : Nat) (P : Option IRect := none) : Clip.RState :=
+    (s : Nat) (P : Option IRect := none) (mkp : Option IRect := none) : Clip.RState :=
   let mk := Clip.combine mk cm
   renderTiling paint m W H { st with cache := cc, steps := st.steps + s + mk.area } pat pm color mk
-    (Clip.compByte alpha) P
+    (Clip.compByte alpha) P mkp
 
 /-- Painting a mask with a tiling pattern preserves the buffer size. -/
 theorem paintTilingMask_size (paint : CellPainter) (m : Aff) (W H : Nat) (st : Clip.RState)
     (pat : Tiling) (pm : Aff) (color : Color) (cm : Option Mask) (mk : Mask) (alpha : Comp)
-    (cc : Clip.ClipCache) (s : Nat) (P : Option IRect := none) :
-    (paintTilingMask paint m W H st pat pm color cm mk alpha cc s P).buf.size = st.buf.size := by
+    (cc : Clip.ClipCache) (s : Nat) (P : Option IRect := none) (mkp : Option IRect := none) :
+    (paintTilingMask paint m W H st pat pm color cm mk alpha cc s P mkp).buf.size =
+      st.buf.size := by
   unfold paintTilingMask
   exact renderTiling_size ..
 

@@ -80,11 +80,22 @@ subtracts `ox` (`ox` the window's page column) and checks its caps against the w
 instance count. Tiling cells and Type 3 glyphs are buffers of their own: `Glyph.renderItemG`
 gives their painter `page := none`.
 
-Two cases are not covered (they need `Glyph.lean`; suite `region-render` records them, scoped
-to their items): text in a shading-pattern colour (`Glyph.paintAll` does not pass the run
-mask's page rectangle to `Shading.paintPattern`), and tiling cells above
-`Tiling.maxCellPixels` (mode B renders each instance over its visible part, and the cell
-painter has no page box), when the cell holds images or shadings.
+## The last painter paths (task 16.9c)
+
+* Text in a shading- or tiling-pattern colour: `Glyph.runMasks` computes each pattern-painted
+  run mask's whole-page rectangle (mask ∩ clip, with the page box as the window) and
+  `Glyph.paintAll` passes it to `Shading.paintPattern` and `Tiling.paintTilingMask` (whose
+  caps then count the whole page's instances).
+* A cell buffer that is only a part of the layer the whole page renders gets that layer's
+  rectangle as its page box (`Tiling.CellPainter`'s first argument, `Tiling.cellLayer`'s `rp`;
+  `Glyph.cellRender` sets `Fill.Config.page` from it): tiling cells above
+  `Tiling.maxCellPixels` (mode B renders each instance over its visible part; its cap counts the
+  whole page's instances) and Type 3 glyph layers cut by the window (`Type3.drawGlyph`, which
+  also checks the layer cap on the whole layer).
+* Type 3 image glyphs drawn by `Type3.placeNoFit` start their rows at the whole page's column
+  (`Image.rowLoopAt` anchored at the whole page's clip window).
+
+Suite `region-render` accepts no difference.
 -/
 
 namespace SafePdf.Core.Raster.Region

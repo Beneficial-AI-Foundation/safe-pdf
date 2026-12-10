@@ -180,8 +180,9 @@ by a rounded increment, so where a row starts matters to the last bit. In a wind
 (`Fill.Config.page`), `renderImage` passes the whole page's clip window
 (`Tiling.itemWindowIn`, from the clip's geometry) to `place`, whose rows (`rowLoopAt`) start
 exactly at the column where the whole page's rows start and step to the window's first pixel:
-a window paints the whole page's values. `rowLoop` (a buffer of its own: whole pages, Type 3
-glyphs) anchors at the visited rectangle itself.
+a window paints the whole page's values. `rowLoop` (a buffer of its own) anchors at the
+visited rectangle itself; Type 3 image glyphs (`Type3.placeNoFit`, task 16.9c) anchor as
+`place` does.
 -/
 
 namespace SafePdf.Core.Raster.Image
@@ -2186,8 +2187,7 @@ theorem rowLoopAt_size (P : Plan) (cd : ByteArray) (W : Nat) (A : Aff) (r : IRec
   | fuel + 1, y, buf => by
     simp only [rowLoopAt]; rw [rowLoopAt_size P cd W A r ax cx cy cw fuel, colLoop_size]
 
-/-- `rowLoopAt` anchored at the rectangle's own left column (a buffer of its own: a whole
-page, a Type 3 glyph). -/
+/-- `rowLoopAt` anchored at the rectangle's own left column (a buffer of its own). -/
 def rowLoop (P : Plan) (cd : ByteArray) (W : Nat) (A : Aff) (r : IRect) (cx cy : Int)
     (cw : Nat) (fuel : Nat) (y : Int) (buf : ByteArray) : ByteArray :=
   rowLoopAt P cd W A r r.x0 cx cy cw fuel y buf
