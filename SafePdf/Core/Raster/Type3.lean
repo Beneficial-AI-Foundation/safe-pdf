@@ -67,6 +67,13 @@ for the page by (font, code, scale, sub-pixel phase) (`GlyphCache`, task 7.3l, h
 Layers larger than `maxGlyphLayerPixels` are not drawn (degradation, never an error).
 `renderRun_size`: the page buffer keeps its size.
 
+**Windows of a page** (task 16.9c, `Fill.Config.page`): `renderRun` computes the whole page's
+clip window (`Tiling.itemWindowIn`); a glyph layer cut by the window is rendered as that part
+of the whole page's layer (the cell painter gets the whole layer's rectangle as its page box,
+`Tiling.cellLayer`), its cap checked on the whole layer, and image glyphs drawn by
+`placeNoFit` start their rows at the whole page's column, so a window paints the whole page's
+pixels.
+
 ## Gaps
 
 * The glyph bitmap cache holds image glyphs only (page-wide; tiling cells start their own);
@@ -415,7 +422,8 @@ draw device does not grid-fit images while it renders a Type 3 glyph
 every small glyph bitmap outward to whole pixels would embolden bitmap fonts. Otherwise the
 same steps as `Image.place` (smooth): area-averaging downscale, then the sampling plan. -/
 def placeNoFit (cap W H : Nat) (pm0 : Image.Pixmap) (dev : Aff) (cm : Option Mask)
-    (rgb : Nat × Nat × Nat) (alpha : Nat) (buf : ByteArray) : ByteArray × Nat :=
+    (rgb : Nat × Nat × Nat) (alpha : Nat) (buf : ByteArray) (pw : Option IRect) :
+    ByteArray × Nat :=
   if dev.det = 0 then (buf, 0) else
   let down := Image.downscales cap pm0 dev true
   let pm := if down then
@@ -424,22 +432,23 @@ def placeNoFit (cap W H : Nat) (pm0 : Image.Pixmap) (dev : Aff) (cm : Option Mas
     else pm0
   let A := Aff.inv dev * ⟨(pm.w : Rat), 0, 0, -(pm.h : Rat), 0, (pm.h : Rat)⟩
   let r := Image.placeRect W H dev cm
+  let ax := match pw with | some w => ((Image.deviceBox dev).inter w).x0 | none => r.x0
   let P := Image.mkPlan pm dev A cm rgb alpha true
   let cd := match cm with | some c => c.data | none => ByteArray.empty
   let cx := match cm with | some c => c.x0 | none => 0
   let cy := match cm with | some c => c.y0 | none => 0
   let cw := match cm with | some c => c.w | none => 0
-  (Image.rowLoop P cd W A r cx cy cw r.height r.y0 buf,
+  (Image.rowLoopAt P cd W A r ax cx cy cw r.height r.y0 buf,
     r.width * r.height + if down then pm0.w * pm0.h else 0)
 
 /-- `placeNoFit` preserves the buffer size. -/
 theorem placeNoFit_size (cap W H : Nat) (pm : Image.Pixmap) (dev : Aff) (cm : Option Mask)
-    (rgb : Nat × Nat × Nat) (alpha : Nat) (buf : ByteArray) :
-    (placeNoFit cap W H pm dev cm rgb alpha buf).1.size = buf.size := by
+    (rgb : Nat × Nat × Nat) (alpha : Nat) (buf : ByteArray) (pw : Option IRect) :
+    (placeNoFit cap W H pm dev cm rgb alpha buf pw).1.size = buf.size := by
   unfold placeNoFit
   split
   · rfl
-  · exact Image.rowLoop_size _ _ _ _ _ _ _ _ _ _ _
+  · exact Image.rowLoopAt_size _ _ _ _ _ _ _ _ _ _ _ _
 
 /-! ### Axis-aligned stencils: exact area coverage
 
@@ -707,74 +716,87 @@ def stencilCoverage (pm : Image.Pixmap) (dec : Option StencilSrc) (dev : Aff) : 
 
 /-- Draw one image of an image glyph through `dev` (image space → device) given its coverage
 mask `mk?` (`stencilCoverage`, possibly from the glyph cache): the mask composited through the
-clip mask `cm` with colour `uc` and alpha `al`; without one, the image by `placeNoFit`. -/
+clip mask `cm` with colour `uc` and alpha `al`; without one, the image by `placeNoFit` (`pw`:
+in a window of a page, the whole page's clip window, task 16.9c). -/
 def drawImageWith (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat)
-    (pm : Image.Pixmap) (dev : Aff) (mk? : Option Mask) (b : ByteArray) : ByteArray × Nat :=
+    (pm : Image.Pixmap) (dev : Aff) (mk? : Option Mask) (pw : Option IRect) (b : ByteArray) :
+    ByteArray × Nat :=
   match mk? with
   | some mk =>
     let r := (IRect.inter ⟨mk.x0, mk.y0, mk.x0 + mk.w, mk.y0 + mk.h⟩ (Clip.itemWindow W H cm))
     (Clip.composite b W mk cm r uc al, mk.w * mk.h)
-  | none => placeNoFit cap W H pm dev cm uc al b
+  | none => placeNoFit cap W H pm dev cm uc al b pw
 
 /-- `drawImageWith` preserves the buffer size. -/
 theorem drawImageWith_size (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat)
-    (pm : Image.Pixmap) (dev : Aff) (mk? : Option Mask) (b : ByteArray) :
-    (drawImageWith cap W H cm al uc pm dev mk? b).1.size = b.size := by
+    (pm : Image.Pixmap) (dev : Aff) (mk? : Option Mask) (pw : Option IRect) (b : ByteArray) :
+    (drawImageWith cap W H cm al uc pm dev mk? pw b).1.size = b.size := by
   unfold drawImageWith
   split
   · exact Clip.composite_size _ _ _ _ _ _ _
-  · exact placeNoFit_size _ _ _ _ _ _ _ _ _
+  · exact placeNoFit_size _ _ _ _ _ _ _ _ _ _
 
 /-- Draw one image of an image glyph through `dev` (image space → device): a stencil by its
 coverage mask (`stencilCoverage`: MuPDF's scaler, else the exact area filter), anything else
 by `placeNoFit` (`drawImageWith`). `dec`: the stencil's `/Decode` kind. -/
 def drawImage (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat)
-    (pm : Image.Pixmap) (dec : Option StencilSrc) (dev : Aff) (b : ByteArray) : ByteArray × Nat :=
-  let q := drawImageWith cap W H cm al uc pm dev (stencilCoverage pm dec dev) b
+    (pm : Image.Pixmap) (dec : Option StencilSrc) (dev : Aff) (pw : Option IRect) (b : ByteArray) :
+    ByteArray × Nat :=
+  let q := drawImageWith cap W H cm al uc pm dev (stencilCoverage pm dec dev) pw b
   (q.1, q.2 + pm.w * pm.h)
 
 /-- `drawImage` preserves the buffer size. -/
 theorem drawImage_size (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat)
-    (pm : Image.Pixmap) (dec : Option StencilSrc) (dev : Aff) (b : ByteArray) :
-    (drawImage cap W H cm al uc pm dec dev b).1.size = b.size :=
-  drawImageWith_size _ _ _ _ _ _ _ _ _ _
+    (pm : Image.Pixmap) (dec : Option StencilSrc) (dev : Aff) (pw : Option IRect) (b : ByteArray) :
+    (drawImage cap W H cm al uc pm dec dev pw b).1.size = b.size :=
+  drawImageWith_size _ _ _ _ _ _ _ _ _ _ _
 
 /-- Draw the images of an image glyph (`T3Glyph.images`) through `T` (glyph → device):
 each by `drawImage` with its CTM × `T`, the clip mask `cm`, stencil colour `uc`, alpha `al`. -/
 def drawImages (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat) (T : Aff)
-    (imgs : List (Image.Pixmap × Matrix × Option StencilSrc)) (acc : ByteArray × Nat) :
-    ByteArray × Nat :=
+    (pw : Option IRect) (imgs : List (Image.Pixmap × Matrix × Option StencilSrc))
+    (acc : ByteArray × Nat) : ByteArray × Nat :=
   imgs.foldl (fun acc (pm, ctm, dec) =>
-    let q := drawImage cap W H cm al uc pm dec (Aff.ofMatrix ctm * T) acc.1
+    let q := drawImage cap W H cm al uc pm dec (Aff.ofMatrix ctm * T) pw acc.1
     (q.1, acc.2 + q.2)) acc
 
 /-- `drawImages` preserves the buffer size. -/
 theorem drawImages_size (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat)
-    (T : Aff) (imgs : List (Image.Pixmap × Matrix × Option StencilSrc)) :
-    ∀ (acc : ByteArray × Nat), (drawImages cap W H cm al uc T imgs acc).1.size = acc.1.size := by
+    (T : Aff) (pw : Option IRect) (imgs : List (Image.Pixmap × Matrix × Option StencilSrc)) :
+    ∀ (acc : ByteArray × Nat), (drawImages cap W H cm al uc T pw imgs acc).1.size = acc.1.size := by
   induction imgs with
   | nil => intro acc; rfl
   | cons x rest ih =>
     intro acc
     simp only [drawImages, List.foldl_cons] at ih ⊢
-    rw [ih]; exact drawImage_size _ _ _ _ _ _ _ _ _ _
+    rw [ih]; exact drawImage_size _ _ _ _ _ _ _ _ _ _ _
 
 /-- **Draw one glyph instance** with glyph → device matrix `T` into the page buffer `b`
 (`W × H`): an image glyph by `drawImages` (cap `cap`); otherwise its layer (cell painter
 `paint`) over its device box ∩ `win`, blitted through the clip mask `cm` (or full coverage)
 with alpha byte `al`; a masked glyph takes the colour `uc`. Returns the buffer and the counted
-work. -/
+work. `winP` (task 16.9c): in a window of a page, the whole page's clip window (in the
+window's coordinates; `none` for a whole page or a buffer of its own). The layer is then the
+window's part of the whole page's layer (`Tiling.cellLayer`'s `rp`: images and shadings in the
+glyph step as on the whole page), the layer cap is checked on the whole page's layer, and
+images of image glyphs anchor their rows at the whole page's (`placeNoFit`). -/
 def drawGlyph (paint : Tiling.CellPainter) (cap W H : Nat) (win : IRect) (cm : Option Mask)
-    (al : Nat) (uc : Nat × Nat × Nat) (T : Aff) (g : T3Glyph) (b : ByteArray) : ByteArray × Nat :=
+    (al : Nat) (uc : Nat × Nat × Nat) (T : Aff) (g : T3Glyph) (winP : Option IRect)
+    (b : ByteArray) : ByteArray × Nat :=
   if T.det = 0 ∨ g.items.size = 0 then (b, 0) else
-  if 0 < g.images.size then drawImages cap W H cm al uc T g.images.toList (b, 0) else
+  if 0 < g.images.size then drawImages cap W H cm al uc T winP g.images.toList (b, 0) else
   match glyphRect T win g.bbox with
   | none => (b, 0)
-  | some r =>
-    if r.width = 0 ∨ r.height = 0 ∨ maxGlyphLayerPixels < r.width * r.height then (b, 0) else
+  | some r0 =>
+    let rp := winP.bind (glyphRect T · g.bbox)
+    let r := match rp with
+      | some q => r0.inter q
+      | none => r0
+    let rc := rp.getD r
+    if r.width = 0 ∨ r.height = 0 ∨ maxGlyphLayerPixels < rc.width * rc.height then (b, 0) else
     let pat : Tiling.Tiling := ⟨0, 1, (Fixed.zero, Fixed.zero, Fixed.zero, Fixed.zero), 1, 1,
       Matrix.identity, [], g.items⟩
-    let (L, s) := Tiling.cellLayer paint T pat (if g.colored then none else some uc) r
+    let (L, s) := Tiling.cellLayer paint T pat (if g.colored then none else some uc) r rp
     let mk := match cm with
       | some m => m
       | none => fullMask r
@@ -783,18 +805,19 @@ def drawGlyph (paint : Tiling.CellPainter) (cap W H : Nat) (win : IRect) (cm : O
 
 /-- `drawGlyph` preserves the buffer size. -/
 theorem drawGlyph_size (paint : Tiling.CellPainter) (cap W H : Nat) (win : IRect)
-    (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat) (T : Aff) (g : T3Glyph) (b : ByteArray) :
-    (drawGlyph paint cap W H win cm al uc T g b).1.size = b.size := by
+    (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat) (T : Aff) (g : T3Glyph)
+    (winP : Option IRect) (b : ByteArray) :
+    (drawGlyph paint cap W H win cm al uc T g winP b).1.size = b.size := by
   unfold drawGlyph
   split
   · rfl
   · split
-    · exact drawImages_size _ _ _ _ _ _ _ _ _
+    · exact drawImages_size _ _ _ _ _ _ _ _ _ _
     · split
       · rfl
-      · split
-        · rfl
-        · simp only [Tiling.blit_size]
+      · dsimp only
+        repeat' split
+        all_goals first | rfl | simp only [Tiling.blit_size]
 
 /-- One axis of `subpixelAdjust`: `x + r` split into `⌊·⌋` and the fraction, the fraction's
 `⌊· · 256⌋` masked by `q` (MuPDF's quantisation). -/
@@ -913,24 +936,26 @@ def shiftMask (mk : Mask) (dx dy : Int) : Mask := { mk with x0 := mk.x0 + dx, y0
 `T` minus the integer translation `(ix, iy)`, so moved by it); an image without a mask is drawn
 by `placeNoFit` through its CTM × `T`. -/
 def drawImagesC (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat) (T : Aff)
-    (ix iy : Int) (imgs : List ((Image.Pixmap × Matrix × Option StencilSrc) × Option Mask))
+    (ix iy : Int) (pw : Option IRect)
+    (imgs : List ((Image.Pixmap × Matrix × Option StencilSrc) × Option Mask))
     (acc : ByteArray × Nat) : ByteArray × Nat :=
   imgs.foldl (fun acc e =>
     let q := drawImageWith cap W H cm al uc e.1.1 (Aff.ofMatrix e.1.2.1 * T)
-      (e.2.map (shiftMask · ix iy)) acc.1
+      (e.2.map (shiftMask · ix iy)) pw acc.1
     (q.1, acc.2 + q.2)) acc
 
 /-- `drawImagesC` preserves the buffer size. -/
 theorem drawImagesC_size (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat)
-    (T : Aff) (ix iy : Int) (imgs : List ((Image.Pixmap × Matrix × Option StencilSrc) × Option Mask)) :
+    (T : Aff) (ix iy : Int) (pw : Option IRect)
+    (imgs : List ((Image.Pixmap × Matrix × Option StencilSrc) × Option Mask)) :
     ∀ (acc : ByteArray × Nat),
-      (drawImagesC cap W H cm al uc T ix iy imgs acc).1.size = acc.1.size := by
+      (drawImagesC cap W H cm al uc T ix iy pw imgs acc).1.size = acc.1.size := by
   induction imgs with
   | nil => intro acc; rfl
   | cons x rest ih =>
     intro acc
     simp only [drawImagesC, List.foldl_cons] at ih ⊢
-    rw [ih]; exact drawImageWith_size _ _ _ _ _ _ _ _ _ _
+    rw [ih]; exact drawImageWith_size _ _ _ _ _ _ _ _ _ _ _
 
 /-- The coverage masks of an image glyph for glyph → device matrix `T0`, with the work done. -/
 def glyphMasks (g : T3Glyph) (T0 : Aff) : Array (Option Mask) × Nat :=
@@ -940,7 +965,8 @@ def glyphMasks (g : T3Glyph) (T0 : Aff) : Array (Option Mask) × Nat :=
 /-- **Draw an image glyph** with glyph → device matrix `T` through the cache `gc` (font
 `uid`, code `c`): masks looked up by (font, code, linear part, phase) or computed and stored. -/
 def drawCached (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat) (T : Aff)
-    (uid c : Nat) (g : T3Glyph) (gc : GlyphCache) (b : ByteArray) : ByteArray × Nat × GlyphCache :=
+    (uid c : Nat) (g : T3Glyph) (gc : GlyphCache) (pw : Option IRect) (b : ByteArray) :
+    ByteArray × Nat × GlyphCache :=
   let ix := T.e.floor
   let iy := T.f.floor
   let fe := T.e - ix
@@ -951,20 +977,21 @@ def drawCached (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat ×
     | none =>
       let q := glyphMasks g { T with e := fe, f := ff }
       (q.1, q.2, gc.insert c k q.1)
-  let q := drawImagesC cap W H cm al uc T ix iy (g.images.toList.zip r.1.toList) (b, r.2.1)
+  let q := drawImagesC cap W H cm al uc T ix iy pw (g.images.toList.zip r.1.toList) (b, r.2.1)
   (q.1, q.2, r.2.2)
 
 /-- `drawCached` preserves the buffer size. -/
 theorem drawCached_size (cap W H : Nat) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat)
-    (T : Aff) (uid c : Nat) (g : T3Glyph) (gc : GlyphCache) (b : ByteArray) :
-    (drawCached cap W H cm al uc T uid c g gc b).1.size = b.size :=
-  drawImagesC_size _ _ _ _ _ _ _ _ _ _ _
+    (T : Aff) (uid c : Nat) (g : T3Glyph) (gc : GlyphCache) (pw : Option IRect) (b : ByteArray) :
+    (drawCached cap W H cm al uc T uid c g gc pw b).1.size = b.size :=
+  drawImagesC_size _ _ _ _ _ _ _ _ _ _ _ _
 
 /-- One laid-out code of a run: its glyph (if any) drawn at its offset (the text rendering
 matrix quantised as MuPDF's, `subpixelAdjust`); image glyphs through the run's glyph cache
-(`drawCached`, the page's cache), others by `drawGlyph`. The accumulator: buffer, work, cache. -/
-def glyphStep (paint : Tiling.CellPainter) (W H : Nat) (win : IRect) (cm : Option Mask) (al : Nat)
-    (uc : Nat × Nat × Nat) (f : T3Font) (r : GlyphRun) (rm : Aff)
+(`drawCached`, the page's cache), others by `drawGlyph`. The accumulator: buffer, work, cache.
+`winP`: in a window of a page, the whole page's clip window (task 16.9c, `drawGlyph`). -/
+def glyphStep (paint : Tiling.CellPainter) (W H : Nat) (win : IRect) (winP : Option IRect)
+    (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat) (f : T3Font) (r : GlyphRun) (rm : Aff)
     (acc : ByteArray × Nat × GlyphCache) (e : List UInt8 × Fixed × Fixed) :
     ByteArray × Nat × GlyphCache :=
   match e.1 with
@@ -973,19 +1000,19 @@ def glyphStep (paint : Tiling.CellPainter) (W H : Nat) (win : IRect) (cm : Optio
     | some (some g) =>
       let T := f.matrix * subpixelAdjust (placement r e.2.1 * rm)
       if 0 < g.images.size ∧ T.det ≠ 0 ∧ 0 < g.items.size then
-        let q := drawCached f.imageCap W H cm al uc T f.uid c.toNat g acc.2.2 acc.1
+        let q := drawCached f.imageCap W H cm al uc T f.uid c.toNat g acc.2.2 winP acc.1
         (q.1, acc.2.1 + q.2.1, q.2.2)
       else
-        let q := drawGlyph paint f.imageCap W H win cm al uc T g acc.1
+        let q := drawGlyph paint f.imageCap W H win cm al uc T g winP acc.1
         (q.1, acc.2.1 + q.2, acc.2.2)
     | _ => acc
   | _ => acc
 
 private theorem foldl_glyphStep_size (paint : Tiling.CellPainter) (W H : Nat) (win : IRect)
-    (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat) (f : T3Font) (r : GlyphRun) (rm : Aff)
-    (l : List (List UInt8 × Fixed × Fixed)) :
+    (winP : Option IRect) (cm : Option Mask) (al : Nat) (uc : Nat × Nat × Nat) (f : T3Font)
+    (r : GlyphRun) (rm : Aff) (l : List (List UInt8 × Fixed × Fixed)) :
     ∀ (acc : ByteArray × Nat × GlyphCache),
-      (l.foldl (glyphStep paint W H win cm al uc f r rm) acc).1.size = acc.1.size := by
+      (l.foldl (glyphStep paint W H win winP cm al uc f r rm) acc).1.size = acc.1.size := by
   induction l with
   | nil => intro acc; rfl
   | cons e rest ih =>
@@ -997,8 +1024,8 @@ private theorem foldl_glyphStep_size (paint : Tiling.CellPainter) (W H : Nat) (w
     · split
       · dsimp only
         split
-        · exact drawCached_size _ _ _ _ _ _ _ _ _ _ _ _
-        · exact drawGlyph_size _ _ _ _ _ _ _ _ _ _ _
+        · exact drawCached_size _ _ _ _ _ _ _ _ _ _ _ _ _
+        · exact drawGlyph_size _ _ _ _ _ _ _ _ _ _ _ _
       · rfl
     · rfl
 
@@ -1027,27 +1054,29 @@ def passes (r : GlyphRun) : List (Color × Comp) :=
 (`W × H`, page → device `m`), glyphs drawn by the cell painter `paint`, positions from the
 run's `FontInfo` `fi` (advances truncated as MuPDF's, `truncWidth`), once per paint pass
 (`passes`: fill and/or stroke colour), image glyphs through the page's glyph cache `gc`
-(returned updated). -/
+(returned updated). In a window of a page (`cfg.page`, task 16.9c), the whole page's clip window
+(`Tiling.itemWindowIn`) goes to every glyph (`glyphStep`). -/
 def renderRun (cfg : Fill.Config) (paint : Tiling.CellPainter) (m : Aff) (W H : Nat)
     (fi : FontInfo) (f : T3Font) (st : Clip.RState) (gc : GlyphCache) (r : GlyphRun)
     (clip : Content.Clip) : Clip.RState × GlyphCache :=
   if !r.renderMode.paints then (st, gc) else
   let c := Clip.clipMaskC cfg m W H st.cache clip
   let win := Clip.itemWindow W H c.1
+  let winP := cfg.page.map fun P => Tiling.itemWindowIn cfg m P clip
   let fi' : FontInfo := { fi with width := fun code => truncWidth (fi.width code) }
   let entries := Text.layoutParts fi' (Text.runTextState r) r.font.size Fixed.zero r.parts
   let rm := Aff.ofMatrix r.tm * Aff.ofMatrix r.ctm * m
   let q := (passes r).foldl (fun (acc : ByteArray × Nat × GlyphCache) (pc : Color × Comp) =>
-    entries.foldl (glyphStep paint W H win c.1 (Clip.compByte pc.2) (Clip.deviceRGB pc.1) f r rm)
+    entries.foldl (glyphStep paint W H win winP c.1 (Clip.compByte pc.2) (Clip.deviceRGB pc.1) f r rm)
       acc) (st.buf, 0, gc)
   ({ buf := q.1, cache := c.2.1, steps := st.steps + c.2.2 + q.2.1 }, q.2.2)
 
 private theorem foldl_passes_size (paint : Tiling.CellPainter) (W H : Nat) (win : IRect)
-    (cm : Option Mask) (f : T3Font) (r : GlyphRun) (rm : Aff)
+    (winP : Option IRect) (cm : Option Mask) (f : T3Font) (r : GlyphRun) (rm : Aff)
     (entries : List (List UInt8 × Fixed × Fixed)) (ps : List (Color × Comp)) :
     ∀ (acc : ByteArray × Nat × GlyphCache),
       (ps.foldl (fun (acc : ByteArray × Nat × GlyphCache) (pc : Color × Comp) =>
-        entries.foldl (glyphStep paint W H win cm (Clip.compByte pc.2) (Clip.deviceRGB pc.1) f r rm)
+        entries.foldl (glyphStep paint W H win winP cm (Clip.compByte pc.2) (Clip.deviceRGB pc.1) f r rm)
           acc) acc).1.size = acc.1.size := by
   induction ps with
   | nil => intro acc; rfl
@@ -1055,7 +1084,7 @@ private theorem foldl_passes_size (paint : Tiling.CellPainter) (W H : Nat) (win 
     intro acc
     simp only [List.foldl_cons]
     rw [ih]
-    exact foldl_glyphStep_size _ _ _ _ _ _ _ _ _ _ _ _
+    exact foldl_glyphStep_size _ _ _ _ _ _ _ _ _ _ _ _ _
 
 /-- **Rendering a Type 3 run preserves the buffer size.** -/
 theorem renderRun_size (cfg : Fill.Config) (paint : Tiling.CellPainter) (m : Aff) (W H : Nat)
@@ -1065,7 +1094,7 @@ theorem renderRun_size (cfg : Fill.Config) (paint : Tiling.CellPainter) (m : Aff
   unfold renderRun
   split
   · rfl
-  · exact foldl_passes_size _ _ _ _ _ _ _ _ _ _ _
+  · exact foldl_passes_size _ _ _ _ _ _ _ _ _ _ _ _
 
 /-! ## 5. Checks -/
 
