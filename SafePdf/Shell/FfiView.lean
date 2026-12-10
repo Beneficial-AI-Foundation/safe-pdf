@@ -808,4 +808,42 @@ def toScreenW (a : ByteArray) : ByteArray :=
 #guard toScreenW (enc [1, 1, 0, 0, 1, 0, 1, 612, 1, 792, 1, 0, 1, 792, 1]) == enc [0, 1, 0, 1]
 #guard toScreenW (enc [3, 2, 0, 0, 1, 0, 1, 612, 1, 792, 1, 100, 1, 692, 1]) == enc [150, 1, 150, 1]
 
+
+/-! ## Deep zoom: tiles (task 16.10, issue #38; Decisions 16.8) -/
+
+/-- `View.tiled`, `View.pageImageSize`, `View.backdropZoom` and `View.tileSide`. In: `maxPx`,
+`z` (2), rotation degrees, box (8). Out: tiled flag, uncropped page-image width, height,
+backdrop zoom (2), tile side. -/
+@[export safepdf_lean_view_tiling]
+def tiling (a : ByteArray) : ByteArray :=
+  let maxPx := getNat a 0
+  let z := getRat a 1
+  let r := rotOf (getNat a 3)
+  let bx := getBox a 4
+  let (w, h) := View.pageImageSize z r bx
+  enc ([boolW (View.tiled maxPx z r bx), natW w, natW h] ++ ratW (View.backdropZoom maxPx z r bx) ++
+    [natW View.tileSide])
+
+/-- Integers per tile in `tiles`' output. -/
+def tileInts : Nat := 6
+
+/-- `View.tilesFor`. In: page-image width `W`, height `H`, band `x`, `y`, `w`, `h` (signed, in
+page-image pixels), tile side, ring. Out: tile count, then per tile (`tileInts`): column, row,
+`x`, `y`, `w`, `h` — the visible tiles first (row-major), then the ring. -/
+@[export safepdf_lean_view_tiles]
+def tiles (a : ByteArray) : ByteArray :=
+  let ts := View.tilesFor (getNat a 0) (getNat a 1) (getI64 a 2, getI64 a 3, getI64 a 4, getI64 a 5)
+    (getNat a 6) (getNat a 7)
+  enc ([natW ts.length] ++ ts.flatMap fun t =>
+    ([t.col, t.row, t.x, t.y, t.w, t.h] : List Nat).map natW)
+
+-- A Letter page at 800 % on a 2× screen is tiled: 9792 × 12672 pixels, tile side 512.
+#guard
+  let r := tiling (enc [10485760, 16, 1, 0, 0, 1, 0, 1, 612, 1, 792, 1])
+  getI64 r 0 == 1 && getI64 r 1 == 9792 && getI64 r 2 == 12672 && getI64 r 5 == 512
+-- The tiles of a band in the bottom-right tile of a 1000 × 700 page: the clipped tile.
+#guard tiles (enc [1000, 700, 600, 600, 10, 10, 512, 0]) == enc [1, 1, 1, 512, 512, 488, 188]
+-- A band left of the page: no tile.
+#guard tiles (enc [1000, 700, -600, 0, 500, 100, 512, 1]) == enc [0]
+
 end SafePdf.Shell.FfiView

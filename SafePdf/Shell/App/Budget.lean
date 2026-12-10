@@ -46,6 +46,10 @@ search, export or render; worker ceilings and deadlines enforced outside Lean's 
   thumbnails, which always fit (`thumbs_fit_reserve`); two pages at the pixel cap always fit
   (`two_pages_fit_photos`). With the render cache (`cacheBytes`) and the base, the pools fit
   the viewer's published peak (`plan_fits`).
+* **Deep-zoom tiles** (task 16.10, issue #38). The tiles of one full view (`View.tilesFor`,
+  512-pixel tiles, the visible band plus a one-tile ring) of a canvas at most 4096 × 2048
+  pixels fit in the page photos' room next to the thumbnails (`tiles_fit_photos`); a
+  3840 × 2160 canvas does not (88 tiles, 352 MiB).
 -/
 
 namespace SafePdf.Shell.App.Budget
@@ -602,6 +606,59 @@ theorem two_pages_fit_photos (w h : Nat) (hp : w * h ≤ ceilings.pagePixels) :
   rw [e]
   simp only [ceilings, mib] at *
   omega
+
+/-- A photo of at most `512 × 512` pixels (one tile, `View.tileSide`) costs at most
+`photoBytes 512 512` (4 MiB). -/
+theorem photoBytes_le_tile {w h : Nat} (hw : w ≤ 512) (hh : h ≤ 512) :
+    photoBytes w h ≤ photoBytes 512 512 :=
+  Nat.mul_le_mul (Nat.mul_le_mul_left 16 hw) hh
+
+/-- The photos of a list of tiles of at most `512 × 512` pixels each cost at most their count
+times one full tile. -/
+theorem tiles_photoBytes_le (ts : List (Nat × Nat)) (hs : ∀ t ∈ ts, t.1 ≤ 512 ∧ t.2 ≤ 512) :
+    (ts.map fun t => photoBytes t.1 t.2).sum ≤ ts.length * photoBytes 512 512 := by
+  induction ts with
+  | nil => simp
+  | cons t ts ih =>
+    have ht := hs t (List.mem_cons_self ..)
+    have hr := ih fun u hu => hs u (List.mem_cons_of_mem _ hu)
+    have := photoBytes_le_tile ht.1 ht.2
+    simp only [List.map_cons, List.sum_cons, List.length_cons, Nat.succ_mul]
+    omega
+
+/-- **The tiles of one full view fit in the page photos' room** (task 16.10, issue #38;
+Decisions 16.8 (f)). A deep-zoom view of the Tk canvas at most `4096 × 2048` pixels, with the
+one-tile ring, needs at most `(⌈bw/512⌉ + 3) · (⌈bh/512⌉ + 3) ≤ 11 · 7 = 77` tiles
+(`View.tilesFor_length_le` at `View.tileSide` and ring 1), each at most `512 × 512` pixels
+(`View.tilesFor_inside`): at `photoBytes` (16 B/px, 4 MiB a tile) 308 MiB, within the 320 MiB
+the page photos may hold (`photoPoolBytes` less `thumbReserve`), next to the thumbnails. The
+decision's 1600 × 1000 window needs 7 · 5 = 35 tiles (140 MiB). A 3840 × 2160 (4K) canvas does
+**not** fit: 11 · 8 = 88 tiles, 352 MiB (the `#guard` below); `4096 × 2048` and `3584 × 2560`
+(80 tiles, exactly 320 MiB) are the largest that do. Linked to `View.tilesFor` by
+`View.tilesFor_fit_photos`. -/
+theorem tiles_fit_photos (ts : List (Nat × Nat)) (bw bh : Nat)
+    (hs : ∀ t ∈ ts, t.1 ≤ 512 ∧ t.2 ≤ 512)
+    (hn : ts.length ≤ ((bw + 511) / 512 + 3) * ((bh + 511) / 512 + 3))
+    (hw : bw ≤ 4096) (hh : bh ≤ 2048) :
+    (ts.map fun t => photoBytes t.1 t.2).sum ≤
+      ceilings.photoPoolBytes - ceilings.thumbReserve := by
+  have hsum := tiles_photoBytes_le ts hs
+  have ha : (bw + 511) / 512 + 3 ≤ 11 := by omega
+  have hb : (bh + 511) / 512 + 3 ≤ 7 := by omega
+  have h77 : ts.length ≤ 77 := Nat.le_trans hn (Nat.mul_le_mul ha hb)
+  have e : photoBytes 512 512 = 4194304 := rfl
+  have hm : ts.length * photoBytes 512 512 ≤ 77 * 4194304 := by
+    rw [e]; exact Nat.mul_le_mul_right _ h77
+  simp only [ceilings, mib]
+  omega
+
+-- A 4K canvas (3840 × 2160) with the ring needs 88 tiles, 352 MiB: more than the 320 MiB of
+-- the page photos; `4096 × 2048` (77 tiles) and `3584 × 2560` (80 tiles) fit.
+#guard ((3840 + 511) / 512 + 3) * ((2160 + 511) / 512 + 3) == 88 &&
+  88 * photoBytes 512 512 > ceilings.photoPoolBytes - ceilings.thumbReserve
+#guard ((3584 + 511) / 512 + 3) * ((2560 + 511) / 512 + 3) * photoBytes 512 512 ≤
+  ceilings.photoPoolBytes - ceilings.thumbReserve
+#guard ((1600 + 511) / 512 + 3) * ((1000 + 511) / 512 + 3) == 35
 
 /-- The most thumbnails ever kept (`thumbsKept`, each at most 98 × 392 pixels: `Sidebar.thumbW`
 wide and at most four times as high) fit in the thumbnails' reserve, so a thumbnail is never
