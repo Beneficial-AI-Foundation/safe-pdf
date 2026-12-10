@@ -50,6 +50,7 @@ import Tests.FfiMarksNotes
 import Tests.Effect
 import Tests.WorkerEffect
 import Tests.InspectEffect
+import Tests.RegionRender
 
 /-!
 # Test runner
@@ -119,7 +120,8 @@ def suites : List Suite :=
     { name := "ffi-marks-notes", run := SafePdf.Tests.FfiMarksNotes.run },
     { name := "effect", run := SafePdf.Tests.Effect.run },
     { name := "worker-effect", run := SafePdf.Tests.WorkerEffect.run },
-    { name := "inspect-effect", run := SafePdf.Tests.InspectEffect.run } ]
+    { name := "inspect-effect", run := SafePdf.Tests.InspectEffect.run },
+    { name := "region-render", run := SafePdf.Tests.RegionRender.run } ]
 
 end SafePdf.Tests
 

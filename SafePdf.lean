@@ -91,5 +91,6 @@ import SafePdf.Spec.RepairAgreeComp
 import SafePdf.Spec.RepairAgreeEncComp
 import SafePdf.Core.Annot
 import SafePdf.Core.Raster.Glyph
+import SafePdf.Core.Raster.Region
 import SafePdf.Core.Text
 import SafePdf.Api
