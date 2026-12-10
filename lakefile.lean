@@ -209,6 +209,15 @@ lean_exe viewer where
   moreLinkObjs := #[tkShim]
   moreLinkArgs := tkLinkArgs
 
+/-- The viewer's test executable (task 17.4a): the `viewer` plus its smoke drivers and the
+corpus driver's Tk `send` (`SafePdf.Shell.App.Smoke.*`). Used by `scripts/viewer-smoke.sh` and
+`scripts/viewer-corpus.sh`; never shipped (`docs/viewer.md`). -/
+lean_exe «viewer-test» where
+  srcDir := "apps"
+  root := `SafePdfViewerTest
+  moreLinkObjs := #[tkShim]
+  moreLinkArgs := tkLinkArgs
+
 /-! ## macOS AppKit spike (task 11.1; not a default target) -/
 
 /-- The modules of the C API (`macos/README.md`): the first C ABI over the core

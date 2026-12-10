@@ -661,7 +661,7 @@ mode, an animated spinner (the placeholder is a static "Rendering…").
 Since task 12.2c the viewer renders pages and thumbnails, and reads the outline, in a separate
 process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confinement task
 12.2b), found next to the viewer (`.lake/build/bin/worker`; `lake build` builds it,
-`scripts/viewer-smoke.sh` builds `viewer worker`). The client side is
+`scripts/viewer-smoke.sh` builds `viewer viewer-test worker`). The client side is
 `Worker.Session` (`SafePdf/Shell/Worker/Client.lean`).
 
 * **One process per open document.** The viewer still reads the file itself (capped at
@@ -854,7 +854,7 @@ process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confin
   render ends (exit 6 on macOS) while a 2048 MiB one renders it; a 1 s CPU fence ends a 4 s
   busy request after 2 s (`SIGXCPU`, exit 152) while four 0.6 s requests pass.
 * **The interleave scenario** (`scripts/interleave.sh`, smoke mode `interleave`,
-  `Viewer.smokeInterleave`; CI job `interleave`): on the Transformer paper (15 pages), 8 rounds
+  `Viewer.Smoke.smokeInterleave`; CI job `interleave`): on the Transformer paper (15 pages), 8 rounds
   of zoom in ×4 (75 % → 200 %), a search for `the` and for a word that is nowhere (every page
   indexed under one allowance), the thumbnails panel scrolled, two page changes and zoom
   out ×4, with 250 ms of event loop after each step; the sampler reads `ps` RSS (and VmHWM on
@@ -1401,8 +1401,9 @@ links. Continuous scrolling: see *View modes (9.3)*.
 | `SafePdf/Core/Doc/OpenSettings.lean` | The document's open settings (task 9.r8; pure, total, verified-core rules): `/PageLayout`, `/PageMode`, `/OpenAction` as a destination or GoTo only, `/ViewerPreferences`, `/Info /Title`; the zoom of a fit, the outline rule; theorems `read_dest_page`, `titleOf_le`, `zoomOf_percent_bounds`; | `SafePdf/Core/Doc/Attachments.lean` | Embedded files (task 9.r10; pure, total, bounded): the `/EmbeddedFiles` tree and `/FileAttachment` annotations, sanitized names and default file names, sizes, MIME types, dates, decoding under the limits; theorems `list_entries_le`, `clean_safe`, `clean_length_le`, `fileNameOf_noSlash`, `decode_size_le`; tests `Tests/Attachments.lean`. |
 | `SafePdf/Shell/App/Attach.lean` | Tk-free attachments-panel model with `#guard` checks: size column, tooltip, status text, refused save targets, the icon under a click (task 9.r10). |
 | `SafePdf/Shell/App/Sidebar.lean` | Tk-free sidebar model with `#guard` checks: the panel list and switcher buttons per content, the panel opened by page mode and by the toggle (9.r8, 9.r9), thumbnail sizes, layout, lazy band, eviction and keyboard steps (9.r9), the layers tree from `/Order`, checkbox states, locked rows and toggling (9.r11b), tree rows (parents, ancestors, children), open/closed state, visible rows, triangles, indentation (task 9.7). |
-| `SafePdf/Shell/App/Viewer.lean` | State, menubar, toolbar and sidebar (built from the models), page layout on the canvas (9.3: slots, per-page photos, deferred rendering), scrolling/zoom/rotation/view-mode handlers, prefetch, selection/copy/search handlers and highlights, outline panel, link hover/activation, history, go-to bar, smoke mode. |
+| `SafePdf/Shell/App/Viewer.lean` | State, menubar, toolbar and sidebar (built from the models), page layout on the canvas (9.3: slots, per-page photos, deferred rendering), scrolling/zoom/rotation/view-mode handlers, prefetch, selection/copy/search handlers and highlights, outline panel, link hover/activation, history, go-to bar; the test-hook seam `Viewer.Hooks` (task 17.4a), empty in the shipped viewer. |
 | `SafePdf/Shell/App/Main.lean` | `main` of the `viewer` executable. |
+| `SafePdf/Shell/App/Smoke/*.lean` | The smoke drivers (`Viewer.Smoke.smoke*`, task 17.4a: moved out of `Viewer.lean`) and `Smoke/Main.lean`: the test hooks read from the environment (`hooksOfEnv`) and `main` of the test executable `viewer-test` (`apps/SafePdfViewerTest.lean`). Never part of the shipped `viewer`. |
 
 **No data in script text.** Every Tcl command that carries data (file names, error text,
 numbers) is a `Tcl.cmd` of literal words rendered through the proved `Tcl.quote`; pixels go
@@ -1420,9 +1421,10 @@ viewer closes both:
   `Viewer.sendOffScript` (`rename ::send {}`); Tk's delete callback of `send` also removes the
   application from the display's registry, so `winfo interps` elsewhere no longer lists it and
   `send tk …` fails with "no application named". (Setting `tk appname` would register it again;
-  the viewer never does.) The **test hook** `SAFEPDF_VIEWER_DRIVE=1` keeps `send`:
-  `scripts/viewer-corpus.sh` sets it because its driver works through `send`; nothing else
-  should.
+  the viewer never does.) The **test hook** `SAFEPDF_VIEWER_DRIVE=1` keeps `send`, but only
+  in the test executable `viewer-test` (task 17.4a, below): `scripts/viewer-corpus.sh` runs
+  it with the hook because its driver works through `send`. The shipped `viewer` has no such
+  hook: it always deletes `send`.
 * **The X resource database.** Tk fills every widget option not given at creation from the
   option database, loaded from the display's `RESOURCE_MANAGER` property (which any client can
   set, e.g. with `xrdb`) or `~/.Xdefaults`. Several options are scripts: `-command`,
@@ -1463,12 +1465,31 @@ system library directories as `-Wl,-L…` (searched after the toolchain's) plus
 
     scripts/viewer-smoke.sh [--no-build]
 
-Builds `viewer`, then runs it with `SAFEPDF_VIEWER_SMOKE=DIR` (on Linux: uses `$DISPLAY` when
+**Test executable** (task 17.4a; Plan.md §6 "Phase 17 — Capability theorems", ledger
+Decisions 17.1 §6, §8). The smoke drivers, the corpus driver's Tk `send` (drive mode) and the
+screenshot (`import`) and memory (`ps`) helpers are not in the shipped `viewer`: they live in
+`SafePdf/Shell/App/Smoke/` and in a separate executable, `viewer-test`
+(`apps/SafePdfViewerTest.lean`, the same Tk link flags and shim object as `viewer`), which is
+the viewer plus the drivers and is never shipped. The seam is `Viewer.Hooks`: `Viewer.main`
+takes a hooks record (keep `send`, the smoke directory and mode, the aqua mapping, the worker
+deadline, the step driver, extra usage lines); the shipped `viewer` passes the empty record,
+`viewer-test` fills it from `SAFEPDF_VIEWER_SMOKE`, `SAFEPDF_VIEWER_SMOKE_MODE`,
+`SAFEPDF_VIEWER_DRIVE`, `SAFEPDF_VIEWER_PLATFORM` and `SAFEPDF_WORKER_DEADLINE_MS`
+(`Smoke.hooksOfEnv`). Why: Phase 17's capability claims are about the shipped binary, which
+therefore must not contain a process spawn, a Tk `send` hook or a test-only environment read.
+`lake build viewer-test` builds it; `scripts/viewer-smoke.sh`, `scripts/interleave.sh` and
+`scripts/viewer-corpus.sh` run it (every smoke case drives the window through the smoke steps),
+and smoke case `17.4a shipped viewer` checks the shipped `viewer` from outside: none of those
+variable names in its binary (on macOS `SAFEPDF_VIEWER_SMOKE` is still read by the C shim's
+background mode, `c/tk_shim.c`), none in its usage text, and under `SAFEPDF_VIEWER_SMOKE` it
+runs no step and keeps running.
+
+Builds `viewer`, `viewer-test` and `worker`, then runs `viewer-test` with `SAFEPDF_VIEWER_SMOKE=DIR` (on Linux: uses `$DISPLAY` when
 an X server answers, else `xvfb-run -a`; on macOS see below). It ends with a summary: cases
 passed, skipped (with the reason) and failed on this platform (`case_begin NAME` starts a case;
 a new case appended to the script starts with it too). `SAFEPDF_SMOKE_KEEP=1` keeps the work
 directory (printed at the start) for inspection. In smoke mode the viewer drives itself with Tk key
-events (`event generate`) and writes photos and state files (`Viewer.smoke`): `f` (fit page;
+events (`event generate`) and writes photos and state files (`Viewer.Smoke.smoke`): `f` (fit page;
 the viewer opens in Automatic Zoom), `page-1.ppm`,
 `Next`, `page-2.ppm` + `state.txt` (title, status, page), `Home` `0` → `zoom-100.ppm`, `+` →
 `zoom-in.ppm`, `-` `-` → `zoom-out.ppm`, `r` → `rot.ppm`, then `R` and `+`×4 (200 %) and a
@@ -1483,7 +1504,7 @@ and that a non-PDF, `Tests/adversarial/pages-kids-cycle.pdf` and a missing file 
 normally with the error in the status line.
 
 Selection and search (8.2c) run in a second smoke variant
-(`SAFEPDF_VIEWER_SMOKE_MODE=text`, `Viewer.smokeText`) on a generated two-page Helvetica PDF:
+(`SAFEPDF_VIEWER_SMOKE_MODE=text`, `Viewer.Smoke.smokeText`) on a generated two-page Helvetica PDF:
 Ctrl+A + Ctrl+C must put exactly the page text of `inspect --view text` (page 1) on the
 clipboard (`clipboard get`), with one highlight rectangle per line; a double click (two
 generated button presses) on `safe` copies `safe`; a drag (press, button-1 motion, release)
@@ -1495,7 +1516,7 @@ a highlight; F3 and Shift+F3 wrap to the same hit; an absent phrase reports `not
 Escape removes the highlights.
 
 Navigation (8.2d) runs in a third variant (`SAFEPDF_VIEWER_SMOKE_MODE=nav`,
-`Viewer.smokeNav`) on a generated three-page PDF labelled `i`, `ii`, `1` with an outline
+`Viewer.Smoke.smokeNav`) on a generated three-page PDF labelled `i`, `ii`, `1` with an outline
 (`Intro`; `Chapter`, a UTF-16 title, `/XYZ 0 400` on page 3; its child `Section`, page 2
 through a named destination in the `/Names` tree), an internal link (to page 3) and a URI
 link on page 1 whose address is full of Tcl metacharacters
@@ -1510,7 +1531,7 @@ with the window top at y = 400 (yview within 0.45–0.53); Ctrl+G `ii` → page 
 (label before number), `nope` → error; F9 hides the panel.
 
 The menubar (9.1) runs in a fourth variant (`SAFEPDF_VIEWER_SMOKE_MODE=menu`,
-`Viewer.smokeMenu`) on the same three-page PDF: the window's `-menu` is `.menubar` with
+`Viewer.Smoke.smokeMenu`) on the same three-page PDF: the window's `-menu` is `.menubar` with
 File / Edit / View / Go and the expected entries; each action is invoked as
 `.menubar.go invoke {Next page}` and so on: Go → Next, Last, Next at the end (disabled: stays),
 First, Previous at the start (stays), Go to page… (`ii` → page 2), Back, Forward (with the
@@ -1526,7 +1547,7 @@ notches scroll as far as one notch (within 1.5 px); `<Button-5>`/`<Button-4>` sc
 back; Shift+wheel scrolls horizontally to the right edge and the page stays.
 
 The toolbar and sidebar (9.7) run in a fifth variant (`SAFEPDF_VIEWER_SMOKE_MODE=toolbar`,
-`Viewer.smokeToolbar`), once on the three-page labelled PDF with an outline and once on the
+`Viewer.Smoke.smokeToolbar`), once on the three-page labelled PDF with an outline and once on the
 two-page PDF without one. It checks: the packed widgets of the three toolbar groups (the
 sidebar toggle with any document since 9.r9); the sidebar open with an outline (panes `.ol .v`, toggle
 drawn pressed) and closed without (`.v`, the toggle opens it on the thumbnails); the page field `i` / `(1 of 3)`
@@ -1543,7 +1564,7 @@ shows it again; the toggle button hides the sidebar and shows it again. Since 9.
 enabled with a document (the disabled-click check uses Comment).
 
 Highlights and notes (9.4) run in a sixth variant (`SAFEPDF_VIEWER_SMOKE_MODE=marks`,
-`Viewer.smokeMarks`) on the text PDF of the selection test (substitute fonts off, so page 1 is
+`Viewer.Smoke.smokeMarks`) on the text PDF of the selection test (substitute fonts off, so page 1 is
 white except the black marker under `safe`), reading the photo's pixels with `photo get`: a
 double click on `world` and the toolbar's Highlight turn its pixels `255 255 152` (yellow);
 Edit → Highlight colour → Green recolours the selected highlight (`83 255 188`); `safe` +
@@ -1559,7 +1580,7 @@ posted — their entries are invoked directly — so that no menu grab blocks th
 events.)
 
 The selection bubble and the Highlight pop-over (9.8) run in a seventh variant
-(`SAFEPDF_VIEWER_SMOKE_MODE=bubble`, `Viewer.smokeBubble`) on the same text PDF: a drag over
+(`SAFEPDF_VIEWER_SMOKE_MODE=bubble`, `Viewer.Smoke.smokeBubble`) on the same text PDF: a drag over
 `world` shows the float bubble with its right edge and top at the selection's last point; its
 Highlight button turns the pixels yellow and the edit bubble replaces it; a click on blank
 paper dismisses it; a click on the highlight brings it back and it follows a zoom; its colour
@@ -1574,7 +1595,7 @@ closes the pop-over and dismisses the bubble with the tool still on; Edit → Hi
 turns it off; a new selection's bubble goes on Escape and on End (page 2). Generated clicks
 carry `-time` and are spaced past Tk's double-click time where two land close together.
 
-Saving (9.5c) runs in the variants `save`, `reopen` and `encrypted` (`Viewer.smokeSave`,
+Saving (9.5c) runs in the variants `save`, `reopen` and `encrypted` (`Viewer.Smoke.smokeSave`,
 `smokeReopen`, `smokeEncrypted`; questions and the Save As dialog are answered through
 `::safepdf::autoAnswer` / `::safepdf::autoPath`, the last question is kept in
 `::safepdf::lastAsk`). On a copy of the text PDF (mode 640): a highlight on `world` and a
@@ -1599,7 +1620,7 @@ script then checks `qpdf --check` on the written files, that the original (and e
 revision) is a byte-for-byte prefix of the later file (`cmp -n`), that the overwritten file
 kept its mode 640 and no temporary file was left, that the final file has 5 revisions and
 each of its 5 mark annotations once, and that `mutool draw` shows the highlight (yellow
-pixels in the box of `world`). The `edit` run (9.5g, `Viewer.smokeEdit`) on
+pixels in the box of `world`). The `edit` run (9.5g, `Viewer.Smoke.smokeEdit`) on
 a copy of that file deletes the whole-page highlight and the `safe` highlight, recolours the
 `world` highlight green (pixels follow at once from the preview) and gives it a comment, edits
 a note's text, saves into the opened file (answered Overwrite; 4 marks, comment restored with its id, its icon
@@ -1609,7 +1630,7 @@ green (then blue) and no tint in the box of `safe`. The `encrypted` run (RC4 fix
 note: until 9.5f the status line shows the writer's refusal before any question and the file
 stays byte for byte unchanged.
 
-Add text and Draw (9.9) run in the variant `editors` (`Viewer.smokeEditors`) on a copy of the
+Add text and Draw (9.9) run in the variant `editors` (`Viewer.Smoke.smokeEditors`) on a copy of the
 text PDF with substitute fonts on: the Add text mode and pop-over; a click places a text box,
 typed text + Escape make a free-text mark; a double click edits it and a click elsewhere
 commits; the pop-over's red swatch and size slider (20) restyle it; Draw in blue at thickness
@@ -1620,7 +1641,7 @@ white paper). The script checks `qpdf --check`, the byte prefixes, and that `mut
 shows the red text and the blue strokes. The variant `editors-shot` sets up a text box, a
 drawing and the open Draw pop-over and stays up 20 s for a screenshot.
 
-XFDF (9.11) runs in the variant `xfdf` (`Viewer.smokeXfdf`) on a copy of the text PDF: a
+XFDF (9.11) runs in the variant `xfdf` (`Viewer.Smoke.smokeXfdf`) on a copy of the text PDF: a
 highlight on `world` with a comment and a note at (300, 400); File → Export annotations…
 (answered by `::safepdf::autoPath`) writes `marks.xfdf`, which the script checks for
 `<highlight … name="safepdf-mark-1" …><contents>Comment ✓ &lt;&amp;&gt;</contents><popup …
@@ -1633,7 +1654,7 @@ already present`; `billion-laughs.xfdf`, `xxe.xfdf`, `undeclared-entity.xfdf` (f
 reader's message, the marks unchanged and the window alive; Acrobat's sample imports 3 marks
 and skips 2.
 
-The view modes (9.3) run in a variant `SAFEPDF_VIEWER_SMOKE_MODE=modes` (`Viewer.smokeModes`)
+The view modes (9.3) run in a variant `SAFEPDF_VIEWER_SMOKE_MODE=modes` (`Viewer.Smoke.smokeModes`)
 on a generated three-page text PDF (substitute fonts off, so the pages are white): `Alpha` on
 page 1, `Bravo` on page 2, `zebra` on page 3; each mode is chosen by invoking its View menu
 entry. Continuous: three page frames, a scroll region over three pages; generated wheel notches
@@ -1651,7 +1672,7 @@ benchmark above (not run by the script).
 
 The consolidated Phase 9 run (9.6, the M9 clause "a paper reads end-to-end with the wheel in
 every view mode; a highlight and a note survive close/reopen inside the PDF" as an automated
-check) is the variant `m9` (`Viewer.smokeM9`) followed by `m9-reopen` (`Viewer.smokeM9Reopen`,
+check) is the variant `m9` (`Viewer.Smoke.smokeM9`) followed by `m9-reopen` (`Viewer.Smoke.smokeM9Reopen`,
 a fresh process). It needs no particular words, so the script runs it on two generated fixtures
 (three and four Helvetica pages, so that the last facing spread is once single and once a pair)
 and on real papers: `SAFEPDF_SMOKE_PAPERS` (space-separated paths; empty skips), by default the
@@ -1680,7 +1701,7 @@ shows each mark in its colour inside its box. On arxiv-1706.03762 (15 pages) the
 pages 1…15 in 72 notches (single page, Automatic Zoom), 186 (continuous), spreads 1…8 in 7
 (facing) and 42 (continuous facing); the whole M9 pair runs in about 4 s.
 
-The `wheelflow` case (9.r1, `Viewer.smokeWheelFlow`, script case 1o) runs on the four-page M9
+The `wheelflow` case (9.r1, `Viewer.Smoke.smokeWheelFlow`, script case 1o) runs on the four-page M9
 fixture and the M9 papers, opened **without** `SAFEPDF_VIEWER_VIEW` (every other case of the
 script runs with `SAFEPDF_VIEWER_VIEW=single`, the view it was written for): the file must
 open in Vertical Scrolling, No Spreads (state and both radio variables); then the bursts
@@ -1711,7 +1732,7 @@ e.g. `Xvfb :97 -screen 0 1900x940x24 &`, then
 `DISPLAY=:97 SAFEPDF_VIEWER_GEOMETRY=1900x940 .lake/build/bin/viewer FILE.pdf &` and
 `DISPLAY=:97 import -window root shot.png` (ImageMagick).
 
-The `async` case (8.8, `Viewer.smokeAsync`) opens `viewer-smoke-pdf.py --slow 3000` (page 1:
+The `async` case (8.8, `Viewer.Smoke.smokeAsync`) opens `viewer-smoke-pdf.py --slow 3000` (page 1:
 3000 stroked curves, about 2 s per render at 125–150 %; page 2 light) with `syncWaitMs = 0`:
 page 1 shows the placeholder while it renders; a Tcl timer every 20 ms keeps firing; `+`,
 `End` and `Home` return within 250 ms (measured ~0–3 ms); after the zoom change two renders
@@ -1719,7 +1740,7 @@ run (old and new zoom); `End` shows page 2 (page field 2) while page 1 still ren
 end the old zoom's result was dropped (`stale ≥ 1`) and page 1's photo has the size of its
 slot at the new zoom.
 
-The `lockdown` case (8.7, `Viewer.smokeLockdown`) runs the viewer with `HOME` holding a
+The `lockdown` case (8.7, `Viewer.Smoke.smokeLockdown`) runs the viewer with `HOME` holding a
 hostile `~/.Xdefaults` (`*Entry.validateCommand`, `*TEntry.validateCommand`,
 `*Menu.postCommand`, `*Menu.tearOffCommand`, `*takeFocus` that would `exec touch pwned`,
 `*Entry.textVariable` pointing at a toolbar command, `*Toplevel.container: 1`) together with a
@@ -1748,7 +1769,7 @@ wait. On X11 a synchronous send that returns the viewer's Tk version and its app
 also counts as reaching the viewer (`send-sync-ok`), since the viewer ran the script. The
 lockdown half is unchanged: there every send must fail.
 
-The `keys` case (9.r3, `Viewer.smokeKeys`, case 1o) runs on the text PDF twice: as installed
+The `keys` case (9.r3, `Viewer.Smoke.smokeKeys`, case 1o) runs on the text PDF twice: as installed
 (X11: `Ctrl+…` menu and context-menu accelerators, the Control bindings, no `<Command-…>`
 binding, no `::tk::mac::Quit`, Save tooltip `Save (Ctrl+S)`, Ctrl+A selects) and with
 `SAFEPDF_VIEWER_PLATFORM=aqua` (honoured only in smoke mode; it installs the macOS mapping
@@ -1766,7 +1787,7 @@ bindings `<Command-Key-g>` / `<Command-Key-G>` (find next / previous, also in th
 (16–512 px) and, when `xprop`/`xwininfo` are installed, that the toplevel's wrapper carries
 `_NET_WM_ICON` starting with `512, 512`.
 
-The `r4` case (9.r4, `Viewer.smokeR4`, script case 1q) runs in the default view on the text
+The `r4` case (9.r4, `Viewer.Smoke.smokeR4`, script case 1q) runs in the default view on the text
 PDF, the outline PDF and the M9 papers. The view-mode drop-down: it starts on Vertical
 Scrolling, lists the four modes, sits right after `of N`; each entry, invoked, sets the
 scroll and spread variables of the View and `»` menus and redraws its icon (1, 2, 2 or 4
@@ -1780,7 +1801,7 @@ every `<Configure>` of the canvas and every 2 ms for 700 ms; the run of distinct
 be just start → end (an intermediate value fails: the flicker). It writes `toolbar.png`,
 `viewmenu.png`, `bubble.png` and `bubble-tip.png` when `import` is installed.
 
-The `opensettings` case (9.r8, `Viewer.smokeOpenSettings`, script case 1s) runs in the
+The `opensettings` case (9.r8, `Viewer.Smoke.smokeOpenSettings`, script case 1s) runs in the
 default view on generated five-page files with an outline, opened one after another with
 `openFile` (File → Open after its dialog), one line per file in `opensettings.txt`: every
 `/PageLayout` (state and View-menu variables; Even Spreads put page 1 alone on the right),
@@ -1797,7 +1818,7 @@ Escape leaves full screen and opens it), FitWindow + CenterWindow at zoom 0.5 (w
 resized and centred), and last a file without settings: Vertical Scrolling, Automatic Zoom,
 page 1, outline, toolbar, its file name as title.
 
-The `thumbs` case (9.r9, `Viewer.smokeThumbs`, case 1u) runs on generated files, one line
+The `thumbs` case (9.r9, `Viewer.Smoke.smokeThumbs`, case 1u) runs on generated files, one line
 per step in `thumbs.txt` (`Viewer.thumbRow`: sidebar shown, panel, mapped view buttons,
 toggle, heading, thumbnails laid out / rendered / kept, visible, highlighted, selected, page,
 `::safepdf::thN` photos): `th-outline.pdf` (60 pages, an outline, page 5 `/Rotate 90`) opens
@@ -1824,7 +1845,7 @@ slowest Next while thumbnails render 92 ms, the whole panel scrolled in 72 steps
 rendered, never more than 40 kept), VmHWM 154 MiB; `www.ntsb.gov-AAR0701.pdf` (173 pages) —
 first thumbnail 192 ms, all visible 360 ms, VmHWM 82 MiB.
 
-The `noteclose` case (9.r12, `Viewer.smokeNoteClose`, case 1t) runs on the text PDF and
+The `noteclose` case (9.r12, `Viewer.Smoke.smokeNoteClose`, case 1t) runs on the text PDF and
 closes note popups without Save: a new note + Escape generated on the text widget (which has
 the focus) leaves no note and no canvas icon; typed text + Escape keeps the note with that
 text; the same note made saved, reopened by a click, cleared + Escape keeps its text and the
@@ -1835,7 +1856,7 @@ highlight stays; white space only on a selection is removed; the Cancel button a
 an empty note's popup is open removes that note; Edit → Delete mark with the popup open
 closes it and a stale `noteClose` is ignored.
 
-The `attach` case (9.r10, `Viewer.smokeAttach`, case 1v) generates `att.pdf`
+The `attach` case (9.r10, `Viewer.Smoke.smokeAttach`, case 1v) generates `att.pdf`
 (`/PageMode /UseAttachments`, an outline, an `/EmbeddedFiles` tree with kids holding a plain
 `hello.txt` with `/Desc` and `/Params`, a FlateDecode `data.bin` without `/Size` and an
 external file specification, and a file attachment annotation on page 2 named
@@ -1851,7 +1872,7 @@ are refused and stay unchanged; the switcher and the toggle; a click on the anno
 (sidebar closed on the outline panel) opens the attachments panel on its row; `outline.pdf`
 has no Attachments button, nor has `noatt.pdf` (its sidebar has the thumbnails only).
 
-The `layers` case (9.r11b, `Viewer.smokeLayers`, case 1w) generates `oc.pdf` (`/PageMode
+The `layers` case (9.r11b, `Viewer.Smoke.smokeLayers`, case 1w) generates `oc.pdf` (`/PageMode
 /UseOC`, one page whose coloured squares and words belong to the groups Base ON, Extra OFF,
 Notes ON, the radio pair English ON / French OFF under the UTF-16 heading "Languages" with a
 right-to-left override, Locked (locked, nested under Notes by an unlabelled array), Orphan
@@ -1872,7 +1893,7 @@ The shell then checks that the saved file is an incremental update of `oc.pdf` w
 bytes contain no `OCProperties`, `/OCGs`, `/ON`, `/OFF`, catalog or `/OCProperties` object,
 and runs `qpdf --check` on it.
 
-The `savedlg` case (9.r6, `Viewer.smokeSaveDialogs`, case 1r) runs on a copy of the text PDF
+The `savedlg` case (9.r6, `Viewer.Smoke.smokeSaveDialogs`, case 1r) runs on a copy of the text PDF
 alone in a folder, as installed and with `SAFEPDF_VIEWER_PLATFORM=aqua`: the real
 `::safepdf::choose` dialog driven by generated keys (Return on the default, Tab-focus on
 Cancel + Return → Cancel, Escape, Space on Save As…; focus back on `.c`); Save As… dialog
@@ -2046,7 +2067,7 @@ appended to the 2,215,272-byte original).
 (`pdfjs-firefox.png`, 1915 × 938, Firefox PDF.js on Perceus, PLDI '21), right our viewer at
 1900 × 940 on `arxiv-1706.03762.pdf` (the Perceus PDF has no clear licence for the corpus, so
 the paper differs; layout only). Ours was taken with the smoke variant `m9-shot`
-(`Viewer.smokeM9Shot`: Highlight pop-over open, the abstract's first sentence dragged over in
+(`Viewer.Smoke.smokeM9Shot`: Highlight pop-over open, the abstract's first sentence dragged over in
 the tool mode → yellow highlight with its edit bubble; `ready.txt` reports `marks: 1`,
 `bubble: edit`, `popover: 1`, `field: 1 of 15`, `zoom: Automatic Zoom`, `sidebar: true`):
 

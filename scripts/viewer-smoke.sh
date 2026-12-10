@@ -2,7 +2,8 @@
 # Smoke test of the native viewer (tasks 8.2a–8.2d, 9.1–9.4, 9.5c, 9.5g, 9.6–9.9, 9.11, 9.r1, 9.r2, 9.r3, 9.r4, 9.r6, 9.r8, 9.r9, 9.r10, 9.r11b, 9.r12; docs/viewer.md). Run from the repo root.
 #   scripts/viewer-smoke.sh [--no-build]
 #
-# Builds `viewer` (needs Tcl/Tk development files), then runs it headless in smoke mode
+# Builds `viewer` and its test executable `viewer-test` (task 17.4a; needs Tcl/Tk development
+# files), then runs `viewer-test` (the viewer plus the smoke drivers) headless in smoke mode
 # (SAFEPDF_VIEWER_SMOKE=DIR) on
 #   1. a generated two-page PDF (scripts/viewer-smoke-pdf.py), shown at fit page (`f`; the
 #      viewer opens in Automatic Zoom): page 1 must contain non-white
@@ -133,12 +134,18 @@ repo="$(dirname "$here")"
 cd "$repo"
 
 if [ "${1:-}" != "--no-build" ]; then
-  # Task 12.2c: the viewer renders through the `worker` executable next to it.
-  lake build viewer worker
+  # Task 12.2c: the viewer renders through the `worker` executable next to it. Task 17.4a: the
+  # smoke steps and the drive hook live in `viewer-test`; the shipped `viewer` is checked from
+  # outside (case 17.4a).
+  lake build viewer viewer-test worker
 fi
-viewer="$repo/.lake/build/bin/viewer"
+# Every case drives the window through the smoke steps: `viewer-test`. `$shipped` is the
+# shipped `viewer` (case 17.4a: no test hook in it).
+viewer="$repo/.lake/build/bin/viewer-test"
+shipped="$repo/.lake/build/bin/viewer"
 [ -x "$repo/.lake/build/bin/worker" ] || echo "viewer-smoke: WARNING: no worker executable; pages render in the viewer process" >&2
 [ -x "$viewer" ] || { echo "viewer-smoke: $viewer not built" >&2; exit 1; }
+[ -x "$shipped" ] || { echo "viewer-smoke: $shipped not built" >&2; exit 1; }
 
 # Pick the platform (task 10.11): on macOS (Darwin) the viewer runs natively on Tk Aqua, its
 # window shown on screen, with no X server; everywhere else the X logic below is unchanged.
@@ -1069,7 +1076,7 @@ if grep -qx 'outcome: refused' "$work/out-enc/encrypted.txt"; then
 fi
 
 case_begin "1j'' xfdf"
-# 1j''. XFDF import/export (task 9.11, SAFEPDF_VIEWER_SMOKE_MODE=xfdf, `Viewer.smokeXfdf`) on a
+# 1j''. XFDF import/export (task 9.11, SAFEPDF_VIEWER_SMOKE_MODE=xfdf, `Viewer.Smoke.smokeXfdf`) on a
 # copy of the text PDF: a highlight on "world" with a comment and a note are exported through
 # File → Export annotations… (the dialog answered by ::safepdf::autoPath) into marks.xfdf,
 # which must hold the comment in the standard form <highlight …><contents>…</contents><popup …/>
@@ -1123,7 +1130,7 @@ sys.exit(1 if errs else 0)
 ' "$work/out-xfdf/xfdf.txt" "$work/out-xfdf/marks.xfdf" || fail=1
 
 case_begin "1j''' editors"
-# 1j'''. Add text and Draw (task 9.9, SAFEPDF_VIEWER_SMOKE_MODE=editors, `Viewer.smokeEditors`)
+# 1j'''. Add text and Draw (task 9.9, SAFEPDF_VIEWER_SMOKE_MODE=editors, `Viewer.Smoke.smokeEditors`)
 # on a copy of the text PDF (substitute fonts on, so the saved free text is painted): Add text
 # turns its mode and pop-over on; a click at (100, 400) opens a text box, typed text + Escape
 # make a free-text mark; a double click edits it, a click elsewhere commits; the pop-over's red
@@ -1214,7 +1221,7 @@ else echo "viewer-smoke: mutool missing, check skipped"; fi
 case_begin "1k view modes"
 # 1k. View modes (task 9.3) on a three-page text PDF (Helvetica, substitute fonts off: white
 # pages): `Alpha` on page 1, `Bravo` on page 2 (y 400), `zebra` on page 3. Every mode through its
-# View menu entry (SAFEPDF_VIEWER_SMOKE_MODE=modes, `Viewer.smokeModes`).
+# View menu entry (SAFEPDF_VIEWER_SMOKE_MODE=modes, `Viewer.Smoke.smokeModes`).
 python3 -I -c '
 import sys
 pages = [b"BT /F1 18 Tf 72 700 Td (Alpha on page one) Tj ET\n",
@@ -1516,7 +1523,7 @@ sys.exit(1 if errs else 0)
 
 case_begin "1n m9"
 # 1n. The consolidated Phase 9 / M9 run (task 9.6; SAFEPDF_VIEWER_SMOKE_MODE=m9, then =m9-reopen
-#     in a fresh process; `Viewer.smokeM9`): menubar entries; toolbar page box, arrows and zoom
+#     in a fresh process; `Viewer.Smoke.smokeM9`): menubar entries; toolbar page box, arrows and zoom
 #     drop-down; the wheel alone reads the document end to end in single, continuous, facing and
 #     continuous facing mode (every spread passed in order, the page box ends on the last
 #     page's spread, the view at its bottom); the selection bubble's Highlight on the first
@@ -1711,7 +1718,7 @@ done
 
 case_begin "1o wheelflow"
 # 1o. Wheel flow across page boundaries and the default view mode (task 9.r1;
-#     SAFEPDF_VIEWER_SMOKE_MODE=wheelflow, `Viewer.smokeWheelFlow`), on the four-page M9 fixture
+#     SAFEPDF_VIEWER_SMOKE_MODE=wheelflow, `Viewer.Smoke.smokeWheelFlow`), on the four-page M9 fixture
 #     and the M9 papers, opened without SAFEPDF_VIEWER_VIEW: the file opens in Vertical
 #     Scrolling without spreads (state and View menu radio variables); then in single,
 #     continuous, facing and continuous facing mode at Page Width, and single at Page Fit, a
@@ -1782,7 +1789,7 @@ for p in $m9papers; do
 done
 
 case_begin "1p keys"
-# 1p. Platform keys and the icon (task 9.r3, SAFEPDF_VIEWER_SMOKE_MODE=keys, `Viewer.smokeKeys`)
+# 1p. Platform keys and the icon (task 9.r3, SAFEPDF_VIEWER_SMOKE_MODE=keys, `Viewer.Smoke.smokeKeys`)
 #     on the text PDF, twice: as installed here (X11: Ctrl labels, no Command binding) and
 #     with SAFEPDF_VIEWER_PLATFORM=aqua (the macOS mapping on X11, where Tk's Command is
 #     Meta): Command-S labels, Command twins of every Ctrl binding (Save, Save As both ways,
@@ -1875,7 +1882,7 @@ sys.exit(1 if errs else 0)
 done
 
 case_begin "1q r4"
-# 1q. Review 2026-11-23 (task 9.r4, SAFEPDF_VIEWER_SMOKE_MODE=r4, `Viewer.smokeR4`), in the
+# 1q. Review 2026-11-23 (task 9.r4, SAFEPDF_VIEWER_SMOKE_MODE=r4, `Viewer.Smoke.smokeR4`), in the
 #     default view (Vertical Scrolling): the toolbar's view-mode drop-down next to the page
 #     count (its four entries, each invoked, scroll/spread variables and icon; the View menu's
 #     Even Spreads and the » menu's Vertical Scrolling followed by it; Two Pages keeps even
@@ -1955,7 +1962,7 @@ done
 fi
 
 case_begin "1r savedlg"
-# 1r. Save dialogs (task 9.r6, SAFEPDF_VIEWER_SMOKE_MODE=savedlg, `Viewer.smokeSaveDialogs`) on
+# 1r. Save dialogs (task 9.r6, SAFEPDF_VIEWER_SMOKE_MODE=savedlg, `Viewer.Smoke.smokeSaveDialogs`) on
 #     a copy of the text PDF alone in a folder, as installed and with
 #     SAFEPDF_VIEWER_PLATFORM=aqua: the three-way prompt from the keyboard (Return on the
 #     default, Tab to Cancel + Return cancels, Escape, Space; focus back on the canvas); Save
@@ -2017,7 +2024,7 @@ done
 
 case_begin "1s opensettings"
 # 1s. Document open settings (task 9.r8, SAFEPDF_VIEWER_SMOKE_MODE=opensettings,
-#     `Viewer.smokeOpenSettings`), in the real default view: generated five-page PDFs with an
+#     `Viewer.Smoke.smokeOpenSettings`), in the real default view: generated five-page PDFs with an
 #     outline, each opened in turn through the File → Open path: every /PageLayout (view mode
 #     and the View menu's variables; TwoColumnRight/TwoPageRight put page 1 alone on the
 #     right), /PageMode UseOutlines / UseNone / UseThumbs (outline open / closed / thumbnails
@@ -2148,7 +2155,7 @@ sys.exit(1 if errs else 0)
 
 case_begin "1t noteclose"
 # 1t. Closing a note popup without Save (task 9.r12, SAFEPDF_VIEWER_SMOKE_MODE=noteclose,
-#     `Viewer.smokeNoteClose`) on the text PDF: a new note + Escape (focus in the text widget)
+#     `Viewer.Smoke.smokeNoteClose`) on the text PDF: a new note + Escape (focus in the text widget)
 #     -> no note, no icon; a new note + typed text + Escape -> kept with the typed text; that
 #     note saved, reopened by a click, cleared + Escape -> kept with its text, still saved; an
 #     empty saved note reopened + Escape -> removed, an unsaved change (`*`); an empty
@@ -2195,7 +2202,7 @@ sys.exit(1 if errs else 0)
 ' "$work/out-noteclose/noteclose.txt" || fail=1
 
 case_begin "1u thumbs"
-# 1u. Thumbnails panel (task 9.r9, SAFEPDF_VIEWER_SMOKE_MODE=thumbs, `Viewer.smokeThumbs`) on
+# 1u. Thumbnails panel (task 9.r9, SAFEPDF_VIEWER_SMOKE_MODE=thumbs, `Viewer.Smoke.smokeThumbs`) on
 #     generated files: th-outline.pdf (60 pages, an outline, page 5 /Rotate 90) opens with the
 #     outline and both view buttons (Thumbnails, Document outline); the Thumbnails button shows
 #     the panel with only the visible thumbnails and the margin rendered (lazy); a click on
@@ -2298,7 +2305,7 @@ for f in corpus/files/arxiv-1706.03762.pdf; do
 done
 
 case_begin "1v attach"
-# 1v. Attachments panel (task 9.r10, SAFEPDF_VIEWER_SMOKE_MODE=attach, `Viewer.smokeAttach`)
+# 1v. Attachments panel (task 9.r10, SAFEPDF_VIEWER_SMOKE_MODE=attach, `Viewer.Smoke.smokeAttach`)
 #     on generated PDFs: att.pdf (/PageMode /UseAttachments, an outline, /EmbeddedFiles tree
 #     with kids: hello.txt (plain, /Desc, /Params) and data.bin (FlateDecode, no /Size), an
 #     external file specification, a file attachment annotation on page 2 whose /UF is
@@ -2428,7 +2435,7 @@ sys.exit(1 if errs else 0)
 ' "$work/att" "$work/out-att" || fail=1
 
 case_begin "1w layers"
-# 1w. Layers panel (task 9.r11b, SAFEPDF_VIEWER_SMOKE_MODE=layers, `Viewer.smokeLayers`) on
+# 1w. Layers panel (task 9.r11b, SAFEPDF_VIEWER_SMOKE_MODE=layers, `Viewer.Smoke.smokeLayers`) on
 #     generated PDFs (none in the corpus has optional content): oc.pdf (/PageMode /UseOC; one
 #     page whose squares and words are in the groups Base ON, Extra OFF, Notes ON, the radio
 #     pair English ON / French OFF under the UTF-16 heading "Languages" + U+202E, Locked
@@ -2582,7 +2589,7 @@ case_end
 # New cases go here, each starting with `case_begin "NAME"` so the summary names it.
 
 case_begin "1x undo"
-# 1x. Delete and undo/redo on marks (task 10.7, SAFEPDF_VIEWER_SMOKE_MODE=undo, `Viewer.smokeUndo`)
+# 1x. Delete and undo/redo on marks (task 10.7, SAFEPDF_VIEWER_SMOKE_MODE=undo, `Viewer.Smoke.smokeUndo`)
 # on a copy of the text PDF of 1d: Backspace removes the selected highlight, Ctrl+Z restores it
 # (pixels), Ctrl+Shift+Z removes it again, undoing everything is clean (Undo disabled); a
 # note's text edit and creation are undone and redone; after Ctrl+S (Overwrite) the saved
@@ -2636,7 +2643,7 @@ if command -v qpdf >/dev/null 2>&1; then
 else echo "viewer-smoke: qpdf missing, check skipped"; fi
 case_begin "10.6 dismiss"
 # 10.6. Escape and click-away dismiss every transient (task 10.6, SAFEPDF_VIEWER_SMOKE_MODE=dismiss,
-#     `Viewer.smokeDismiss`, rule in `Toolbar.Transient`) on the text PDF: the find bar closes
+#     `Viewer.Smoke.smokeDismiss`, rule in `Toolbar.Transient`) on the text PDF: the find bar closes
 #     on a drag on the page (which still selects) and on Escape; Ctrl+F closes the go-to bar;
 #     a press inside the go-to bar keeps it, one on the status line closes it; the Highlight
 #     and Add text pop-overs stay on presses inside them and on the page, close on a press
@@ -2686,7 +2693,7 @@ sys.exit(1 if errs else 0)
 ' "$work/out-dismiss/dismiss.txt" || fail=1
 
 case_begin "10.10 tint"
-# 10.10. Highlight fills (SAFEPDF_VIEWER_SMOKE_MODE=tint, `Viewer.smokeTint`) on a generated page:
+# 10.10. Highlight fills (SAFEPDF_VIEWER_SMOKE_MODE=tint, `Viewer.Smoke.smokeTint`) on a generated page:
 # "Hello safe world" over a black marker under "safe" (as 1d), then 40 lines of 14 "safe"s
 # (561 search hits; Helvetica unpainted). On Aqua the selection (Ctrl+A) and the search hits
 # are translucent photo image items above the page image (one photo per colour and size,
@@ -2817,7 +2824,7 @@ sys.exit(1 if errs else 0)
 ' "$work/out-tint/tint.txt" "$platform" || fail=1
 
 case_begin "10.8 tools"
-# 10.8. Select-text tool and cursors (SAFEPDF_VIEWER_SMOKE_MODE=tools, `Viewer.smokeTools`, model
+# 10.8. Select-text tool and cursors (SAFEPDF_VIEWER_SMOKE_MODE=tools, `Viewer.Smoke.smokeTools`, model
 #     `Toolbar.Mode` / `Toolbar.cursorFor`) on a page with "Hello safe world" and a link over
 #     blank paper: Select text is the default tool, pressed; the canvas cursor is the I-beam
 #     over text, the hand over the link, the default arrow on blank paper; Draw unpresses
@@ -2878,7 +2885,7 @@ sys.exit(1 if errs else 0)
 ' "$work/out-tools/tools.txt" || fail=1
 
 case_begin "12.5 honest"
-# 12.5. Honest UI for hidden content (SAFEPDF_VIEWER_SMOKE_MODE=honest, `Viewer.smokeHonest`)
+# 12.5. Honest UI for hidden content (SAFEPDF_VIEWER_SMOKE_MODE=honest, `Viewer.Smoke.smokeHonest`)
 #     on generated files: select all + copy on a page with a `3 Tr` line copies it and says
 #     how many copied characters the page does not show; the trusted identity line (.ident,
 #     file name and path, drawn by the viewer outside the page) is packed in document full
@@ -2938,7 +2945,7 @@ sys.exit(1 if errs else 0)
 ' "$work/out-honest/honest.txt" || fail=1
 
 case_begin "12.2c worker"
-# 12.2c. The document worker (SAFEPDF_VIEWER_SMOKE_MODE=worker, `Viewer.smokeWorker`, deadline
+# 12.2c. The document worker (SAFEPDF_VIEWER_SMOKE_MODE=worker, `Viewer.Smoke.smokeWorker`, deadline
 #     SAFEPDF_WORKER_DEADLINE_MS=4000): the two-page PDF's pages come from the worker; render
 #     times in the viewer process and through the worker are printed (reported only);
 #     (a) no-block: workers that sleep 1.5 s before each render (`Worker.TestHooks`), no event
@@ -3001,6 +3008,38 @@ for e in errs: print("FAIL: worker: " + e, file=sys.stderr)
 sys.exit(1 if errs else 0)
 ' "$work/out-worker/worker.txt" || fail=1
 fi
+
+case_begin "17.4a shipped viewer"
+# 17.4a. The test hooks are only in `viewer-test`: the shipped `viewer` binary contains none of
+#     the test-only variable names (control: `viewer-test` contains the first), its usage text
+#     names none, and under SAFEPDF_VIEWER_SMOKE (+ _MODE, DRIVE, PLATFORM) it neither runs a
+#     smoke step nor exits: still up after 6 s, nothing written into the smoke directory.
+for v in SAFEPDF_VIEWER_SMOKE SAFEPDF_VIEWER_DRIVE SAFEPDF_VIEWER_SHOT SAFEPDF_VIEWER_PLATFORM \
+    SAFEPDF_WORKER_DEADLINE_MS; do
+  n="$(LC_ALL=C grep -a -c "$v" "$shipped" || true)"
+  echo "shipped viewer: $v: $n"
+  if [ "$platform" = aqua ] && [ "$v" = SAFEPDF_VIEWER_SMOKE ]; then
+    # The C shim's background mode (c/tk_shim.c, macOS only, task 10.11) still reads it to
+    # keep a smoke run's window hidden; not a Lean-side test driver. Moving it is left open.
+    echo "viewer-smoke: note (aqua): $v is read by c/tk_shim.c's background mode"; continue
+  fi
+  [ "$n" = 0 ] || { echo "FAIL: the shipped viewer contains $v" >&2; fail=1; }
+done
+[ "$(LC_ALL=C grep -a -c SAFEPDF_VIEWER_SMOKE "$viewer" || true)" != 0 ] \
+  || { echo "FAIL: control: viewer-test does not contain SAFEPDF_VIEWER_SMOKE" >&2; fail=1; }
+if "$shipped" --help | grep -q SAFEPDF_VIEWER_SMOKE; then
+  echo "FAIL: the shipped viewer's usage names SAFEPDF_VIEWER_SMOKE" >&2; fail=1
+fi
+"$viewer" --help | grep -q SAFEPDF_VIEWER_SMOKE \
+  || { echo "FAIL: viewer-test's usage does not name SAFEPDF_VIEWER_SMOKE" >&2; fail=1; }
+mkdir -p "$work/out-shipped"
+rc=0
+"${wrap[@]}" timeout 6 env SAFEPDF_VIEWER_SMOKE="$work/out-shipped" SAFEPDF_VIEWER_SMOKE_MODE=text \
+  SAFEPDF_VIEWER_DRIVE=1 SAFEPDF_VIEWER_PLATFORM=aqua "$shipped" "$work/two.pdf" \
+  >/dev/null 2>&1 || rc=$?
+echo "shipped viewer under SAFEPDF_VIEWER_SMOKE: exit $rc, files: $(ls -A "$work/out-shipped" | wc -l | tr -d ' ')"
+[ "$rc" = 124 ] || { echo "FAIL: the shipped viewer did not keep running under SAFEPDF_VIEWER_SMOKE (exit $rc)" >&2; fail=1; }
+[ -z "$(ls -A "$work/out-shipped")" ] || { echo "FAIL: the shipped viewer wrote smoke files" >&2; fail=1; }
 
 # Summary (task 10.11): cases passed / skipped (with the reason) / failed on this platform.
 case_end
