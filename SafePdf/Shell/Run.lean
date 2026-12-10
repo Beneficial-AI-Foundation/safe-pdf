@@ -327,6 +327,7 @@ partial def runPrim {α : Type} (c : Ctx) : Op α → IO α
     try (← c.backend.stderr).flush catch _ => pure ()
     IO.Process.exit code
   | .endStartup => pure ()
+  | .filesTouched => return (← c.state.get).mon.log
   | .selfEnvCount => c.backend.envCount
   | .selfFence m s => c.backend.fence m s
   | .selfConfine => c.backend.confine

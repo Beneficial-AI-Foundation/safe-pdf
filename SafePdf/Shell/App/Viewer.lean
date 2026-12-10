@@ -5043,6 +5043,8 @@ def buildMenus : App Unit := do
         discard <| run [m.path, "add", "checkbutton", "-label", c.label, "-accelerator", c.accelOn plat,
           "-underline", toString c.underline, "-variable", var, "-onvalue", "1",
           "-offvalue", "0", "-command", c.script]
+  -- Task 17.8: Help → Files touched… (after the table's entries, so their indices stay).
+  for ws in Menu.filesEntryCmds do discard <| run ws
   discard <| run [".", "configure", "-menu", Menu.barPath]
   -- After Copy, Select all, Find… (entries 0–2 of the setup script's `.pop`).
   for (i, e) in (List.range Menu.popupMarks.length).zip Menu.popupMarks do
@@ -6446,6 +6448,21 @@ shipped viewer makes its own (`Op.newRef`). -/
   /-- Lines appended to the usage text (the test executable's variables). -/
   usage : String := ""
 
+/-! ## The files-touched panel (task 17.8) -/
+
+/-- **Help → Files touched…**: reads the capability monitor's file log (`Op.filesTouched`,
+passive: it touches no file and leaves the log as it was, `Effect.filesTouched_log_unchanged`)
+and shows it in the `.files` window (`Menu.filesPanelScript`): the rows `Menu.panelRows log`,
+the trace's file projection (`Menu.panel_eq_fsOps`), and the summary `Menu.panelSummary log`.
+Rows and summary are data in Tcl variables (`setVar`: a path equal to a word the monitor
+refuses cannot make it refuse the panel). Each time it is opened it shows the log as it is
+then. -/
+def showFilesTouched : App Unit := do
+  let log ← App.perform .filesTouched
+  setVar Menu.filesRowsVar (Tcl.Word.renderList ((Menu.panelRows log).map .lit))
+  setVar Menu.filesSumVar (Menu.panelSummary log)
+  discard <| script "::safepdf::filesPanel"
+
 /-! ## Events -/
 
 /-- Parses an optional `X Y` window position. -/
@@ -6543,6 +6560,7 @@ def handle (hooks : Hooks) (st : IO.Ref State) (args : Array String) : App Unit 
   | ["save"] => discard <| commitFt st; discard <| save st
   | ["saveAs"] => discard <| commitFt st; discard <| saveAs st
   | ["importXfdf"] => importXfdf st
+  | ["filesTouched"] => showFilesTouched
   | ["exportXfdf"] => exportXfdf st
   | ["quit"] =>
     discard <| commitFt st
@@ -6696,6 +6714,8 @@ reads its first size and the start-up settings (`SAFEPDF_VIEWER_GEOMETRY`,
 `SAFEPDF_VIEWER_VIEW`). -/
 def buildWindow (st : IO.Ref State) (hooks : Hooks) (smoke : Bool) : App Unit := do
   discard <| script setupScript
+  -- Task 17.8: the files-touched panel's procedure (Help → Files touched…).
+  discard <| script Menu.filesPanelScript
   -- Task 9.r3: keys and labels for the platform (Command on macOS), then the icon. A
   -- smoke run can ask for the aqua mapping on X11 (`Hooks.forceAqua`).
   let ws ← script "tk windowingsystem"

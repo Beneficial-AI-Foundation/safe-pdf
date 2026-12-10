@@ -48,6 +48,9 @@ one `Tcl.quote`d word of `-command` and evaluated by Tk when the entry is invoke
   `Cmd.popScript`, `Action.script`, `colorScript`, `platformScript` on both platforms) and
   every menu entry command `Viewer.buildMenus` issues passes it: none names `socket`, `open`,
   `exec`, `file` or `send` as a Tcl word (so the Open command's event is `openFile`).
+* **The files-touched panel** (task 17.8): the rows of Help → Files touched… (`panelRows`, one
+  per entry of the capability monitor's file log), proven to be the trace's file projection
+  (`panel_eq_fsOps`), and the window's constant script `filesPanelScript`.
 -/
 
 namespace SafePdf.Shell.App.Menu
@@ -959,5 +962,128 @@ def wordsPass (ws : List String) : Bool :=
         c.accelOn p, "-command", c.popScript]
     | .colors path => wordsPass [m.path, "add", "cascade", "-label", colorsLabel, "-menu", path]
     | .sep => true
+
+/-! ## The files-touched panel (task 17.8)
+
+Help → Files touched… shows the capability monitor's file log (`Effect.Monitor.log`, read by
+the passive operation `Effect.Op.filesTouched`). The window's list is `panelRows log`: one row
+per log entry, in order, numbered from 1 (the sequence number of the access), with the kind and
+the path. By `panel_eq_fsOps` the rows are those of the trace's file projection
+(`Effect.filesTouched_eq_fsOps`), so the panel lists every file the viewer touched, the
+substitute fonts read at startup included. The rows and the summary reach Tcl as data in
+variables (`Viewer.setVar`), never in script text. -/
+
+/-- The panel's name of a log entry's kind. -/
+def kindName : Effect.FileKind → String
+  | .read => "read"
+  | .write => "write"
+  | .mkdir => "created folder"
+  | .query => "query"
+  | .font => "font (startup)"
+
+/-- Row `i` (0-based) of the panel: `N  KIND  PATH`, `N = i + 1`. -/
+def panelRow (i : Nat) (e : Effect.FileEntry) : String :=
+  let n := toString (i + 1)
+  let k := kindName e.kind
+  String.ofList (List.replicate (4 - min 4 n.length) ' ') ++ n ++ "  " ++ k ++
+    String.ofList (List.replicate (14 - min 14 k.length) ' ') ++ "  " ++ e.path
+
+/-- **The panel's rows**: one per log entry, in order. -/
+def panelRows (log : List Effect.FileEntry) : List String :=
+  log.mapIdx panelRow
+
+/-- The panel's summary line: how many entries of each kind (the startup fonts as one count). -/
+def panelSummary (log : List Effect.FileEntry) : String :=
+  let n (k : Effect.FileKind) := (log.filter (·.kind == k)).length
+  s!"{log.length} entries: {n .font} font files read at startup, {n .read} reads, " ++
+    s!"{n .write} writes, {n .mkdir} folders created, {n .query} queries"
+
+/-- The panel has exactly one row per log entry. -/
+theorem panelRows_length (log : List Effect.FileEntry) : (panelRows log).length = log.length := by
+  simp [panelRows]
+
+/-- Row `i` of the panel renders entry `i` of the log. -/
+theorem panelRows_getElem (log : List Effect.FileEntry) (i : Nat)
+    (h : i < (panelRows log).length) :
+    (panelRows log)[i] = panelRow i (log[i]'(by simpa [panelRows_length] using h)) := by
+  simp [panelRows]
+
+/-- **The panel is the trace's file projection**: in every reachable configuration of every
+`App` program, the rows rendered from the monitor's log are the rows of the trace's file
+operations (`Effect.filesTouched_eq_fsOps`). -/
+theorem panel_eq_fsOps {α : Type} (mc : Effect.MonitorConfig) (p : Effect.App α)
+    (c : Effect.Config) (hr : Effect.App.Reach mc p c) :
+    panelRows c.mon.log = panelRows (c.trace.flatMap Effect.Event.files) := by
+  rw [Effect.filesTouched_eq_fsOps mc p c hr]
+
+#guard panelRows [⟨.font, "/f/a.t1"⟩, ⟨.read, "/d/open file.pdf"⟩, ⟨.write, "/d/c.pdf"⟩] ==
+  ["   1  font (startup)  /f/a.t1", "   2  read            /d/open file.pdf",
+   "   3  write           /d/c.pdf"]
+#guard panelSummary [⟨.font, "a"⟩, ⟨.font, "b"⟩, ⟨.read, "c"⟩] ==
+  "3 entries: 2 font files read at startup, 1 reads, 0 writes, 0 folders created, 0 queries"
+
+/-- The Help menu's Files touched… entry (label, script). Not a `Cmd`: the command table is
+exported to the macOS app through the C API (`safepdf_cmd`), whose shell has its own Files
+Touched window (`macos/App/FilesTouched.swift`), so the Tk viewer appends this entry to the
+Help menu after the table's entries (`Viewer.buildMenus`), where it is always enabled. -/
+def filesEntry : String × String := ("Files touched...", "::safepdf::emit filesTouched")
+
+/-- The commands that add `filesEntry` to the Help menu, after a separator. -/
+def filesEntryCmds : List (List String) :=
+  [[".menubar.help", "add", "separator"],
+   [".menubar.help", "add", "command", "-label", filesEntry.1, "-underline", "0", "-command",
+    filesEntry.2]]
+
+-- The entry passes the monitor's check, and its label is no command's label.
+#guard filesEntryCmds.all wordsPass && scriptPasses filesEntry.2 &&
+  !(Cmd.all.map Cmd.label).contains filesEntry.1
+
+/-- Tcl variable holding the panel's rows (a Tcl list; data, set by `Viewer.setVar`). -/
+def filesRowsVar : String := "::safepdf::filesRows"
+
+/-- Tcl variable holding the panel's summary line (data). -/
+def filesSumVar : String := "::safepdf::filesSum"
+
+/-- **The panel's constant script**: the procedure `::safepdf::filesPanel`, which creates the
+window `.files` once (a summary label, a list with scroll bars, a Close button; Escape, ⌘. and
+the close button hide it) and fills it from `filesRowsVar` and `filesSumVar` each time it is
+shown, so reopening it shows the log as it is then. -/
+def filesPanelScript : String := "
+proc ::safepdf::filesPanel {} {
+  set w .files
+  if {![winfo exists $w]} {
+    toplevel $w
+    wm title $w {Files touched}
+    ttk::label $w.sum -anchor w -justify left
+    ttk::label $w.why -anchor w -justify left -wraplength 680 -text {Every path this viewer has read, written or asked about since it started, in order, as its capability monitor logged it. Substitute fonts are read once, at startup.}
+    listbox $w.l -width 100 -height 24 -activestyle none -font TkFixedFont -yscrollcommand [list $w.ys set] -xscrollcommand [list $w.xs set]
+    ttk::scrollbar $w.ys -orient vertical -command [list $w.l yview]
+    ttk::scrollbar $w.xs -orient horizontal -command [list $w.l xview]
+    ttk::frame $w.b
+    ttk::button $w.b.close -text Close -command [list wm withdraw $w]
+    pack $w.b.close -side right -padx 8 -pady 6
+    grid $w.why - -sticky ew -padx 8 -pady {8 2}
+    grid $w.sum - -sticky ew -padx 8 -pady {2 6}
+    grid $w.l $w.ys -sticky nsew
+    grid $w.xs x -sticky ew
+    grid $w.b - -sticky ew
+    grid columnconfigure $w 0 -weight 1
+    grid rowconfigure $w 2 -weight 1
+    wm protocol $w WM_DELETE_WINDOW [list wm withdraw $w]
+    bind $w <Escape> [list wm withdraw $w]
+    ::safepdf::cancelBind $w [list wm withdraw $w]
+  }
+  $w.l delete 0 end
+  $w.l insert end {*}$::safepdf::filesRows
+  $w.sum configure -text $::safepdf::filesSum
+  wm deiconify $w
+  raise $w
+}
+set ::safepdf::filesRows {}
+set ::safepdf::filesSum {}
+"
+
+-- The panel's script passes the monitor's Tcl check.
+#guard scriptPasses filesPanelScript && scriptPasses "::safepdf::filesPanel"
 
 end SafePdf.Shell.App.Menu
