@@ -866,9 +866,21 @@ def smokeKeys (_st : IO.Ref State) (dir : String) : IO Unit := do
   -- Tk sets the property on the toplevel's wrapper, the X parent of `winfo id .` (without a
   -- window manager `wm frame .` is the window itself).
   if (← run ["auto_execok", "xprop"]) != "" && (← run ["auto_execok", "xwininfo"]) != "" then
-    let r ← try Shim.eval "if {[regexp {Parent window id: (0x[0-9a-f]+)} \
-        [exec xwininfo -children -id [winfo id .] 2>/dev/null] -> p]} \
-        {exec xprop -id $p -f _NET_WM_ICON 32c -len 64 _NET_WM_ICON 2>/dev/null} else {set p {no wrapper}}"
+    -- Task 17.6: run from Lean (this test executable), not by Tcl `exec`, which the shim's
+    -- belt deletes.
+    let r ← try
+        let id ← run ["winfo", "id", "."]
+        let tree ← IO.Process.output { cmd := "xwininfo", args := #["-children", "-id", id] }
+        let parent := (tree.stdout.splitOn "\n").findSome? fun l =>
+          match l.trimAscii.toString.splitOn "Parent window id: " with
+          | ["", rest] => (rest.splitOn " ").head?.filter (·.startsWith "0x")
+          | _ => none
+        match parent with
+        | some p =>
+          let args := #["-id", p, "-f", "_NET_WM_ICON", "32c", "-len", "64", "_NET_WM_ICON"]
+          let o ← IO.Process.output { cmd := "xprop", args }
+          pure o.stdout.trimAsciiEnd.toString
+        | none => pure "no wrapper"
       catch e => pure s!"error {e}"
     out := out.push s!"net-wm-icon: {r}"
   out := out.push "done"
@@ -989,7 +1001,9 @@ the overflow menu, the main window and freshly created probe widgets), exercises
 (typing into the page field, posting the menu, keyboard traversal) and writes `up`; the next
 steps wait (at most 20 s) for the other interpreter's `attacked` file, then write
 `lockdown.txt` and close the window. With `SAFEPDF_VIEWER_DRIVE=1` step 0 also renames the
-application to a unique name and records it (`appname`, task 10.19). -/
+application to a unique name and records it (`appname`, task 10.19). Task 17.6: step 0 also
+records which of `socket`, `exec`, `send` are left (the shim's belt) and whether `open` and
+`file` stayed, and, on X11, picks the document in Tk's own file dialog (`dialog-pick`). -/
 def smokeLockdown (st : IO.Ref State) (dir : String) : IO Unit := do
   let file (name : String) : System.FilePath := (dir : System.FilePath) / name
   let s ← st.get
@@ -1001,12 +1015,31 @@ def smokeLockdown (st : IO.Ref State) (dir : String) : IO Unit := do
     -- Task 10.19: with the drive hook the viewer takes a unique application name and reports
     -- it, so the control run targets exactly this viewer, not a guessed `tk` (on Aqua
     -- `winfo interps` also lists stale and foreign interpreters). Without the hook nothing
-    -- registers: `tk appname NAME` would undo `sendOffScript`.
+    -- registers: `tk appname NAME` would re-create the `send` the shim deleted (task 17.6).
     let mut out : Array String := #[]
     if (← IO.getEnv "SAFEPDF_VIEWER_DRIVE") == some "1" then
       discard <| run ["tk", "appname", s!"safepdf-lock-{← IO.Process.getPID}"]
       out := out.push s!"appname: {← run ["tk", "appname"]}"
     out := out.push s!"send-command: [{← run ["info", "commands", "::send"]}]"
+    -- Task 17.6, the belt: the shim deleted `exec`, `socket` and `send` at Tk start-up (`send`
+    -- stays with the drive hook); `open` and `file` stay for Tk's file dialog. Read from the
+    -- whole command list, so this step names none of them as a Tcl word.
+    let cmds := (← run ["info", "commands"]).splitOn " "
+    out := out.push s!"belt-left: {["socket", "exec", "send"].filter cmds.contains}"
+    out := out.push s!"belt-kept: {["open", "file"].filter cmds.contains}"
+    -- Task 17.6: Tk's own file dialog still works without them. On X11 it is Tcl code (loaded
+    -- by the autoloader on first use, listing folders with `file` and `glob`): opened on the
+    -- folder of the document, its name typed and OK pressed 500 ms later, it must return the
+    -- document. Aqua's dialog is native (nothing to check here).
+    if (← run ["tk", "windowingsystem"]) == "x11" then
+      if let some path := s.path then
+        let w := ".__tk_filedialog.contents.f2"
+        discard <| run ["after", "500", s!"catch \{{w}.ent delete 0 end; {w}.ent insert 0 {Tcl.quote (baseName path)}; {w}.ok invoke}"]
+        let got ← try run ["tk_getOpenFile", "-parent", ".", "-initialdir", dirOf path]
+          catch e => pure s!"error {e}"
+        out := out.push s!"dialog-pick: {baseName got}"
+      else out := out.push "dialog-pick: no document"
+    else out := out.push "dialog-pick: skipped"
     out := out.push s!"interps: [{← try run ["winfo", "interps"] catch e => pure s!"error {e}"}]"
     out := out.push s!"pg-validate: {← get ".bar.pg.e" "-validate"} {← get ".bar.pg.e" "-validatecommand"}"
     out := out.push s!"more-postcommand: {← get ".more" "-postcommand"}"

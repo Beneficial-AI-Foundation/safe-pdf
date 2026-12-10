@@ -10,6 +10,15 @@ forwards to `guiDispatch` as the array of its argument words; `guiDispatch` call
 handler installed with `setEmitHandler`. Strings coming back from Tcl have Tcl's NUL
 encoding (`C0 80`) decoded.
 
+**The belt** (task 17.6, defence in depth beside the reference monitor's Tcl check): right
+after Tk starts, the shim deletes the Tcl commands `exec` (start a process), `socket` (network)
+and `send` (Tcl from other clients of the display; deleting it also withdraws the application
+from the display's registry). It is done in C rather than by a Lean-emitted script, so that no
+script the viewer issues names a forbidden word (`Effect.tclStream_safe`). `open` and `file`
+stay: Tk's own file dialog uses them (on X11 `tk_getOpenFile`/`tk_getSaveFile` are Tcl code
+that Tcl's autoloader loads on first use, reading `tclIndex` with `open`, and that lists folders
+with `file` and `glob`; ledger Decisions 17.1 §9).
+
 These externs exist only in the `viewer` executable (the shim object is linked there and
 nowhere else, see `lakefile.lean`); this module must not be imported by `SafePdf.lean`,
 the inspector or the tests.
@@ -18,9 +27,20 @@ the inspector or the tests.
 namespace SafePdf.Shell.App.Shim
 
 /-- Raw binding: creates the interpreter and loads Tcl and Tk (`Tcl_FindExecutable` with
-`argv0`, `Tcl_CreateInterp`, `Tcl_Init`, `Tk_Init`). Idempotent. -/
+`argv0`, `Tcl_CreateInterp`, `Tcl_Init`, `Tk_Init`), then deletes the Tcl commands `exec`,
+`socket` and `send` (the belt of task 17.6; `send` stays only after `setTestOptions` asked for
+it). Idempotent. -/
 @[extern "safepdf_tk_init"]
 opaque tkInitRaw (argv0 : @& String) : IO Unit
+
+/-- Raw binding (test executable only, task 17.6): options of the next `tkInitRaw`. `keepSend`:
+do not delete Tk's `send` (the corpus driver's drive mode). `background` (macOS only, task
+10.11): a smoke run that must never activate the application or show a window (Tk's
+activation calls are overridden, every toplevel is kept transparent and off screen);
+`traceActivation`: log each blocked activation call to stderr. The shipped `viewer` never calls
+it, so it reads none of the test variables these come from (task 17.4a). -/
+@[extern "safepdf_tk_test_options"]
+opaque setTestOptions (keepSend background traceActivation : Bool) : IO Unit
 
 /-- Raw binding: evaluates a script at global level and returns the Tcl status code
 (`0` = `TCL_OK`, `1` = `TCL_ERROR`, …) with the interpreter's result string. -/
@@ -59,7 +79,8 @@ the message. -/
 def guiDispatch (args : Array String) : IO Unit := do
   (← emitHandler.get) args
 
-/-- Creates the interpreter, loads Tk and registers `::safepdf::emit`. -/
+/-- Creates the interpreter, loads Tk, deletes `exec`, `socket` and `send` (task 17.6) and
+registers `::safepdf::emit`. -/
 def init : IO Unit := do
   tkInitRaw (← IO.appPath).toString
   registerEmit

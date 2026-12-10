@@ -1416,15 +1416,16 @@ script (above), but two Tk mechanisms let *other clients of the X display* do it
 viewer closes both:
 
 * **Tk `send`.** A Tk application registers its name on the display, and any client the X
-  server admits can `send` it a script, evaluated at global level (`exec` included). Right
-  after Tk starts, before the event loop ever runs, `Viewer.mainWith` evaluates
-  `Viewer.sendOffScript` (`rename ::send {}`); Tk's delete callback of `send` also removes the
-  application from the display's registry, so `winfo interps` elsewhere no longer lists it and
-  `send tk …` fails with "no application named". (Setting `tk appname` would register it again;
-  the viewer never does.) The **test hook** `SAFEPDF_VIEWER_DRIVE=1` keeps `send`, but only
-  in the test executable `viewer-test` (task 17.4a, below): `scripts/viewer-corpus.sh` runs
-  it with the hook because its driver works through `send`. The shipped `viewer` has no such
-  hook: it always deletes `send`.
+  server admits can `send` it a script, evaluated at global level. Right after Tk starts,
+  before the event loop ever runs, the shim deletes the `send` command (`safepdf_tk_init` in
+  `c/tk_shim.c`, inside `Shim.init`; task 17.6, the belt below); Tk's delete callback of `send`
+  also removes the application from the display's registry, so `winfo interps` elsewhere no
+  longer lists it and `send tk …` fails with "no application named". (Setting `tk appname`
+  would register it again and re-create `send`; the viewer never does.) The **test hook**
+  `SAFEPDF_VIEWER_DRIVE=1` keeps `send`, but only in the test executable `viewer-test` (task
+  17.4a, below), which sets the shim's option through `Shim.setTestOptions` before Tk starts:
+  `scripts/viewer-corpus.sh` runs it with the hook because its driver works through `send`.
+  The shipped `viewer` never calls it: it always deletes `send`.
 * **The X resource database.** Tk fills every widget option not given at creation from the
   option database, loaded from the display's `RESOURCE_MANAGER` property (which any client can
   set, e.g. with `xrdb`) or `~/.Xdefaults`. Several options are scripts: `-command`,
@@ -1437,6 +1438,23 @@ viewer closes both:
   priority before specificity and loads resources at `userDefault` (60), so they no longer reach
   any widget (the main window's `-takefocus` is reset explicitly; it existed before). `option
   clear` does not help: Tk reloads the resources on the next lookup.
+
+**The Tcl stream and the belt** (task 17.6, Plan.md §6 "Phase 17 — Capability theorems").
+The reference monitor (`Effect.Policy.check`) refuses every `tcl`/`tclScript` operation that
+names `socket`, `open`, `exec`, `file` or `send` as a Tcl word (`Effect.tclStream_safe`).
+`#guard`s apply that very check (`Menu.scriptPasses`, `Menu.wordsPass`) to every constant
+script and command the viewer defines: `Viewer.setupScript` (with `resourceGuardScript`),
+`Menu.platformScript` on both platforms, every `Cmd.script`/`popScript`/`Action.script`, the
+menubar, context-menu, colour, view, zoom and overflow menu entries, the toolbar, sidebar and
+bubble buttons and the constant `after` commands. Hence the Open command's event is
+`openFile`, the save-dialog procs' parameter is `name` and the comments of `setupScript` avoid
+the words. As a belt, the shim deletes `exec`, `socket` and `send` right after Tk starts
+(in C, so no Lean-side script has to name them). `open` and `file` stay: on X11 Tk's own file
+dialog is Tcl code, autoloaded on first use (the autoloader reads `tclIndex` with `open`), that
+lists folders with `file` and `glob`. (Tk 9's own start-up on X11 runs `exec ps`/`xrdb` to
+find the screen scaling, before the belt; that is Tk's code, not ours.) The smoke case `1l
+lockdown` checks that the three commands are gone, `open` and `file` are there, and that the
+scripted X11 file dialog still returns the document.
 
 Reviewed and found safe (all data reaches Tcl as quoted words of `Tcl.cmd` via `Viewer.run`,
 or as variables inside constant procs, never as script): document and outline titles
@@ -1471,17 +1489,20 @@ screenshot (`import`) and memory (`ps`) helpers are not in the shipped `viewer`:
 `SafePdf/Shell/App/Smoke/` and in a separate executable, `viewer-test`
 (`apps/SafePdfViewerTest.lean`, the same Tk link flags and shim object as `viewer`), which is
 the viewer plus the drivers and is never shipped. The seam is `Viewer.Hooks`: `Viewer.main`
-takes a hooks record (keep `send`, the smoke directory and mode, the aqua mapping, the worker
-deadline, the step driver, extra usage lines); the shipped `viewer` passes the empty record,
-`viewer-test` fills it from `SAFEPDF_VIEWER_SMOKE`, `SAFEPDF_VIEWER_SMOKE_MODE`,
-`SAFEPDF_VIEWER_DRIVE`, `SAFEPDF_VIEWER_PLATFORM` and `SAFEPDF_WORKER_DEADLINE_MS`
-(`Smoke.hooksOfEnv`). Why: Phase 17's capability claims are about the shipped binary, which
+takes a hooks record (the smoke directory and mode, the aqua mapping, the worker deadline, the
+step driver, extra usage lines); the shipped `viewer` passes the empty record, `viewer-test`
+fills it from `SAFEPDF_VIEWER_SMOKE`, `SAFEPDF_VIEWER_SMOKE_MODE`, `SAFEPDF_VIEWER_PLATFORM`
+and `SAFEPDF_WORKER_DEADLINE_MS` (`Smoke.hooksOfEnv`). The C shim's test options (keep `send`
+under `SAFEPDF_VIEWER_DRIVE=1`; on macOS the background mode, `SAFEPDF_VIEWER_SMOKE` without
+`SAFEPDF_SMOKE_FOREGROUND=1`, and `SAFEPDF_SMOKE_TRACE_ACTIVATION`) are read by `viewer-test`
+too and handed to the shim before Tk starts (`Smoke.shimOptionsOfEnv`,
+`safepdf_tk_test_options`, task 17.6): the shim itself reads no environment. Why: Phase 17's capability claims are about the shipped binary, which
 therefore must not contain a process spawn, a Tk `send` hook or a test-only environment read.
 `lake build viewer-test` builds it; `scripts/viewer-smoke.sh`, `scripts/interleave.sh` and
 `scripts/viewer-corpus.sh` run it (every smoke case drives the window through the smoke steps),
 and smoke case `17.4a shipped viewer` checks the shipped `viewer` from outside: none of those
-variable names in its binary (on macOS `SAFEPDF_VIEWER_SMOKE` is still read by the C shim's
-background mode, `c/tk_shim.c`), none in its usage text, and under `SAFEPDF_VIEWER_SMOKE` it
+variable names in its binary (task 17.6: on macOS too, and neither the background-mode
+variables), none in its usage text, and under `SAFEPDF_VIEWER_SMOKE` it
 runs no step and keeps running.
 
 Builds `viewer`, `viewer-test` and `worker`, then runs `viewer-test` with `SAFEPDF_VIEWER_SMOKE=DIR` (on Linux: uses `$DISPLAY` when
@@ -1915,7 +1936,8 @@ On macOS (`uname -s` = Darwin) the script runs the viewer natively on Tk Aqua (H
 `tcl-tk` 9.x): no X server, no `xvfb-run`; the whole script takes 2–3 minutes.
 
 **Background mode (the default).** You can keep working while it runs: in smoke mode on
-macOS the shim (`c/tk_shim.c`, `safepdf_prohibit_activation`) sets the application's
+macOS (`viewer-test` only: it sets the shim's background option, task 17.6) the shim
+(`c/tk_shim.c`, `safepdf_prohibit_activation`) sets the application's
 activation policy to *Prohibited* before and after `Tk_Init` (no Dock icon, no menu bar, never
 the active app) and makes every toplevel transparent (`-alpha 0`) and `.` off screen
 (`+-30000+-30000`). Rendering, photos and `event generate` key/mouse events still work (case 1

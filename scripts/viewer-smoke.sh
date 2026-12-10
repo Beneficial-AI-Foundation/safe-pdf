@@ -60,7 +60,8 @@
 #      (1 alone, then 2|3), back to single page (9.3);
 #   1l. Tcl lockdown (SAFEPDF_VIEWER_SMOKE_MODE=lockdown): Tk send from another interpreter on
 #      the display fails and hostile X resources reach no widget; with SAFEPDF_VIEWER_DRIVE=1
-#      send works (8.7);
+#      send works (8.7); the belt: socket, exec and send are gone from the interpreter, open
+#      and file stay, and Tk's own file dialog still picks a file on X11 (17.6);
 #   1m. non-blocking rendering (SAFEPDF_VIEWER_SMOKE_MODE=async) on a PDF with a slow page 1
 #      (viewer-smoke-pdf.py --slow): placeholder, a timer runs and zoom/End/Home return at once
 #      while it renders, End shows page 2 meanwhile, the old zoom's render is discarded (8.8);
@@ -1292,6 +1293,9 @@ case_begin "1l lockdown"
 #     driver's path; on X11 a synchronous send answered by the viewer also counts, task
 #     10.c2). The other interpreter also checks that it got the hostile resources
 #     itself (so the guard, not a missing resource file, is what the test sees).
+#     Task 17.6, the belt: after start-up the interpreter has no `socket`, `exec` or `send`
+#     (with the drive hook only `send` is left), still has `open` and `file`, and on X11 Tk's
+#     own file dialog, scripted, returns the opened document (`dialog-pick`).
 lockwish=""
 for w in wish9.0 wish8.6 wish; do
   if command -v "$w" >/dev/null; then lockwish="$w"; break; fi
@@ -1435,7 +1439,9 @@ def kv(name):
 v, a = kv("lockdown.txt"), kv("attack.txt")
 want = {"send-command": "[]", "pg-validate": "[none] []", "more-postcommand": "[]",
         "root-takefocus": "[]", "probe-entry": "[none] [] [] []", "probe-menu": "[] []",
-        "probe-toplevel": "[] [] [0]", "attacked-file": "true"}
+        "probe-toplevel": "[] [] [0]", "attacked-file": "true",
+        "belt-left": "[]", "belt-kept": "[open, file]",
+        "dialog-pick": "skipped" if sys.argv[2] == "aqua" else "two.pdf"}
 errs = ["%s: %r, expected %r" % (k, v.get(k), w) for k, w in want.items() if v.get(k) != w]
 if "error" in v: errs.append("smoke step failed: %s" % v["error"])
 if a.get("sends-ok") != "0": errs.append("a send into the viewer worked: %r" % a)
@@ -1457,6 +1463,10 @@ sys.exit(1 if errs else 0)
 ' "$work/out-lock" "$platform" || fail=1
   lock_run "$work/out-drive" SAFEPDF_VIEWER_DRIVE=1 || { echo "FAIL: drive-hook run failed" >&2; fail=1; }
   cat "$work/out-drive/attack.txt" 2>/dev/null || true
+  # Task 17.6: the drive hook keeps only `send` of the belt's commands.
+  grep '^belt-left: ' "$work/out-drive/lockdown.txt" 2>/dev/null || true
+  grep -qx 'belt-left: \[send\]' "$work/out-drive/lockdown.txt" 2>/dev/null \
+    || { echo "FAIL: with SAFEPDF_VIEWER_DRIVE=1 the belt did not keep exactly send" >&2; fail=1; }
   [ ! -f "$work/out-drive/xhost.txt" ] || sed 's/^/xhost: /' "$work/out-drive/xhost.txt"
   if ! grep -q '^sends-ok: [1-9]' "$work/out-drive/attack.txt" 2>/dev/null; then
     # The control failed. If Tk Aqua cannot deliver a send between two plain wish processes
@@ -3014,15 +3024,12 @@ case_begin "17.4a shipped viewer"
 #     the test-only variable names (control: `viewer-test` contains the first), its usage text
 #     names none, and under SAFEPDF_VIEWER_SMOKE (+ _MODE, DRIVE, PLATFORM) it neither runs a
 #     smoke step nor exits: still up after 6 s, nothing written into the smoke directory.
+#     Task 17.6: nor the C shim's macOS background-mode variables (`viewer-test` sets the
+#     shim's options through `safepdf_tk_test_options`; the shim reads no environment).
 for v in SAFEPDF_VIEWER_SMOKE SAFEPDF_VIEWER_DRIVE SAFEPDF_VIEWER_SHOT SAFEPDF_VIEWER_PLATFORM \
-    SAFEPDF_WORKER_DEADLINE_MS; do
+    SAFEPDF_WORKER_DEADLINE_MS SAFEPDF_SMOKE_FOREGROUND SAFEPDF_SMOKE_TRACE_ACTIVATION; do
   n="$(LC_ALL=C grep -a -c "$v" "$shipped" || true)"
   echo "shipped viewer: $v: $n"
-  if [ "$platform" = aqua ] && [ "$v" = SAFEPDF_VIEWER_SMOKE ]; then
-    # The C shim's background mode (c/tk_shim.c, macOS only, task 10.11) still reads it to
-    # keep a smoke run's window hidden; not a Lean-side test driver. Moving it is left open.
-    echo "viewer-smoke: note (aqua): $v is read by c/tk_shim.c's background mode"; continue
-  fi
   [ "$n" = 0 ] || { echo "FAIL: the shipped viewer contains $v" >&2; fail=1; }
 done
 [ "$(LC_ALL=C grep -a -c SAFEPDF_VIEWER_SMOKE "$viewer" || true)" != 0 ] \
