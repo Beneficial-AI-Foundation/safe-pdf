@@ -570,7 +570,7 @@ want = {
     "entries.menubar.view": "Sidebar|Zoom in|Zoom out|Actual size|Fit page|Fit width|Rotate right|Rotate left|"
                             "Page Scrolling|Vertical Scrolling|No Spreads|Odd Spreads|Even Spreads",
     "entries.menubar.go": "Previous page|Next page|First page|Last page|Go to page...|Back|Forward",
-    "entries.menubar.help": "About SafePDF",
+    "entries.menubar.help": "About SafePDF|Files touched...",
     "states-page1": "Previous page=disabled,Next page=normal,First page=disabled,Last page=normal,"
                     "Back=disabled,Forward=disabled,Copy=disabled,Sidebar=normal",
     "toolbar-prev-page1": "disabled",
@@ -3050,6 +3050,69 @@ rc=0
 echo "shipped viewer under SAFEPDF_VIEWER_SMOKE: exit $rc, files: $(ls -A "$work/out-shipped" | wc -l | tr -d ' ')"
 [ "$rc" = 124 ] || { echo "FAIL: the shipped viewer did not keep running under SAFEPDF_VIEWER_SMOKE (exit $rc)" >&2; fail=1; }
 [ -z "$(ls -A "$work/out-shipped")" ] || { echo "FAIL: the shipped viewer wrote smoke files" >&2; fail=1; }
+
+case_begin "17.8 files touched"
+# 17.8. The files-touched panel (SAFEPDF_VIEWER_SMOKE_MODE=files, `Viewer.Smoke.smokeFiles`;
+#     substitute fonts on): Help → Files touched… opens `.files` listing the capability
+#     monitor's file log (`Op.filesTouched`): the startup fonts first (at least one; CI installs
+#     fonts-urw-base35, macOS has its system fonts), then the opened file (read); Close hides
+#     it; after File → Save As… of a copy whose name holds Tcl metacharacters and refused
+#     command words (`open file [exec] $x.pdf`) the reopened panel also lists the copy
+#     (write, then read: the viewer opens it) and nothing else than the opened file, the copy
+#     and their folder; the first list is a prefix of the second; the rows equal
+#     `Menu.panelRows` of the log; reading the log changed nothing; no monitor refusal.
+mkdir -p "$work/out-files"
+python3 -I "$here/viewer-smoke-pdf.py" "$work/out-files/doc.pdf"
+SAFEPDF_VIEWER_SMOKE_MODE=files run_viewer "$work/out-files" "$work/out-files/doc.pdf" \
+  || { echo "FAIL: files-touched run failed" >&2; fail=1; }
+python3 -I -c '
+import os, re, sys
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: files touched: no files.txt", file=sys.stderr); sys.exit(1)
+v = {}
+rows = {"row1": [], "row2": []}
+for l in lines:
+    k, _, x = l.partition(": ")
+    if k in rows: rows[k].append(x)
+    else: v[k] = x
+errs = []
+def need(cond, msg):
+    if not cond: errs.append(msg)
+if "error" in v: errs.append("smoke step failed: %s" % v["error"])
+def parse(rs, key):
+    out = []
+    for i, r in enumerate(rs):
+        m = re.match(r"^ *(\d+)  (.{14})  (.*)$", r)
+        if not m: errs.append("%s: bad row %r" % (key, r)); continue
+        need(int(m.group(1)) == i + 1, "%s: row %d numbered %s" % (key, i + 1, m.group(1)))
+        out.append((m.group(2).strip(), m.group(3)))
+    return out
+r1, r2 = parse(rows["row1"], "row1"), parse(rows["row2"], "row2")
+opened, copy = v.get("opened", "?"), v.get("copy", "?")
+real = lambda p: os.path.realpath(p)
+allowed = {real(opened), real(copy), real(os.path.dirname(opened))}
+need(v.get("state1") == "normal" and v.get("state2") == "normal", "panel not shown: %r %r" % (v.get("state1"), v.get("state2")))
+need(v.get("closed") == "withdrawn", "Close did not hide the panel: %r" % v.get("closed"))
+nf = sum(1 for k, _ in r1 if k == "font (startup)")
+need(nf >= 1, "no startup font entry")
+need(all(k == "font (startup)" for k, _ in r1[:nf]), "the startup fonts are not listed first")
+need(("%d font files read at startup" % nf) in v.get("sum1", ""), "summary: %r" % v.get("sum1"))
+need(("read", opened) in r1, "the opened file is not listed as read")
+need(v.get("save-as") == "true true", "save as: %r" % v.get("save-as"))
+need(r2[:len(r1)] == r1, "the first list is not a prefix of the second")
+need(("write", copy) in r2, "the saved copy is not listed as written")
+need(r2.index(("write", copy)) < r2.index(("read", copy)) if ("read", copy) in r2 and ("write", copy) in r2 else False,
+     "the copy is not written then read")
+bad = [(k, p) for k, p in r2 if k != "font (startup)" and (k not in ("read", "write", "query") or real(p) not in allowed)]
+need(not bad, "unexpected entries: %r" % bad)
+need(sum(1 for k, _ in r2 if k == "font (startup)") == nf, "font entries after startup")
+need(v.get("rows-eq-log", "").startswith("true "), "rows != Menu.panelRows log: %r" % v.get("rows-eq-log"))
+need(v.get("log-unchanged") == "true", "reading the log changed it")
+need(v.get("refusals") == "0", "monitor refusals: %r" % v.get("refusals"))
+print("files touched: %d startup fonts, %d entries after the save" % (nf, len(r2)))
+for e in errs: print("FAIL: files touched: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work/out-files/files.txt" || fail=1
 
 case_begin "17.4b zero refusals"
 # 17.4b. The viewer runs as an `App` program through the interpreter's reference monitor

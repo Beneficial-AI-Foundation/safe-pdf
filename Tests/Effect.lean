@@ -1,5 +1,6 @@
 import SafePdf.Shell.Effect
 import SafePdf.Shell.Run
+import SafePdf.Shell.App.Menu
 
 /-!
 # The effect layer (task 17.3)
@@ -23,6 +24,9 @@ monitor must allow and refuse what the policy says:
   directly inside an output folder writable, `out/../x` and `out/a/b` refused, stdout.
 * **interpreter only**: references, `fork`/`await`, a 100 000-step loop (constant native
   stack), nested handlers, passive operations without recording.
+* **files touched** (task 17.8): `Op.filesTouched` returns the interpreter's monitor log as it
+  is at that point (recording or not), leaves it unchanged, and the viewer panel's rows
+  (`Menu.panelRows`) have one row per entry.
 -/
 
 namespace SafePdf.Tests.Effect
@@ -231,11 +235,49 @@ def runChecks : IO Nat := do
   f := f + (← check "nothing recorded without record" ((← ctx.state.get).trace.isEmpty))
   return f
 
+/-- `Op.filesTouched` in a run with and without recording (task 17.8): after an open dialog,
+a read and a query it returns exactly the monitor's log so far (the read and the query), a
+second call returns the same log, and the panel renders one row per entry. -/
+def filesTouchedChecks (dir : System.FilePath) : IO Nat := do
+  let openPath := (dir / "ft.pdf").toString
+  IO.FS.writeBinFile openPath (docBytes ())
+  let prog : App (List FileEntry × List FileEntry) := do
+    let some g ← perf (.askOpen { title := "Open PDF" }) | return ([], [])
+    discard <| perf (.readFile g 1000 .inputBytes)
+    discard <| perf (.query .pathExists g.path)
+    let a ← perf .filesTouched
+    let b ← perf .filesTouched
+    return (a, b)
+  let mut f := 0
+  for record in [false, true] do
+    let buf ← IO.mkRef {}
+    let ctx ← Run.Ctx.new (backend openPath "" buf) {} record
+    let (a, b) ← ctx.run prog
+    let log := (← ctx.state.get).mon.log
+    f := f + (← check s!"filesTouched (record {record}): the log so far"
+      (a == [⟨.read, openPath⟩, ⟨.query, openPath⟩]))
+    f := f + (← check s!"filesTouched (record {record}): unchanged" (b == a && log == a))
+    f := f + (← check s!"filesTouched (record {record}): one panel row per entry"
+      ((App.Menu.panelRows a).length == a.length &&
+        (App.Menu.panelRows a).all (·.endsWith openPath)))
+  -- The model agrees: the call is passive and leaves the log alone.
+  let o : Oracle := { answer := fun {β} (op : Op β) => match op with
+    | .askOpen _ => .ok (some ⟨openPath, .openDialog⟩)
+    | .readFile .. => .ok (.ok (docBytes ()))
+    | .query .pathExists _ => .ok true
+    | .filesTouched => .ok []
+    | _ => .error (IO.userError "oracle: no answer") }
+  let (m, tr, _) := simulate o 10000 (Monitor.init {}) [] (.run prog .done)
+  f := f + (← check "filesTouched: model log" (m.log == [⟨.read, openPath⟩, ⟨.query, openPath⟩]
+    && m.log == tr.flatMap Event.files && m.refusals == 0))
+  return f
+
 /-- The suite. -/
 def run : IO Nat := do
   let dir ← IO.FS.createTempDir
   try
-    return (← viewerChecks dir) + (← inspectorChecks dir) + (← runChecks)
+    return (← viewerChecks dir) + (← inspectorChecks dir) + (← runChecks) +
+      (← filesTouchedChecks dir)
   finally
     try IO.FS.removeDirAll dir catch _ => pure ()
 

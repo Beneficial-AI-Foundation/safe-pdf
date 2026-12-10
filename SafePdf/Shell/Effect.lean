@@ -29,7 +29,9 @@ program**, whatever its event order or nesting:
 * `tclStream_safe`: no `tcl`/`tclScript` operation in any trace contains `socket`, `open`,
   `exec`, `file` or `send` as a Tcl word (`Tcl.forbidden`, conservative tokenizer
   `Tcl.scriptTokens`).
-* `filesTouched_eq_fsOps`: the monitor's file log is the trace's file projection.
+* `filesTouched_eq_fsOps`: the monitor's file log is the trace's file projection; the passive
+  `Op.filesTouched` reads it for the viewer's panel without changing it
+  (`filesTouched_log_unchanged`, task 17.8).
 
 This module follows the Core rules: pure, no `partial`, no `!`, no `sorry`.
 -/
@@ -274,6 +276,28 @@ structure WorkerId where
   id : Nat
   deriving DecidableEq, Repr
 
+/-- What a file entry of the log records. -/
+inductive FileKind where
+  /-- A content read. -/
+  | read
+  /-- A write. -/
+  | write
+  /-- A folder created. -/
+  | mkdir
+  /-- A metadata query. -/
+  | query
+  /-- A substitute font read at startup. -/
+  | font
+  deriving DecidableEq, Repr
+
+/-- One entry of the files-touched log. -/
+structure FileEntry where
+  /-- What was done. -/
+  kind : FileKind
+  /-- The path. -/
+  path : String
+  deriving DecidableEq, Repr
+
 /-! ## Operations and programs -/
 
 mutual
@@ -353,6 +377,10 @@ inductive Op : Type → Type 1 where
   | exit (code : UInt8) : Op Empty
   /-- End the startup phase (no further `startupFonts`). -/
   | endStartup : Op Unit
+  /-- The monitor's files-touched log so far (`Monitor.log`), for the viewer's panel (task
+  17.8). Passive: it reads the interpreter's own monitor, touches no file and changes no
+  state (`filesTouched_log_unchanged`). -/
+  | filesTouched : Op (List FileEntry)
   /-- The worker: the number of environment entries. -/
   | selfEnvCount : Op Nat
   /-- The worker: install the resource fences. -/
@@ -442,7 +470,8 @@ def Op.cap {α : Type} : Op α → Capability
   | .monoNanos | .sleep _ => .clock
   | .randomBytes _ => .random
   | .getEnv _ | .cliGrant .. => .env
-  | .exit _ | .endStartup | .selfEnvCount | .selfFence .. | .selfConfine | .selfArmCpu
+  | .exit _ | .endStartup | .filesTouched | .selfEnvCount | .selfFence .. | .selfConfine
+  | .selfArmCpu
   | .newRef _ | .getRef _ | .setRef .. | .modifyGetRef .. | .fork .. | .await _ | .awaitAny ..
   | .poll _ | .cancel _ | @Op.newPromise _ _ | .resolve .. => .lifecycle
 
@@ -553,28 +582,6 @@ inductive Event : Type 1 where
   | refuse {α : Type} (o : Op α) (why : String)
   /-- Tk called the installed handler with these words. -/
   | callback (args : Array String)
-
-/-- What a file entry of the log records. -/
-inductive FileKind where
-  /-- A content read. -/
-  | read
-  /-- A write. -/
-  | write
-  /-- A folder created. -/
-  | mkdir
-  /-- A metadata query. -/
-  | query
-  /-- A substitute font read at startup. -/
-  | font
-  deriving DecidableEq, Repr
-
-/-- One entry of the files-touched log. -/
-structure FileEntry where
-  /-- What was done. -/
-  kind : FileKind
-  /-- The path. -/
-  path : String
-  deriving DecidableEq, Repr
 
 /-- The grants a returned operation mints. -/
 def Op.retMints : {α : Type} → Op α → α → List Grant
@@ -692,6 +699,7 @@ def Op.label {α : Type} : Op α → String
   | .getEnv k => s!"getEnv {k.name}"
   | .exit c => s!"exit {c}"
   | .endStartup => "endStartup"
+  | .filesTouched => "filesTouched"
   | .selfEnvCount => "selfEnvCount"
   | .selfFence .. => "selfFence"
   | .selfConfine => "selfConfine"
@@ -725,6 +733,7 @@ def Op.retLabel : {α : Type} → Op α → α → String
   | _, .getEnv _ => fun r => toString r
   | _, .startupFonts _ => fun fs => toString (fs.map (·.path))
   | _, .readStdin _ | _, .randomBytes _ | _, .workerRecv .. => fun b => toString b.size
+  | _, .filesTouched => fun l => toString l.length
   | _, _ => fun _ => "_"
 
 /-- A printable form of an event. -/
@@ -834,7 +843,8 @@ skip the monitor for them when it does not record (`passive_transparent`). -/
 def Op.passive {α : Type} : Op α → Bool
   | .uiInit | .photoPut .. | .uiMainLoop | .uiQuit | .workerSpawn _ | .workerSend ..
   | .workerRecv .. | .workerPoll _ | .workerKill _ | .workerFound | .readStdin _ | .writeStdout ..
-  | .writeStderr .. | .monoNanos | .sleep _ | .randomBytes _ | .exit _ | .selfEnvCount
+  | .writeStderr .. | .monoNanos | .sleep _ | .randomBytes _ | .exit _ | .filesTouched
+  | .selfEnvCount
   | .selfFence .. | .selfArmCpu | .newRef _ | .getRef _ | .setRef .. | .modifyGetRef ..
   | .fork .. | .await _ | .awaitAny .. | .poll _ | .cancel _ | @Op.newPromise _ _ | .resolve .. => true
   | _ => false
@@ -1316,6 +1326,16 @@ theorem filesTouched_eq_fsOps {α : Type} (mc : MonitorConfig) (p : App α) (c :
     (hr : App.Reach mc p c) : c.mon.log = c.trace.flatMap Event.files := by
   rw [(reach_inv hr).1, (foldl_after _ _).2.2.2.2.2]
   rfl
+
+/-- **Reading the log does not change it** (task 17.8): `Op.filesTouched` is passive, so it is
+allowed in every state, has the `lifecycle` capability (not a file-system one), adds no entry
+to the log and leaves the whole monitor as it was, whatever answer it returns. -/
+theorem filesTouched_log_unchanged (s : Monitor) :
+    Op.filesTouched.cap = .lifecycle ∧ Policy.check s Op.filesTouched = .allow ∧
+    s.after (.issue Op.filesTouched) = s ∧ (∀ r, s.after (.ret Op.filesTouched r) = s) ∧
+    Event.files (.issue Op.filesTouched) = [] ∧ ∀ r, Event.files (.ret Op.filesTouched r) = [] :=
+  ⟨rfl, (passive_transparent _ rfl s).1, (passive_transparent _ rfl s).2.1,
+    (passive_transparent _ rfl s).2.2, rfl, fun _ => rfl⟩
 
 /-- The refusal count is the number of refusal events (17.4b asserts zero). -/
 theorem refusals_eq {α : Type} (mc : MonitorConfig) (p : App α) (c : Config)

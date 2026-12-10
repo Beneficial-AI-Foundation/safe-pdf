@@ -459,4 +459,52 @@ def smokeXfdf (st : IO.Ref State) (dir : String) : IO Unit := do
   IO.FS.writeFile (file "xfdf.txt") ("\n".intercalate out.toList ++ "\n")
   discard <| run ["destroy", "."]
 
+/-- The name of the copy the files-touched smoke saves: Tcl metacharacters and words the
+monitor refuses as Tcl commands, so the panel shows such a path without a refusal. -/
+def smokeFilesCopy : String := "open file [exec] $x.pdf"
+
+/-- Smoke steps of the files-touched panel (`SAFEPDF_VIEWER_SMOKE_MODE=files`, task 17.8) on a
+PDF named on the command line, substitute fonts on: Help → Files touched… opens `.files`, whose
+summary and rows are written (`sum1`, `row1`); Close hides it; File → Save As… (`autoPath`)
+writes the copy `smokeFilesCopy`, which the viewer then opens; reopening the panel shows the
+log as it is then (`sum2`, `row2`). The rows shown equal `Menu.panelRows` of the monitor's log
+(`Op.filesTouched`), and reading the log does not change it. Results in `files.txt`. -/
+def smokeFiles (st : IO.Ref State) (dir : String) : IO Unit := do
+  let file (name : String) : String := ((dir : System.FilePath) / name).toString
+  let mut out : Array String := #[]
+  discard <| run ["update"]
+  let rows : IO (List String) := do
+    let n := (← run [".files.l", "size"]).toNat?.getD 0
+    (List.range n).mapM fun i => run [".files.l", "get", toString i]
+  let open_ : IO Unit := do
+    discard <| run [".menubar.help", "invoke", Menu.filesEntry.1]
+    discard <| run ["update", "idletasks"]
+  out := out.push s!"opened: {(← st.get).path.getD ""}"
+  -- 1. The panel after the start: the startup fonts and the opened file.
+  open_
+  out := out.push s!"state1: {← run ["wm", "state", ".files"]}"
+  out := out.push s!"sum1: {← run [".files.sum", "cget", "-text"]}"
+  for r in ← rows do out := out.push s!"row1: {r}"
+  -- 2. Close hides it; Save As writes the copy (and opens it).
+  discard <| run [".files.b.close", "invoke"]
+  out := out.push s!"closed: {← run ["wm", "state", ".files"]}"
+  let copy := file smokeFilesCopy
+  withAutoPath copy do
+    discard <| run [".menubar.file", "invoke", Menu.Cmd.saveAs.label]
+  out := out.push s!"copy: {copy}"
+  out := out.push s!"save-as: {(← st.get).path == some copy} {← (copy : System.FilePath).pathExists}"
+  -- 3. Reopened: the log as it is now.
+  open_
+  out := out.push s!"state2: {← run ["wm", "state", ".files"]}"
+  out := out.push s!"sum2: {← run [".files.sum", "cget", "-text"]}"
+  let shown ← rows
+  for r in shown do out := out.push s!"row2: {r}"
+  -- 4. The rows are the monitor's log, and reading it changed nothing.
+  let log ← inViewer (Effect.App.perform .filesTouched)
+  out := out.push s!"rows-eq-log: {shown == Menu.panelRows log} {shown.length} {log.length}"
+  out := out.push s!"log-unchanged: {(← inViewer (Effect.App.perform .filesTouched)) == log}"
+  out := out.push s!"refusals: {← refusals}"
+  IO.FS.writeFile (file "files.txt") ("\n".intercalate out.toList ++ "\n")
+  discard <| run ["destroy", "."]
+
 end SafePdf.Shell.App.Viewer.Smoke

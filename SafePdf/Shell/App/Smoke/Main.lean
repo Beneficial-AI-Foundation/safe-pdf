@@ -64,6 +64,12 @@ def smoke (st : IO.Ref State) : IO Unit := do
       IO.FS.writeFile ((dir : System.FilePath) / name) s!"error: {e}\n"
       discard <| run ["destroy", "."]
     return
+  if s.smokeMode == "files" then
+    try smokeFiles st dir
+    catch e =>
+      IO.FS.writeFile ((dir : System.FilePath) / "files.txt") s!"error: {e}\n"
+      discard <| run ["destroy", "."]
+    return
   if s.smokeMode == "undo" then
     try smokeUndo st dir
     catch e =>
@@ -278,6 +284,7 @@ SAFEPDF_VIEWER_SMOKE_MODE=bubble: the selection bubble and Highlight pop-over st
 SAFEPDF_VIEWER_SMOKE_MODE=save / reopen / encrypted: the save flow, reopening the saved file,
 saving an encrypted file).
 SAFEPDF_VIEWER_SMOKE_MODE=xfdf: XFDF export and import (task 9.11);
+SAFEPDF_VIEWER_SMOKE_MODE=files: the files-touched panel around a Save As (task 17.8);
 SAFEPDF_VIEWER_SMOKE_MODE=editors: Add text and Draw, save, move, delete (task 9.9);
 =editors-shot: a text box, a drawing and the Draw pop-over, kept up 20 s for a screenshot;
 SAFEPDF_VIEWER_SMOKE_MODE=modes: the view-mode steps; =scroll: scroll the document through in

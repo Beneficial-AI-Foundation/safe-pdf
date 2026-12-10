@@ -46,6 +46,8 @@ import SafePdfC
             throw OpenError(message: Core.take(err) ?? "the file could not be opened")
         }
         if let err { free(err) }
+        // Task 17.8: the Files Touched log (every way of opening a file comes through here).
+        FilesTouched.record(.opened, url.path)
         handle = h
         self.url = url
         let n = safepdf_doc_page_count(h)

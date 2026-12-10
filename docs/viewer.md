@@ -1504,6 +1504,29 @@ line. Clock, randomness (the IV seed: `randomBytes`), environment (the fixed `En
 tasks (`fork`/`await`/`poll`) and promises (`newPromise`/`resolve`, added for the worker
 session) are ops too; the PDF date of a save comes from Tcl's `clock seconds`.
 
+**Files touched** (task 17.8, Plan.md §6 "Phase 17 — Capability theorems"). Help → Files
+touched… opens the window `.files`: every file the viewer has read, written or asked about since
+it started, in order, as the reference monitor logged it. The handler reads the monitor's file
+log with the passive op `Op.filesTouched` (capability `lifecycle`, not a file operation: it
+touches no file and changes neither the log nor anything else in the monitor,
+`Effect.filesTouched_log_unchanged`) and shows `Menu.panelRows log`: one row per entry, `N  KIND
+PATH`, numbered in order (kinds read, write, created folder, query, font (startup)), with a
+summary line counting each kind (the substitute fonts read at startup are the first rows and one
+count: "N font files read at startup"; the list is complete). `Menu.panel_eq_fsOps` states that
+these rows are the rows of the trace's file projection (`Effect.filesTouched_eq_fsOps`:
+`c.mon.log = c.trace.flatMap Event.files` in every reachable configuration), so the panel shows
+the files the viewer touched, all of them, and nothing else. Rows and summary go to Tcl as data in
+variables (`Viewer.setVar`, `::safepdf::filesRows`/`filesSum`), so a path holding `open`,
+`[exec]` or `$x` never makes the monitor refuse the panel; the window's procedure
+`::safepdf::filesPanel` (`Menu.filesPanelScript`, `#guard`ed against the check) is a constant.
+It is refreshed each time it is opened. The entry is not a `Menu.Cmd` (the command table is the
+macOS C API's `safepdf_cmd`): the viewer appends it to the Help menu (`Menu.filesEntryCmds`).
+The worker is a separate process with its own monitor (its startup font read, before
+confinement, is the worker's own exception), so its files are not in this list. Smoke case
+`17.8 files touched` opens the panel after opening a file and again after Save As… of a copy
+named `open file [exec] $x.pdf`: the startup fonts first, the opened file read, the copy written
+then read (the viewer opens it), nothing but the two files and their folder, no refusal.
+
 **Threads.** The shim's interpreter is used only from the thread running Lean's `main`. On
 macOS (Cocoa must run on the main thread) the shim sets `LEAN_MAIN_USE_THREAD=0` from a
 constructor, as bib-lean does; on Linux Lean's `main` keeps its large-stack thread.

@@ -208,6 +208,12 @@ struct MenuStats {
         windowMenu.addItem(.separator())
         windowMenu.addItem(NSMenuItem(title: "Bring All to Front",
                                       action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: ""))
+        // Task 17.8: the Files Touched window (FilesTouched.swift; a Swift-side log).
+        windowMenu.addItem(.separator())
+        let filesTouched = NSMenuItem(title: "Files Touched", action: #selector(FilesTouchedWindow.show(_:)),
+                                      keyEquivalent: "")
+        filesTouched.target = FilesTouchedWindow.shared
+        windowMenu.addItem(filesTouched)
         NSApp.windowsMenu = windowMenu
 
         for (i, m) in menus.enumerated() {

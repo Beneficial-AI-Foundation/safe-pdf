@@ -378,6 +378,7 @@ none pending since 11.3e2).
 | `Document.swift` | An open PDF over the C API v2 (a `safepdf_document` reference, released with the object): exact page geometry, open settings, page labels |
 | `DocumentToolbar.swift` | The unified toolbar built from the exported toolbar table (SF Symbols, the Tk bar's order) |
 | `DocumentWindowController.swift` | The document window: toolbar, split view with sidebar and page area, command routing and enabled states, zoom and rotation commands, view modes, page field, back/forward, open settings, subtitle, titlebar flags, Copy / Find, the sidebar and full screen, Save / Save As / XFDF and the unsaved-marks question |
+| `FilesTouched.swift` | The Files Touched window (Window → Files Touched, task 17.8): the Swift-side log of every file the app opened, saved, exported or imported |
 | `FindController.swift` | Find, Find Next / Previous and highlight-all on the page view |
 | `FullScreen.swift` | Native full screen with the trusted file-identity line |
 | `KeyEquivalents.swift` | Neutral keys (Menu.lean's key table) to AppKit key equivalents |
@@ -553,6 +554,20 @@ rotation, page and sidebar. Closing the window, quitting or opening another file
 marks asks Save / Don't Save / Cancel (a failed save aborts the close). Import XFDF adds the marks
 not already present (one undo step; a refused file changes nothing); Export XFDF writes
 `STEM.xfdf`. Output is capped at `safepdf_marks_output_ceiling` (half of it for an export).
+
+## Files Touched (17.8)
+
+Window → Files Touched lists every file the app touched since it started, in order, with the time
+and what was done: **opened** (recorded in `Document.init(url:)`, which every way of opening goes
+through: the open panel, drag and drop, Open Recent, the command line, the reopen after a save),
+**saved** (`SaveController.writeAtomic`: Save, Save As…), **exported** (the same write for Export
+Annotations…), **imported** (the read of an XFDF file) and **attachment saved** (Save attachment
+as…). It is a **Swift-side log: CI-enforced, not proven** (ledger Decisions 17.1 §9). The Tk
+viewer's Files touched… panel shows the Lean reference monitor's log, proven equal to the
+trace's file operations (`Effect.filesTouched_eq_fsOps`); AppKit's file I/O is not Lean code, so
+here the shell records each access itself at those sites, the self-test (`SelfTestSave.swift`)
+checks the log after an open, a save, an XFDF export and import, and the App Sandbox and the
+binary scan (`scripts/capability-scan.py`) are what enforce it.
 
 ## Preview of edited saved marks (11.3e2, 11.3f)
 
