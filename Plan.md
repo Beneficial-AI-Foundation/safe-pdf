@@ -523,7 +523,7 @@ safe-pdf/
    [docs/macos-design.md](docs/macos-design.md); the Linux Tk build stays green.
 2. Phase 12 remainder: the open C4 follow-ups (12.7g, 12.7h); the external review (12.9)
    is deferred by the human.
-3. Phase 17 (capability theorems, §6) queues behind Phase 14 (signatures, PR #35; Phase 13
-   is PR #25, the notes work PR #34): its design decisions (17.1: the `Op` signature, the
-   interpreter module, the honest exception list, the theorem statements) go to Decisions
-   first; 17.2/17.3 start once PR #25's environment scan is on main.
+3. Phase 17 (capability theorems, §6) runs now, from main, independent of PRs #25/#34/#35
+   (the human, 2026-12-10). Its design decisions (17.1) are in the ledger's Decisions. It
+   brings its own capability scan instead of waiting for Phase 13's environment scan, and
+   bib-lean is removed so that `no_network` is unconditional.
