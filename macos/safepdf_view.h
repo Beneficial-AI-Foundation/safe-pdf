@@ -119,6 +119,49 @@ typedef struct {
 int safepdf_view_pixel_size(uint32_t side, safepdf_rat z, uint32_t rotation,
                             const safepdf_rat_box *box, safepdf_pixel_size *out);
 
+/* ---------------------------------------------------------------- deep zoom: tiles (16.10) */
+
+/* A page whose whole image at the layout zoom exceeds the pixel cap (constants.page_pixels)
+   is *tiled* (issue #38): it is laid out at the real zoom, its capped image (backdrop_zoom)
+   may be drawn scaled up under it, and its visible part is rendered in tiles of the grid
+   below. Coordinates are page-image pixels: the pixels of the page's whole, uncropped image at
+   the layout zoom and rotation, origin at its top-left corner (already rotated; the same
+   space as safepdf_view_reanchor's points and the core's region render). */
+
+/** Whether and how a page is tiled at zoom `z`. */
+typedef struct {
+    bool tiled;                /* View.tiled: width * height > max_pixels */
+    uint64_t width, height;    /* View.pageImageSize: the uncropped page-image size */
+    safepdf_rat backdrop_zoom; /* View.backdropZoom: capZoom's zoom (z itself when untiled) */
+    uint32_t tile_side;        /* View.tileSide: 512 */
+} safepdf_tiling;
+
+/** View.tiled / pageImageSize / backdropZoom at `max_pixels` (pass constants.page_pixels). */
+int safepdf_view_tiling(uint64_t max_pixels, safepdf_rat z, uint32_t rotation,
+                        const safepdf_rat_box *box, safepdf_tiling *out);
+
+/** The visible part of a page in page-image pixels; may extend past the page or miss it.
+    From a viewport (vx, vy, vw, vh) in the scroll region and the page's place (x, y) laid out
+    at the real zoom: { vx - x, vy - y, vw, vh } (View.pageBand), in backing pixels on a 2x
+    screen when the zoom is in backing pixels. */
+typedef struct { int64_t x, y, w, h; } safepdf_band;
+
+/** One tile: grid column and row, and its rectangle in page-image pixels (the last column
+    and row are clipped to the page, so w and h may be below the side). */
+typedef struct { uint32_t col, row; uint64_t x, y, w, h; } safepdf_tile;
+
+/** View.tilesFor: the grid tiles (side `side`, anchored at (0, 0)) of a width x height page
+    image meeting `band`, clipped to the page, then a ring `ring` tiles wide around them
+    (1 in both shells). Order: the visible tiles row-major, then the ring row-major. Fills
+    `out` with at most `max` tiles (out may be NULL when max is 0) and returns the number of
+    tiles (which may exceed max: call again with a larger buffer), or -1 on error. Lean's
+    theorems: every tile lies in the page with positive area (tilesFor_inside), the tiles cover
+    band ∩ page (tilesFor_covers) and are pairwise disjoint (tilesFor_disjoint), and there are
+    at most (ceil(w/side) + 1 + 2 ring) * (ceil(h/side) + 1 + 2 ring) of them
+    (tilesFor_length_le). A band that misses the page, or side 0, gives 0 tiles. */
+int64_t safepdf_view_tiles(uint64_t width, uint64_t height, safepdf_band band, uint32_t side,
+                           uint32_t ring, safepdf_tile *out, size_t max);
+
 /* ---------------------------------------------------------------- rotation, anchoring */
 
 /** Rotation steps and the displayed size of a box. */
