@@ -222,12 +222,6 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   (also writable by any client of the display) could give widgets script-valued options
   (`*Entry.validateCommand`, `*Menu.postCommand`, `*takeFocus`, …); `setupScript` first
   overrides every such option name (`resourceGuardScript`).
-* **Library documents** (task 10.1b, `viewer --biblean`): `mainWith` runs an `init` after the
-  window is built; bib-lean's reader mode opens its bytes there from memory (`openBytes`,
-  nothing on disk; `State.inMemory`), titled with `State.titleOverride`, with a `Library`
-  attached: every change of the marks is reported (`marksChanged`), Save is "Save to library"
-  (`saveToLibrary`: `Save.build`'s bytes to the library, then reopened from memory), Save As…
-  writes a local copy and stays on the library's document, Close flushes the library.
 * **Document worker** (task 12.2c, Plan.md §6 Phase 12; `Worker.Session` in
   `SafePdf/Shell/Worker/Client.lean`). Pages and thumbnails are rendered, and the outline is
   read, by the `worker` executable found next to the viewer's (`workerExe`): one process per
@@ -327,21 +321,6 @@ structure LayoutKey where
   spreadIx : Nat
   deriving DecidableEq
 
-/-- The library the open document belongs to (task 10.1b, bib-lean's reader mode): hooks into
-`BibLean.Annots.Sync`, kept Tk- and HTTP-free here so the viewer does not depend on the
-bib-lean modules. Each hook returns at once (the sync works on its own thread), except
-`flush`. -/
-structure Library where
-  /-- The marks after every change of `State.marks` (add, remove, recolour, text, import, a
-  save): posted as the library's annotation set after the debounce. -/
-  onMarksChanged : Marks.Store → IO Unit
-  /-- The document's bytes with the marks written in (`Save.build`), on Save: the library's
-  new file (`PUT`). -/
-  onSaved : ByteArray → IO Unit
-  /-- Sends what is pending without the debounce, waiting at most a grace period; `true` when
-  everything was sent (Close; `Main.lean` calls it again after the window closed). -/
-  flush : IO Bool
-
 /-- What a render job gives: the result and the render time (ns), or `none` when it was
 cancelled (task 12.2c: superseded before the worker answered; nothing is shown or cached). -/
 abbrev RenderOut := Option (Except Error Clip.Image × Nat)
@@ -391,17 +370,8 @@ structure FtEdit where
 
 /-- The viewer's state, kept in one `IO.Ref`. -/
 structure State where
-  /-- Path of the open file, if any (`inMemory`: only a display name). -/
+  /-- Path of the open file, if any. -/
   path : Option String := none
-  /-- The document was opened from memory (`openBytes`, task 10.1b): there is no file at
-  `path`, which only names the document (dialogs propose files next to it). -/
-  inMemory : Bool := false
-  /-- Shown in the window title instead of the file name (task 10.1b: bib-lean's item title). -/
-  titleOverride : Option String := none
-  /-- The library the document comes from (task 10.1b, `viewer --biblean`): marks are synced
-  to it after every change and Save sends the annotated file to it instead of writing a local
-  file (`saveToLibrary`); `none` for a local file. -/
-  library : Option Library := none
   /-- The opened document (`none`: no file, or it failed to open). -/
   doc : Option Doc := none
   /-- The document the pages are rendered from while saved marks are edited (task 9.5g:
@@ -820,15 +790,15 @@ def baseName (path : String) : String :=
   (System.FilePath.mk path).fileName.getD path
 
 /-- Window title: `SafePDF`, or `NAME - page k/n - SafePDF`, with `* ` in front while there
-are unsaved marks (task 9.5c); `NAME` is `titleOverride` when set (task 10.1b), else the
+are unsaved marks (task 9.5c); `NAME` is the
 file name, or the document's `/Title` when its `/DisplayDocTitle` asks for it (task 9.r8,
 `docTitle`). -/
 def State.title (s : State) : String :=
   match s.path, s.doc with
   | some p, some _ =>
     let star := if s.marks.dirty then "* " else ""
-    s!"{star}{s.titleOverride.getD (s.docTitle.getD (baseName p))} - {Links.pageText s.labels s.page s.pageCount} - {Menu.appName}"
-  | some p, none => s!"{s.titleOverride.getD (baseName p)} - {Menu.appName}"
+    s!"{star}{s.docTitle.getD (baseName p)} - {Links.pageText s.labels s.page s.pageCount} - {Menu.appName}"
+  | some p, none => s!"{baseName p} - {Menu.appName}"
   | none, _ => Menu.appName
 
 #guard ({} : State).title == "SafePDF"
@@ -890,12 +860,9 @@ def setStatus (msg : String) : IO Unit := do
   discard <| run [".status", "configure", "-text", msg]
 
 /-- After a change of `State.marks`: records it in the undo history (task 10.7,
-`Marks.History.record`; `merge`: a further step of a slider drag) and reports the marks to the
-library (task 10.1b; nothing for a local file). -/
+`Marks.History.record`; `merge`: a further step of a slider drag). -/
 def marksChanged (st : IO.Ref State) (merge : Bool := false) : IO Unit := do
   st.modify fun s => { s with markHist := s.markHist.record s.marks.marks merge }
-  let s ← st.get
-  if let some l := s.library then l.onMarksChanged s.marks
 
 /-- Deletes Tk's `send` command (task 8.7). Tk's delete callback for `send` also removes the
 application from the display's interpreter registry, so other X clients no longer find it
@@ -3984,22 +3951,20 @@ def identityClean (t : String) : String :=
   t.map fun c => if Links.unsafeChar c then ' ' else c
 
 /-- **The trusted identity line** (task 12.5, Plan.md §6 Phase 12 "Honest UI for
-degraded/hidden content"): which application shows which file — the file name and its path
-(for a document opened from memory, bib-lean's, only its name), never anything the document
-says about itself (no `/Title`). -/
-def identityLine (path : Option String) (inMemory : Bool) : String :=
+degraded/hidden content"): which application shows which file — the file name and its path,
+never anything the document says about itself (no `/Title`). -/
+def identityLine (path : Option String) : String :=
   match path with
   | none => s!"{Menu.appName}: no document"
   | some p =>
-    let src := if inMemory then "opened from the library, not from a file" else identityClean p
-    s!"{Menu.appName} is showing {identityClean (baseName p)} ({src}) - this line is drawn by \
-      {Menu.appName}, never by the document"
+    s!"{Menu.appName} is showing {identityClean (baseName p)} ({identityClean p}) - this line \
+      is drawn by {Menu.appName}, never by the document"
 
-#guard identityLine none false == "SafePDF: no document"
-#guard identityLine (some "/a/b.pdf") false == "SafePDF is showing b.pdf (/a/b.pdf) - this line \
+#guard identityLine none == "SafePDF: no document"
+#guard identityLine (some "/a/b.pdf") == "SafePDF is showing b.pdf (/a/b.pdf) - this line \
   is drawn by SafePDF, never by the document"
-#guard identityLine (some "x\u202Eftp.pdf") true == "SafePDF is showing x ftp.pdf (opened from the \
-  library, not from a file) - this line is drawn by SafePDF, never by the document"
+#guard identityLine (some "/d/x\u202Eftp.pdf") == "SafePDF is showing x ftp.pdf (/d/x ftp.pdf) - \
+  this line is drawn by SafePDF, never by the document"
 
 /-- Whether the identity line is shown: a document is open and has the window in full screen
 or hides parts of it (toolbar, menubar or scroll bars), where it could imitate another
@@ -4017,7 +3982,7 @@ def syncIdentity (st : IO.Ref State) : IO Unit := do
   let s ← st.get
   let packed := (← run ["winfo", "manager", ".ident"]) == "pack"
   if s.showsIdentity then
-    discard <| run [".ident", "configure", "-text", identityLine s.path s.inMemory]
+    discard <| run [".ident", "configure", "-text", identityLine s.path]
     if !packed then
       discard <| run ["pack", ".ident", "-side", "bottom", "-fill", "x", "-after", ".statusline"]
   else if packed then
@@ -4219,12 +4184,12 @@ def outlineFor (doc : Doc) (t? : Option (Task Worker.Reply)) :
 
 /-- Opens the document `load` gives under the name `path`: builds the page tree, shows page 1.
 A failure (`load`'s message, e.g. `cannot read: …`) ends up in the status line with an empty
-page. Shared by `openFile` and `openBytes`.
+page. Used by `openFile`.
 
 Task 9.r8: every open starts from the default view (`resetOpenView`: the start-up view mode,
 Automatic Zoom, page 1, full window UI) and applies the document's open settings
 (`applyOpenSettings`), so nothing carries over from the previous file. With `keepView` (the
-reopen after Save / Save to library) the user's view mode, zoom, outline and window stay as
+reopen after Save) the user's view mode, zoom, outline and window stay as
 they were and the document's settings are not applied again. -/
 def openWith (st : IO.Ref State) (path : String) (load : IO (Except String Doc))
     (keepView : Bool := false) : IO Unit := do
@@ -4318,22 +4283,9 @@ def openWith (st : IO.Ref State) (path : String) (load : IO (Except String Doc))
         setStatus s!"{← run [".status", "cget", "-text"]}; {marks.marks.size} saved marks \
           restored from the file"
 
-/-- The label of File → Save and the toolbar Save button's tooltip: "Save to library" while
-the document belongs to a library (task 10.1b; bib-lean's own reader saves to the library
-too), else "Save". -/
-def setSaveLabels (library : Bool) : IO Unit := do
-  if let some (m, i) := Menu.locate .save then
-    discard <| run [m, "entryconfigure", toString i, "-label",
-      if library then "Save to library" else Menu.Cmd.save.label]
-  discard <| run ["set", "::safepdf::btn(tip,.bar.save)",
-    ← keyText (if library then "Save to library (Ctrl+S)" else "Save (Ctrl+S)")]
-
 /-- Opens the file `path` (`Inspect.load`: size check against `Limits.maxInputBytes`, then
-`SafePdf.parseWith`). A local file: a library the window had (task 10.1b) is let go, its
-pending posts still go out on their own thread. -/
+`SafePdf.parseWith`). -/
 def openFile (st : IO.Ref State) (path : String) (keepView : Bool := false) : IO Unit := do
-  if (← st.get).library.isSome then setSaveLabels false
-  st.modify ({ · with inMemory := false, titleOverride := none, library := none })
   openWith st path (keepView := keepView) do
     match ← Inspect.load {} path with
     | .error msg => return .error s!"cannot read: {msg}"
@@ -4341,19 +4293,6 @@ def openFile (st : IO.Ref State) (path : String) (keepView : Bool := false) : IO
       match Views.Pages.docOf limits input.result with
       | .error e => return .error s!"cannot open: {renderError e}"
       | .ok doc => return .ok doc
-
-/-- **Opens a document from memory** (task 10.1b: bib-lean's reader mode fetches the file over
-HTTP and never writes it to disk): `bytes` through `SafePdf.Api.openBytes` (the viewer's
-limits, the lenient path allowed as for files), shown under the name `name` (the title uses
-`titleOverride` when set). `State.library` and `titleOverride` are kept, so a library reopens
-its saved bytes with this. -/
-def openBytes (st : IO.Ref State) (name : String) (bytes : ByteArray) (keepView : Bool := false) :
-    IO Unit := do
-  st.modify ({ · with inMemory := true })
-  openWith st name (keepView := keepView) do
-    match SafePdf.Api.openBytes bytes { limits } with
-    | .ok d => return .ok d.doc
-    | .error e => return .error s!"cannot open: {e.message}"
 
 /-- Moves to page `p` (clamped to the document), scrolled to `where`, and refreshes. -/
 def goTo (st : IO.Ref State) (p : Nat) (whereTo : ScrollTo := .top) : IO Unit := do
@@ -4674,33 +4613,6 @@ def overwriteInto (st : IO.Ref State) (path : String) (ask : Bool) : IO (Option 
                            notes := Save.notesFor limits doc n }
     return some true
 
-/-- **Save to library** (task 10.1b, Save in bib-lean's reader mode): `Save.build`'s bytes (the
-incremental update, checked by a strict reopen and read-back) go to the library
-(`Library.onSaved`: bib-lean's `PUT`, which keeps the previous file) instead of a local file —
-nothing is written to disk; then the window reopens those bytes from memory on the same page
-(the marks become saved, drawn by the renderer) and reports the marks
-(`Library.onMarksChanged`, posted after the file). Errors go to the status line. -/
-def saveToLibrary (st : IO.Ref State) (lib : Library) (name : String) (doc : Doc) : IO Bool := do
-  let s ← st.get
-  -- Task 12.3b: the output (original bytes plus the update) is reserved in the work pool.
-  withOutput st (Save.outputEstimate doc s.marks)
-    (fun m => do setStatus s!"cannot save to the library: {m}"; return false) do
-  setStatus "saving to the library..."
-  match ← Save.buildNow limits doc s.marks with
-  | .error e =>
-    setStatus s!"cannot save to the library: {e}"
-    return false
-  | .ok (bytes, got, n) =>
-    lib.onSaved bytes
-    openBytes st name bytes (keepView := true)
-    goTo st s.page
-    marksChanged st
-    let appended := bytes.size - doc.file.bytes.size
-    setStatus s!"saved {n} new, changed or deleted mark(s) to the library ({appended} bytes \
-      appended; {got.length} marks in its file){Save.notesText (Save.notesFor limits doc n)}\
-      {retentionNote s.marks.deletedSaved.length}"
-    return true
-
 /-- The directory of `path` for a file dialog (`.` when it has none). -/
 def dirOf (path : String) : String :=
   match (path : System.FilePath).parent with
@@ -4714,15 +4626,13 @@ up for (`platformRef`, which the smoke test can force to aqua on X11). -/
 def onAqua : IO Bool := return (← platformRef.get) == .aqua
 
 /-- The folder a file dialog for the document `path` starts in (task 9.r6, `Save.dialogDir`):
-the folder of the opened file when it is one on disk and that folder exists (and, with
-`write`, is writable), else the home folder (a document from memory has no folder). -/
-def dialogDirOf (s : State) (path : String) (write : Bool := true) : IO String := do
+the folder of the opened file when that folder exists (and, with `write`, is writable), else
+the home folder. -/
+def dialogDirOf (path : String) (write : Bool := true) : IO String := do
   let dir := dirOf path
-  let mut usable := false
-  if !s.inMemory then
-    let isDir := (← run ["file", "isdirectory", dir]) == "1"
-    let w := (← run ["file", "writable", dir]) == "1"
-    usable := isDir && (w || !write)
+  let isDir := (← run ["file", "isdirectory", dir]) == "1"
+  let w := (← run ["file", "writable", dir]) == "1"
+  let usable := isDir && (w || !write)
   return Save.dialogDir dir usable (← IO.getEnv "HOME")
 
 /-- The file a Save As… or Export dialog returned, made ready to write (task 9.r6): the
@@ -4746,7 +4656,7 @@ def checkTarget (st : IO.Ref State) (chosen ext : String) (isExport : Bool) :
   let fw := ex && (← run ["file", "writable", target]) == "1"
   let dw := (← run ["file", "writable", dirOf target]) == "1"
   let mut opened := false
-  if isExport && !s.inMemory then
+  if isExport then
     if let some pdf := s.path then opened ← samePath target pdf
   match Save.targetProblem name isDir ex fw dw opened with
   | some p =>
@@ -4760,33 +4670,18 @@ existing file; options `Save.saveDialogOptions`, starting in `dialogDirOf`), pro
 read-only / unwritable folder refused; task 9.r6) and writes the unsaved marks there (a plain
 copy when there are none). The opened file itself needs an explicit yes
 (unless this session wrote it) and goes through `overwriteInto` (changed-on-disk check);
-`none` when that asks for another file. For a library's document (task 10.1b) it writes a
-local copy and stays on the library's document. -/
+`none` when that asks for another file. -/
 def saveAsOnce (st : IO.Ref State) : IO (Option Bool) := do
   let s ← st.get
   let (some path, some _) := (s.path, s.doc) | return some false
   let fp : System.FilePath := Save.defaultTarget path
-  let chosen ← run (["::safepdf::askSavePath", ← dialogDirOf s path,
+  let chosen ← run (["::safepdf::askSavePath", ← dialogDirOf path,
     fp.fileName.getD "document.pdf"] ++ Save.saveDialogOptions (← onAqua) "PDF files" "pdf")
   if chosen.isEmpty then
     setStatus "save cancelled"
     return some false
   let some chosen ← checkTarget st chosen "pdf" false | return some false
-  -- A library's document (task 10.1b): a local copy; the window stays on the library's
-  -- document and its marks stay unsaved there (Save sends them to the library).
-  if s.library.isSome then
-    let some doc := s.doc | return some false
-    let r ← withOutput st (Save.outputEstimate doc s.marks) (fun m => pure (.error m))
-      (Save.write limits doc s.marks chosen (keepPermissions chosen))
-    match r with
-    | .error e =>
-      setStatus s!"cannot save to {baseName chosen}: {e}"
-      return some false
-    | .ok o =>
-      setStatus s!"saved a local copy with {o.total} mark(s) to {o.path}; the library's file \
-        is unchanged (Save to library sends the marks there){retentionNote s.marks.deletedSaved.length}"
-      return some true
-  if !s.inMemory && (← samePath chosen path) then
+  if ← samePath chosen path then
     if !(← isOwn st chosen) then
       let a ← ask "yesno" "Save As" (Save.openedOverwriteQuestion (baseName path))
       if a != "yes" then
@@ -4804,22 +4699,20 @@ def saveAs (st : IO.Ref State) : IO Bool := do
   return false
 
 /-- **Save** (Ctrl+S, File → Save, the toolbar's Save; task 9.r2): `Save.route` — nothing to
-do without unsaved marks; a library's document goes to the library; a document opened from
-memory asks for a file (Save As…); otherwise the marks are written **into the opened file**
+do without unsaved marks; otherwise the marks are written **into the opened file**
 (`overwriteInto`), asking Overwrite / Save As… / Cancel before the first overwrite of this
 session (`confirmed`: the unsaved-changes prompt already said so). Returns whether the marks
 are saved afterwards. -/
 def save (st : IO.Ref State) (confirmed : Bool := false) : IO Bool := do
   let s ← st.get
-  let (some path, some doc) := (s.path, s.doc) | return false
-  match Save.route s.marks.dirty s.library.isSome s.inMemory (confirmed || (← isOwn st path)) with
+  let (some path, some _) := (s.path, s.doc) | return false
+  -- `Save.route`'s `library` and `inMemory` routes are unused here since task 17.10 (they
+  -- stay for the macOS front end's FFI, `FfiMarks.route`).
+  match Save.route s.marks.dirty false false (confirmed || (← isOwn st path)) with
   | .nothing =>
     setStatus "no unsaved marks: nothing to save"
     return true
-  | .library =>
-    match s.library with
-    | some lib => saveToLibrary st lib path doc
-    | none => return false
+  | .library => return false
   | .saveAs => saveAs st
   | .overwrite q =>
     match ← overwriteInto st path q with
@@ -4829,16 +4722,15 @@ def save (st : IO.Ref State) (confirmed : Bool := false) : IO Bool := do
 /-- **The unsaved-changes prompt** (task 9.r2) before `what` (closing, quitting, opening
 another file — every way a document goes away): with unsaved marks asks Save / Don't Save /
 Cancel (`Save.unsavedQuestion`, `Save.unsavedButtons`: the macOS order on aqua). Save saves
-(into the opened file without a second question, to the library in bib-lean mode, or through
-Save As… for a document from memory); a failed or cancelled save and Cancel abort `what`
+(into the opened file without a second question); a failed or cancelled save and Cancel abort `what`
 (`Save.closeGoesOn`). Returns whether to go on. Nothing is ever saved without this answer. -/
 def confirmDiscard (st : IO.Ref State) (what : String) : IO Bool := do
   let s ← st.get
   let (some path, some _) := (s.path, s.doc) | return true
   if !s.marks.dirty then return true
-  let name := s.titleOverride.getD (baseName path)
+  let name := baseName path
   let own ← isOwn st path
-  let msg := Save.unsavedQuestion name what s.marks.pending s.library.isSome s.inMemory (!own)
+  let msg := Save.unsavedQuestion name what s.marks.pending false false (!own)
   let ans := Save.onUnsavedAnswer (← choose "Unsaved marks" msg "save" (Save.unsavedButtons (← isAqua)))
   let saved ← if ans == some true then save st (confirmed := true) else pure false
   let go := Save.closeGoesOn true ans saved
@@ -4871,7 +4763,7 @@ def importXfdf (st : IO.Ref State) (path : Option String := none) : IO Unit := d
   let (some pdf, some _) := (s.path, s.doc) | return
   let path ← match path with
     | some p => pure p
-    | none => run ["::safepdf::askXfdfOpen", ← dialogDirOf s pdf (write := false)]
+    | none => run ["::safepdf::askXfdfOpen", ← dialogDirOf pdf (write := false)]
   if path.isEmpty then
     setStatus "import cancelled"
     return
@@ -4898,7 +4790,7 @@ def exportXfdf (st : IO.Ref State) (path : Option String := none) : IO Unit := d
     | some p => pure p
     | none =>
       let fp : System.FilePath := xfdfTarget pdf
-      run (["::safepdf::askXfdfSave", ← dialogDirOf s pdf, fp.fileName.getD "annotations.xfdf"]
+      run (["::safepdf::askXfdfSave", ← dialogDirOf pdf, fp.fileName.getD "annotations.xfdf"]
         ++ Save.saveDialogOptions (← onAqua) "XFDF" "xfdf")
   if path.isEmpty then
     setStatus "export cancelled"
@@ -4935,7 +4827,7 @@ def saveAttachment (st : IO.Ref State) (i : Nat) : IO Unit := do
       attRecord st i (.failed (renderError e))
       setStatus s!"cannot save attachment {a.name}: {renderError e}"
       return
-  let dir ← dialogDirOf s (s.path.getD "")
+  let dir ← dialogDirOf (s.path.getD "")
   let chosen ← run ["::safepdf::askAttachSave", dir, a.fileName]
   if chosen.isEmpty then
     setStatus "save attachment cancelled"
@@ -4946,7 +4838,7 @@ def saveAttachment (st : IO.Ref State) (i : Nat) : IO Unit := do
   let fw := ex && (← run ["file", "writable", chosen]) == "1"
   let dw := (← run ["file", "writable", dirOf chosen]) == "1"
   let opened ← match s.path with
-    | some p => if s.inMemory then pure false else samePath chosen p
+    | some p => samePath chosen p
     | none => pure false
   match Attach.targetProblem name isDir ex fw dw opened with
   | some p => setStatus s!"cannot save attachment: {p}"
@@ -4964,7 +4856,7 @@ def openDialog (st : IO.Ref State) : IO Unit := do
   -- Start in the opened file's folder (task 9.r6); without a file Tk's own choice (the last
   -- folder of this session, else the working directory).
   let dir ← match s.path with
-    | some p => pure ["-initialdir", ← dialogDirOf s p (write := false)]
+    | some p => pure ["-initialdir", ← dialogDirOf p (write := false)]
     | none => pure []
   let path ← run (["tk_getOpenFile", "-parent", ".", "-title", "Open PDF"] ++ dir ++
     ["-filetypes", "{{PDF files} {.pdf .PDF}} {{All files} *}"])
@@ -4974,15 +4866,9 @@ def openDialog (st : IO.Ref State) : IO Unit := do
 /-! ## Menubar (task 9.1) -/
 
 /-- Closes the document (File → Close, Ctrl+W): the window stays, empty, as after starting
-without a file. A library's document is flushed first (`Library.flush`) and the library let go
-(task 10.1b). -/
+without a file. -/
 def closeFile (st : IO.Ref State) : IO Unit := do
-  -- A library's document (task 10.1b): send what is pending now, then let the library go.
-  if let some l := (← st.get).library then
-    unless ← l.flush do setStatus "the library did not answer in time; still trying"
-    setSaveLabels false
-  st.modify fun s => { s with path := none, inMemory := false, titleOverride := none,
-                              library := none, doc := none, view := none, page := 0, shown := none,
+  st.modify fun s => { s with path := none, doc := none, view := none, page := 0, shown := none,
                               gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := none,
                               texts := #[], sel := none, pressPt := none, query := #[],
                               hit := none, labels := #[], outline := #[], links := #[],
@@ -8748,58 +8634,6 @@ def smokeLockdown (st : IO.Ref State) (dir : String) : IO Unit := do
   else
     discard <| run ["after", "250", "::safepdf::emit smoke"]
 
-/-- Smoke steps of bib-lean's reader mode (`SAFEPDF_VIEWER_SMOKE_MODE=biblean`, task 10.1b;
-run by `Tests/biblean/window-test.sh` and `annots-test.sh` under `viewer --biblean`), in three
-event-loop turns 1.5 s apart so the library sync (400 ms debounce) runs in between:
-step 0 records the window (title, page, marks, Save's label and tooltip, whether the document
-is in memory) and writes `up` (the test looks at the process while the window is up), then
-highlights the first word of the shown page (`highlight`, nothing saved); step 1 adds a note
-next to it (context menu) and presses Ctrl+S at once (Save to library), recording the state
-after; step 2 writes `biblean.txt` and closes the window. -/
-def smokeBiblean (st : IO.Ref State) (dir : String) : IO Unit := do
-  let file (name : String) : System.FilePath := (dir : System.FilePath) / name
-  let s ← st.get
-  st.modify ({ · with smokeStep := s.smokeStep + 1 })
-  let next : IO Unit := discard <| run ["after", "1500", "::safepdf::emit smoke"]
-  let marksLine (s : State) : String :=
-    s!"{s.marks.marks.size} saved {s.marks.saved.length} dirty {s.marks.dirty}"
-  let append (l : String) : IO Unit := do
-    let old ← try IO.FS.readFile (file "biblean.txt") catch _ => pure ""
-    IO.FS.writeFile (file "biblean.txt") (old ++ l ++ "\n")
-  match s.smokeStep with
-  | 0 =>
-    discard <| run ["update"]
-    let lbl ← match Menu.locate .save with
-      | some (m, i) => run [m, "entrycget", toString i, "-label"]
-      | none => pure "?"
-    append s!"title: {← run ["wm", "title", "."]}"
-    append s!"page: {s.page + 1}/{s.pageCount}"
-    append s!"in-memory: {s.inMemory} library: {s.library.isSome}"
-    append s!"marks0: {marksLine s}"
-    append s!"save-label: {lbl} | {← run ["set", "::safepdf::btn(tip,.bar.save)"]}"
-    IO.FS.writeFile (file "up") ""
-    let .ok ix ← pageIndex st s.page | throw (IO.userError "no text index")
-    let (a, b) := Select.wordAt ix.cells 0
-    st.modify ({ · with sel := some (s.page, a, b) })
-    highlight st none
-    let s1 ← st.get
-    append s!"highlighted: {Select.rangeText ix.cells a b} {marksLine s1}"
-    next
-  | 1 =>
-    let some m := s.markSel.bind s.marks.find? | throw (IO.userError "no selected highlight")
-    let some q := m.quads.head? | throw (IO.userError "highlight without quads")
-    smokeNoteAt st (q.urx + 40) ((q.lly + q.ury) / 2) "library note"
-    append s!"noted: {marksLine (← st.get)}"
-    sendEvent ".c" "<Control-Key-s>"
-    let s2 ← st.get
-    append s!"after-save: {marksLine s2} title {s2.title}"
-    append s!"after-save-path: {s2.path.getD "-"} in-memory {s2.inMemory} library {s2.library.isSome} page {s2.page + 1}"
-    append s!"status: {← run [".status", "cget", "-text"]}"
-    next
-  | _ =>
-    append "done"
-    discard <| run ["destroy", "."]
-
 /-- Free text or ink of a mark as `key: value` text for the smoke files (task 9.9). -/
 def editorDesc (m : Option Marks.Mark) : String :=
   match (m.map (·.kind) : Option Marks.Kind) with
@@ -10924,12 +10758,6 @@ def smoke (st : IO.Ref State) : IO Unit := do
       IO.FS.writeFile ((dir : System.FilePath) / "lockdown.txt") s!"error: {e}\n"
       discard <| run ["destroy", "."]
     return
-  if s.smokeMode == "biblean" then
-    try smokeBiblean st dir
-    catch e =>
-      IO.FS.writeFile ((dir : System.FilePath) / "biblean.txt") s!"error: {e}\n"
-      discard <| run ["destroy", "."]
-    return
   if s.smokeMode == "editors" || s.smokeMode == "editors-shot" then
     try
       if s.smokeMode == "editors" then smokeEditors st dir else smokeEditorsShot st dir
@@ -11221,8 +11049,6 @@ saving an encrypted file).
 SAFEPDF_VIEWER_SMOKE_MODE=xfdf: XFDF export and import (task 9.11);
 SAFEPDF_VIEWER_SMOKE_MODE=editors: Add text and Draw, save, move, delete (task 9.9);
 =editors-shot: a text box, a drawing and the Draw pop-over, kept up 20 s for a screenshot;
-SAFEPDF_VIEWER_SMOKE_MODE=biblean: under viewer --biblean, a highlight, a note and Save to
-library (task 10.1b);
 SAFEPDF_VIEWER_SMOKE_MODE=modes: the view-mode steps; =scroll: scroll the document through in
 the vertical mode and write timings (a benchmark).
 SAFEPDF_VIEWER_SMOKE_MODE=lockdown: Tk send and hostile X resources (task 8.7).
@@ -11235,8 +11061,8 @@ SAFEPDF_VIEWER_VIEW=single|continuous|facing|continuous-facing: view mode of fil
 /PageLayout (facing: odd spreads; View menu: Page/Vertical Scrolling, No/Odd/Even Spreads).
 SAFEPDF_VIEWER_SMOKE_MODE=opensettings: the document open settings steps (task 9.r8)."
 
-/-- Runs the viewer with `init` run once the window is built (task 10.1b: `viewer --biblean`
-opens its document from memory there, `openBytes`), after the file named in `args`, if any.
+/-- Runs the viewer with `init` run once the window is built, after the file named in `args`,
+if any.
 When neither opened anything, the window asks for a file (`tk_getOpenFile`, not in smoke
 mode). Exit codes: 0 after the window closes; 2 usage error; 3 Tk failed to start (no
 display, missing Tk). -/

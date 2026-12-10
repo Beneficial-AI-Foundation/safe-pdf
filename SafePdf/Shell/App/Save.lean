@@ -497,9 +497,11 @@ def writeAtomic (path : String) (bytes : ByteArray)
 inductive Route where
   /-- Nothing unsaved: nothing to do. -/
   | nothing
-  /-- The document belongs to a library (bib-lean): Save to library (`PUT`). -/
+  /-- The document belongs to a library: Save to library. No caller passes `library` since
+  task 17.10 removed the bib-lean reader mode; the route stays for the FFI's numbering
+  (`FfiMarks.route`). -/
   | library
-  /-- Opened from memory without a library: no file to write into, Save As…. -/
+  /-- Opened from memory: no file to write into, Save As…. -/
   | saveAs
   /-- Write into the opened file; `ask`: first ask Overwrite / Save As… / Cancel. -/
   | overwrite (ask : Bool)
@@ -706,9 +708,7 @@ def saveDialogOptions (aqua : Bool) (label ext : String) : List String :=
 #guard !(saveDialogOptions true "XFDF" "xfdf").contains "-filetypes"
 
 /-- **The folder a file dialog starts in** (task 9.r6): `dir` (the opened file's folder) when
-`usable` (an existing, writable folder of a file on disk), else the home folder, else `.`. A
-document from memory (bib-lean) has no folder of its own: its "path" is the library's name,
-which said `.` — the viewer process's working directory. -/
+`usable` (an existing, writable folder of a file on disk), else the home folder, else `.`. -/
 def dialogDir (dir : String) (usable : Bool) (home : Option String) : String :=
   if usable then dir else (home.filter (!·.isEmpty)).getD "."
 

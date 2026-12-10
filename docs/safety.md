@@ -27,6 +27,8 @@ turn documents into droppers. The defender's problem is not one bug but a *class
 No JavaScript, no AcroForm/XFA forms, no launch actions or `GoToR`, no embedded-file
 execution, no multimedia/3D, no network access ([Plan.md](../Plan.md) §1). Most historical
 PDF exploit chains need one of these; here there is nothing to exploit.
+The bib-lean integration (a loopback HTTP client) was removed on 2026-12-10 (task 17.10, out of
+scope): the viewer opens no network connection.
 
 ### 2.2 Prove the rest
 
@@ -74,7 +76,7 @@ with an empty environment and `/` as working directory, and can kill it at any t
 `c/worker_sandbox.c`):
 
 1. **Environment**: a non-empty environment makes it refuse to serve (exit 3). The client
-   passes none (`inheritEnv := false`), so `$HOME`, bib-lean's token and any credential of
+   passes none (`inheritEnv := false`), so `$HOME` and any credential of
    the GUI never reach the process that parses untrusted bytes.
 2. **Fonts first**: the substitute fonts are read from the fixed system font directories,
    every file in full, *before* confinement (measured: worker startup 7.8 → 13.0 ms median
@@ -150,7 +152,7 @@ byte-equal to in-process rendering through the confined worker.
   client's deadline kill is the bound on time.
 * Descriptors inherited from the parent stay usable; the client passes only
   stdin/stdout/stderr.
-* The GUI process itself (Tk, the C shim, clipboard, saves, bib-lean's token) is not
+* The GUI process itself (Tk, the C shim, clipboard, saves) is not
   sandboxed (item 7 below), and until task 12.2c the Tk viewer still renders in-process.
 * Running the worker inside an already sandboxed app (e.g. a future App-Sandboxed macOS
   shell) may make `sandbox_init` fail; the worker then refuses to serve (task 11.x decides).
@@ -183,8 +185,8 @@ Four groups attack the "hostile PDF" problem (full tables in [comparison.md](com
 4. **Containment** (Dangerzone, Chrome's pdfium sandbox): assume compromise and contain it.
    Chromium's sandbox keeps a full interactive viewer; only Dangerzone's pixel
    reconstruction is lossy — containment itself is not. Our *core* has nothing to contain
-   (no IO by type), but the viewer process — Tk, the C shim, clipboard, saves, bib-lean's
-   token — does, which is why process isolation composes with our approach (§5).
+   (no IO by type), but the viewer process — Tk, the C shim, clipboard, saves —
+   does, which is why process isolation composes with our approach (§5).
 
 What no other project provides: machine-checked termination of full xref resolution,
 proven decompression-bomb rejection, proven unambiguity across revisions, same-pass text
@@ -228,8 +230,8 @@ security review; those items protect the user even if every current theorem is c
     `allowRepair := false` *skip* repair work instead of rejecting a repaired result after
     parsing (`repairRefused` rejects post-parse today).
 0b. **A stoppable, restricted document worker**: run the core plus document-derived font and
-    image processing in a child process the GUI can kill; broker file, clipboard, save and
-    bib-lean access in the GUI; keep the library token out of the child. *Status:* the
+    image processing in a child process the GUI can kill; broker file, clipboard and save
+    access in the GUI; keep the GUI's credentials out of the child. *Status:* the
     worker exists and confines itself (macOS tested, Linux untested; §2.4); the viewer moves
     onto it in task 12.2c.
 0c. **Budget a whole user operation**: reserve memory for concurrent page buffers, thumbnails
@@ -329,7 +331,7 @@ are in `.github/workflows/ci.yml` since 2026-11-24.
     restatements (done so far: W9–W15 rules each re-prove it); never add an in-place write;
     keep strict-reparse-before-write mandatory.
 13. **Supply chain**: toolchain pinned (done); keep the no-dependencies policy for the core
-    (Batteries enters only via the bib-lean pairing — keep it out of `Core/` proofs);
+    (no Batteries — keep it out of `Core/` proofs);
     reproducible builds and signed releases before distribution.
 14. **Process discipline** (already policy, worth stating): never widen the grammar without
     extending the proofs; every spec deviation recorded; limits changes need a theorem
