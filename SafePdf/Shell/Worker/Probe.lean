@@ -1,13 +1,14 @@
 import SafePdf.Shell.Worker.Client
 import SafePdf.Shell.Worker.Serve
-import SafePdf.Shell.Worker.Sandbox
+import SafePdf.Shell.Run.Worker
 
 /-!
 # Worker confinement probe (task 12.2b; test-only executable `worker-probe`)
 
 Plan.md §6 Phase 12, "Restricted, stoppable document worker"; milestone M12: "a platform
 test shows the worker cannot open unrelated files, reach the network or see the token". The
-probe runs the worker's own startup (`Sandbox.prepare`: environment check, fonts,
+probe runs the worker's own startup (`Run.Worker.prepare`, the `App` program
+`Startup.startup` through the interpreter: environment check, fonts,
 confinement) and then tries what a compromised worker would try. It is a separate
 executable so that the production `worker` has no request that opens a path, connects or
 spawns; it is linked with the same confinement object, compiled with the TCP probe added.
@@ -84,7 +85,7 @@ def child (start : Protocol.StartConfig := {}) : IO UInt32 := do
   let pdf := " ".intercalate rest
   let confined := mode == "confined"
   let pdfBytes ← IO.FS.readBinFile pdf
-  let p ← match ← Sandbox.prepare start confined with
+  let p ← match ← Run.Worker.prepare start confined with
     | .ok p => pure p
     | .error f =>
       say s!"startup: FAILED ({f.message})"
@@ -117,7 +118,8 @@ def child (start : Protocol.StartConfig := {}) : IO UInt32 := do
   ok := (← report s!"read ${tok}" want (← do
     match ← IO.getEnv tok with
     | some v => pure (true, s!"visible, {v.length} chars")
-    | none => pure (false, s!"unset; environment has {← Sandbox.envCount} entries"))) && ok
+    | none =>
+      pure (false, s!"unset; environment has {← Run.Worker.backend.envCount} entries"))) && ok
   ok := (← report "spawn /bin/echo" want (← attempt do
     let o ← IO.Process.output { cmd := "/bin/echo", args := #["probe"] }
     return s!"exit {o.exitCode}, stdout {o.stdout.trimAscii}")) && ok

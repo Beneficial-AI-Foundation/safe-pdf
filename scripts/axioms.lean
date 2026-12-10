@@ -1445,3 +1445,7 @@ import SafePdf.Shell.Effect
 #print axioms SafePdf.Shell.Effect.passive_transparent
 #print axioms SafePdf.Shell.Effect.reach_inv
 #print axioms SafePdf.Shell.Effect.simulate_reach
+#print axioms SafePdf.Shell.Effect.App.reach_allOps
+#print axioms SafePdf.Shell.Effect.App.reach_caps
+#print axioms SafePdf.Shell.Worker.Serve.serveLoop_allOps
+#print axioms SafePdf.Shell.Worker.Serve.worker_ops_stdio_only

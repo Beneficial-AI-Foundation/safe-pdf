@@ -130,6 +130,7 @@ def allowlist : List (Name × String) := [
   (`SafePdf.Shell.App.Viewer, "17.4a/17.4b"),       -- 125 (viewer)
   (`SafePdf.Shell.App.Xfdf, "17.4b"),               -- 1 (viewer)
   (`SafePdf.Shell.Worker.Client, "17.4b"),          -- 17 (viewer)
+  (`SafePdf.Shell.Worker.Stream, "17.4b"),          -- 1 (viewer; the client's readExact)
   (`SafePdf.Shell.Fonts, "17.4c"),                  -- 8 (all three)
   (`SafePdf.Shell.Inspect, "17.4c"),                -- 6 (inspect, viewer)
   (`SafePdf.Shell.Read, "17.4c"),                   -- 3 (all three)
@@ -141,12 +142,7 @@ def allowlist : List (Name × String) := [
   (`SafePdf.Shell.Views.Summary, "17.4c"),          -- 1 (inspect)
   (`SafePdf.Shell.Views.Svg, "17.4c"),              -- 8 (inspect)
   (`SafePdf.Shell.Views.Text, "17.4c"),             -- 3 (inspect)
-  (`SafePdf.Shell.Views.Xref, "17.4c"),             -- 4 (inspect)
-  (`SafePdf.Shell.Worker.Main, "17.2"),             -- 3 (worker)
-  (`SafePdf.Shell.Worker.Sandbox, "17.2"),          -- 3 (worker)
-  (`SafePdf.Shell.Worker.Serve, "17.2"),            -- 2 (worker)
-  (`SafePdf.Shell.Worker.TestHooks, "17.2"),        -- 2 (worker)
-  (`SafePdf.Shell.Worker.Wire, "17.2")              -- 3 (viewer, worker)
+  (`SafePdf.Shell.Views.Xref, "17.4c")              -- 4 (inspect)
   -- ALLOWLIST-END
 ]
 
