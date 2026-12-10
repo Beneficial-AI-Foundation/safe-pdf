@@ -314,21 +314,22 @@ def analyzeDoc (limits : Limits) (doc : Doc) (keepItems : Bool) : Array PageOps 
   return out
 
 /-- Analyse every page with per-page wall time (decode + tokenize + run). -/
-def analyzeDocTimed (limits : Limits) (doc : Doc) : IO (Array (PageOps × Nat)) := do
+def analyzeDocTimed (limits : Limits) (doc : Doc) : Effect.App (Array (PageOps × Nat)) := do
   let mut budget := Budget.init limits
   let mut out : Array (PageOps × Nat) := #[]
   let oc := defaultOC limits doc
   for h : i in [0:doc.pages.size] do
     let page := doc.pages[i]'h.upper
     let b0 := budget
-    let t0 ← IO.monoNanosNow
-    -- `lazyPure` evaluates the (strict) pair when this action runs, between the clock reads.
-    let r ← IO.lazyPure fun _ =>
+    let t0 ← Cli.nanos
+    -- `App.lazy` evaluates the (strict) pair when the program reaches it, between the clock
+    -- reads.
+    let r ← Effect.App.lazy fun _ =>
       let (d, b) := doc.decodeContentsB limits b0 page
       analyze limits doc page i false d b oc
     match r with
     | (po, b) =>
-      let t1 ← IO.monoNanosNow
+      let t1 ← Cli.nanos
       budget := b
       out := out.push (po, t1 - t0)
   return out
@@ -493,8 +494,8 @@ def opsView : View where
       | .error _ => pure #[]
     let pages := timed.map (·.1)
     let nanos := some (timed.map (·.2))
-    if cfg.json then (opsJson i.path cfg.limits i.result pages nanos).forM IO.println
-    else (opsText i.path cfg.limits i.result pages nanos).forM IO.println
+    if cfg.json then (opsJson i.path cfg.limits i.result pages nanos).forM Cli.println
+    else (opsText i.path cfg.limits i.result pages nanos).forM Cli.println
 
 /-! ## SVG rendering -/
 
@@ -898,13 +899,14 @@ def svgView : View where
   description := "render a page to SVG from the display list (SAFEPDF_PAGE=N, default 1; SAFEPDF_SVG_DIR=dir writes all pages; SAFEPDF_SVG_TEXT=1 overlays extracted glyph boxes)"
   run cfg i := do
     match Pages.docOf cfg.limits i.result with
-    | .error e => IO.eprintln s!"inspect: {i.path}: {renderError e}"
+    | .error e => Cli.eprintln s!"inspect: {i.path}: {renderError e}"
     | .ok doc =>
-      let text := (← IO.getEnv "SAFEPDF_SVG_TEXT") == some "1"
-      match ← IO.getEnv "SAFEPDF_SVG_DIR" with
+      let text := (← Cli.env .svgText) == some "1"
+      match ← Cli.env .svgDir with
       | some dir =>
+        let g ← Cli.outputGrant dir
         let dir : System.FilePath := dir
-        IO.FS.createDirAll dir
+        Cli.createDirAll g
         let mut budget := Budget.init cfg.limits
         let oc := defaultOC cfg.limits doc
         for h : k in [0:doc.pages.size] do
@@ -915,33 +917,33 @@ def svgView : View where
           let svg := renderPage cfg.limits doc page k po
             (if text then textOverlay cfg.limits doc page else [])
           let out := dir / s!"page-{k + 1}.svg"
-          IO.FS.writeFile out svg
+          Cli.writeFile (Cli.childGrant g s!"page-{k + 1}.svg") svg.toUTF8
           let err := match po.error with
             | some e => some (renderError e)
             | none => none
           if cfg.json then
-            IO.println (jsonObject [ ("page", toString (k + 1)), ("file", jsonString out.toString),
+            Cli.println (jsonObject [ ("page", toString (k + 1)), ("file", jsonString out.toString),
               ("items", toString po.itemCount), ("bytes", toString svg.utf8ByteSize),
               ("error", match err with
                 | some e => jsonString e
                 | none => "null") ])
           else
-            IO.println s!"page {k + 1}: {po.itemCount} items, {svg.utf8ByteSize} bytes -> {out}{match err with | some e => s!" (contents: {e})" | none => ""}"
+            Cli.println s!"page {k + 1}: {po.itemCount} items, {svg.utf8ByteSize} bytes -> {out}{match err with | some e => s!" (contents: {e})" | none => ""}"
       | none =>
-        let n ← match ← IO.getEnv "SAFEPDF_PAGE" with
+        let n ← match ← Cli.env .page with
           | none => pure 1
           | some s =>
             match s.trimAscii.toString.toNat? with
             | some n => pure n
             | none =>
-              IO.eprintln s!"inspect: SAFEPDF_PAGE='{s}' is not a page number; using 1"
+              Cli.eprintln s!"inspect: SAFEPDF_PAGE='{s}' is not a page number; using 1"
               pure 1
         if n == 0 then
-          IO.eprintln s!"inspect: {i.path}: SAFEPDF_PAGE is 1-based"
+          Cli.eprintln s!"inspect: {i.path}: SAFEPDF_PAGE is 1-based"
         else
           match renderIndex cfg.limits doc (n - 1) text with
-          | some svg => IO.print svg
+          | some svg => Cli.print svg
           | none =>
-            IO.eprintln s!"inspect: {i.path}: page {n} out of range (1..{doc.pages.size})"
+            Cli.eprintln s!"inspect: {i.path}: page {n} out of range (1..{doc.pages.size})"
 
 end SafePdf.Shell.Views.Svg

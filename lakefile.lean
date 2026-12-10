@@ -109,7 +109,7 @@ require jpeg2000 from git
 quoting is injection-free. A default target so that `scripts/axioms.lean` can audit its
 theorems after a plain `lake build`. -/
 @[default_target] lean_lib SafePdfApp where
-  roots := #[`SafePdf.Shell.App.Tcl, `SafePdf.Shell.App.TclLemmas, `SafePdf.Shell.App.View, `SafePdf.Shell.App.Select, `SafePdf.Shell.App.Links, `SafePdf.Shell.App.Menu, `SafePdf.Shell.App.Icons, `SafePdf.Shell.App.Toolbar, `SafePdf.Shell.App.Sidebar, `SafePdf.Shell.App.BibLean.Http, `SafePdf.Shell.App.BibLean.Launch, `SafePdf.Shell.App.BibLean.Text, `SafePdf.Shell.App.BibLean.Annots, `SafePdf.Shell.App.BibLean.SelfTest, `SafePdf.Shell.App.Marks, `SafePdf.Shell.App.Bubble, `SafePdf.Shell.App.Save, `SafePdf.Shell.App.Xfdf, `SafePdf.Shell.App.Budget]
+  roots := #[`SafePdf.Shell.App.Tcl, `SafePdf.Shell.App.TclLemmas, `SafePdf.Shell.App.View, `SafePdf.Shell.App.Select, `SafePdf.Shell.App.Links, `SafePdf.Shell.App.Menu, `SafePdf.Shell.App.Icons, `SafePdf.Shell.App.Toolbar, `SafePdf.Shell.App.Sidebar, `SafePdf.Shell.App.Marks, `SafePdf.Shell.App.Bubble, `SafePdf.Shell.App.Save, `SafePdf.Shell.App.Xfdf, `SafePdf.Shell.App.Budget, `SafePdf.Shell.Effect, `SafePdf.Shell.Run]
 
 /-- `safe-pdf-core` (task 8.4, Plan.md §6 Phase 8): the public library API `SafePdf.Api` and
 the verified core it imports, without the shell (inspector, viewer). A separate target so
@@ -206,6 +206,15 @@ target tkShim pkg : FilePath := do
 lean_exe viewer where
   srcDir := "apps"
   root := `SafePdfViewer
+  moreLinkObjs := #[tkShim]
+  moreLinkArgs := tkLinkArgs
+
+/-- The viewer's test executable (task 17.4a): the `viewer` plus its smoke drivers and the
+corpus driver's Tk `send` (`SafePdf.Shell.App.Smoke.*`). Used by `scripts/viewer-smoke.sh` and
+`scripts/viewer-corpus.sh`; never shipped (`docs/viewer.md`). -/
+lean_exe «viewer-test» where
+  srcDir := "apps"
+  root := `SafePdfViewerTest
   moreLinkObjs := #[tkShim]
   moreLinkArgs := tkLinkArgs
 

@@ -430,7 +430,7 @@ def hexCap : Nat := 1 <<< 20
 /-- Run over all entries with per-stream timing (same logic as `decodeAllS`), from the session
 `sess0` (the parse's session, task 4.5). -/
 def decodeAllTimed (limits : Limits) (sess0 : Core.Open.Session) (only : Option Nat) :
-    IO (Array Rec × Scan × Array Nat) := do
+    Effect.App (Array Rec × Scan × Array Nat) := do
   let mut st : State := { sess := sess0 }
   let mut recs : Array Rec := #[]
   let mut times : Array Nat := #[]
@@ -446,11 +446,11 @@ def decodeAllTimed (limits : Limits) (sess0 : Core.Open.Session) (only : Option 
       | (.ok (.obj _), sess) => st := { st with sess }
       | (.ok (.stream s), sess) =>
         let exhausted := st.exhausted
-        let t0 ← IO.monoNanosNow
-        -- `lazyPure` evaluates the (strict) record when this action runs, between the two
-        -- clock reads.
-        let (r, sess) ← IO.lazyPure fun _ => decodeBody sess limits exhausted num g s
-        let t1 ← IO.monoNanosNow
+        let t0 ← Cli.nanos
+        -- `App.lazy` evaluates the (strict) record when the program reaches it, between the
+        -- two clock reads.
+        let (r, sess) ← Effect.App.lazy fun _ => decodeBody sess limits exhausted num g s
+        let t1 ← Cli.nanos
         recs := recs.push r
         times := times.push (t1 - t0)
         st := st.after r sess
@@ -461,15 +461,15 @@ def view : View where
   name := "streams"
   description := "decode every stream (filter chains, lengths, errors, times); SAFEPDF_STREAM=N dumps one"
   run cfg i := do
-    let only ← match ← IO.getEnv "SAFEPDF_STREAM" with
+    let only ← match ← Cli.env .stream with
       | none => pure none
       | some s =>
         match s.trimAscii.toString.toNat? with
         | some n => pure (some n)
         | none =>
-          IO.eprintln s!"inspect: SAFEPDF_STREAM='{s}' is not an object number; ignored"
+          Cli.eprintln s!"inspect: SAFEPDF_STREAM='{s}' is not an object number; ignored"
           pure none
-    let outPath ← if only.isSome then IO.getEnv "SAFEPDF_STREAM_OUT" else pure none
+    let outPath ← if only.isSome then Cli.env .streamOut else pure none
     let (recs, sc, times) ← match i.result with
       | .ok d => decodeAllTimed cfg.limits d.session only
       | .error _ => pure (#[], {}, #[])
@@ -481,25 +481,25 @@ def view : View where
           | _ => none) with
       | some b =>
         try
-          IO.FS.writeBinFile p b
+          Cli.writeFile (← Cli.outputGrant p) b
           dumpLine := some s!"dump:       {b.size} bytes to {p}"
         catch e =>
-          IO.eprintln s!"inspect: cannot write {p}: {e}"
+          Cli.eprintln s!"inspect: cannot write {p}: {e}"
           dumpLine := some "dump:       error"
       | none => dumpLine := some "dump:       nothing decoded; no file written"
     if cfg.json then
       let hex := if only.isSome then some hexCap else none
       for k in [0:recs.size] do
         if let some r := recs[k]? then
-          IO.println (recJson r (times[k]?.getD 0) hex)
-      IO.println (summaryJson i.path i.result recs sc times)
+          Cli.println (recJson r (times[k]?.getD 0) hex)
+      Cli.println (summaryJson i.path i.result recs sc times)
     else
-      (text i.path i.result recs sc times).forM IO.println
+      (text i.path i.result recs sc times).forM Cli.println
       if only.isSome then
         for r in recs do
           match r.outcome with
-          | .decoded d => IO.println s!"hex[{r.num} {r.gen}]: {hexPrefix d.bytes 64}{if d.bytes.size > 64 then "…" else ""}"
+          | .decoded d => Cli.println s!"hex[{r.num} {r.gen}]: {hexPrefix d.bytes 64}{if d.bytes.size > 64 then "…" else ""}"
           | _ => pure ()
-      if let some l := dumpLine then IO.println l
+      if let some l := dumpLine then Cli.println l
 
 end SafePdf.Shell.Views.Streams

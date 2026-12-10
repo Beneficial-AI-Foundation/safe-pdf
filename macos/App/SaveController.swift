@@ -203,8 +203,10 @@ struct WriteError: Error { let message: String }
 
     /// **The atomic write** (Save.writeAtomic): a new temporary file next to `target`
     /// (Save.tmpName), written, closed, read back and compared, given the permissions of the
-    /// file it replaces, then renamed over `target`; removed on failure.
-    static func writeAtomic(_ target: String, _ data: Data) throws(WriteError) {
+    /// file it replaces, then renamed over `target`; removed on failure. A finished write is
+    /// recorded in the Files Touched log as `kind` (task 17.8).
+    static func writeAtomic(_ target: String, _ data: Data,
+                            kind: FilesTouched.Kind = .saved) throws(WriteError) {
         let dir = dirOf(target)
         let stamp = DispatchTime.now().uptimeNanoseconds
         guard let name = Core.take(safepdf_marks_tmp_name(base(target), stamp)) else {
@@ -244,6 +246,7 @@ struct WriteError: Error { let message: String }
             if chmod(tmp, mode_t(mode.uint16Value)) != 0 { throw fail("cannot copy the permissions of \(target)") }
         }
         if rename(tmp, target) != 0 { throw fail("cannot rename \(tmp) to \(target)") }
+        FilesTouched.record(kind, target)
     }
 
     // MARK: building
@@ -559,7 +562,7 @@ struct WriteError: Error { let message: String }
                 defer { safepdf_free_marks_bytes(&out) }
                 let data = out.data.map { Data(bytes: $0, count: out.size) } ?? Data()
                 do {
-                    try Self.writeAtomic(target, data)
+                    try Self.writeAtomic(target, data, kind: .exported)
                     self.status("exported \(m.state.mark_count) mark(s) to \(name)")
                 } catch {
                     self.status("cannot export to \(name): \(Self.oneLine((error as? WriteError)?.message ?? "\(error)"))")
@@ -590,6 +593,7 @@ struct WriteError: Error { let message: String }
                 self.status("cannot import \(name): cannot read \(chosen.path)")
                 return
             }
+            FilesTouched.record(.imported, chosen.path)
             switch m.importXfdf(bytes, name: name) {
             case .success(let r): self.status(r.status)
             case .failure(let e): self.status("cannot import \(name): \(e.message)")

@@ -369,6 +369,50 @@ even if every current theorem is correct.
   killing a stalled worker leaves the GUI able to open the next file; an interleaved
   zoom/search/thumbnail CI scenario stays within published memory ceilings.
 
+### Phase 17 — Capability theorems (the shell's effects are Lean values)
+
+(Added 2026-12-10 at the human's request; queues behind Phase 14 — signature verification,
+planned and in flight on PR #35, as Phase 13 is on PR #25 and the notes work on PR #34;
+this section is on main independently of those so it lands whatever their order. The
+user-facing capability guarantees — no camera use, no microphone use, no network,
+filesystem reads, writes and deletes only at the user's explicit request, and a complete
+list of the files touched — stated and **proven as Lean theorems**, not only enforced by
+the sandbox and CI.)
+
+The method is the one this project already uses everywhere else: make the program a Lean
+value, then prove things about it. The shell is re-typed over a capability-indexed effect
+monad — a deep embedding `App` over an `Op` signature with one constructor per *allowed*
+capability (file read/write, Tcl eval, worker IPC, clock, randomness) — so the event loop
+is data and the policies are theorems about its traces:
+
+- **Absence theorems**: a `Capability` enum that *includes* `.camera`, `.microphone` and
+  `.network`, and theorems `no_camera` / `no_microphone` / `no_network` that no `Op` maps
+  to them — absence as a statement, not a pun.
+- **`fs_ops_user_justified`**: by induction over the event loop, every file read in any
+  reachable trace comes from an open dialog's return or the startup-font list; every write
+  from the save machine's dialog-authorized target; no delete occurs in any trace. The
+  honest exceptions (startup fonts, the worker's pre-confinement font read) appear in the
+  statement, not outside it.
+- **`worker_ops_stdio_only`**: the worker's Lean code is a value over stdin/stdout alone.
+- **`tclStream_safe`**: extending the escaping lemmas, no Tcl command the Lean side emits
+  invokes `socket`, `open`, `exec`, `file` or `send` — the embedded interpreter's own
+  commands are unreachable from our stream.
+- **The files-touched panel**: both shells show the trace's file operations; the list is
+  complete by construction, because CI fails any build where raw file IO exists outside
+  the one interpreter module.
+
+What stays trusted, said plainly: one interpreter file (`App.run`, each case one `IO`
+primitive, a page to audit), with Phase 13's scan machinery (the environment scan and the
+reach guard, PR #25) enforcing on every build that raw effectful `IO` appears nowhere
+else; Tcl/Tk, AppKit and the OS (binary symbol scans for capture/network symbols, no
+camera/microphone usage descriptions in the plists); and the worker's seatbelt/seccomp
+confinement as the belt under the proofs.
+
+- **M17**: the named theorems exist and are axiom-clean; the scans fail on planted
+  violations; both shells show the files-touched panel; behaviour and speed unchanged
+  (the Phase 13 baseline); `docs/safety.md` states each claim at its honest level
+  (proven / CI-enforced / kernel-contained) with the theorem names (ledger Phase 17).
+
 ### Tier 2 / later
 CCITT fax + JBIG2 (in Lean), JPEG 2000, Type 3 fonts, Separation/DeviceN, blend modes,
 optional content groups, tagged-PDF reading order, accessibility export.
@@ -479,3 +523,7 @@ safe-pdf/
    [docs/macos-design.md](docs/macos-design.md); the Linux Tk build stays green.
 2. Phase 12 remainder: the open C4 follow-ups (12.7g, 12.7h); the external review (12.9)
    is deferred by the human.
+3. Phase 17 (capability theorems, §6) runs now, from main, independent of PRs #25/#34/#35
+   (the human, 2026-12-10). Its design decisions (17.1) are in the ledger's Decisions. It
+   brings its own capability scan instead of waiting for Phase 13's environment scan, and
+   bib-lean is removed so that `no_network` is unconditional.

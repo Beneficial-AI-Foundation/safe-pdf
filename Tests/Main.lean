@@ -45,6 +45,9 @@ import Tests.WriteConfidentiality
 import Tests.CappedRead
 import Tests.Worker
 import Tests.WorkerConfinement
+import Tests.Effect
+import Tests.WorkerEffect
+import Tests.InspectEffect
 
 /-!
 # Test runner
@@ -109,7 +112,10 @@ def suites : List Suite :=
     { name := "write-confidentiality", run := SafePdf.Tests.WriteConfidentiality.run },
     { name := "capped-read", run := SafePdf.Tests.CappedRead.run },
     { name := "worker", run := SafePdf.Tests.Worker.run },
-    { name := "worker-confinement", run := SafePdf.Tests.WorkerConfinement.run } ]
+    { name := "worker-confinement", run := SafePdf.Tests.WorkerConfinement.run },
+    { name := "effect", run := SafePdf.Tests.Effect.run },
+    { name := "worker-effect", run := SafePdf.Tests.WorkerEffect.run },
+    { name := "inspect-effect", run := SafePdf.Tests.InspectEffect.run } ]
 
 end SafePdf.Tests
 

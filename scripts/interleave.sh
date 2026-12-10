@@ -7,7 +7,7 @@
 # Run from the repo root.
 #   scripts/interleave.sh [--no-build] [--file PDF]
 #
-# Runs the viewer in smoke mode SAFEPDF_VIEWER_SMOKE_MODE=interleave (`Viewer.smokeInterleave`:
+# Runs the viewer in smoke mode SAFEPDF_VIEWER_SMOKE_MODE=interleave (`Viewer.Smoke.smokeInterleave`:
 # rounds of zoom in, a frequent and a missing word searched, the thumbnails panel scrolled,
 # page changes and zoom out, all overlapping) on a real paper (default the pinned corpus file
 # corpus/files/arxiv-1706.03762.pdf; a generated two-page PDF when it is missing), and samples
@@ -42,9 +42,10 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$build" = 1 ]; then
-  lake build viewer worker
+  lake build viewer-test worker
 fi
-viewer="$repo/.lake/build/bin/viewer"
+# Task 17.4a: the smoke steps are only in the test executable `viewer-test`.
+viewer="$repo/.lake/build/bin/viewer-test"
 [ -x "$viewer" ] || { echo "interleave: $viewer not built" >&2; exit 1; }
 [ -x "$repo/.lake/build/bin/worker" ] || { echo "interleave: no worker executable" >&2; exit 1; }
 

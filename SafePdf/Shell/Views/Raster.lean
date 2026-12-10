@@ -1,7 +1,6 @@
 import SafePdf.Shell.Views.Common
 import SafePdf.Shell.Views.Summary
 import SafePdf.Shell.Views.Pages
-import SafePdf.Shell.Fonts
 
 /-!
 # `raster` view: full-page rasterisation, image files and per-page timing (task 7.4)
@@ -24,20 +23,21 @@ does not depend on the pages before it.
 Environment:
 * substitute fonts for non-embedded fonts (task 7.7) are found by `Shell.Fonts`
   (`SAFEPDF_FONT_DIR`, the URW base-35 and TeX Gyre system directories;
-  `SAFEPDF_SUBST_FONTS=0` disables them); a face is parsed the first time a page needs it,
-  inside that page's timed render;
+  `SAFEPDF_SUBST_FONTS=0` disables them), read once at the inspector's startup (task 17.4c:
+  the startup exception `Op.startupFonts`, `View.fonts`) and handed in as `Config.subst`; a
+  face is parsed the first time a page needs it, inside that page's timed render;
 * `SAFEPDF_PAGE=N` (1-based) renders only page `N` (default: every page, document order);
 * `SAFEPDF_DPI=D` resolution in dots per inch, a positive integer (default 72; MuPDF's
   `mutool draw` default is also 72);
-* `SAFEPDF_RASTER_DIR=dir` writes each rendered page to `dir/page-N.ppm` (binary PPM `P6`,
+* `SAFEPDF_RASTER_DIR=dir` (a writable command-line output grant, task 17.4c) writes each rendered page to `dir/page-N.ppm` (binary PPM `P6`,
   RGB, alpha dropped — the page is painted onto opaque white). Without it pages are only
   rendered and timed;
 * `SAFEPDF_RASTER_FORMAT=png` writes `dir/page-N.png` instead: 8-bit RGB, one zlib stream of
   stored (uncompressed) DEFLATE blocks (`Core.Filter.Deflate.zlibStored`), filter type 0 on
   every row, CRC-32 computed here. Any other value (or none) means PPM.
 
-**Timing.** The render time of a page is wall-clock time (`IO.monoNanosNow`) around the pure
-`renderDocPage` call, which runs inside `IO.lazyPure`; the result is matched (its pixel buffer
+**Timing.** The render time of a page is wall-clock time (`Op.monoNanos`) around the pure
+`renderDocPage` call, which runs inside `App.lazy`; the result is matched (its pixel buffer
 size is read) before the clock is read again, so the computation cannot float past the second
 clock read (ledger gotcha "timing a pure call"). Writing the file is not included. The
 inspector is a compiled executable, so these are compiled times.
@@ -153,22 +153,22 @@ structure PageOut where
 the image (on success). -/
 def renderTimed (limits : Limits) (doc : Doc) (k : Nat) (zoom : Rat)
     (subst : SafePdf.Core.Raster.Subst.SubstFonts := {}) :
-    IO (PageOut × Option Clip.Image) := do
+    Effect.App (PageOut × Option Clip.Image) := do
   if h : k < doc.pages.size then
     let page := doc.pages[k]
-    let t0 ← IO.monoNanosNow
-    let r ← IO.lazyPure fun _ =>
+    let t0 ← Cli.nanos
+    let r ← Effect.App.lazy fun _ =>
       (SafePdf.Core.Raster.Glyph.renderDocPage limits doc page zoom .r0 (Budget.init limits)
         (subst := subst)).1
-    -- `lazyPure` runs the render when this action runs (as `Inspect.load` times the parse);
-    -- matching on the result in `IO` before reading the clock again keeps the evaluation of
+    -- `App.lazy` runs the render when the program reaches it (as `Inspect.load` times the
+    -- parse); matching on the result before reading the clock again keeps the evaluation of
     -- the image between the two clock reads.
     let size ← match r with
       | .ok img => pure img.data.size
       | .error _ => pure 0
-    let t1 ← IO.monoNanosNow
+    let t1 ← Cli.nanos
     let nanos := t1 - t0
-    if size % 4 != 0 then IO.eprintln s!"inspect: page {k + 1}: odd buffer size {size}"
+    if size % 4 != 0 then Cli.eprintln s!"inspect: page {k + 1}: odd buffer size {size}"
     match r with
     | .ok img => return ({ number := k + 1, width := img.w, height := img.h, nanos }, some img)
     | .error e => return ({ number := k + 1, nanos, error := some e }, none)
@@ -208,62 +208,69 @@ def pageText (p : PageOut) : String :=
 
 /-- Parse a positive natural from an environment variable; `dflt` when unset or invalid (with a
 warning on stderr). -/
-def envNat (name : String) (dflt : Nat) : IO (Option Nat) := do
-  match ← IO.getEnv name with
+def envNat (k : Effect.EnvKey) (dflt : Nat) : Effect.App (Option Nat) := do
+  let name := k.name
+  match ← Cli.env k with
   | none => return some dflt
   | some s =>
     match s.trimAscii.toString.toNat? with
     | some n => return some n
     | none =>
-      IO.eprintln s!"inspect: {name}='{s}' is not a number"
+      Cli.eprintln s!"inspect: {name}='{s}' is not a number"
       return none
 
 /-- The `raster` view. -/
 def view : View where
   name := "raster"
+  fonts := true
   description := "render pages to pixels and time them (SAFEPDF_PAGE=N, SAFEPDF_DPI=D (72), SAFEPDF_RASTER_DIR=dir writes page-N.ppm, SAFEPDF_RASTER_FORMAT=png)"
   run cfg i := do
     match Pages.docOf cfg.limits i.result with
     | .error e =>
       if cfg.json then
-        IO.println (jsonObject [ ("summary", jsonObject
+        Cli.println (jsonObject [ ("summary", jsonObject
           [ ("path", jsonString i.path), ("open", jsonString (Summary.openMode i.result)),
             ("error", jsonString (renderError e)) ]) ])
       else
-        IO.println s!"file:       {i.path}\nopen:       {Summary.openMode i.result}\nerror:      {renderError e}"
+        Cli.println s!"file:       {i.path}\nopen:       {Summary.openMode i.result}\nerror:      {renderError e}"
     | .ok doc =>
-      let some dpi ← envNat "SAFEPDF_DPI" 72 | return
+      let some dpi ← envNat .dpi 72 | return
       if dpi == 0 || dpi > 2400 then
-        IO.eprintln s!"inspect: SAFEPDF_DPI must be in 1..2400"
+        Cli.eprintln s!"inspect: SAFEPDF_DPI must be in 1..2400"
         return
       let zoom : Rat := (dpi : Rat) / 72
-      let fmt : Format := if (← IO.getEnv "SAFEPDF_RASTER_FORMAT") == some "png" then .png else .ppm
-      let dir ← IO.getEnv "SAFEPDF_RASTER_DIR"
-      if let some d := dir then IO.FS.createDirAll d
-      let indices ← match ← IO.getEnv "SAFEPDF_PAGE" with
+      let fmt : Format := if (← Cli.env .rasterFormat) == some "png" then .png else .ppm
+      let dir ← Cli.env .rasterDir
+      let dirGrant ← match dir with
+        | some d => do
+          let g ← Cli.outputGrant d
+          Cli.createDirAll g
+          pure (some g)
+        | none => pure none
+      let indices ← match ← Cli.env .page with
         | none => pure (List.range doc.pages.size)
         | some s =>
           match s.trimAscii.toString.toNat? with
           | some n =>
             if n == 0 || n > doc.pages.size then
-              IO.eprintln s!"inspect: {i.path}: page {n} out of range (1..{doc.pages.size})"
+              Cli.eprintln s!"inspect: {i.path}: page {n} out of range (1..{doc.pages.size})"
               pure []
             else pure [n - 1]
           | none =>
-            IO.eprintln s!"inspect: SAFEPDF_PAGE='{s}' is not a page number; rendering all pages"
+            Cli.eprintln s!"inspect: SAFEPDF_PAGE='{s}' is not a page number; rendering all pages"
             pure (List.range doc.pages.size)
       if !cfg.json then
-        IO.println s!"file:       {i.path}\nopen:       {Summary.openMode i.result}\npages:      {doc.pages.size}\ndpi:        {dpi}"
-      let subst ← Fonts.loadSubstFonts cfg.limits
+        Cli.println s!"file:       {i.path}\nopen:       {Summary.openMode i.result}\npages:      {doc.pages.size}\ndpi:        {dpi}"
+      let subst := cfg.subst
       let mut outs : Array PageOut := #[]
       for k in indices do
         let (p, img?) ← renderTimed cfg.limits doc k zoom subst
         let mut p := p
-        if let (some d, some img) := (dir, img?) then
-          let path := (d : System.FilePath) / s!"page-{k + 1}.{fmt.ext}"
-          IO.FS.writeBinFile path (fmt.encode img)
+        if let (some g, some img) := (dirGrant, img?) then
+          let path := (g.path : System.FilePath) / s!"page-{k + 1}.{fmt.ext}"
+          Cli.writeFile (Cli.childGrant g s!"page-{k + 1}.{fmt.ext}") (fmt.encode img)
           p := { p with file := some path.toString }
-        if cfg.json then IO.println (pageJson dpi p) else IO.println (pageText p)
+        if cfg.json then Cli.println (pageJson dpi p) else Cli.println (pageText p)
         outs := outs.push p
       let times := outs.toList.map (·.nanos)
       let errs := (outs.filter (·.error.isSome)).size
@@ -271,13 +278,13 @@ def view : View where
       let mx := times.foldl max 0
       let tot := times.foldl (· + ·) 0
       if cfg.json then
-        IO.println (jsonObject [ ("summary", jsonObject
+        Cli.println (jsonObject [ ("summary", jsonObject
           [ ("path", jsonString i.path), ("open", jsonString (Summary.openMode i.result)),
             ("pages", toString doc.pages.size), ("rendered", toString (outs.size - errs)),
             ("errors", toString errs), ("dpi", toString dpi),
             ("parseMs", msJson i.parseNanos), ("medianMs", msJson med), ("maxMs", msJson mx),
             ("totalMs", msJson tot) ]) ])
       else
-        IO.println s!"total:      {outs.size - errs} page(s) rendered, {errs} failed, median {formatMs med} ms, max {formatMs mx} ms, sum {formatMs tot} ms"
+        Cli.println s!"total:      {outs.size - errs} page(s) rendered, {errs} failed, median {formatMs med} ms, max {formatMs mx} ms, sum {formatMs tot} ms"
 
 end SafePdf.Shell.Views.Raster
