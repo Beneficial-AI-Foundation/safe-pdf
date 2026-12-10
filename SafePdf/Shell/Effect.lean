@@ -138,14 +138,19 @@ inductive MetaQuery where
   | realPath
   /-- Whether it is writable (by this process). -/
   | writable
+  /-- Its size in bytes (`System.FilePath.metadata`; throws when it does not exist). -/
+  | size
   deriving DecidableEq, Repr
 
 /-- The answer type of a metadata query. -/
 def MetaQuery.Result : MetaQuery → Type
   | .realPath => String
   | .pathExists | .isDir | .writable => Bool
+  | .size => Nat
 
-/-- The environment variables a program may read (a fixed set; Decisions 17.1 §3). -/
+/-- The environment variables a program may read (a fixed set; Decisions 17.1 §3). The
+test-only knobs of `viewer-test` (`SAFEPDF_VIEWER_PLATFORM`, `SAFEPDF_WORKER_DEADLINE_MS`,
+task 17.4a) are not in it: the shipped executables must not even contain their names. -/
 inductive EnvKey where
   /-- `HOME`. -/
   | home
@@ -169,16 +174,14 @@ inductive EnvKey where
   | svgText
   /-- `SAFEPDF_TEXT_GLYPHS`. -/
   | textGlyphs
+  /-- `SAFEPDF_DPI` (the inspector's `raster` view). -/
+  | dpi
   /-- `SAFEPDF_VIEWER_GEOMETRY`. -/
   | viewerGeometry
-  /-- `SAFEPDF_VIEWER_PLATFORM`. -/
-  | viewerPlatform
   /-- `SAFEPDF_VIEWER_VIEW`. -/
   | viewerView
   /-- `SAFEPDF_VIEWER_WORKER`. -/
   | viewerWorker
-  /-- `SAFEPDF_WORKER_DEADLINE_MS`. -/
-  | workerDeadlineMs
   deriving DecidableEq, Repr
 
 /-- The variable's name. -/
@@ -194,11 +197,10 @@ def EnvKey.name : EnvKey → String
   | .svgDir => "SAFEPDF_SVG_DIR"
   | .svgText => "SAFEPDF_SVG_TEXT"
   | .textGlyphs => "SAFEPDF_TEXT_GLYPHS"
+  | .dpi => "SAFEPDF_DPI"
   | .viewerGeometry => "SAFEPDF_VIEWER_GEOMETRY"
-  | .viewerPlatform => "SAFEPDF_VIEWER_PLATFORM"
   | .viewerView => "SAFEPDF_VIEWER_VIEW"
   | .viewerWorker => "SAFEPDF_VIEWER_WORKER"
-  | .workerDeadlineMs => "SAFEPDF_WORKER_DEADLINE_MS"
 
 /-- Whether the variable names an inspector output path (its value may become a writable
 command-line grant, `Op.cliGrant`). -/
@@ -594,7 +596,7 @@ def Event.mints : Event → List Grant
 def Op.retResolved : {α : Type} → Op α → α → List String
   | _, .query q _ => match q with
     | .realPath => fun r => [r]
-    | .pathExists | .isDir | .writable => fun _ => []
+    | .pathExists | .isDir | .writable | .size => fun _ => []
   | _, _ => fun _ => []
 
 /-- The paths an event makes queryable: each minted grant's path and folder, each resolved
@@ -701,6 +703,7 @@ def Op.retLabel : {α : Type} → Op α → α → String
   | _, .query q _ => match q with
     | .realPath => fun r => r
     | .pathExists | .isDir | .writable => fun (r : Bool) => toString r
+    | .size => fun (r : Nat) => toString r
   | _, .cliGrant .. => fun g => g.path
   | _, .askOpen _ | _, .askSave _ => fun r => match r with
     | some g => g.path
