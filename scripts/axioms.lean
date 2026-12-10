@@ -25,6 +25,7 @@ import SafePdf.Shell.Worker.Protocol
 import SafePdf.Shell.Effect
 import SafePdf.Shell.App.Menu
 import SafePdf.Shell.Worker.Startup
+import SafePdf.Shell.Worker.ClientApp
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -1517,3 +1518,16 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Core.Raster.Region.renderRegion_size
 #print axioms SafePdf.Core.Raster.Region.renderRegion_pixels
 #print axioms SafePdf.Core.Raster.Region.renderRegion_inside
+
+-- Phase 16, task 16.11: region requests (Protocol, Serve's prepared-page cache, ClientApp)
+#print axioms SafePdf.Shell.Worker.Protocol.region_le_responseCap
+#print axioms SafePdf.Shell.Worker.Protocol.Request.region?_pixels
+#print axioms SafePdf.Shell.Worker.Protocol.renderRegion_roundtrip
+#print axioms SafePdf.Shell.Worker.Serve.maxRegionPixels_eq
+#print axioms SafePdf.Shell.Worker.Serve.cacheOk_init
+#print axioms SafePdf.Shell.Worker.Serve.answerRegion_cache
+#print axioms SafePdf.Shell.Worker.Serve.answerRegion_keeps
+#print axioms SafePdf.Shell.Worker.Serve.answer_cacheOk
+#print axioms SafePdf.Shell.Worker.Serve.answer_cache_transparent
+#print axioms SafePdf.Shell.Worker.Serve.answer_region_fresh
+#print axioms SafePdf.Shell.Worker.ClientApp.region_fits_pool

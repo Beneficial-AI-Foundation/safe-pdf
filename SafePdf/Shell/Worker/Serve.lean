@@ -1,4 +1,5 @@
 import SafePdf.Api
+import SafePdf.Core.Raster.Region
 import SafePdf.Shell.Worker.Wire
 import SafePdf.Shell.Worker.TestHooks
 import SafePdf.Core.Annot
@@ -50,6 +51,36 @@ so that the GUI can stop it (kill) at any time and, in task 12.2b, run it in a s
   allowance (`App.Budget.Allowance`, pages), the work pool (memory) and the worker's fences
   (deadline, `RLIMIT_CPU`, memory ceiling).
 
+* **Region requests and the prepared page** (task 16.11, issue #38). `renderRegion page zoom
+  rot oc x y w h` answers the window `(x, y, w, h)` of the page image (`image`, `w × h`) with
+  `Core.Raster.Region`: the page is prepared once (`prepareDocPage`: display list, fonts,
+  glyph sources, images at their drawn extents, shadings, tilings, Type 3 — exactly what
+  `.render` loads before it paints, with the same substitute fonts and layers state, so a
+  window is the crop of the whole render), then the window is painted (`renderRegion`). The
+  window is checked first, from the page box alone, so a refused window costs no preparation:
+  more than `maxRegionPixels` pixels is `limitExceeded`, a window past the uncropped page
+  image is `unsupported` (both `error .pageFailed`).
+  **The cache.** The state keeps the **last prepared page** (`State.prepared`: one entry,
+  key page, zoom, rotation and layers state), so the tiles of one view prepare once. A region
+  request of another key drops it before anything else (and a successful preparation of the
+  new key takes its place); `openDoc` drops it. Whole-page renders and the other requests
+  leave it alone. `State.prepares` counts preparations (a test hook: two tiles of one page
+  count one).
+  **Budget.** A preparation draws on the decode budget of the request that makes it
+  (`requestBudget`, as a render's); a cache hit decodes nothing, so charges nothing. Because
+  each request's budget starts full, the cached page *is* what a fresh preparation would
+  give: `answer_cache_transparent` proves that, under the cache invariant `CacheOk` (the
+  entry equals the fresh preparation of its key on the open document, kept by every request:
+  `answer_cacheOk`), every answer equals the answer with an empty cache, which for a region
+  is `answerDocB` from `requestBudget` (`answer_region_fresh`) — the cache changes no reply,
+  only the work.
+  **Memory.** One entry, at most one `PreparedPage`: its decoded images are at most their
+  drawn extents (and never above their own size), its other decodes drew on one request
+  budget (`Limits.maxDecodedTotalBytes`), so it holds no more than one whole-page render of
+  that page at that zoom holds while it runs; the worker's memory fence
+  (`--mem-limit-mib`, `Budget.ceilings.workerMemMiB`) bounds the process as before, and the
+  interleave scenario's 512 MiB worker target is measured with tiles in task 16.14.
+
 Nothing but frames is written to stdout. The executable's `main` is in
 `SafePdf.Shell.Worker.Main`, its startup in `SafePdf.Shell.Worker.Startup`; this module holds
 the request handling and the loop, so tests can import it.
@@ -69,12 +100,38 @@ open SafePdf SafePdf.Core
 open SafePdf.Shell.Worker SafePdf.Shell.Effect
 open SafePdf.Shell.Worker.Protocol (Request Response ErrorKind)
 
-/-- The worker's state: the open document and the substitute fonts (loaded at startup). -/
+/-- The key of a prepared page (task 16.11): page index, zoom, user rotation (quarter turns,
+as on the wire) and layers state, the fields of a `renderRegion` request that the preparation
+depends on. -/
+structure RegionKey where
+  /-- Page index (0-based). -/
+  page : Nat
+  /-- Zoom (pixels per point). -/
+  zoom : Rat
+  /-- Extra clockwise rotation in quarter turns. -/
+  rot : Nat
+  /-- Layers state (`none`: the document's default). -/
+  oc : Option Doc.OptionalContent.State
+  deriving DecidableEq
+
+/-- A prepared page kept by the worker (task 16.11): its key and the preparation. -/
+structure Prepared where
+  /-- What it was prepared for. -/
+  key : RegionKey
+  /-- `Core.Raster.Region.prepareDocPage` of the key on the open document. -/
+  pp : Raster.Region.PreparedPage
+
+/-- The worker's state: the open document and the substitute fonts (loaded at startup); since
+task 16.11 also the last prepared page and a count of preparations (pure loop state). -/
 structure State where
   /-- The open document. -/
   doc : Option Api.Document := none
   /-- Substitute fonts for non-embedded standard-14 faces. -/
   subst : Raster.Subst.SubstFonts := {}
+  /-- Task 16.11: the last prepared page (at most one; see the module doc). -/
+  prepared : Option Prepared := none
+  /-- Task 16.11, test hook: preparations made by region requests so far. -/
+  prepares : Nat := 0
 
 /-- The protocol's target of an API target. -/
 def target : Api.Target → Protocol.Target
@@ -146,6 +203,57 @@ theorem pageIndexB_init (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
     (oc : Option Doc.OptionalContent.State) :
     pageIndexB limits doc page oc (requestBudget limits) = pageIndexOf limits doc page oc := rfl
 
+/-! ## Region requests (task 16.11) -/
+
+/-- `Core.Raster.Region.maxRegionPixels` is the protocol's bound. -/
+theorem maxRegionPixels_eq : Protocol.maxRegionPixels = Raster.Region.maxRegionPixels := rfl
+
+/-- **The window check** of a region request, from the page box alone (no preparation):
+`renderRegion`'s own check on the page's uncropped pixel box (`Region.fullPageSize`) — too
+many pixels, then a window past the page image. `none`: acceptable. -/
+def regionCheck (p : Doc.Page) (zoom : Rat) (r : Doc.Rotation) (x y w h : Nat) : Option Error :=
+  let full := Raster.Region.fullPageSize zoom (Raster.Geom.rotAdd p.rotate r)
+    (Raster.Geom.Box.ofRect p.cropBox)
+  if w * h ≤ Raster.Region.maxRegionPixels then
+    if x + w ≤ full.1 && y + h ≤ full.2 then none
+    else some (.unsupported "region outside the page")
+  else some (.limitExceeded .imagePixels)
+
+/-- The answer for a window of a prepared page. -/
+def regionResponse (pp : Raster.Region.PreparedPage) (x y w h : Nat) : Response :=
+  match Raster.Region.renderRegion pp x y w h with
+  | .ok img => .image img.w img.h img.data
+  | .error e => pageError (.pdf e)
+
+/-- **Answer a region request** for key `k` and window `(x, y, w, h)` on the open document `d`
+with the request's decode budget `b` and the worker's prepared page `cache` (pure). Returns the
+cache to keep, the response and the number of preparations made (0 or 1). A cache of another
+key is dropped first; the window is checked before anything is prepared; a hit paints the
+cached preparation (no decode: nothing charged to `b`); a miss prepares the page with `b`
+(as `.render` does, same fonts and layers state) and keeps it when it succeeds. -/
+def answerRegion (d : Api.Document) (subst : Raster.Subst.SubstFonts) (b : Filter.Budget)
+    (cache : Option Prepared) (k : RegionKey) (x y w h : Nat) :
+    Option Prepared × Response × Nat :=
+  let cache := cache.filter (·.key == k)
+  match rotationOfNat? k.rot with
+  | none => (cache, .error .pageFailed s!"rotation must be 0–3 quarter turns (got {k.rot})", 0)
+  | some r =>
+    match d.page k.page with
+    | .error e => (cache, pageError e, 0)
+    | .ok p =>
+      if k.zoom ≤ 0 then (cache, pageError (.badZoom k.zoom), 0)
+      else
+        match regionCheck p k.zoom r x y w h with
+        | some e => (cache, pageError (.pdf e), 0)
+        | none =>
+          match cache with
+          | some c => (cache, regionResponse c.pp x y w h, 0)
+          | none =>
+            match (Raster.Region.prepareDocPage d.limits d.doc p k.zoom r b (subst := subst)
+                (oc := k.oc)).1 with
+            | .ok pp => (some ⟨k, pp⟩, regionResponse pp x y w h, 1)
+            | .error e => (none, pageError (.pdf e), 1)
+
 /-- **Answer one request on the open document `d`** with the request's decode budget `b`
 (pure; `subst` are the fonts): every decode of the request draws on `b`. -/
 def answerDocB (d : Api.Document) (subst : Raster.Subst.SubstFonts) (b : Filter.Budget) :
@@ -190,6 +298,8 @@ def answerDocB (d : Api.Document) (subst : Raster.Subst.SubstFonts) (b : Filter.
     | .error e => pageError e
     | .ok _ => .viewLinks ((App.Links.pageLinks d.doc d.limits i).toList.map fun l =>
         { box := l.box, action := action l.action })
+  | .renderRegion i zoom rot oc x y w h =>
+    (answerRegion d subst b none ⟨i, zoom, rot, oc⟩ x y w h).2.1
   | .openDoc .. | .quit => .error .malformed "unreachable"
 
 /-- Answer one request on the open document `d` (pure; `subst` are the fonts). Before task
@@ -235,6 +345,8 @@ def answerDoc (d : Api.Document) (subst : Raster.Subst.SubstFonts) : Request →
     | .error e => pageError e
     | .ok _ => .viewLinks ((App.Links.pageLinks d.doc d.limits i).toList.map fun l =>
         { box := l.box, action := action l.action })
+  | .renderRegion i zoom rot oc x y w h =>
+    (answerRegion d subst (Filter.Budget.init d.limits) none ⟨i, zoom, rot, oc⟩ x y w h).2.1
   | .openDoc .. | .quit => .error .malformed "unreachable"
 
 /-- **Threading the request's budget changes no answer**: from `requestBudget` the worker
@@ -246,18 +358,179 @@ theorem answerDocB_init (d : Api.Document) (subst : Raster.Subst.SubstFonts) (re
 
 /-- Answer one request, updating the state (pure: no file, network or environment access).
 Documents open under `limits` (the startup configuration's). Task 12.3b: the request's one
-decode budget (`requestBudget`) is made here and threaded through it (`answerDocB`). -/
+decode budget (`requestBudget`) is made here and threaded through it (`answerDocB`). Task
+16.11: a region request goes through the prepared-page cache (`answerRegion`, with the same
+request budget); `openDoc` drops the cache. -/
 def answer (st : State) (req : Request) (limits : Limits := {}) : State × Response :=
   match req with
   | .openDoc bytes allowRepair =>
     match Api.openBytes bytes { allowRepair, limits } with
-    | .error e => ({ st with doc := none }, .error .openFailed e.message)
-    | .ok d => ({ st with doc := some d }, .docInfo d.pageCount d.repaired d.encrypted)
+    | .error e => ({ st with doc := none, prepared := none }, .error .openFailed e.message)
+    | .ok d => ({ st with doc := some d, prepared := none },
+        .docInfo d.pageCount d.repaired d.encrypted)
   | .quit => (st, .bye)
+  | .renderRegion i zoom rot oc x y w h =>
+    match st.doc with
+    | none => (st, .error .noDocument "no document is open")
+    | some d =>
+      let a := answerRegion d st.subst (requestBudget d.limits) st.prepared ⟨i, zoom, rot, oc⟩
+        x y w h
+      ({ st with prepared := a.1, prepares := st.prepares + a.2.2 }, a.2.1)
   | _ =>
     match st.doc with
     | none => (st, .error .noDocument "no document is open")
     | some d => (st, answerDocB d st.subst (requestBudget d.limits) req)
+
+/-! ## The prepared-page cache changes no answer (task 16.11) -/
+
+/-- The fresh preparation of key `k` on document `d` (from a full request budget), if it
+succeeds. -/
+def prepareKey (d : Api.Document) (subst : Raster.Subst.SubstFonts) (k : RegionKey) :
+    Option Raster.Region.PreparedPage :=
+  match rotationOfNat? k.rot, d.page k.page with
+  | some r, .ok p =>
+    (Raster.Region.prepareDocPage d.limits d.doc p k.zoom r (requestBudget d.limits)
+      (subst := subst) (oc := k.oc)).1.toOption
+  | _, _ => none
+
+/-- **The cache invariant**: a kept preparation belongs to the open document and is exactly the
+fresh preparation of its key. -/
+def CacheOk (st : State) : Prop :=
+  ∀ c, st.prepared = some c → ∃ d, st.doc = some d ∧ prepareKey d st.subst c.key = some c.pp
+
+/-- The worker starts with no prepared page. -/
+theorem cacheOk_init (subst : Raster.Subst.SubstFonts) : CacheOk { subst } := by
+  intro c h; cases h
+
+/-- Filtering keeps valid entries valid. -/
+private theorem filter_valid {d : Api.Document} {subst : Raster.Subst.SubstFonts}
+    {cache : Option Prepared} {k : RegionKey}
+    (hc : ∀ c, cache = some c → prepareKey d subst c.key = some c.pp) :
+    ∀ c, cache.filter (·.key == k) = some c →
+      c.key = k ∧ prepareKey d subst c.key = some c.pp := by
+  intro c h
+  cases cache with
+  | none => cases h
+  | some c0 =>
+    simp only [Option.filter] at h
+    split at h
+    · rename_i hk; cases h; exact ⟨beq_iff_eq.mp hk, hc _ rfl⟩
+    · cases h
+
+/-- A cache entry valid for `d` answers as the fresh preparation (the core of the theorems
+below). -/
+theorem answerRegion_cache (d : Api.Document) (subst : Raster.Subst.SubstFonts)
+    (cache : Option Prepared) (k : RegionKey) (x y w h : Nat)
+    (hc : ∀ c, cache = some c → prepareKey d subst c.key = some c.pp) :
+    (answerRegion d subst (requestBudget d.limits) cache k x y w h).2.1 =
+      (answerRegion d subst (requestBudget d.limits) none k x y w h).2.1 := by
+  have hf := filter_valid (k := k) hc
+  unfold answerRegion
+  generalize cache.filter (·.key == k) = cf at hf
+  rcases hr : rotationOfNat? k.rot with _ | r
+  · rfl
+  · rcases hp : d.page k.page with e | p
+    · rfl
+    · dsimp only
+      split
+      · rfl
+      · split
+        · rfl
+        · cases cf with
+          | none => rfl
+          | some c =>
+            obtain ⟨hk, hc'⟩ := hf c rfl
+            rw [hk] at hc'
+            simp only [prepareKey, hr, hp] at hc'
+            dsimp only [Option.filter]
+            revert hc'
+            cases (Raster.Region.prepareDocPage d.limits d.doc p k.zoom r (requestBudget d.limits)
+                (subst := subst) (oc := k.oc)).1 with
+            | error e => intro h; cases h
+            | ok pp => intro h; cases h; rfl
+
+/-- What `answerRegion` keeps is a valid entry for `d`. -/
+theorem answerRegion_keeps (d : Api.Document) (subst : Raster.Subst.SubstFonts)
+    (cache : Option Prepared) (k : RegionKey) (x y w h : Nat)
+    (hc : ∀ c, cache = some c → prepareKey d subst c.key = some c.pp) :
+    ∀ c, (answerRegion d subst (requestBudget d.limits) cache k x y w h).1 = some c →
+      prepareKey d subst c.key = some c.pp := by
+  have hf := filter_valid (k := k) hc
+  intro c
+  unfold answerRegion
+  generalize cache.filter (·.key == k) = cf at hf
+  have hf' : cf = some c → prepareKey d subst c.key = some c.pp := fun h => (hf c h).2
+  rcases hr : rotationOfNat? k.rot with _ | r
+  · exact hf'
+  · rcases hp : d.page k.page with e | p
+    · exact hf'
+    · dsimp only
+      split
+      · exact hf'
+      · split
+        · exact hf'
+        · cases cf with
+          | some c' => exact hf'
+          | none =>
+            dsimp only
+            cases hpr : (Raster.Region.prepareDocPage d.limits d.doc p k.zoom r
+                (requestBudget d.limits) (subst := subst) (oc := k.oc)).1 with
+            | error e => intro h; cases h
+            | ok pp =>
+              intro h; cases h
+              simp only [prepareKey, hr, hp, hpr, Except.toOption]
+
+/-- The cache entries of a state with the invariant, for its open document `d`. -/
+private theorem cacheOk_for {st : State} {d : Api.Document} (h : CacheOk st)
+    (hd : st.doc = some d) :
+    ∀ c, st.prepared = some c → prepareKey d st.subst c.key = some c.pp := by
+  intro c hc
+  obtain ⟨d', hd', hk⟩ := h c hc
+  rw [hd] at hd'; cases hd'; exact hk
+
+/-- **Every request keeps the cache invariant** (`openDoc` drops the entry; a region request
+keeps a valid one or its own fresh preparation; the others leave the state alone). -/
+theorem answer_cacheOk (st : State) (req : Request) (limits : Limits) (h : CacheOk st) :
+    CacheOk (answer st req limits).1 := by
+  cases req with
+  | openDoc bytes allowRepair =>
+    simp only [answer]
+    split <;> (intro c hc; cases hc)
+  | quit => exact h
+  | renderRegion i zoom rot oc x y w h' =>
+    simp only [answer]
+    split
+    · exact h
+    · rename_i d hd
+      intro c hc
+      exact ⟨d, hd, answerRegion_keeps d st.subst st.prepared ⟨i, zoom, rot, oc⟩ x y w h'
+        (cacheOk_for h hd) c hc⟩
+  | _ => simp only [answer]; split <;> exact h
+
+/-- **The cache changes no answer**: under the invariant, every request gets the response it
+would get with no prepared page kept. -/
+theorem answer_cache_transparent (st : State) (req : Request) (limits : Limits) (h : CacheOk st) :
+    (answer st req limits).2 = (answer { st with prepared := none } req limits).2 := by
+  cases req with
+  | renderRegion i zoom rot oc x y w h' =>
+    simp only [answer]
+    split
+    · rfl
+    · rename_i d hd
+      exact answerRegion_cache d st.subst st.prepared ⟨i, zoom, rot, oc⟩ x y w h'
+        (cacheOk_for h hd)
+  | _ => simp only [answer]; try (split <;> rfl)
+
+/-- **A region answer is the fresh one**: with no prepared page kept, the worker answers a
+region request as `answerDocB` from the request's budget — the window check, then
+`Region.prepareDocPage` and `Region.renderRegion`. With `answer_cache_transparent`, the same
+holds in every state reached from startup (`cacheOk_init`, `answer_cacheOk`). -/
+theorem answer_region_fresh (st : State) (d : Api.Document) (hd : st.doc = some d)
+    (i : Nat) (zoom : Rat) (rot : Nat) (oc : Option Doc.OptionalContent.State) (x y w h : Nat)
+    (limits : Limits) :
+    (answer { st with prepared := none } (.renderRegion i zoom rot oc x y w h) limits).2 =
+      answerDocB d st.subst (requestBudget d.limits) (.renderRegion i zoom rot oc x y w h) := by
+  simp only [answer, hd, answerDocB]
 
 /-! ## The serve loop as an `App` program (task 17.2) -/
 
@@ -373,16 +646,19 @@ theorem beforeRequest_allOps (stallMs : Nat) (req : Request) (spinMs : Nat) :
     | succ fuel ih =>
       simp only [TestHooks.spinGo, App.AllOps]
       exact ⟨rfl, fun now => by (try dsimp only); split; exact ih; exact trivial⟩
-  unfold TestHooks.beforeRequest
-  split
-  · refine ⟨?_, fun _ => ?_⟩
+  -- The hooked requests (`render`, and `renderRegion` since task 16.11) share one body.
+  have body : App.AllOps ServeOp (App.bind
+      (if stallMs > 0 then App.op (.sleep stallMs.toUInt32) else pure ()) fun _ =>
+        if spinMs > 0 then TestHooks.spin (min spinMs TestHooks.maxStallMs) else pure ()) := by
+    refine ⟨?_, fun _ => ?_⟩
     · split
       · show Op.serveOp (Op.sleep _) = true; simp [Op.serveOp]
       · exact trivial
     · split
       · exact ⟨rfl, fun _ => spinGo _ _⟩
       · exact trivial
-  · exact trivial
+  unfold TestHooks.beforeRequest
+  split <;> first | exact body | exact trivial
 
 /-- One round issues only serve-loop operations. -/
 theorem serveStep_allOps (limits : Limits) (stallMs spinMs : Nat) (st : State) :

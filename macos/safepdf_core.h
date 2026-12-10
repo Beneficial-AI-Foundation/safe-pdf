@@ -46,10 +46,11 @@
  *   passed through untouched. A call with a NULL document, queue or callback returns 0 and
  *   never calls back.
  *
- *   Where they run: render, page index, links and outline go to the worker (priorities,
- *   cancel, deadline). The worker protocol has no request for page labels, attachments or the
- *   layers configuration, so those (and an attachment's bytes) are computed from the
- *   in-process parse on a Lean task, as the Tk viewer does; their priority is ignored.
+ *   Where they run: render, region render, page index, links and outline go to the worker
+ *   (priorities, cancel, deadline). The worker protocol has no request for page labels,
+ *   attachments or the layers configuration, so those (and an attachment's bytes) are
+ *   computed from the in-process parse on a Lean task, as the Tk viewer does; their priority
+ *   is ignored.
  *
  * Priorities (worker requests): 0 most urgent (the current page or spread, the outline),
  *   1 other visible pages and the prefetch, 2 thumbnails; oldest first among equals.
@@ -427,6 +428,32 @@ safepdf_request_id safepdf_doc_render(safepdf_document *doc, size_t page, uint32
                                       const safepdf_layers_state *layers, int priority,
                                       dispatch_queue_t queue, safepdf_render_fn fn,
                                       void *context);
+
+/** Render the window (x, y, w, h) of `page` at `zoom_num / zoom_den` pixels per point with an
+    extra clockwise `rotation` (quarter turns, 0–3) under `layers` (NULL: the default state).
+    Worker (task 16.11, issue #38: deep zoom by tiles).
+
+    Coordinates are page-image pixels: the pixels of the page's whole, uncropped image at that
+    zoom and rotation, origin at its top-left corner — the space of safepdf_view_tiling and
+    safepdf_view_tiles (safepdf_view.h). Pass the zoom and rotation the tiling was computed
+    for, and a tile's x, y, w, h as they are: the image delivered is exactly that tile, w x h
+    pixels, equal to the same crop of safepdf_doc_render's whole page (no 16384-pixel side
+    cap applies to a window; the core's suite region-render checks the equality).
+
+    It answers through the same safepdf_render_fn as safepdf_doc_render, with the same
+    priorities, safepdf_doc_cancel, safepdf_doc_raise and deadline. The worker keeps the last
+    prepared page (page, zoom, rotation, layers), so the tiles of one view are prepared once;
+    submit a view's tiles together and cancel those that leave it. Errors
+    (SAFEPDF_STATUS_ERROR): an empty window or one of more than 2^20 pixels (four 512 x 512
+    tiles) is refused without being queued; a window past the page image, a bad page, zoom or
+    rotation is refused by the worker. */
+safepdf_request_id safepdf_doc_render_region(safepdf_document *doc, size_t page,
+                                             uint32_t zoom_num, uint32_t zoom_den,
+                                             unsigned rotation, uint64_t x, uint64_t y,
+                                             uint64_t w, uint64_t h,
+                                             const safepdf_layers_state *layers, int priority,
+                                             dispatch_queue_t queue, safepdf_render_fn fn,
+                                             void *context);
 
 /** The selection and search index of `page` under `layers` (NULL: default). Worker. */
 safepdf_request_id safepdf_doc_page_index(safepdf_document *doc, size_t page,

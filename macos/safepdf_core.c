@@ -48,6 +48,10 @@ extern lean_object *safepdf_lean_doc_bytes(lean_object *d);
 extern lean_object *safepdf_lean_doc_submit(lean_object *d, size_t token, uint64_t cid,
                                             uint8_t kind, size_t page, size_t num, size_t den,
                                             uint8_t rot, lean_object *layers, uint8_t prio);
+extern lean_object *safepdf_lean_doc_submit_region(lean_object *d, size_t token, uint64_t cid,
+                                                   size_t page, size_t num, size_t den,
+                                                   uint8_t rot, size_t x, size_t y, size_t w,
+                                                   size_t h, lean_object *layers, uint8_t prio);
 extern lean_object *safepdf_lean_doc_cancel(lean_object *d, uint64_t cid);
 extern lean_object *safepdf_lean_doc_raise(lean_object *d, uint64_t cid, uint8_t prio);
 extern lean_object *safepdf_lean_doc_shutdown(lean_object *d);
@@ -714,7 +718,7 @@ static lean_object *encode_state(const safepdf_layers_state *st) {
 
 enum {
     K_RENDER = 0, K_PAGE_INDEX = 1, K_LINKS = 2, K_OUTLINE = 3, K_LABELS = 4,
-    K_ATTACHMENTS = 5, K_ATTACHMENT_BYTES = 6, K_LAYERS = 7
+    K_ATTACHMENTS = 5, K_ATTACHMENT_BYTES = 6, K_LAYERS = 7, K_REGION = 8
 };
 
 /* One submitted request, from submit until its callback has run. */
@@ -744,7 +748,8 @@ static void trampoline(void *p) {
     request *r = p;
     const char *e = r->error;
     switch (r->kind) {
-    case K_RENDER: r->fn.render(r->context, r->id, r->status, e, r->result); break;
+    case K_RENDER:
+    case K_REGION: r->fn.render(r->context, r->id, r->status, e, r->result); break;
     case K_PAGE_INDEX: r->fn.page_index(r->context, r->id, r->status, e, r->result); break;
     case K_LINKS: r->fn.links(r->context, r->id, r->status, e, r->result); break;
     case K_OUTLINE: r->fn.outline(r->context, r->id, r->status, e, r->result); break;
@@ -770,7 +775,8 @@ static void finish(request *r) {
 /* The result struct of a request of kind `k` from its blob (NULL: malformed). */
 static void *build(int k, const uint8_t *p, size_t n, size_t w, size_t h) {
     switch (k) {
-    case K_RENDER: return copy_image(p, n, w, h);
+    case K_RENDER:
+    case K_REGION: return copy_image(p, n, w, h);
     case K_PAGE_INDEX: return build_page_index(p, n);
     case K_LINKS: return build_links(p, n);
     case K_OUTLINE: return build_outline(p, n);
@@ -804,11 +810,17 @@ LEAN_EXPORT lean_object *safepdf_c_deliver(size_t token, uint8_t status, b_lean_
     return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Submits a request; returns its id (0 for a NULL document, queue or callback). */
-static safepdf_request_id submit(safepdf_document *doc, int kind, size_t page, size_t num,
-                                 size_t den, unsigned rot, const safepdf_layers_state *layers,
-                                 int prio, dispatch_queue_t queue, void (*fn)(void),
-                                 void *context) {
+/* A region request's window (K_REGION only). The Lean side takes the coordinates as USize:
+   64 bits wide wherever the app is built, so no coordinate is narrowed. */
+typedef struct { uint64_t x, y, w, h; } region_window;
+_Static_assert(sizeof(size_t) == sizeof(uint64_t), "size_t must be 64 bits wide");
+
+/* Submits a request; returns its id (0 for a NULL document, queue or callback). `win` is the
+   window of a K_REGION request (NULL otherwise). */
+static safepdf_request_id submit_win(safepdf_document *doc, int kind, size_t page, size_t num,
+                                     size_t den, unsigned rot, const region_window *win,
+                                     const safepdf_layers_state *layers, int prio,
+                                     dispatch_queue_t queue, void (*fn)(void), void *context) {
     if (!doc || !queue || !fn) return 0;
     request *r = calloc(1, sizeof *r);
     if (!r) return 0;
@@ -827,8 +839,12 @@ static safepdf_request_id submit(safepdf_document *doc, int kind, size_t page, s
     uint8_t p8 = prio < 0 ? 0 : prio > 255 ? 255 : (uint8_t)prio;
     uint8_t r8 = rot > 255 ? 255 : (uint8_t)rot;
     lean_inc(doc->handle);
-    lean_object *res = safepdf_lean_doc_submit(doc->handle, (size_t)r, id, (uint8_t)kind, page,
-                                               num, den, r8, encode_state(layers), p8);
+    lean_object *res = win
+        ? safepdf_lean_doc_submit_region(doc->handle, (size_t)r, id, page, num, den, r8,
+                                         (size_t)win->x, (size_t)win->y, (size_t)win->w,
+                                         (size_t)win->h, encode_state(layers), p8)
+        : safepdf_lean_doc_submit(doc->handle, (size_t)r, id, (uint8_t)kind, page, num, den, r8,
+                                  encode_state(layers), p8);
     /* `r` may already be delivered (and freed) here: only `id` is used below. */
     if (!lean_io_result_is_ok(res)) {
         /* Unreachable (submit never throws); delivered here so the count drains. */
@@ -840,6 +856,14 @@ static safepdf_request_id submit(safepdf_document *doc, int kind, size_t page, s
     return id;
 }
 
+/* Submits a request without a window. */
+static safepdf_request_id submit(safepdf_document *doc, int kind, size_t page, size_t num,
+                                 size_t den, unsigned rot, const safepdf_layers_state *layers,
+                                 int prio, dispatch_queue_t queue, void (*fn)(void),
+                                 void *context) {
+    return submit_win(doc, kind, page, num, den, rot, NULL, layers, prio, queue, fn, context);
+}
+
 typedef void (*generic_fn)(void);
 
 safepdf_request_id safepdf_doc_render(safepdf_document *doc, size_t page, uint32_t zoom_num,
@@ -849,6 +873,18 @@ safepdf_request_id safepdf_doc_render(safepdf_document *doc, size_t page, uint32
                                       void *context) {
     return submit(doc, K_RENDER, page, zoom_num, zoom_den, rotation, layers, priority, queue,
                   (generic_fn)fn, context);
+}
+
+safepdf_request_id safepdf_doc_render_region(safepdf_document *doc, size_t page,
+                                             uint32_t zoom_num, uint32_t zoom_den,
+                                             unsigned rotation, uint64_t x, uint64_t y,
+                                             uint64_t w, uint64_t h,
+                                             const safepdf_layers_state *layers, int priority,
+                                             dispatch_queue_t queue, safepdf_render_fn fn,
+                                             void *context) {
+    region_window win = { x, y, w, h };
+    return submit_win(doc, K_REGION, page, zoom_num, zoom_den, rotation, &win, layers, priority,
+                      queue, (generic_fn)fn, context);
 }
 
 safepdf_request_id safepdf_doc_page_index(safepdf_document *doc, size_t page,

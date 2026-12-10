@@ -169,6 +169,131 @@ static void test_render_equal(void) {
     safepdf_doc_release(d);
 }
 
+/* Renders the whole of `page` through the worker (NULL on failure). */
+static safepdf_image *render_whole(safepdf_document *d, size_t page, uint32_t num, uint32_t den,
+                                   unsigned rot) {
+    reply r;
+    reply_init(&r);
+    safepdf_doc_render(d, page, num, den, rot, NULL, SAFEPDF_PRIO_CURRENT, q, on_image, &r);
+    if (wait_for(&r, 30000) != 0 || r.status != SAFEPDF_STATUS_OK) return NULL;
+    return r.result;
+}
+
+/* Requests the window (x, y, w, h) and waits for its callback; the reply's status and image. */
+static safepdf_image *region(safepdf_document *d, size_t page, uint32_t num, uint32_t den,
+                             unsigned rot, uint64_t x, uint64_t y, uint64_t w, uint64_t h,
+                             int prio, reply *r) {
+    reply_init(r);
+    safepdf_request_id id = safepdf_doc_render_region(d, page, num, den, rot, x, y, w, h, NULL,
+                                                      prio, q, on_image, r);
+    CHECK(id > 0, "region id");
+    CHECK(wait_for(r, 30000) == 0 && r->calls == 1 && r->id == id, "region callback");
+    return r->status == SAFEPDF_STATUS_OK ? r->result : NULL;
+}
+
+/* Whether `t` is the window (x, y) of `whole`, `t`'s size. */
+static int is_crop(const safepdf_image *whole, const safepdf_image *t, uint64_t x, uint64_t y) {
+    if (x + t->width > whole->width || y + t->height > whole->height) return 0;
+    for (size_t j = 0; j < t->height; j++)
+        if (memcmp(t->rgba + j * t->stride, whole->rgba + (y + j) * whole->stride + 4 * x,
+                   4 * t->width) != 0)
+            return 0;
+    return 1;
+}
+
+/* ---- task 16.11: region renders (tiles of safepdf_view_tiles' grid) equal the crop of the
+   whole render; refused windows; cancel ---- */
+static void test_region(void) {
+    safepdf_document *d = open_golden("text/latin.pdf", NULL);
+    CHECK(d != NULL, "open latin.pdf");
+    if (!d) return;
+    for (unsigned rot = 0; rot < 2; rot++) {
+        safepdf_image *whole = render_whole(d, 0, 2, 1, rot);
+        CHECK(whole != NULL, "whole render at 200 %% rot %u", rot);
+        if (!whole) continue;
+        /* Every 512-pixel tile of the page image (the last row and column clipped), as
+           safepdf_view_tiles lays them out. */
+        int tiles = 0, equal = 0, sized = 0;
+        for (uint64_t y = 0; y < whole->height; y += 512)
+            for (uint64_t x = 0; x < whole->width; x += 512) {
+                uint64_t w = whole->width - x < 512 ? whole->width - x : 512;
+                uint64_t h = whole->height - y < 512 ? whole->height - y : 512;
+                reply r;
+                safepdf_image *t = region(d, 0, 2, 1, rot, x, y, w, h, SAFEPDF_PRIO_CURRENT, &r);
+                tiles++;
+                if (t) {
+                    sized += t->width == w && t->height == h && t->stride == 4 * w;
+                    equal += is_crop(whole, t, x, y);
+                } else {
+                    printf("region (%llu, %llu, %llu, %llu) rot %u: status %d (%s)\n",
+                           (unsigned long long)x, (unsigned long long)y, (unsigned long long)w,
+                           (unsigned long long)h, rot, r.status, r.error);
+                }
+                safepdf_free_image(t);
+            }
+        CHECK(tiles > 4 && sized == tiles, "rot %u: %d of %d tiles have the asked size", rot,
+              sized, tiles);
+        CHECK(tiles > 4 && equal == tiles, "rot %u: %d of %d tiles equal the crop of the whole render",
+              rot, equal, tiles);
+        printf("region latin.pdf p0 at 2/1 rot %u: %zux%zu, %d tiles == crop\n", rot,
+               whole->width, whole->height, equal);
+
+        /* Refused: past the page (right, below), too large, empty. */
+        reply r;
+        CHECK(region(d, 0, 2, 1, rot, whole->width - 10, 0, 20, 20, 0, &r) == NULL &&
+                  r.status == SAFEPDF_STATUS_ERROR && strstr(r.error, "outside") != NULL,
+              "a window past the right edge -> error (%s)", r.error);
+        CHECK(region(d, 0, 2, 1, rot, 0, whole->height, 1, 1, 0, &r) == NULL &&
+                  r.status == SAFEPDF_STATUS_ERROR,
+              "a window below the page -> error (%s)", r.error);
+        CHECK(region(d, 0, 2, 1, rot, 0, 0, 1025, 1024, 0, &r) == NULL &&
+                  r.status == SAFEPDF_STATUS_ERROR,
+              "a window of 1025 x 1024 pixels -> error (%s)", r.error);
+        CHECK(region(d, 0, 2, 1, rot, 0, 0, UINT64_MAX, UINT64_MAX, 0, &r) == NULL &&
+                  r.status == SAFEPDF_STATUS_ERROR,
+              "a huge window -> error (%s)", r.error);
+        CHECK(region(d, 0, 2, 1, rot, 0, 0, 0, 10, 0, &r) == NULL &&
+                  r.status == SAFEPDF_STATUS_ERROR,
+              "an empty window -> error (%s)", r.error);
+        /* 2^20 pixels is the largest window. */
+        safepdf_image *big = region(d, 0, 2, 1, rot, 0, 0, 1024, 1024, 0, &r);
+        CHECK(big != NULL && big->width == 1024 && big->height == 1024 && is_crop(whole, big, 0, 0),
+              "a 1024 x 1024 window equals the crop (%s)", r.error);
+        safepdf_free_image(big);
+        safepdf_free_image(whole);
+    }
+    /* Bad arguments, as for a render. */
+    reply r;
+    CHECK(region(d, 0, 0, 1, 0, 0, 0, 8, 8, 0, &r) == NULL && r.status == SAFEPDF_STATUS_ERROR,
+          "zero zoom -> error (%s)", r.error);
+    CHECK(region(d, 9999, 1, 1, 0, 0, 0, 8, 8, 0, &r) == NULL && r.status == SAFEPDF_STATUS_ERROR,
+          "bad page -> error (%s)", r.error);
+    CHECK(region(d, 0, 1, 1, 4, 0, 0, 8, 8, 0, &r) == NULL && r.status == SAFEPDF_STATUS_ERROR,
+          "rotation 4 -> error (%s)", r.error);
+    CHECK(safepdf_doc_render_region(NULL, 0, 1, 1, 0, 0, 0, 8, 8, NULL, 0, q, on_image, &r) == 0,
+          "NULL doc -> 0");
+    CHECK(safepdf_doc_render_region(d, 0, 1, 1, 0, 0, 0, 8, 8, NULL, 0, q, NULL, &r) == 0,
+          "NULL callback -> 0");
+    safepdf_doc_release(d);
+
+    /* Cancel: a stalled region (the worker sleeps before each render) is cancelled. */
+    safepdf_open_options o = { .deadline_ms = 20000, .test_stall_ms = 3000 };
+    d = open_golden("text/latin.pdf", &o);
+    CHECK(d != NULL, "open latin.pdf with a stall");
+    if (!d) return;
+    reply a;
+    reply_init(&a);
+    double t0 = now_ms();
+    safepdf_request_id ia = safepdf_doc_render_region(d, 0, 1, 1, 0, 0, 0, 256, 256, NULL,
+                                                      SAFEPDF_PRIO_CURRENT, q, on_image, &a);
+    usleep(400 * 1000);
+    safepdf_doc_cancel(d, ia);
+    CHECK(wait_for(&a, 10000) == 0 && a.status == SAFEPDF_STATUS_CANCELLED && a.calls == 1,
+          "a cancelled region -> CANCELLED (status %d)", a.status);
+    CHECK(now_ms() - t0 < 2500, "cancel did not wait for the stalled region (%.0f ms)", now_ms() - t0);
+    safepdf_doc_release(d);
+}
+
 /* ---- page geometry (task 11.3c1): exact CropBox and /Rotate, as Tests/golden/pages/tree.pdf's
    expected inspector output lists them ---- */
 static int rat_is(safepdf_rat q, int64_t num, int64_t den) { return q.num == num && q.den == den; }
@@ -758,6 +883,7 @@ int main(int argc, char **argv) {
     q = dispatch_queue_create("org.safe-pdf.core-test", DISPATCH_QUEUE_SERIAL);
     double t0 = now_ms();
     test_render_equal();
+    test_region();
     test_geom();
     test_text();
     test_nav();
