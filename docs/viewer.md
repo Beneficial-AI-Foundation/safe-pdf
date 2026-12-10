@@ -4,6 +4,9 @@ Task 8.2a (Plan.md §6 Phase 8, §8 native app, §10 `SafePdf/Shell/`; toolkit d
 ledger's Decisions, 8.1: Tcl/Tk through a small C shim). The shell is unverified and
 replaceable; everything it shows comes from the verified core.
 
+The bib-lean reader mode (`viewer --biblean`, Phase 10) was removed on 2026-12-10 (task 17.10:
+bib-lean is out of scope); the viewer opens no network connection.
+
 ## Build and run
 
     lake build viewer                 # needs Tcl/Tk development files (pkg-config tk)
@@ -332,11 +335,11 @@ Add image (stamp) comes after M9; printing is not offered (no Print button for n
 ISO 32000-2 §7.7.2, §12.2, §12.3.2; ledger Decision 2026-11-23 "The viewer honours every
 document open setting". `Core.Doc.OpenSettings.read` (pure, total, never fails the document;
 rules O1–O7 in its module doc; suite `open-settings`) reads them, `Viewer.applyOpenSettings`
-applies them on **every open** (start-up, File → Open, Close + Open, bib-lean's reader). A
+applies them on **every open** (start-up, File → Open, Close + Open). A
 file opened later starts again from the defaults (`resetOpenView`: the start-up view mode,
 Automatic Zoom, page 1, outline when there is one, the whole window UI, the file name as title)
 — nothing carries over from the previous file. Changes the user makes (View menu, zoom,
-F9, Escape) win until the next open. **The reopen after Save / Save to library keeps the
+F9, Escape) win until the next open. **The reopen after Save keeps the
 user's current view** (view mode, zoom, outline, page; the document's settings are not
 applied again: they have not changed and the user is mid-work) — `openWith … (keepView :=
 true)`. The window's size and position are the user's and are never reset.
@@ -384,8 +387,7 @@ viewer's state only.
   /FullScreen`) or hides parts of it (`/HideToolbar`, `/HideMenubar`, `/HideWindowUI`), a dark
   strip `.ident` above the status line, outside the page canvas, reads `SafePDF is showing
   NAME (PATH) - this line is drawn by SafePDF, never by the document` (`identityLine`: file
-  name and path with controls and bidi overrides blanked, never the document's `/Title`; a
-  bib-lean document says "opened from the library"). It is packed before the window enters
+  name and path with controls and bidi overrides blanked, never the document's `/Title`). It is packed before the window enters
   full screen and removed when Escape leaves it / shows the chrome (`syncIdentity`); the
   10.13 rule (the full-screen note is stored before entering full screen) is unchanged.
 * **Invisible text in copies.** Copy keeps text drawn with text rendering mode 3/7 (an OCR
@@ -397,7 +399,7 @@ viewer's state only.
   `render-mode` or `outside-cropbox`). White-on-white and transparent text are not detected.
 * **Revision-retention notice.** A Save that deletes saved marks appends `; note: the N
   deleted mark(s) are still in the file's earlier revision (Save only appends an update) and
-  can be recovered from it` to its status (`retentionNote`; Save, Save As…, the library).
+  can be recovered from it` to its status (`retentionNote`; Save, Save As…).
 
 ## Attachments panel (9.r10)
 
@@ -481,8 +483,8 @@ Tk-free model is in `SafePdf/Shell/App/Sidebar.lean` (`layerRows`, `layerToggle`
   selection and the search hit are cleared. The state is passed to the renderer
   (`renderDocPage … (oc := …)`) and to text extraction (`extractDocPageAnnots … (oc := …)`).
 * **When**: the state is the document's default (`/D`: BaseState, ON, OFF, `/Usage /View
-  /ViewState`) at **every open** (9.r8's rule: nothing carries over); the reopen after Save /
-  Save to library (`keepView`) keeps the state the user set (when the groups are the same).
+  /ViewState`) at **every open** (9.r8's rule: nothing carries over); the reopen after Save
+  (`keepView`) keeps the state the user set (when the groups are the same).
   `/PageMode /UseOC` opens the sidebar on the layers (`Sidebar.onLoad`); the *Show Layers*
   button shows only when the document has optional content with something to list
   (`Sidebar.Content.hasLayers`).
@@ -647,8 +649,7 @@ mode, an animated spinner (the placeholder is a static "Rendering…").
   otherwise it is dropped (`State.staleDropped`; a result for the open document still goes
   into the cache, e.g. a page that scrolled away). A pure render cannot be interrupted, so a
   stale render keeps its slot until it ends; `Viewer.main` therefore exits the process as soon
-  as the window is closed instead of letting the runtime wait for it (the `--biblean` path
-  in `Main.lean` still returns normally after its flush).
+  as the window is closed instead of letting the runtime wait for it.
 * Everything per page is unchanged: selection, highlights (multiplied in when the photo
   arrives), search hits, links, bubbles and the overlays work on pages with a photo; the
   overlays are redrawn whenever a page arrives.
@@ -815,8 +816,7 @@ process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confin
   of growing it by appending (which briefly held up to three times the frame); a longer frame
   still grows with the data received, so a worker cannot make the viewer allocate more than an
   honest page reply by announcing a long frame.
-* **Save and XFDF export (12.3b).** Save (`saveTo`, `overwriteInto`, `saveToLibrary`, the
-  library's Save As… copy) reserves `Save.outputEstimate` — the original bytes plus a bound on
+* **Save and XFDF export (12.3b).** Save (`saveTo`, `overwriteInto`) reserves `Save.outputEstimate` — the original bytes plus a bound on
   the update (`Save.updateEstimate`: 64 KiB, and per mark 16 KiB + 8 B per text byte + 96 B
   per page point, 16 KiB per deleted saved mark) — and XFDF export twice
   `Xfdf.exportEstimate` (the text and its UTF-8 bytes) in the work pool before building
@@ -961,8 +961,7 @@ file as an **incremental update**; the original bytes stay unchanged at the star
   content is kept unchanged inside it as the first revision; Save As… writes a new file
   instead); after that (and for a file this session wrote with Save As…) Save is silent. Save
   is enabled only while there are unsaved changes (new marks, saved marks changed or
-  deleted); with none, Ctrl+S says "nothing to save". A document opened from memory without a
-  library goes to Save As…; a library's document to the library (below).
+  deleted); with none, Ctrl+S says "nothing to save".
 * **Overwriting, step by step** (`Viewer.overwriteInto`): (1) the bytes are built and checked
   (`Save.build`, below) — an encrypted or repaired document is refused here, before any
   question; (2) a read-only file or a folder we cannot write into is refused with a status
@@ -979,7 +978,7 @@ file as an **incremental update**; the original bytes stay unchanged at the star
   is a further revision.
 * **Save As…** (Ctrl+Shift+S) asks for a file (`tk_getSaveFile`, which confirms replacing an
   existing file), proposing `STEM-annotated.pdf` in the opened file's folder (its home folder
-  when that folder is gone or not writable, and for a document from memory — 9.r6,
+  when that folder is gone or not writable — 9.r6,
   `Save.dialogDir`), writes a new file (a file it replaces keeps its permissions) and opens
   it; choosing the **opened file** needs an explicit yes (after the dialog's own replace
   question) and then goes through the overwrite steps above. With no unsaved marks it writes
@@ -1061,8 +1060,7 @@ file as an **incremental update**; the original bytes stay unchanged at the star
   `wm protocol . WM_DELETE_WINDOW`, and on macOS the application menu's Quit / Cmd+Q through
   `proc ::tk::mac::Quit`) — all quitting goes through the one Tcl proc `::safepdf::quit` —,
   and Open… (another file). Save saves (into the opened file without a second question, since
-  the prompt says so; to the library in bib-lean mode; through Save As… for a document from
-  memory) and then goes on; Don't Save discards the marks and leaves the file untouched;
+  the prompt says so) and then goes on; Don't Save discards the marks and leaves the file untouched;
   Cancel, or a Save that fails or is cancelled, keeps the document open (`Save.closeGoesOn`).
   Nothing is ever saved without this answer.
 * **Errors** (an encrypted document, refused by the writer until 9.5f; a document opened
@@ -1134,9 +1132,6 @@ toolbar of `web/viewer.css` `.editorParamsToolbar`; nothing copied). Pure state 
 * **XFDF**: `<freetext>` with `<contents>` and `<defaultappearance>`, `<ink>` with
   `<inklist><gesture>x,y;x,y;…</gesture></inklist>` and `width`/`opacity` (export and import;
   the samples' pdf.js- and Okular-style elements now import).
-* **bib-lean**: the reader contract has the kinds `text` and `ink` (§4.1), so they are posted
-  (`text`: the box, the text, `extra {"fontSize"}`; `ink`: the box, `extra {"inkList",
-  "width", "opacity"}`) and restored.
 
 Not done: the text box is upright in page space (no `/Rotate` for rotated views, which PDF.js
 writes); no rich text; strokes are straight segments (PDF.js smooths them into Béziers); no

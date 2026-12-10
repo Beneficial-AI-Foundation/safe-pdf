@@ -51,10 +51,10 @@ guard (`scripts/check-hygiene.sh`) checks this and the core's coding rules on ev
 ### Deliberately left out
 
 JavaScript, interactive forms (AcroForm/XFA), launch actions and links to other files,
-embedded-file execution, multimedia and 3D, and network access (the only socket is the
-optional loopback connection to a local bib-lean server). Annotations are saved as an
-incremental update, never by rewriting the file: to a new file, or over the opened file after
-the user confirms (a temporary file, then an atomic rename). The original bytes stay a prefix,
+embedded-file execution, multimedia and 3D, and network access: the viewer opens no network
+connection (the bib-lean integration was removed on 2026-12-10 as out of scope).
+Annotations are saved as an incremental update, never by rewriting the file: to a new file,
+or over the opened file after the user confirms (a temporary file, then an atomic rename). The original bytes stay a prefix,
 so a deleted note's text remains recoverable from the earlier revision; the viewer says so.
 
 ## Status
