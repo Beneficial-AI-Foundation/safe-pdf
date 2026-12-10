@@ -391,7 +391,13 @@ expect:
   machine is Tk-free Lean with `#guard`s, shared by both shells; the close semantics of
   9.r12 keep holding.
 
-- **M16**: both shells show all three; the mode logic and the move have their guards and
+- **Deep zoom (issue #38, added 2026-12-10)**: at 400–800 % a page is no longer limited to
+  the 10 Mpx whole-page image: the visible part is rendered in tiles at full resolution
+  (core region render, a worker region request, tile geometry shared by both shells),
+  within the viewer's 1024 MiB and the worker's 512 MiB ceilings; design in the ledger's
+  Decisions (16.8).
+
+- **M16**: both shells show all four (the notes features and deep zoom); the mode logic and the move have their guards and
   theorems; the save/reopen, XFDF and external-viewer checks pass (ledger Phase 16).
 
 ### Phase 17 — Capability theorems (the shell's effects are Lean values)
