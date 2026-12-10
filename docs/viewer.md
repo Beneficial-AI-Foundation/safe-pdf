@@ -1498,9 +1498,9 @@ next to deeply scanned commands go through a variable: the window title (`setTit
 `set ::safepdf::title …`, then the constant `wm title . $::safepdf::title`) and the clipboard
 text; a data word equal to a refused word (a copied word `open`) is sent as character codes to
 the constant proc `::safepdf::setCodes` (`Viewer.setVar`). A data word equal to `open`, `file`,
-`exec`, `socket` or `send` in any other command (e.g. an outline title that is exactly
-`open`) is still refused by the monitor: the event's handler shows the refusal in the status
-line. Clock, randomness (the IV seed: `randomBytes`), environment (the fixed `EnvKey` set),
+`exec`, `socket` or `send` as a plain argument of any other command is still refused by the
+monitor: the event's handler shows the refusal in the status line. Outline titles are not
+affected: they are sent with a trailing newline, so the word is `open\n`. Clock, randomness (the IV seed: `randomBytes`), environment (the fixed `EnvKey` set),
 tasks (`fork`/`await`/`poll`) and promises (`newPromise`/`resolve`, added for the worker
 session) are ops too; the PDF date of a save comes from Tcl's `clock seconds`.
 

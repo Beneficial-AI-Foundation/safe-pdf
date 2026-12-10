@@ -221,9 +221,10 @@ therefore for ours. Each claim is labelled with the level at which it holds.
   list it.
 * The bytes the Swift shell hands to the C API.
 * `randomBytes` reads `/dev/urandom` inside its primitive.
-* A data word that is exactly a forbidden Tcl word in a plain widget command, such as an
-  outline entry titled `open`, is refused rather than sent. The viewer shows the refusal.
-  Titles and copied text go through Tcl variables and are not affected.
+* A data word that is exactly a forbidden Tcl word as a plain widget argument is refused
+  rather than sent, and the viewer shows the refusal. Document text does not hit this in
+  practice: titles and copied text go through Tcl variables, and outline titles are sent with
+  a trailing line break (so an outline entry titled `open` is shown).
 
 **Removed for these claims.**
 * The bib-lean loopback client (2026-12-10), so `no_network` has no exception.

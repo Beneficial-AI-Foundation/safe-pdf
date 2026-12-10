@@ -35,10 +35,11 @@ In short:
   never breaks another, repaired files are flagged).
 * **Capabilities (proven):** the viewer, worker and inspector are written over an effect
   type checked by a reference monitor, so no operation can use the camera, the microphone or
-  the network, files are read and written only at the user's request (open/save dialog or
-  command line), nothing is deleted, and the Files touched panel lists every file operation.
-  CI keeps raw IO out of everything but the interpreter and scans the built binaries and the
-  macOS plists ([docs/safety.md §2.6](docs/safety.md)).
+  the network, files are read and written only under a grant (open/save dialog, command
+  line, or the inspector's output variables), there is no delete operation, and the Files
+  touched panel lists every file operation issued. CI keeps raw IO out of everything but the
+  interpreter and checks that our code in the built binaries and the macOS plists makes no
+  camera, microphone or network reference ([docs/safety.md §2.6](docs/safety.md)).
 * **Correctness (proven):** coordinate round-trips, text ↔ glyph-position correspondence;
   the lexer, object parser and content-stream interpreter each ≡ an executable spec;
   extracted text comes from the same interpreter pass that renders the page (a provenance
