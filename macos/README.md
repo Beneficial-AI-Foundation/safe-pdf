@@ -239,7 +239,7 @@ and `has_stream`. The list also carries `icons` (`safepdf_attachment_icon`: page
 | `safepdf_view_zoom_presets` / `safepdf_free_zoom_presets` | The zoom drop-down (`ZoomChoice.presets`) |
 | `safepdf_view_zoom_label` / `safepdf_view_zoom_parse` | A zoom choice's label; a key ("auto", "150", …) to a choice |
 | `safepdf_view_zoom_with` | A zoom choice's zoom for a page in a canvas (Automatic Zoom: page width when portrait, else page fit, capped) |
-| `safepdf_view_layout` / `safepdf_free_layout` | Lay out the pages as the Tk viewer (`Viewer.computeLayout`): places, render zoom and rotation, capped / cropped flags |
+| `safepdf_view_layout` / `safepdf_free_layout` | Lay out the pages as the Tk viewer (`Viewer.computeLayout`) at the real zoom: places, zoom and rotation, cropped flag, and (16.13) the tiled flag and backdrop zoom of a page above the pixel cap (`capped` is always false) |
 | `safepdf_view_pages_in_band` / `safepdf_free_page_band` | Visible pages of a band and the wanted ones (one more each side) |
 | `safepdf_view_page_at` | The page at (or nearest) a scroll-region point and the scroll tops that show it |
 | `safepdf_view_view_choices` / `safepdf_free_view_choices` | The view-mode drop-down (`Toolbar.ViewChoice`) |
@@ -430,7 +430,16 @@ Swift sees the C API through `module.modulemap`: one Clang module, `SafePdfC`, m
   Command-MouseWheel binding).
 * **Pinch**: live magnification (the bitmap scales during the gesture), committed to a quantised
   zoom at the gesture's end; smart magnify (two-finger double tap) is ignored. The sharp render
-  cross-fades over the scaled image.
+  cross-fades over the scaled image. No tiles are asked for during the gesture.
+* **Deep zoom (16.13, issue #38)**: pages are laid out at the real zoom up to 800 %. A page whose
+  image would exceed the 10 Mpx per-page cap is *tiled*: the canvas draws its whole-page render at
+  the capped (backdrop) zoom scaled up to the page, and over it, pixel for pixel, the 512-pixel
+  tiles (`safepdf_view_tiles`) meeting the visible band plus a one-tile ring, rendered at the real
+  zoom through `safepdf_doc_render_region`; the current page's render first, then its tiles, the
+  visible tiles before the ring. Tiles that leave band and ring are cancelled; tiles live in a
+  cache of at most 128 MiB next to the page cache (tiles not wanted go first, then the least
+  recently wanted); a change of layers or of the rendering source keeps them as stand-ins until
+  re-rendered. Each tile in view cross-fades in. There is no "zoom limited" note any more.
 * **Rotation**: quarter turns clockwise and counter-clockwise, re-anchored as zoom.
 * **View modes**: the view-mode drop-down's four choices (page or vertical scrolling, with or
   without two-page spreads) with odd / even spreads and `/Direction /R2L` mirroring; in the page scroll mode only the
@@ -447,7 +456,7 @@ Swift sees the C API through `module.modulemap`: one Clang module, `SafePdfC`, m
   honoured goes to the status pill.
 * **Window and status**: title = document name with the proxy icon, subtitle `page k/n · zoom`
   (page labels as in Tk); the transient status pill (bottom centre, 4 s, then fades) shows notes
-  and errors (the 10 Mpx per-page cap, open-settings notes, render errors); a titlebar accessory
+  and errors (open-settings notes, render errors); a titlebar accessory
   flags repaired and encrypted files.
 
 ## Text (11.3d1)
@@ -660,7 +669,10 @@ pages 1 to 10 at 2x, the real scroll view and page canvas at 1x and 2x backing, 
 * `SelfTestNav.swift` (11.3c2): the current-page rule after Last page, every view-mode choice with
   its spreads, right to left, Next / Previous by spreads, the wheel and Space / Up turning pages in
   the page scroll mode, the page field (Return, an invalid entry), back / forward, the subtitle
-  with the document's page labels, the 10 Mpx cap pill, the titlebar flags, and open settings on
+  with the document's page labels, deep zoom (16.13: at 800 % the page is tiled at the real zoom,
+  tiles asked for the visible band and its ring only, cached and drawn at full resolution, the
+  tile cache within its bound, new tiles after scrolling, a pinch from 200 % to 400 % ending
+  tiled with cross-fades, no "zoom limited" note), the titlebar flags, and open settings on
   generated files written to `DIR/opensettings/` (the files of the Tk smoke case 1s);
 * `SelfTestText.swift` (11.3d1): selection by drag, double / triple click and shift-click, the
   accent-coloured bands, Select All and Copy (onto a private pasteboard), the cursor, Find Next /

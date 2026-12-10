@@ -1,7 +1,8 @@
 // StatusPill.swift — the transient status pill over the page area (task 11.3c2).
 // Plan.md §6 Phase 11; docs/macos-design.md §2 ("no status bar ...: render notes, open-settings
-// notes, 'zoom limited to 10 Mpx', errors appear as a transient glass pill overlay (bottom
-// centre, fades out)"): NSGlassEffectView on macOS 26, an NSVisualEffectView material on 14/15.
+// notes, errors appear as a transient glass pill overlay (bottom centre, fades out)"; the
+// 'zoom limited to 10 Mpx' note went with task 16.13: pages above the cap are tiled, issue #38):
+// NSGlassEffectView on macOS 26, an NSVisualEffectView material on 14/15.
 // It shows what the Tk viewer's status line adds to the page (notes, errors); page and zoom live
 // in the window's subtitle.
 

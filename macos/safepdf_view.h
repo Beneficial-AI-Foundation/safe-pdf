@@ -247,14 +247,22 @@ typedef struct {
     bool rtl;               /* /Direction /R2L: spreads mirrored */
 } safepdf_layout_params;
 
-/** A laid-out page: its rectangle in the scroll region (pixels) and render parameters. */
+/** A laid-out page: its rectangle in the scroll region (pixels) and render parameters.
+    Since task 16.13 (issue #38) every page is laid out at the real zoom: a page whose image
+    exceeds the pixel cap (constants.page_pixels) is `tiled`; its place is its whole,
+    uncropped page image (safepdf_view_tiling's width x height), its visible part is rendered
+    in tiles at `zoom` (safepdf_view_tiles, safepdf_doc_render_region), and its whole image at
+    `backdrop_zoom` (at most page_pixels pixels) may be drawn scaled up under the tiles. */
 typedef struct {
     size_t page;
     uint64_t x, y, w, h;
-    safepdf_rat zoom;  /* render at this zoom (the base zoom, capped per page) */
+    safepdf_rat zoom;  /* the page's zoom (the base zoom; the tiles' zoom on a tiled page) */
     uint32_t rotation; /* render with this rotation (page /Rotate + user rotation), degrees */
-    bool capped;       /* the pixel cap lowered the zoom (say "zoom limited") */
-    bool cropped;      /* the renderer crops this page */
+    bool capped;       /* always false since 16.13 (the zoom is never lowered; see `tiled`) */
+    bool cropped;      /* the renderer crops this page (never a tiled page) */
+    bool tiled;        /* View.tiled at constants.page_pixels: drawn from tiles (16.13) */
+    safepdf_rat backdrop_zoom; /* View.backdropZoom: the whole-page render's zoom (16.13);
+                                  `zoom` itself when the page is not tiled */
 } safepdf_place;
 
 /** A layout: places in page order (only the shown spread in the page scroll mode). */
@@ -266,7 +274,8 @@ typedef struct {
 } safepdf_layout;
 
 /** Lays out `n` pages as the Tk viewer does (Viewer.computeLayout over View.layoutRows,
-    ZoomChoice.zoomWith, View.capZoom, Clip.pageSize, View.mirrorPlace). */
+    ZoomChoice.zoomWith, Clip.pageSize, View.mirrorPlace), at the real zoom: tiled pages
+    (View.tiled, View.pageImageSize, View.backdropZoom) instead of View.capZoom (16.13). */
 int safepdf_view_layout(const safepdf_page_geom *pages, size_t n,
                         const safepdf_layout_params *params, safepdf_layout *out);
 void safepdf_free_layout(safepdf_layout *l);
