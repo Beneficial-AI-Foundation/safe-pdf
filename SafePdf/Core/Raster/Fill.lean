@@ -382,6 +382,14 @@ structure Config where
   maxPageSide : Nat := Limits.default.maxPageSide
   /-- `Limits.clipCacheSize`: cached clip masks per page. -/
   clipCacheSize : Nat := Limits.default.clipCacheSize
+  /-- **Page box** of the buffer (task 16.9b, issue #38): `none` when the buffer is the whole
+  page (and for every buffer of its own: tiling cells, Type 3 glyphs); `some P` when the buffer
+  is a window of a larger page render, `P` the page's pixel box `[0, W) × [0, H)` in the
+  buffer's coordinates (`⟨−x, −y, W − x, H − y⟩` for the window whose top-left corner is page
+  pixel `(x, y)`). The painters whose output depends on where their painted rectangle starts
+  (images, axial and radial shadings, tiling-pattern instance origins) then start from the
+  rectangle the whole page would paint, so a window is the same crop of the whole render. -/
+  page : Option IRect := none
   deriving Repr, Inhabited
 
 /-- The raster configuration with the caps of `l` (tolerance and sampling from `base`). -/

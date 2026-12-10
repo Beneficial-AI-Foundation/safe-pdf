@@ -1074,7 +1074,7 @@ def paintAll (cfg : Fill.Config) (m : Aff) (W H : Nat)
       | some (pat, base) => Shading.paintPattern cfg m W H st pat base (Clip.combine mk cm) a cc (s + w)
       | none =>
         match tl col with
-        | some (tp, pm, uc) => Tiling.paintTilingMask paint m W H st tp pm uc cm mk a cc (s + w)
+        | some (tp, pm, uc) => Tiling.paintTilingMask paint m W H st tp pm uc cm mk a cc (s + w) cfg.page
         | none => Clip.paintMask W H st cm mk col a cc (s + w)
     paintAll cfg m W H look tl paint cm cc 0 st' rest
 
@@ -1137,7 +1137,7 @@ theorem paintAll_size (cfg : Fill.Config) (m : Aff) (W H : Nat)
     split
     · exact Shading.paintPattern_size _ _ _ _ _ _ _ _ _ _ _
     · split
-      · exact Tiling.paintTilingMask_size _ _ _ _ _ _ _ _ _ _ _ _ _
+      · exact Tiling.paintTilingMask_size _ _ _ _ _ _ _ _ _ _ _ _ _ _
       · simp only [Clip.paintMask, Clip.composite_size]
 
 /-- One item preserves the buffer size, whatever the cell painter. -/
@@ -1230,7 +1230,7 @@ def cellPainterD (cfg : Fill.Config) (stroke : Clip.StrokeFn) (pf : PageFonts) :
 `Tiling.maxTileDepth`). -/
 def renderItemG (cfg : Fill.Config) (m : Aff) (W H : Nat) (stroke : Clip.StrokeFn) (pf : PageFonts)
     (st : TState) (it : DisplayItem) : TState :=
-  renderItemWith cfg m W H stroke pf (cellPainterD cfg stroke pf Tiling.maxTileDepth) st it
+  renderItemWith cfg m W H stroke pf (cellPainterD { cfg with page := none } stroke pf Tiling.maxTileDepth) st it
 
 /-- One item preserves the buffer size. -/
 theorem renderItemG_size (cfg : Fill.Config) (m : Aff) (W H : Nat) (stroke : Clip.StrokeFn)

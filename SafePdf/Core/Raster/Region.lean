@@ -61,14 +61,30 @@ A caller rendering many tiles of one view (the worker of task 16.11) keeps one
 Byte equality of a window with the same crop of the whole render is not a theorem (the
 rasterizer's integer rounding commutes with integer translations, but the proof would have to
 go through every painter); suite `region-render` checks it on golden and adversarial pages at
-several zooms and rotations. Three painters start their work at the visited rectangle's left
-edge or round toward zero, so where they paint a tile can differ from the crop (recorded by the
-suite, with the reason, never elsewhere): images (`Image.place` steps per pixel from the row
-start; a channel off by one), axial and radial shadings (`Shading.axialRows` steps from the
-row start, `Shading.paintRadial` normalises over the visited rectangle; one lookup level, or a
-pixel on a non-extended circle's edge), and tiling patterns (`Tiling` mode A truncates an
-instance's fractional device origin toward zero, as MuPDF; an instance starting left of or
-above the window lands one pixel off).
+several zooms and rotations.
+
+## Tile-exact painters (task 16.9b)
+
+Three painters start their work where their painted rectangle starts, and a window cuts that
+rectangle: images (`Image.place` steps per pixel from a row's start), axial and radial
+shadings (`Shading.axialRows`/`radialRows` likewise; `Shading.paintRadial` normalises over
+the rectangle) and tiling patterns (`Tiling` mode A truncates an instance's device origin
+toward zero, as MuPDF; its instance caps count the instances over the rectangle). A window
+therefore carries the page's pixel box in its own coordinates in its configuration
+(`windowCfg`: `Fill.Config.page = some ⟨−x, −y, W − x, H − y⟩`; the whole-page window keeps
+`none`, so `Glyph.renderDocPage` is untouched). With it, each painter computes the rectangle
+the whole page would use from geometry alone (`Tiling.clipRectIn`, `Tiling.fillMaskRectIn`,
+`Tiling.strokeMaskRectIn`) and starts its integer stepping at that rectangle's column, so it
+visits the window's pixels with the whole page's values; tiling truncates `v + ox` and
+subtracts `ox` (`ox` the window's page column) and checks its caps against the whole page's
+instance count. Tiling cells and Type 3 glyphs are buffers of their own: `Glyph.renderItemG`
+gives their painter `page := none`.
+
+Two cases are not covered (they need `Glyph.lean`; suite `region-render` records them, scoped
+to their items): text in a shading-pattern colour (`Glyph.paintAll` does not pass the run
+mask's page rectangle to `Shading.paintPattern`), and tiling cells above
+`Tiling.maxCellPixels` (mode B renders each instance over its visible part, and the cell
+painter has no page box), when the cell holds images or shadings.
 -/
 
 namespace SafePdf.Core.Raster.Region
@@ -308,14 +324,28 @@ theorem renderDocPage_eq_prepare (limits : Limits) (doc : Doc.Doc) (page : Doc.P
 
 /-! ## 4. Windows -/
 
+/-- Is `(x, y, w, h)` the whole-page window (origin, at least the page buffer's size)? -/
+def PreparedPage.isWhole (pp : PreparedPage) (x y w h : Nat) : Bool :=
+  x == 0 && y == 0 && pp.pageSize.1 ≤ w && pp.pageSize.2 ≤ h
+
+/-- The raster configuration of a window (task 16.9b): the page's own for the whole-page
+window; otherwise with `Fill.Config.page` set to the page's uncropped pixel box in the window's
+coordinates, `⟨−x, −y, W − x, H − y⟩`, so the painters that step from their rectangle's corner
+(images, axial and radial shadings, tiling instance origins) start where the whole page does. -/
+def PreparedPage.windowCfg (pp : PreparedPage) (x y w h : Nat) : Fill.Config :=
+  if pp.isWhole x y w h then pp.cfg
+  else { pp.cfg with page := some ⟨-(x : Int), -(y : Int), (pp.fullSize.1 : Int) - x,
+    (pp.fullSize.2 : Int) - y⟩ }
+
 /-- **Paint a window** of a prepared page: the display list once through
-`regionMatrix pp.view x y` onto a white `w × h` buffer (no checks; `renderRegion` checks the
-window). -/
+`regionMatrix pp.view x y` onto a white `w × h` buffer, with the window's configuration
+(`PreparedPage.windowCfg`; no checks: `renderRegion` checks the window). -/
 def renderWindow (pp : PreparedPage) (x y w h : Nat) : Clip.Image :=
   let m := regionMatrix pp.view x y
   let items := pp.windowItems x y w h
-  ⟨w, h, (renderItems pp.cfg m w h pp.fonts items
-    (Clip.tableStroke (pageGeoTable pp.cfg m items))).rs.buf⟩
+  let cfg := pp.windowCfg x y w h
+  ⟨w, h, (renderItems cfg m w h pp.fonts items
+    (Clip.tableStroke (pageGeoTable cfg m items))).rs.buf⟩
 
 /-- **Buffer shape** of a window: `w × h` pixels, `4 · w · h` bytes. -/
 theorem renderWindow_size (pp : PreparedPage) (x y w h : Nat) :
@@ -332,7 +362,9 @@ theorem renderWindow_origin (pp : PreparedPage) :
     renderWindow pp 0 0 pp.pageSize.1 pp.pageSize.2 = pp.renderFull := by
   have hi : pp.windowItems 0 0 pp.pageSize.1 pp.pageSize.2 = pp.items := by
     simp [PreparedPage.windowItems]
-  simp only [renderWindow, hi, regionMatrix_zero]
+  have hc : pp.windowCfg 0 0 pp.pageSize.1 pp.pageSize.2 = pp.cfg := by
+    simp [PreparedPage.windowCfg, PreparedPage.isWhole]
+  simp only [renderWindow, hi, hc, regionMatrix_zero]
   rfl
 
 /-- Most pixels of one window: 2²⁰ (four 512 × 512 tiles, `tileSide` of task 16.8; 4 MiB of
