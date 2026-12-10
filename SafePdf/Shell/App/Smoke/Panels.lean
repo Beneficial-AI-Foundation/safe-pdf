@@ -123,12 +123,12 @@ def smokeThumbs (st : IO.Ref State) (dir : String) : IO Unit := do
   out := out.push s!"rotated-slots: slot1={(s.thSlots[0]?.map fun t => s!"{t.w}x{t.h}").getD "-"} \
     slot5={(s.thSlots[4]?.map fun t => s!"{t.w}x{t.h}").getD "-"}"
   -- A UseThumbs file without an outline opens with the thumbnails.
-  openFile st s!"{base}/th-thumbs.pdf"
+  openPath st s!"{base}/th-thumbs.pdf"
   settle st
   thumbSettle st
   out := out.push (← thumbRow st "usethumbs")
   -- A file with neither: closed, but the toggle shows and opens the thumbnails.
-  openFile st s!"{base}/th-plain.pdf"
+  openPath st s!"{base}/th-plain.pdf"
   settle st
   out := out.push (← thumbRow st "plain")
   discard <| run ["::safepdf::btnInvoke", ".bar.sidebar"]
@@ -152,7 +152,7 @@ def smokeThumbPerf (st : IO.Ref State) (dir : String) : IO Unit := do
   let (rss0, _) ← memKiB
   let t0 ← IO.monoNanosNow
   st.modify ({ · with panel := .thumbnails })
-  openFile st path
+  openPath st path
   if !(← st.get).outlineShown then showSidebar st (some .thumbnails)
   if (← st.get).panel != .thumbnails then showPanel st .thumbnails
   let tOpen ← IO.monoNanosNow
@@ -234,7 +234,7 @@ def smokeInterleave (st : IO.Ref State) (dir : String) (rounds : Nat := 8) (zoom
   let path := (← st.get).path.getD ""
   let t0 ← IO.monoNanosNow
   st.modify ({ · with panel := .thumbnails })
-  openFile st path
+  openPath st path
   if !(← st.get).outlineShown then showSidebar st (some .thumbnails)
   if (← st.get).panel != .thumbnails then showPanel st .thumbnails
   let pump (ms : Nat) : IO Unit := do
@@ -372,15 +372,15 @@ def smokeAttach (st : IO.Ref State) (dir : String) : IO Unit := do
   -- Refused targets: the opened PDF, a read-only file, a read-only folder, a folder.
   let some pdf := (← st.get).path | return
   IO.FS.writeFile s!"{dir}/ro.bin" "read-only\n"
-  discard <| run ["file", "attributes", s!"{dir}/ro.bin", "-permissions", "0444"]
+  discard <| Run.Tk.cmd ["file", "attributes", s!"{dir}/ro.bin", "-permissions", "0444"]
   IO.FS.createDirAll s!"{dir}/rodir"
-  discard <| run ["file", "attributes", s!"{dir}/rodir", "-permissions", "0555"]
+  discard <| Run.Tk.cmd ["file", "attributes", s!"{dir}/rodir", "-permissions", "0555"]
   for (nm, target) in [("pdf", pdf), ("ro", s!"{dir}/ro.bin"), ("rodir", s!"{dir}/rodir/x.bin"),
       ("folder", dir)] do
     discard <| run ["set", "::safepdf::autoPath", target]
     discard <| run ["::safepdf::emit", "attSave", "0"]
     out := out.push s!"refused-{nm}: {← status}"
-  discard <| run ["file", "attributes", s!"{dir}/rodir", "-permissions", "0755"]
+  discard <| Run.Tk.cmd ["file", "attributes", s!"{dir}/rodir", "-permissions", "0755"]
   discard <| run ["set", "::safepdf::autoPath", ""]
   -- The selection's status line and the context menu's entry.
   discard <| run [".ol.at", "selection", "set", "a1"]
@@ -418,7 +418,7 @@ def smokeAttach (st : IO.Ref State) (dir : String) : IO Unit := do
         entry={ic.entry} status={← status}"
   -- A file with an outline and no attachments; a file with neither.
   for f in ["outline", "noatt"] do
-    openFile st s!"{base}/{f}.pdf"
+    openPath st s!"{base}/{f}.pdf"
     settle st
     out := out.push (← panelRow f)
   out := out.push "done"
@@ -551,14 +551,14 @@ def smokeLayers (st : IO.Ref State) (dir : String) : IO Unit := do
   out := out.push s!"saved-rows: {← rowsNow}"
   out := out.push s!"px-saved: {← pixels}"
   -- Opened again: the document's default state.
-  openFile st ((← st.get).path.getD "")
+  openPath st ((← st.get).path.getD "")
   settle st
   out := out.push (← panelRow "reopened")
   out := out.push s!"reopened-rows: {← rowsNow}"
   out := out.push s!"px-reopened: {← pixels}"
   out := out.push s!"text-reopened: {← hits}"
   for f in ["oc-nomode", "oc-noorder", "plain"] do
-    openFile st s!"{base}/{f}.pdf"
+    openPath st s!"{base}/{f}.pdf"
     settle st
     out := out.push s!"{← panelRow f} status={← status}"
     out := out.push s!"{f}-rows: {← rowsNow}"
@@ -936,7 +936,7 @@ def smokeHonest (st : IO.Ref State) (dir : String) : IO Unit := do
   -- 2. The identity line in document full screen and with hidden chrome.
   let ocr := (← st.get).path.getD ""
   for f in ["full", "prefs"] do
-    openFile st s!"{base}/{f}.pdf"
+    openPath st s!"{base}/{f}.pdf"
     settle st
     out := out.push s!"{f}: {← ident} status={← status}"
     if f == "full" && (← isAqua) then
@@ -947,11 +947,11 @@ def smokeHonest (st : IO.Ref State) (dir : String) : IO Unit := do
     out := out.push s!"{f}-escape: {← ident}"
   -- 3. Delete a saved mark, save: the revision-retention notice.
   discard <| run ["set", "::safepdf::autoAnswer", "overwrite"]
-  openFile st ocr
+  openPath st ocr
   settle st
   selectAll st
   highlight st none
-  discard <| save st (confirmed := true)
+  discard <| save st  -- `autoAnswer` overwrite answers the first-overwrite question
   out := out.push s!"save1: marks={(← st.get).marks.marks.size} saved={(← st.get).marks.saved.length} \
     status={← status}"
   match (← st.get).marks.marks[0]? with
@@ -961,7 +961,7 @@ def smokeHonest (st : IO.Ref State) (dir : String) : IO Unit := do
   | none => pure ()
   out := out.push s!"deleted: dirty={(← st.get).marks.dirty} \
     deletedSaved={(← st.get).marks.deletedSaved.length}"
-  discard <| save st (confirmed := true)
+  discard <| save st  -- `autoAnswer` overwrite answers the first-overwrite question
   out := out.push s!"save2: marks={(← st.get).marks.marks.size} status={← status}"
   out := out.push "done"
   IO.FS.writeFile ((dir : System.FilePath) / "honest.txt") ("\n".intercalate out.toList ++ "\n")

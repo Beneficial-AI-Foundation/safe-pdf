@@ -508,10 +508,10 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
   let nowMs : IO Nat := return (← IO.monoNanosNow) / 1000000
   let hbReset : IO Unit := do
     discard <| run ["set", "::safepdf::hbMax", "0"]
-    discard <| Shim.eval "set ::safepdf::hbLast [clock milliseconds]"
+    discard <| Run.Tk.eval "set ::safepdf::hbLast [clock milliseconds]"
   let hbMax : IO String := run ["set", "::safepdf::hbMax"]
   let status : IO String := run [".status", "cget", "-text"]
-  let phase ← Shim.eval "expr {[info exists ::safepdf::wkPhase] ? $::safepdf::wkPhase : {}}"
+  let phase ← Run.Tk.eval "expr {[info exists ::safepdf::wkPhase] ? $::safepdf::wkPhase : {}}"
   let setPhase (p : String) : IO Unit := discard <| run ["set", "::safepdf::wkPhase", p]
   let waiting : Bool := !s.jobs.isEmpty && s.smokeStep < 200
   match phase with
@@ -541,7 +541,7 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
       links {ls.size} same-links {decide (ls.size == hereLinks)} \
       ms {(t1 - t0) / 1000000}"
     -- (a) no-block: a 10 ms heartbeat, renders that take 1.5 s longer, a zoom.
-    discard <| Shim.eval "proc ::safepdf::hb {} {
+    discard <| Run.Tk.eval "proc ::safepdf::hb {} {
   set n [clock milliseconds]
   set d [expr {$n - $::safepdf::hbLast}]
   if {$d > $::safepdf::hbMax} { set ::safepdf::hbMax $d }
@@ -552,7 +552,7 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
     discard <| run ["set", "::safepdf::hbTicks", "0"]
     hbReset
     discard <| run ["::safepdf::hb"]
-    ses.setEnv #[("SAFEPDF_WORKER_TEST_STALL_MS", some "1500")]
+    ses.setStall 1500
     st.modify fun s => { s with srcSerial := s.srcSerial + 1, syncWaitMs := some 0 }
     discard <| run ["set", "::safepdf::wkT0", toString (← nowMs)]
     let ms ← timed (sendKey "plus")
@@ -566,7 +566,7 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
       ticks {← run ["set", "::safepdf::hbTicks"]} {← stats}"
     append s!"noblock-status: {← status}"
     -- (b) a render that never ends: killed after the deadline.
-    ses.setEnv #[("SAFEPDF_WORKER_TEST_STALL_MS", some "600000")]
+    ses.setStall 600000
     st.modify fun s => { s with srcSerial := s.srcSerial + 1 }
     hbReset
     discard <| run ["set", "::safepdf::wkT0", toString (← nowMs)]
@@ -581,7 +581,7 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
       deadline-ms {ses.cfg.deadlineMs} {← stats}"
     append s!"stalled-status: {← status}"
     -- (c) the same document again, in a fresh worker (no stall).
-    ses.setEnv #[]
+    ses.setStall 0
     let ms ← timed (sendKey "plus")
     append s!"c-event-ms: {ms}"
     setPhase "c"
@@ -591,7 +591,7 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
     append s!"respawn: {photoKind s s.page} {← stats}"
     -- (d) the next file.
     let path := ((dir : System.FilePath) / "next.pdf").toString
-    let ms ← timed (openFile st path)
+    let ms ← timed (openPath st path)
     append s!"d-open-ms: {ms}"
     setPhase "d"
     next 300
@@ -732,7 +732,7 @@ def smokeR4 (st : IO.Ref State) (dir : String) : IO Unit := do
         | none => out := out.push "bubble: none"
   -- (c) The outline toggle at Page Fit.
   if !(← st.get).outline.isEmpty then
-    discard <| Shim.eval r4Probe
+    discard <| Run.Tk.eval r4Probe
     for c in [Toolbar.ViewChoice.single, .vertical] do
       discard <| run [".viewmenu", "invoke", c.label]
       discard <| run [".zoommenu", "invoke", "Page Fit"]
@@ -785,7 +785,7 @@ def smokeOpenSettings (st : IO.Ref State) (dir : String) : IO Unit := do
       title={← run ["wm", "title", "."]} status={← run [".status", "cget", "-text"]}"
   out := out.push (← row "start")
   for f in openSettingsFixtures do
-    openFile st s!"{base}/{f}.pdf"
+    openPath st s!"{base}/{f}.pdf"
     settle st
     out := out.push (← row f)
     if f == "prefs" || f == "full" then
@@ -803,7 +803,7 @@ def smokeOpenSettings (st : IO.Ref State) (dir : String) : IO Unit := do
       zoom st "actual" none
       settle st
       out := out.push (← row "xyz-user")
-      openFile st s!"{base}/{f}.pdf" (keepView := true)
+      openPath st s!"{base}/{f}.pdf" (keepView := true)
       settle st
       out := out.push (← row "xyz-keep")
   out := out.push "done"
@@ -954,16 +954,16 @@ def smokeSaveDialogs (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run ["set", "::safepdf::autoAnswer", ""]
   out := out.push s!"ext-exists: {st3 == "save cancelled"} {(← k.lastAsk) == Save.replaceQuestion "exists.pdf"} {(← IO.FS.readFile (file "exists.pdf")) == "keep me\n"}"
   IO.FS.writeFile (file "ro.pdf") "read-only\n"
-  discard <| run ["file", "attributes", file "ro.pdf", "-permissions", "0444"]
+  discard <| Run.Tk.cmd ["file", "attributes", file "ro.pdf", "-permissions", "0444"]
   let st4 ← saveAsTo (file "ro.pdf")
   out := out.push s!"read-only: {st4.startsWith "cannot save: ro.pdf is read-only"} {(← IO.FS.readFile (file "ro.pdf")) == "read-only\n"}"
   IO.FS.createDirAll (file "folder.pdf")
   let st5 ← saveAsTo (file "folder.pdf")
   out := out.push s!"folder: {st5.startsWith "cannot save: folder.pdf is a folder"}"
   IO.FS.createDirAll (file "rodir")
-  discard <| run ["file", "attributes", file "rodir", "-permissions", "0555"]
+  discard <| Run.Tk.cmd ["file", "attributes", file "rodir", "-permissions", "0555"]
   let st6 ← saveAsTo (file "rodir/x.pdf")
-  discard <| run ["file", "attributes", file "rodir", "-permissions", "0755"]
+  discard <| Run.Tk.cmd ["file", "attributes", file "rodir", "-permissions", "0755"]
   out := out.push s!"ro-folder: {st6.startsWith "cannot save: the folder of x.pdf is not writable"} {(← k.size (file "rodir/x.pdf")) == 0}"
   out := out.push s!"refused-state: {(← st.get).marks.dirty} {← k.star} {← k.menuState .save}"
   let weird := "we ird $x [exit 3] {b} \"q\" ü ✓.pdf"

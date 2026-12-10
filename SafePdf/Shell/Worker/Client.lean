@@ -20,6 +20,12 @@ start the `worker` executable (`SafePdf.Shell.Worker.Main`), exchange frames wit
   must spawn a new one.
 * **Kill** (`kill`): `SIGTERM` and reap. Waiting on the reading task after a kill keeps the
   rule that no dedicated task outlives the call (the Lean runtime joins them at exit).
+
+Since task 17.4b (Plan.md §6 "Phase 17 — Capability theorems") the Tk viewer uses the same
+client as an `App` program (`SafePdf.Shell.Worker.ClientApp`, over `Op.worker*`); this `IO`
+form stays for the macOS FFI (`Ffi.V2`), `worker-probe` and the worker tests, none of which is
+a scanned executable. Its pure types (`ClientError`, `Reply`, `Queued`, `SessionState`,
+`bestIndex`) are shared.
 -/
 
 namespace SafePdf.Shell.Worker
@@ -99,6 +105,18 @@ def Client.waitExit (c : Client) (timeoutMs : Nat := 5000) : IO (Option UInt32) 
     if (← IO.monoMsNow) ≥ deadline then break
     IO.sleep 1
   c.kill
+
+/-- Read exactly `n` bytes from `s`, in chunks of at most 1 MiB; fewer only at end of input.
+The buffer grows with the data actually received (no up-front allocation of `n` bytes). (Was
+`Worker.Stream`, deleted in task 17.4b: the viewer's client is `Worker.ClientApp` now; this
+`IO` client serves the macOS FFI, `worker-probe` and the worker tests.) -/
+def readExact (s : IO.FS.Stream) (n : Nat) : IO ByteArray := do
+  let mut buf := ByteArray.emptyWithCapacity (min n (1 <<< 20))
+  while buf.size < n do
+    let chunk ← s.read (min (n - buf.size) (1 <<< 20)).toUSize
+    if chunk.isEmpty then break
+    buf := buf ++ chunk
+  return buf
 
 /-- The largest response payload read into a buffer allocated at once (task 12.3b): an honest
 page image at the viewer's pixel cap (`Budget.Ceilings.pagePixels`, 4 bytes per pixel) plus

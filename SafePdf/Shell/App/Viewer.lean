@@ -1,4 +1,4 @@
-import SafePdf.Shell.App.Shim
+import SafePdf.Shell.App.Ops
 import SafePdf.Shell.App.Tcl
 import SafePdf.Shell.App.View
 import SafePdf.Shell.App.Select
@@ -17,7 +17,7 @@ import SafePdf.Core.Annot
 import SafePdf.Shell.Inspect
 import SafePdf.Shell.Views.Pages
 import SafePdf.Shell.Fonts
-import SafePdf.Shell.Worker.Client
+import SafePdf.Shell.Worker.ClientApp
 
 /-!
 # Native viewer (tasks 8.2a–8.2d, 9.1–9.4, 9.5c, 9.7, 9.8; Plan.md §6 Phases 8–9, §8 native app, §10 `SafePdf/Shell/`)
@@ -223,7 +223,7 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   (also writable by any client of the display) could give widgets script-valued options
   (`*Entry.validateCommand`, `*Menu.postCommand`, `*takeFocus`, …); `setupScript` first
   overrides every such option name (`resourceGuardScript`).
-* **Document worker** (task 12.2c, Plan.md §6 Phase 12; `Worker.Session` in
+* **Document worker** (task 12.2c, Plan.md §6 Phase 12; `Worker.ClientApp.Session` in
   `SafePdf/Shell/Worker/Client.lean`). Pages and thumbnails are rendered, and the outline is
   read, by the `worker` executable found next to the viewer's (`workerExe`): one process per
   open document, sent the bytes the viewer read (capped, task 12.1; Save keeps using them).
@@ -251,12 +251,26 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   viewer through `mainWith` with a filled `Hooks` record. The shipped `viewer` passes the empty
   record, so it contains no test driver.
 
+* **An `App` program** (task 17.4b, Plan.md §6 "Phase 17 — Capability theorems"): every
+  function here is an `Effect.App` program; `program` is the viewer, run by the interpreter
+  with the Tk backend (`Run.Tk.backend`). The state stays one `IO.Ref State` (`Op.newRef`/
+  `getRef`/`modifyGetRef`); Tcl is `Op.tcl` (`run`) and `Op.tclScript` (`script`, the constant
+  scripts); pixels `Op.photoPut`; renders and the worker's tasks `Op.fork`/`await`/`poll`; the
+  worker `Worker.ClientApp` over `Op.worker*`; fonts the startup exception
+  (`Fonts.substFontsApp`). Files only through grants: the open dialog (`openChosen`, XFDF
+  import), the save dialog (Save As…, XFDF export, attachments; `checkTarget`), the overwrite
+  question with the opened file as target (`chooseGrant`: `Op.askChoice` mints a `confirmed`
+  grant; `State.ownGrants` keeps it for later saves) and the command line (`Op.cliGrant`).
+  Window titles and clipboard text go through Tcl variables (`setTitle`, `setVar`), so a title
+  containing `file` passes the monitor's deep scan of `wm`.
+
 `docs/viewer.md` describes building and running it.
 -/
 
 namespace SafePdf.Shell.App.Viewer
 
 open SafePdf.Shell
+open SafePdf.Shell.Effect (App Grant DialogSpec ChoiceSpec)
 open SafePdf.Core.Doc (Doc)
 open SafePdf.Core.Raster (Clip.Image)
 open SafePdf.Core.Raster.Geom (Pt Box rotAdd toPage toScreen)
@@ -329,7 +343,7 @@ cancelled (task 12.2c: superseded before the worker answered; nothing is shown o
 abbrev RenderOut := Option (Except Error Clip.Image × Nat)
 
 /-- A page render running on a worker thread (task 8.8) or queued for the document worker
-(task 12.2c): what it renders, when it was asked for (`IO.monoNanosNow`), the task, which
+(task 12.2c): what it renders, when it was asked for (`App.monoNanosNow`), the task, which
 returns the result and the render time in nanoseconds, and the worker request id. -/
 structure Job where
   /-- Document generation, page, zoom and rotation rendered. -/
@@ -338,7 +352,7 @@ structure Job where
   start : Nat
   /-- The render (`IO.asTask` on a dedicated thread, or the worker's reply). -/
   task : Task RenderOut
-  /-- The worker request (`Worker.Session.cancel`); `none` for an in-process render. -/
+  /-- The worker request (`Worker.ClientApp.Session.cancel`); `none` for an in-process render. -/
   id : Option Nat := none
   /-- Its reservation in `State.pool` (task 12.3), released when the job leaves its list. -/
   ticket : Option Budget.Ticket := none
@@ -350,7 +364,7 @@ structure SideJob where
   page : Nat
   /-- `State.gen` when it was asked for (a reply for another generation is not cached). -/
   gen : Nat
-  /-- The worker request (`Worker.Session.cancel`, `raise`). -/
+  /-- The worker request (`Worker.ClientApp.Session.cancel`, `raise`). -/
   id : Nat
   /-- The worker's reply. -/
   task : Task Worker.Reply
@@ -375,6 +389,10 @@ structure FtEdit where
 structure State where
   /-- Path of the open file, if any. -/
   path : Option String := none
+  /-- The grant the open file was read through (task 17.4b: an open dialog's answer, the
+  command line, or the grant of the file a save wrote); Save reads the disk through it and asks
+  to write into it (`Op.askChoice`). -/
+  grant : Option Grant := none
   /-- The opened document (`none`: no file, or it failed to open). -/
   doc : Option Doc := none
   /-- The document the pages are rendered from while saved marks are edited (task 9.5g:
@@ -465,7 +483,7 @@ structure State where
   thSel : Option Nat := none
   /-- Thumbnails rendered for the open document (smoke tests: lazy rendering). -/
   thRendered : Nat := 0
-  /-- When the document was opened (`IO.monoNanosNow`) and how long after that the first
+  /-- When the document was opened (`App.monoNanosNow`) and how long after that the first
   thumbnail was shown (ns; the `thumbperf` measurement). -/
   thOpenNs : Nat := 0
   /-- See `thOpenNs`. -/
@@ -622,8 +640,9 @@ structure State where
   bubblePress : Bool := false
   /-- The last press in the pop-over was on the thickness slider (drags move it). -/
   popSlide : Bool := false
-  /-- Files this session wrote (task 9.5c): saving into one of them again asks nothing. -/
-  ownFiles : List String := []
+  /-- The writable grants of the files this session wrote (task 9.5c; grants since task
+  17.4b): saving into one of them again asks nothing. -/
+  ownGrants : List Grant := []
   /-- The window title last applied (`syncMenus` keeps it in step with `State.title`). -/
   titleShown : String := ""
   /-- The free-text editor on the canvas (task 9.9). -/
@@ -637,13 +656,13 @@ structure State where
   /-- The pop-over slider row being dragged (task 9.9). -/
   edSlide : Option Nat := none
   /-- The document worker session (task 12.2c); `none`: everything renders in this process. -/
-  worker : Option Worker.Session := none
+  worker : Option Worker.ClientApp.Session := none
   /-- Why there is no worker session (shown in the status line after every open). -/
   workerNote : String := ""
   /-- Bumped whenever the document the pages are rendered from changes (an open, a preview of
   edited saved marks, Close): the worker's document id. -/
   srcSerial : Nat := 0
-  /-- The `srcSerial` whose bytes the worker session has (`Worker.Session.setDoc`). -/
+  /-- The `srcSerial` whose bytes the worker session has (`Worker.ClientApp.Session.setDoc`). -/
   workerSrc : Option Nat := none
   /-- Renders the worker answered and their total time (ns, request to answer; smoke
   measurements). -/
@@ -845,9 +864,39 @@ def modeName (c : Toolbar.ZoomChoice) : String := c.statusName
 
 /-! ## Tcl -/
 
-/-- Evaluates a command built from literal words (every word quoted by `Tcl.quote`). -/
-def run (words : List String) : IO String :=
-  Shim.eval (Tcl.Script.render ⟨[Tcl.cmd words]⟩)
+/-- Evaluates a command built from literal words (every word quoted by `Tcl.quote`;
+`Op.tcl`, checked by the reference monitor). -/
+def run (words : List String) : App String :=
+  App.perform (.tcl words)
+
+/-- Evaluates one of the viewer's constant scripts (`Op.tclScript`). -/
+def script (sc : String) : App String :=
+  App.perform (.tclScript sc)
+
+/-- Replaces the pixels of the photo image `name` (`Op.photoPut`). -/
+def photoPut (name : String) (w h : UInt32) (rgba : ByteArray) : App Unit :=
+  App.perform (.photoPut name w h rgba)
+
+/-- **Sets the Tcl variable `var` to the data `value`** (task 17.4b). A data word equal to a
+word the monitor refuses (`Effect.Tcl.forbidden`: `open`, `file`, …; e.g. a copied word, a
+title) is passed as its character codes to the constant procedure `::safepdf::setCodes`, which
+only builds the string (`format %c`); any other value with `set`. The variable is data for the
+constant scripts that use it (`wm title . $::safepdf::title`), never evaluated. -/
+def setVar (var value : String) : App Unit := do
+  if Effect.Tcl.forbidden.contains value then
+    discard <| run (["::safepdf::setCodes", var] ++ value.toList.map fun c => toString c.toNat)
+  else discard <| run ["set", var, value]
+
+#guard Menu.wordsPass (["::safepdf::setCodes", "::safepdf::title"] ++
+  "open".toList.map fun c => toString c.toNat)
+
+/-- Sets the window title (`wm title`, whose words the monitor scans deeply: the title is
+passed through `::safepdf::title`, `setVar`). -/
+def setTitle (title : String) : App Unit := do
+  setVar "::safepdf::title" title
+  discard <| script "wm title . $::safepdf::title"
+
+#guard Menu.scriptPasses "wm title . $::safepdf::title"
 
 /-- The platform the keys are bound and labelled for (task 9.r3; set once at start-up from
 `tk windowingsystem`, `Menu.Platform`). -/
@@ -855,17 +904,21 @@ initialize platformRef : IO.Ref Menu.Platform ← IO.mkRef .other
 
 /-- A constant UI text naming keys the X11 way (`Ctrl+O`) in the platform's form (`⌘O` on
 macOS, `Menu.Platform.keyText`). Only for the viewer's own texts, never document data. -/
-def keyText (s : String) : IO String :=
-  return (← platformRef.get).keyText s
+def keyText (s : String) : App String :=
+  return (← App.getRef platformRef).keyText s
+
+/-- The current time as a PDF date (UTC; Tcl's `clock seconds`). -/
+def nowDate : App String := do
+  return Save.pdfDate ((← run ["clock", "seconds"]).toInt?.getD 0)
 
 /-- Shows `msg` in the status line. -/
-def setStatus (msg : String) : IO Unit := do
+def setStatus (msg : String) : App Unit := do
   discard <| run [".status", "configure", "-text", msg]
 
 /-- After a change of `State.marks`: records it in the undo history (task 10.7,
 `Marks.History.record`; `merge`: a further step of a slider drag). -/
-def marksChanged (st : IO.Ref State) (merge : Bool := false) : IO Unit := do
-  st.modify fun s => { s with markHist := s.markHist.record s.marks.marks merge }
+def marksChanged (st : IO.Ref State) (merge : Bool := false) : App Unit := do
+  App.modifyRef st fun s => { s with markHist := s.markHist.record s.marks.marks merge }
 
 /-- The X resource database guard (task 8.7, run first in `setupScript`). Tk fills widget
 options not given at creation from the option database, which Tk loads from the display's
@@ -1954,6 +2007,13 @@ proc ::safepdf::chooseReturn {w default} {
 # Every way of quitting goes through this one proc (9.r2; task 9.r3's key bindings call it):
 # the viewer asks about unsaved marks and quits only when the answer allows it.
 proc ::safepdf::quit {} { ::safepdf::emit quit }
+# Data equal to a word the capability monitor refuses (a copied word, a title) comes as
+# character codes and becomes the value of a variable, nothing else (17.4b, Viewer.setVar).
+proc ::safepdf::setCodes {var args} {
+  set s {}
+  foreach c $args { append s [format %c $c] }
+  set $var $s
+}
 if {[tk windowingsystem] eq {aqua}} {
   # The application menu's Quit and Cmd+Q (Tk calls this; returning without exiting cancels).
   proc ::tk::mac::Quit {} { ::safepdf::quit }
@@ -1966,6 +2026,12 @@ proc ::safepdf::askSavePath {dir name args} {
   set ::safepdf::lastDialog [list $dir $name {*}$args]
   if {$::safepdf::autoPath ne {}} { return $::safepdf::autoPath }
   return [tk_getSaveFile -parent . -title {Save As} -initialdir $dir -initialfile $name {*}$args]
+}
+# The dialog choosing a PDF to show (17.4b: the interpreter's Tk backend asks through it); in smoke mode
+# ::safepdf::autoPath answers it (the smoke steps load their files this way, through a grant).
+proc ::safepdf::askOpenPath {args} {
+  if {$::safepdf::autoPath ne {}} { return $::safepdf::autoPath }
+  return [tk_getOpenFile {*}$args]
 }
 # XFDF import/export (9.11): the path dialogs; ::safepdf::autoPath answers them in smoke mode.
 proc ::safepdf::askXfdfOpen {dir} {
@@ -2258,41 +2324,41 @@ exists and the bytes fit the protocol. Since task 12.2d the worker renders under
 state of the request and with the viewer's own font search (`workerStart`), so neither keeps a
 render in this process. Sends the bytes (`State.view`'s when saved marks are previewed) to the
 session when the document changed (`srcSerial`). -/
-def workerFor (st : IO.Ref State) (doc : Doc) : IO (Option (Worker.Session × Nat)) := do
-  let s ← st.get
+def workerFor (st : IO.Ref State) (doc : Doc) : App (Option (Worker.ClientApp.Session × Nat)) := do
+  let s ← App.getRef st
   let some ses := s.worker | return none
   let d := s.view.getD doc
   if d.file.bytes.size > limits.maxInputBytes then return none
   if s.workerSrc != some s.srcSerial then
     ses.setDoc (some (s.srcSerial, d.file.bytes, true))
-    st.modify ({ · with workerSrc := some s.srcSerial })
+    App.modifyRef st ({ · with workerSrc := some s.srcSerial })
   return some (ses, s.srcSerial)
 
 /-- The worker session for the open document's text index and links (task 12.2d): as
 `workerFor`, but only while the pages are rendered from `doc` itself (`State.view` none) —
 the text index and the links are read from `doc`, never from a preview of edited saved marks
 (those are read in this process, as before). -/
-def workerForText (st : IO.Ref State) (doc : Doc) : IO (Option (Worker.Session × Nat)) := do
-  if (← st.get).view.isSome then return none
+def workerForText (st : IO.Ref State) (doc : Doc) : App (Option (Worker.ClientApp.Session × Nat)) := do
+  if (← App.getRef st).view.isSome then return none
   workerFor st doc
 
 /-! ## The reservation pool (task 12.3, `Budget`) -/
 
 /-- Releases reservation `t` (none: nothing). Releasing a ticket twice changes nothing
 (`Budget.Pool.release_release`). -/
-def releaseTicket (st : IO.Ref State) (t : Option Budget.Ticket) : IO Unit :=
-  if let some t := t then st.modify fun s => { s with pool := s.pool.release t } else pure ()
+def releaseTicket (st : IO.Ref State) (t : Option Budget.Ticket) : App Unit :=
+  if let some t := t then App.modifyRef st fun s => { s with pool := s.pool.release t } else pure ()
 
 /-- Releases the reservations of the text and links requests whose reply is there (the reply
 is a small value; the reservation covered the request in flight). -/
-def sweepSide (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
-  let sweep (js : Array SideJob) : IO (Array SideJob × List Budget.Ticket) := do
+def sweepSide (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
+  let sweep (js : Array SideJob) : App (Array SideJob × List Budget.Ticket) := do
     let mut out := #[]
     let mut freed := []
     for j in js do
       if let some t := j.ticket then
-        if ← IO.hasFinished j.task then
+        if ← App.hasFinished j.task then
           out := out.push { j with ticket := none }
           freed := t :: freed
           continue
@@ -2300,21 +2366,21 @@ def sweepSide (st : IO.Ref State) : IO Unit := do
     return (out, freed)
   let (ts, f1) ← sweep s.textJobs
   let (ls, f2) ← sweep s.linkJobs
-  st.modify fun s => { s with textJobs := ts, linkJobs := ls,
-                              pool := (f1 ++ f2).foldl Budget.Pool.release s.pool }
+  App.modifyRef st fun s => { s with textJobs := ts, linkJobs := ls,
+                                     pool := (f1 ++ f2).foldl Budget.Pool.release s.pool }
 
 /-- **Asks the pool for operation `o`** (after `sweepSide`): on `reserved` the new pool is
 kept and the peak updated; waits, lowered quality and refusals are counted. -/
-def admit (st : IO.Ref State) (o : Budget.Op) : IO Budget.Outcome := do
+def admit (st : IO.Ref State) (o : Budget.Op) : App Budget.Outcome := do
   sweepSide st
-  let s ← st.get
+  let s ← App.getRef st
   let out := s.pool.admit Budget.ceilings o
   match out with
   | .reserved _ q k =>
-    st.modify fun s => { s with pool := q, poolPeak := max s.poolPeak q.used,
-                                budgetDegraded := s.budgetDegraded + (if k > 0 then 1 else 0) }
-  | .wait => st.modify fun s => { s with budgetWaits := s.budgetWaits + 1 }
-  | .refuse => st.modify fun s => { s with budgetRefused := s.budgetRefused + 1 }
+    App.modifyRef st fun s => { s with pool := q, poolPeak := max s.poolPeak q.used,
+                                       budgetDegraded := s.budgetDegraded + (if k > 0 then 1 else 0) }
+  | .wait => App.modifyRef st fun s => { s with budgetWaits := s.budgetWaits + 1 }
+  | .refuse => App.modifyRef st fun s => { s with budgetRefused := s.budgetRefused + 1 }
   return out
 
 /-- `b` bytes in MiB, rounded up. -/
@@ -2323,22 +2389,22 @@ def mibOf (b : Nat) : Nat := (b + 1048575) / 1048576
 /-- **Reserves an output of `bytes`** (task 12.3b: Save, XFDF export, `Budget.Op.output`) in
 the work pool: its ticket, or why not — larger than the whole pool (refused), or the work in
 flight leaves too little now. -/
-def reserveOutput (st : IO.Ref State) (bytes : Nat) : IO (Except String Budget.Ticket) := do
+def reserveOutput (st : IO.Ref State) (bytes : Nat) : App (Except String Budget.Ticket) := do
   match ← admit st (.output bytes) with
   | .reserved t _ _ => return .ok t
   | .refuse =>
     return .error s!"it needs about {mibOf bytes} MiB in memory, more than the viewer's \
-      {mibOf (← st.get).pool.ceiling} MiB budget for work in flight"
+      {mibOf (← App.getRef st).pool.ceiling} MiB budget for work in flight"
   | .wait =>
-    let p := (← st.get).pool
+    let p := (← App.getRef st).pool
     return .error s!"it needs about {mibOf bytes} MiB in memory and the pages being rendered \
       hold {mibOf p.used} of the viewer's {mibOf p.ceiling} MiB budget for work in flight; \
       try again when they are done"
 
 /-- Runs `k` with an output of `bytes` reserved (`reserveOutput`), released afterwards
 whatever happens; `refused` with the reason when it cannot be reserved. -/
-def withOutput {α : Type} (st : IO.Ref State) (bytes : Nat) (refused : String → IO α)
-    (k : IO α) : IO α := do
+def withOutput {α : Type} (st : IO.Ref State) (bytes : Nat) (refused : String → App α)
+    (k : App α) : App α := do
   match ← reserveOutput st bytes with
   | .error m => refused m
   | .ok t =>
@@ -2357,18 +2423,18 @@ the pool says wait; otherwise the GUI waits for text requests in flight to answe
 their reservations) and asks again. Images leave `Budget.Ceilings.textReserve` to text, so only
 text requests can make text wait; should none be in flight, the request goes without a
 reservation and is counted (`budgetUnreserved`, expected 0). -/
-def textTicket (st : IO.Ref State) (optional : Bool) : IO (Option (Option Budget.Ticket)) := do
+def textTicket (st : IO.Ref State) (optional : Bool) : App (Option (Option Budget.Ticket)) := do
   for _ in [0:64] do
     match ← admit st .text with
     | .reserved t _ _ => return some (some t)
     | .refuse => break
     | .wait =>
       if optional then return none
-      let s ← st.get
+      let s ← App.getRef st
       let busy := (s.textJobs ++ s.linkJobs).filter (·.ticket.isSome)
       let some j := busy[0]? | break
-      discard <| IO.wait j.task
-  st.modify fun s => { s with budgetUnreserved := s.budgetUnreserved + 1 }
+      discard <| App.wait j.task
+  App.modifyRef st fun s => { s with budgetUnreserved := s.budgetUnreserved + 1 }
   return some none
 
 /-- The worker request of page `p`'s text index (`links := false`) or links: the one queued for
@@ -2376,9 +2442,9 @@ the current generation, raised to `prio` when that is more urgent, else a new on
 `prio`, which first reserves its bytes in the pool (task 12.3, `textTicket`; `optional`: give
 up, `none`, rather than wait for the pool). Requests of other generations are cancelled and
 forgotten (their reservations released). -/
-def sideJob (st : IO.Ref State) (ses : Worker.Session) (src : Nat) (links : Bool) (p prio : Nat)
-    (optional : Bool := false) : IO (Option SideJob) := do
-  let s ← st.get
+def sideJob (st : IO.Ref State) (ses : Worker.ClientApp.Session) (src : Nat) (links : Bool) (p prio : Nat)
+    (optional : Bool := false) : App (Option SideJob) := do
+  let s ← App.getRef st
   let jobs := if links then s.linkJobs else s.textJobs
   let (old, cur) := jobs.partition (·.gen != s.gen)
   for j in old do
@@ -2389,23 +2455,23 @@ def sideJob (st : IO.Ref State) (ses : Worker.Session) (src : Nat) (links : Bool
   match cur.find? (·.page == p) with
   | some j =>
     ses.raise j.id prio
-    st.modify (set cur)
+    App.modifyRef st (set cur)
     return some j
   | none =>
-    st.modify (set cur)
+    App.modifyRef st (set cur)
     let some ticket ← textTicket st optional | return none
     let req := if links then Worker.Protocol.Request.viewLinks p else .pageIndex p s.oc
     let (id, task) ← ses.submit src req prio
     let j : SideJob := ⟨p, s.gen, id, task, ticket⟩
-    st.modify fun s => set ((if links then s.linkJobs else s.textJobs).push j) s
+    App.modifyRef st fun s => set ((if links then s.linkJobs else s.textJobs).push j) s
     return some j
 
 /-- Takes the answered request `j` out of the queued text or links requests. -/
-def dropSideJob (st : IO.Ref State) (links : Bool) (j : SideJob) : IO Unit := do
-  let s ← st.get
+def dropSideJob (st : IO.Ref State) (links : Bool) (j : SideJob) : App Unit := do
+  let s ← App.getRef st
   let held := ((if links then s.linkJobs else s.textJobs).find? (·.id == j.id)).bind (·.ticket)
   releaseTicket st held
-  st.modify fun s => if links then { s with linkJobs := s.linkJobs.filter (·.id != j.id) }
+  App.modifyRef st fun s => if links then { s with linkJobs := s.linkJobs.filter (·.id != j.id) }
     else { s with textJobs := s.textJobs.filter (·.id != j.id) }
 
 /-- Shown while a page's text index is still with the worker (`pageIndex … (wait := false)`). -/
@@ -2438,8 +2504,8 @@ process only waits for the reply — with `wait := false` (pointer motion) it do
 gives `pendingText` until the reply is there. A request that failed (the worker stopped, the
 deadline passed) is cached as an error: the page's text is then never parsed in this process. -/
 def pageIndex (st : IO.Ref State) (p : Nat) (wait : Bool := true) :
-    IO (Except String Select.PageIndex) := do
-  let s ← st.get
+    App (Except String Select.PageIndex) := do
+  let s ← App.getRef st
   let some doc := s.doc | return .error "no document"
   match s.texts[p]? with
   | some (some r) => return r
@@ -2448,23 +2514,23 @@ def pageIndex (st : IO.Ref State) (p : Nat) (wait : Bool := true) :
     if let some (ses, src) ← workerForText st doc then
       let some j ← sideJob st ses src false p (if wait then 0 else 1)
         | return .error "the page text request was not made"
-      if !wait && !(← IO.hasFinished j.task) then return .error pendingText
-      let reply ← IO.wait j.task
+      if !wait && !(← App.hasFinished j.task) then return .error pendingText
+      let reply ← App.wait j.task
       dropSideJob st false j
       match indexOfReply reply with
       | none => return .error "the page text request was cancelled"
       | some r =>
-        st.modify fun s =>
+        App.modifyRef st fun s =>
           if s.gen == j.gen then { s with texts := s.texts.modify p (fun _ => some r),
                                           workerTexts := s.workerTexts + 1 } else s
         return r
-    let r ← IO.lazyPure fun _ =>
+    let r ← App.lazy fun _ =>
       match (SafePdf.Core.Annot.extractDocPageAnnots limits doc page
           (SafePdf.Core.Filter.Budget.init limits) (oc := s.oc)).1 with
       | .ok pt => .ok (Select.PageIndex.ofText pt)
       | .error e => .error (renderError e)
     let gen := s.gen
-    st.modify fun s =>
+    App.modifyRef st fun s =>
       if s.gen == gen then { s with texts := s.texts.modify p (fun _ => some r) } else s
     return r
 
@@ -2494,7 +2560,7 @@ def viewFracs (s : String) : Option (Rat × Rat) :=
   | _ => none
 
 /-- Canvas coordinates of window position `(wx, wy)`. -/
-def canvasPos (wx wy : Int) : IO (Option (Rat × Rat)) := do
+def canvasPos (wx wy : Int) : App (Option (Rat × Rat)) := do
   let cx ← run [".c", "canvasx", toString wx]
   let cy ← run [".c", "canvasy", toString wy]
   return match View.parseDecimal cx, View.parseDecimal cy with
@@ -2503,8 +2569,8 @@ def canvasPos (wx wy : Int) : IO (Option (Rat × Rat)) := do
 
 /-- The page under window position `(wx, wy)` (the one whose image contains it, else the
 nearest, `View.pageAt`; task 9.3) and the page point there (`Geom.toPage`, C2). -/
-def pagePointAt (st : IO.Ref State) (wx wy : Int) : IO (Option (Nat × Pt)) := do
-  let s ← st.get
+def pagePointAt (st : IO.Ref State) (wx wy : Int) : App (Option (Nat × Pt)) := do
+  let s ← App.getRef st
   if s.shown.isNone then return none
   let some (cx, cy) ← canvasPos wx wy | return none
   let some p := View.pageAt s.places cx.floor.toNat cy.floor.toNat | return none
@@ -2513,8 +2579,8 @@ def pagePointAt (st : IO.Ref State) (wx wy : Int) : IO (Option (Nat × Pt)) := d
 
 /-- The point of page `p` at window position `(wx, wy)`, also outside its image (a drag that
 started on `p`). -/
-def pagePointOn (st : IO.Ref State) (p : Nat) (wx wy : Int) : IO (Option Pt) := do
-  let s ← st.get
+def pagePointOn (st : IO.Ref State) (p : Nat) (wx wy : Int) : App (Option Pt) := do
+  let s ← App.getRef st
   if s.shown.isNone then return none
   let some sl := slotOf s p | return none
   let some (cx, cy) ← canvasPos wx wy | return none
@@ -2560,7 +2626,7 @@ def stippleOf (o : Nat) : List String :=
 /-- Draws an unsaved free text (one canvas text item per line, first baseline `ftPad` + size
 below the top as the appearance stream Save writes) or drawing (a line per stroke, a dot for a
 one-point stroke) on the page of slot `sl` (task 9.9). -/
-def drawEditorMark (s : State) (sl : Slot) (m : Marks.Mark) (tags : String) : IO Unit := do
+def drawEditorMark (s : State) (sl : Slot) (m : Marks.Mark) (tags : String) : App Unit := do
   let at' (q : Pt) : Rat × Rat := let (x, y, _, _) := sl.rect ⟨q.x, q.y, q.x, q.y⟩; (x, y)
   match m.kind with
   | .freeText t p sz c =>
@@ -2600,7 +2666,7 @@ def drawEditorMark (s : State) (sl : Slot) (m : Marks.Mark) (tags : String) : IO
 icons (`::safepdf::noteIcon`, tag `note` and `mID`), the dashed quads a note is anchored to,
 and the outline of the selected mark (tag `marksel`). Highlight fills are pixels
 (`showPhoto`). -/
-def drawMarks (s : State) (sl : Slot) : IO Unit := do
+def drawMarks (s : State) (sl : Slot) : App Unit := do
   let bx := sl.vp.box
   for m in visibleMarks s sl.place.page do
     let tags := s!"mark m{m.id}"
@@ -2635,8 +2701,8 @@ Placed by `Bubble.place` in canvas coordinates inside the scroll region, on the 
 selection or the mark (task 9.3: any laid-out page), so it scrolls with the page; every redraw
 (zoom, rotation, page change) places it again. Records what is drawn in `State.bubble` /
 `State.pickerAt` for the clicks. -/
-def drawBubble (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def drawBubble (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let selRects ← match s.sel with
     | some (p, a, b) =>
       match slotOf s p with
@@ -2663,7 +2729,7 @@ def drawBubble (st : IO.Ref State) : IO Unit := do
   let picker := match placed with
     | some (.edit, r) => if s.ui.picker then some (Bubble.pickerRect r area) else none
     | _ => none
-  st.modify ({ · with bubble := placed, pickerAt := picker })
+  App.modifyRef st ({ · with bubble := placed, pickerAt := picker })
   let some (k, r) := placed | return
   let cy := (r.y0 + r.y1) / 2
   discard <| run ["::safepdf::bubBox", ".c", num r.x0, num r.y0, num r.x1, num r.y1,
@@ -2743,15 +2809,15 @@ def overlaySlots (s : State) : List Slot :=
 fills: stippled rectangles on X11, translucent photos on Aqua (task 10.10; photos no item shows
 any more are deleted, `::safepdf::tintGc`). The selection is a translucent photo band per line
 on both platforms (`Select.PageIndex.bands`, task 10.18). -/
-def drawOverlay (st : IO.Ref State) : IO Unit := do
+def drawOverlay (st : IO.Ref State) : App Unit := do
   discard <| run [".c", "delete", "sel", "hit", "mark", "bub"]
-  st.modify ({ · with bubble := none, pickerAt := none })
-  let s ← st.get
+  App.modifyRef st ({ · with bubble := none, pickerAt := none })
+  let s ← App.getRef st
   if s.shown.isNone then return
   let slots := overlaySlots s
   for sl in slots do drawMarks s sl
   -- X11: a stippled rectangle; Aqua (no stipples): a translucent photo (task 10.10).
-  let rect (sl : Slot) (b : Box) (t : Tint) (tag : String) : IO Unit := do
+  let rect (sl : Slot) (b : Box) (t : Tint) (tag : String) : App Unit := do
     let (x0, y0, x1, y1) := sl.rect b
     let c := [toString x0.floor, toString y0.floor, toString x1.ceil, toString y1.ceil]
     if s.stipple then
@@ -2798,10 +2864,10 @@ inspector's `raster` view does the same), under the optional content state `oc` 
 def renderPage (doc : Doc) (p : Nat) (zoom : Rat) (rot : SafePdf.Core.Doc.Rotation)
     (subst : SafePdf.Core.Raster.Subst.SubstFonts := {})
     (oc : Option Core.Doc.OptionalContent.State := none) :
-    IO (Except Error Clip.Image) := do
+    App (Except Error Clip.Image) := do
   match doc.pages[p]? with
   | some page =>
-    IO.lazyPure fun _ =>
+    App.lazy fun _ =>
       (SafePdf.Core.Raster.Glyph.renderDocPage limits doc page zoom rot
         (SafePdf.Core.Filter.Budget.init limits) (subst := subst) (oc := oc)).1
   | none => return .error (.malformed 0 "page index out of range")
@@ -2811,9 +2877,9 @@ def keyOf (s : State) (sl : Slot) : View.Key :=
   ⟨s.gen, sl.place.page, sl.vp.zoom, s.rot⟩
 
 /-- The cached render result for `key` (and marks it used). -/
-def cached (st : IO.Ref State) (key : View.Key) : IO (Option (Except Error Clip.Image)) := do
-  let (hit, cache) := (← st.get).cache.find? key
-  st.modify ({ · with cache })
+def cached (st : IO.Ref State) (key : View.Key) : App (Option (Except Error Clip.Image)) := do
+  let (hit, cache) := (← App.getRef st).cache.find? key
+  App.modifyRef st ({ · with cache })
   return hit
 
 
@@ -2822,19 +2888,19 @@ render it (`workerFor`), else on a dedicated thread in this process (task 8.8: t
 runs the pure renderer on the document (`State.view`, else `doc`) and the substitute fonts; it
 never touches Tk or the state). Returns the task and the worker request id. -/
 def renderTask (st : IO.Ref State) (doc : Doc) (key : View.Key) (prio : Nat) :
-    IO (Task RenderOut × Option Nat) := do
+    App (Task RenderOut × Option Nat) := do
   if let some (ses, src) ← workerFor st doc then
     let (id, t) ← ses.submit src
-      (.render key.page key.zoom (Worker.rotationToNat key.rot) (← st.get).oc) prio
+      (.render key.page key.zoom (Worker.rotationToNat key.rot) (← App.getRef st).oc) prio
     return (t.map (sync := true) (outOfReply ses.cfg.deadlineMs), some id)
-  let s ← st.get
+  let s ← App.getRef st
   let d := s.view.getD doc
   let subst := s.subst
   let oc := s.oc
-  let task ← IO.asTask (prio := .dedicated) do
-    let t0 ← IO.monoNanosNow
+  let task ← App.asTask (dedicated := true) do
+    let t0 ← App.monoNanosNow
     let r ← renderPage d key.page key.zoom key.rot subst oc
-    let t1 ← IO.monoNanosNow
+    let t1 ← App.monoNanosNow
     return (r, t1 - t0)
   let out : Except IO.Error (Except Error Clip.Image × Nat) → RenderOut
     | .ok v => some v
@@ -2843,8 +2909,8 @@ def renderTask (st : IO.Ref State) (doc : Doc) (key : View.Key) (prio : Nat) :
 
 /-- Starts rendering `key` (`renderTask`, priority `prio`: 0 for the page that must be shown
 now), unless a render of it is already running. -/
-def submit (st : IO.Ref State) (doc : Doc) (key : View.Key) (prio : Nat := 1) : IO Unit := do
-  let s ← st.get
+def submit (st : IO.Ref State) (doc : Doc) (key : View.Key) (prio : Nat := 1) : App Unit := do
+  let s ← App.getRef st
   if s.jobs.any (·.key == key) then return
   -- Task 12.3: the image's bytes are reserved before dispatch; without room the page waits
   -- (`poll` asks again after a release); an image larger than the pool is refused.
@@ -2852,20 +2918,20 @@ def submit (st : IO.Ref State) (doc : Doc) (key : View.Key) (prio : Nat := 1) : 
   let ticket ← match ← admit st (.page w h) with
     | .reserved t _ _ => pure t
     | .wait =>
-      st.modify ({ · with budgetWait := true })
+      App.modifyRef st ({ · with budgetWait := true })
       return
     | .refuse =>
-      st.modify fun s => { s with cache := s.cache.insert key (.error (.limitExceeded .imagePixels)) }
+      App.modifyRef st fun s => { s with cache := s.cache.insert key (.error (.limitExceeded .imagePixels)) }
       return
-  let start ← IO.monoNanosNow
+  let start ← App.monoNanosNow
   let (task, id) ← renderTask st doc key prio
-  st.modify fun s => { s with jobs := s.jobs.push ⟨key, start, task, id, some ticket⟩ }
+  App.modifyRef st fun s => { s with jobs := s.jobs.push ⟨key, start, task, id, some ticket⟩ }
   -- Task 12.2d: with the worker, a page in view also gets its links asked for (after the
   -- renders of its priority), so that pointer motion finds them without waiting; the current
   -- page (priority 0) its text index too.
   if id.isSome && prio ≤ 1 then
     if let some (ses, src) ← workerForText st doc then
-      let s ← st.get
+      let s ← App.getRef st
       if !(s.links[key.page]?.any (·.isSome)) then
         discard <| sideJob st ses src true key.page 1 (optional := true)
       if prio == 0 && !(s.texts[key.page]?.any (·.isSome)) then
@@ -2877,8 +2943,8 @@ def State.running (s : State) (key : View.Key) : Bool :=
 
 /-- Raises the worker render of `key`, if one is queued, to priority `prio` (task 12.2c: a
 neighbour that became the current page). -/
-def raiseJob (st : IO.Ref State) (key : View.Key) (prio : Nat) : IO Unit := do
-  let s ← st.get
+def raiseJob (st : IO.Ref State) (key : View.Key) (prio : Nat) : App Unit := do
+  let s ← App.getRef st
   let some ses := s.worker | return
   for j in s.jobs do
     if j.key == key then
@@ -2887,28 +2953,28 @@ def raiseJob (st : IO.Ref State) (key : View.Key) (prio : Nat) : IO Unit := do
 /-- Takes the finished job `j` out of `jobs` and returns its result and render time; the
 result goes into the cache when it is for the open document. A cancelled worker render
 (task 12.2c) gives `none` and counts as a dropped stale result. -/
-def finish (st : IO.Ref State) (j : Job) : IO RenderOut := do
+def finish (st : IO.Ref State) (j : Job) : App RenderOut := do
   releaseTicket st j.ticket
-  st.modify fun s => { s with jobs := s.jobs.filter (·.key != j.key) }
+  App.modifyRef st fun s => { s with jobs := s.jobs.filter (·.key != j.key) }
   match j.task.get with
   | none =>
-    st.modify fun s => { s with staleDropped := s.staleDropped + 1,
-                                cancelledRenders := s.cancelledRenders + 1 }
+    App.modifyRef st fun s => { s with staleDropped := s.staleDropped + 1,
+                                       cancelledRenders := s.cancelledRenders + 1 }
     return none
   | some (r, ns) =>
-    if j.key.gen == (← st.get).gen then
+    if j.key.gen == (← App.getRef st).gen then
       let w := if j.id.isSome then 1 else 0
-      st.modify fun s => { s with cache := s.cache.insert j.key r, renderNs := s.renderNs + ns,
-                                  renders := s.renders + 1, workerRenders := s.workerRenders + w,
-                                  workerNs := s.workerNs + w * ns }
+      App.modifyRef st fun s => { s with cache := s.cache.insert j.key r, renderNs := s.renderNs + ns,
+                                         renders := s.renders + 1, workerRenders := s.workerRenders + w,
+                                         workerNs := s.workerNs + w * ns }
     return some (r, ns)
 
 /-- Cancels the worker renders whose result would be dropped (task 12.2c): pages of another
 document generation or now laid out at another zoom or rotation, thumbnails of another
 generation or rotation. Queued ones are dropped; a running one is killed after
-`Worker.SessionConfig.preemptMs`. -/
-def cancelStale (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+`Worker.ClientApp.SessionConfig.preemptMs`. -/
+def cancelStale (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let some ses := s.worker | return
   for j in s.jobs do
     if let some id := j.id then
@@ -2923,11 +2989,11 @@ def cancelStale (st : IO.Ref State) : IO Unit := do
 /-! ## Live photos (task 12.3b, `Budget.Pool.admitPhoto`) -/
 
 /-- Releases the photo reservation of Tk image `name`; whether it held one. -/
-def photoUnreserve (st : IO.Ref State) (name : String) : IO Bool := do
-  match (← st.get).photoTix.find? (·.1 == name) with
+def photoUnreserve (st : IO.Ref State) (name : String) : App Bool := do
+  match (← App.getRef st).photoTix.find? (·.1 == name) with
   | some (_, t) =>
-    st.modify fun s => { s with photoPool := s.photoPool.release t,
-                                photoTix := s.photoTix.filter (·.1 != name) }
+    App.modifyRef st fun s => { s with photoPool := s.photoPool.release t,
+                                       photoTix := s.photoTix.filter (·.1 != name) }
     return true
   | none => return false
 
@@ -2936,17 +3002,17 @@ releasing `name`'s own reservation), evicting from `cands` (photo names, in evic
 as needed: the names whose reservations were released for it (the caller deletes those
 photos), or `none` when it does not fit (nothing else is released). -/
 def photoAdmit (st : IO.Ref State) (name : String) (bytes : Nat) (thumb : Bool)
-    (cands : List String) : IO (Option (List String)) := do
+    (cands : List String) : App (Option (List String)) := do
   discard <| photoUnreserve st name
-  let s ← st.get
+  let s ← App.getRef st
   let tix := cands.filterMap fun n => (s.photoTix.find? (·.1 == n)).map (·.2)
   match s.photoPool.admitPhoto Budget.ceilings bytes thumb tix with
   | some (es, t, q) =>
     let names := es.filterMap fun e => (s.photoTix.find? (·.2 == e)).map (·.1)
     let tix := (s.photoTix.filter (fun x => !names.contains x.1)).push (name, t)
-    st.modify fun s => { s with photoPool := q, photoTix := tix,
-                                photoPeak := max s.photoPeak q.used,
-                                photoEvicted := s.photoEvicted + names.length }
+    App.modifyRef st fun s => { s with photoPool := q, photoTix := tix,
+                                       photoPeak := max s.photoPeak q.used,
+                                       photoEvicted := s.photoEvicted + names.length }
     return some names
   | none => return none
 
@@ -2957,49 +3023,49 @@ def photoAdmit (st : IO.Ref State) (name : String) (bytes : Nat) (thumb : Bool)
 def photoRefusal : String := "not shown"
 
 /-- The pages in view now (`View.visiblePages` of the canvas's view band). -/
-def inView (s : State) : IO (List Nat) := do
+def inView (s : State) : App (List Nat) := do
   let some (a, b) := viewFracs (← run [".c", "yview"]) | return [s.page]
   let px (f : Rat) : Nat := (f * (s.regionH : Rat) + 1 / 2).floor.toNat
   return View.visiblePages s.places (px a) (px b)
 
 /-- Removes page `p`'s photo and its canvas items without asking for the deferred pages
 again (`dropPhoto`). -/
-def dropPhotoOnly (st : IO.Ref State) (p : Nat) : IO Unit := do
+def dropPhotoOnly (st : IO.Ref State) (p : Nat) : App Unit := do
   discard <| run [".c", "delete", s!"w{p}"]
-  if (← st.get).hasPhoto p then
+  if (← App.getRef st).hasPhoto p then
     try discard <| run ["image", "delete", photoOf p] catch _ => pure ()
     discard <| run [".c", "delete", s!"p{p}", s!"e{p}"]
-    st.modify fun s => { s with photos := s.photos.filter (·.1 != p) }
+    App.modifyRef st fun s => { s with photos := s.photos.filter (·.1 != p) }
 
 /-- Removes page `p`'s photo and its canvas items (task 9.3: pages that left the view) and
 releases its reservation (task 12.3b). A release may make room: the deferred neighbours and
 the pages in view whose photo was refused are asked for again (their refusal messages go). -/
-def dropPhoto (st : IO.Ref State) (p : Nat) : IO Unit := do
+def dropPhoto (st : IO.Ref State) (p : Nat) : App Unit := do
   dropPhotoOnly st p
   if ← photoUnreserve st (photoOf p) then
-    let ds := (← st.get).photoDeferred
-    st.modify ({ · with photoDeferred := [] })
+    let ds := (← App.getRef st).photoDeferred
+    App.modifyRef st ({ · with photoDeferred := [] })
     for q in ds do
-      if (← st.get).photos.any fun (r, x) => r == q && (match x with
+      if (← App.getRef st).photos.any fun (r, x) => r == q && (match x with
           | .error m => m.startsWith photoRefusal
           | .ok _ => false) then
         dropPhotoOnly st q
 
 /-- Removes every page photo and page item from the canvas (task 9.3) and releases their
 reservations. -/
-def clearPages (st : IO.Ref State) : IO Unit := do
-  for (p, _) in (← st.get).photos do
+def clearPages (st : IO.Ref State) : App Unit := do
+  for (p, _) in (← App.getRef st).photos do
     try discard <| run ["image", "delete", photoOf p] catch _ => pure ()
     discard <| photoUnreserve st (photoOf p)
   discard <| run [".c", "delete", "pageframe", "pimg", "perr", "pwait"]
-  st.modify ({ · with photos := #[], photoDeferred := [] })
+  App.modifyRef st ({ · with photos := #[], photoDeferred := [] })
 
 /-- Draws the layout on the canvas (task 9.3): a white page frame with a 1 px grey border per
 slot (tags `pageframe fN`; the placeholder until the page's photo arrives) and the scroll
 region. -/
-def buildCanvas (st : IO.Ref State) : IO Unit := do
+def buildCanvas (st : IO.Ref State) : App Unit := do
   clearPages st
-  let s ← st.get
+  let s ← App.getRef st
   for sl in s.slots do
     let pl := sl.place
     discard <| run [".c", "create", "rectangle", toString (pl.x - 1), toString (pl.y - 1),
@@ -3010,10 +3076,10 @@ def buildCanvas (st : IO.Ref State) : IO Unit := do
 /-- Shows a render result in slot `sl`: the image (with the page's marks multiplied in,
 `Marks.composite`) in the page's photo `::safepdf::pgN` on canvas item `pimg pN`, created
 below the overlays; or the error, as text in the page frame (tag `perr eN`). -/
-def showPhoto (st : IO.Ref State) (sl : Slot) (res : Except Error Clip.Image) : IO Unit := do
+def showPhoto (st : IO.Ref State) (sl : Slot) (res : Except Error Clip.Image) : App Unit := do
   let p := sl.place.page
   discard <| run [".c", "delete", s!"w{p}"]
-  let s ← st.get
+  let s ← App.getRef st
   match res with
   | .ok img =>
     -- Task 12.3b: the photo's bytes are reserved in the photo pool first. A page in view may
@@ -3029,12 +3095,12 @@ def showPhoto (st : IO.Ref State) (sl : Slot) (res : Except Error Clip.Image) : 
     let bytes := Budget.photoBytes img.w img.h
     match ← photoAdmit st (photoOf p) bytes false (cands.map photoOf) with
     | none =>
-      st.modify fun s => { s with photoRefused := s.photoRefused + 1,
-                                  photoDeferred := p :: s.photoDeferred.filter (· != p) }
+      App.modifyRef st fun s => { s with photoRefused := s.photoRefused + 1,
+                                         photoDeferred := p :: s.photoDeferred.filter (· != p) }
       dropPhotoOnly st p
       if visible then
         let pl := sl.place
-        let s ← st.get
+        let s ← App.getRef st
         let msg := s!"{photoRefusal}: its image ({img.w}x{img.h} px) needs {bytes / 1048576} MiB \
           and the page images in view already hold {s.photoPool.used / 1048576} of the \
           {s.photoPool.ceiling / 1048576} MiB for page images; zoom out or scroll"
@@ -3044,21 +3110,21 @@ def showPhoto (st : IO.Ref State) (sl : Slot) (res : Except Error Clip.Image) : 
           "-tags", s!"perr e{p}"]
         discard <| run [".c", "lower", s!"e{p}"]
         discard <| run [".c", "lower", "pageframe"]
-        st.modify fun s => { s with photos := s.photos.push (p, .error msg) }
+        App.modifyRef st fun s => { s with photos := s.photos.push (p, .error msg) }
       return
     | some evicted =>
       for q in cands do
         if evicted.contains (photoOf q) then dropPhotoOnly st q
-    let s ← st.get
+    let s ← App.getRef st
     if !s.hasPhoto p then
       discard <| run ["image", "create", "photo", photoOf p]
       discard <| run [".c", "create", "image", toString sl.place.x, toString sl.place.y,
         "-anchor", "nw", "-image", photoOf p, "-tags", s!"pimg p{p}"]
       discard <| run [".c", "lower", s!"p{p}"]
       discard <| run [".c", "lower", "pageframe"]
-    Shim.photoPut (photoOf p) img.w.toUInt32 img.h.toUInt32
+    photoPut (photoOf p) img.w.toUInt32 img.h.toUInt32
       (Marks.composite sl.vp.zoom sl.vp.rot sl.vp.box img.w img.h img.data (drawnMarks s p))
-    st.modify fun s => { s with photos := (s.photos.filter (·.1 != p)).push (p, .ok img) }
+    App.modifyRef st fun s => { s with photos := (s.photos.filter (·.1 != p)).push (p, .ok img) }
   | .error e =>
     dropPhoto st p
     let pl := sl.place
@@ -3068,12 +3134,12 @@ def showPhoto (st : IO.Ref State) (sl : Slot) (res : Except Error Clip.Image) : 
       "-tags", s!"perr e{p}"]
     discard <| run [".c", "lower", s!"e{p}"]
     discard <| run [".c", "lower", "pageframe"]
-    st.modify fun s => { s with photos := (s.photos.filter (·.1 != p)).push (p, .error (pageErr e)) }
+    App.modifyRef st fun s => { s with photos := (s.photos.filter (·.1 != p)).push (p, .error (pageErr e)) }
 
 /-- The placeholder of a page whose render is pending (task 8.8, after PDF.js's loading
 state): its white frame (`buildCanvas`) with a small grey "Rendering…" in the middle (tag
 `pwait wN`, removed by `showPhoto`). -/
-def showWaiting (sl : Slot) : IO Unit := do
+def showWaiting (sl : Slot) : App Unit := do
   let pl := sl.place
   if (← run [".c", "find", "withtag", s!"w{pl.page}"]).isEmpty then
     discard <| run [".c", "create", "text", toString (pl.x + pl.w / 2), toString (pl.y + pl.h / 2),
@@ -3084,8 +3150,8 @@ def showWaiting (sl : Slot) : IO Unit := do
 
 /-- Makes `sl` the current page's slot: `shown` and the mirrored position, zoom and rotation
 (`imgX`, `imgY`, `shownZoom`, `shownRot`). -/
-def setMirror (st : IO.Ref State) (sl : Slot) : IO Unit :=
-  st.modify fun s =>
+def setMirror (st : IO.Ref State) (sl : Slot) : App Unit :=
+  App.modifyRef st fun s =>
     let k : View.Key := ⟨s.gen, sl.place.page, sl.vp.zoom, s.rot⟩
     { s with shown := some k, imgX := sl.place.x, imgY := sl.place.y, shownZoom := sl.vp.zoom,
              shownRot := sl.vp.rot }
@@ -3093,8 +3159,8 @@ def setMirror (st : IO.Ref State) (sl : Slot) : IO Unit :=
 /-- The status line for the current page: file, page, zoom, rotation, image size, `how` it
 was obtained (render time, "from cache", "rendering…"), notes (zoom limited, cropped), the
 view mode (task 9.3); or the page's render error. -/
-def showStatus (st : IO.Ref State) (how : String) : IO Unit := do
-  let s ← st.get
+def showStatus (st : IO.Ref State) (how : String) : App Unit := do
+  let s ← App.getRef st
   let some path := s.path | return
   let some sl := slotOf s s.page | return
   let vp := sl.vp
@@ -3118,25 +3184,25 @@ def showStatus (st : IO.Ref State) (how : String) : IO Unit := do
 
 /-- Shows the current page in the toolbar's page field (`Toolbar.entryText`: the number, or
 the label when the document has labels) and the "of N" label next to it (task 9.7). -/
-def showPageField (s : State) : IO Unit := do
+def showPageField (s : State) : App Unit := do
   discard <| run ["::safepdf::setPage", Toolbar.entryText s.labels s.page,
     Toolbar.ofText s.labels s.page s.pageCount, "1"]
 
 /-- Makes `p` the current page without moving the view (task 9.3: the page under the window
 centre while scrolling in the vertical modes): title, page field, status line. -/
-def setCurrent (st : IO.Ref State) (p : Nat) : IO Unit := do
-  let s ← st.get
+def setCurrent (st : IO.Ref State) (p : Nat) : App Unit := do
+  let s ← App.getRef st
   let some sl := slotOf s p | return
-  st.modify ({ · with page := p, hover := none })
+  App.modifyRef st ({ · with page := p, hover := none })
   setMirror st sl
-  let s ← st.get
-  discard <| run ["wm", "title", ".", s.title]
-  st.modify ({ · with titleShown := s.title })
+  let s ← App.getRef st
+  setTitle s.title
+  App.modifyRef st ({ · with titleShown := s.title })
   showPageField s
   showStatus st "shown"
 
 /-- The visible band of the view: top, bottom, left and right in scroll-region pixels. -/
-def viewBand (s : State) : IO (Option (Nat × Nat × Nat × Nat)) := do
+def viewBand (s : State) : App (Option (Nat × Nat × Nat × Nat)) := do
   let some (a, b) := viewFracs (← run [".c", "yview"]) | return none
   let some (xa, xb) := viewFracs (← run [".c", "xview"]) | return none
   let px (f : Rat) (r : Nat) : Nat := (f * (r : Rat) + 1 / 2).floor.toNat
@@ -3145,8 +3211,8 @@ def viewBand (s : State) : IO (Option (Nat × Nat × Nat × Nat)) := do
 /-- The pages to show for the view (`View.wantedPages`: visible, and one more each side) that
 have no photo yet, nearest to the current page first; neighbours deferred for lack of photo
 room (task 12.3b) are left out until a photo is released. -/
-def missingPages (st : IO.Ref State) : IO (List Nat) := do
-  let s ← st.get
+def missingPages (st : IO.Ref State) : App (List Nat) := do
+  let s ← App.getRef st
   if s.doc.isNone || s.shown.isNone then return []
   let some (top, bot, _, _) ← viewBand s | return []
   -- Task 12.3b: neighbours whose photo did not fit wait for a release (`photoDeferred`).
@@ -3158,8 +3224,8 @@ def missingPages (st : IO.Ref State) : IO (List Nat) := do
 
 /-- The pages that may be shown now: every laid-out page in the page scroll mode, else the
 pages in view and their neighbours (`View.wantedPages`) and the current page. -/
-def wantedNow (st : IO.Ref State) : IO (List Nat) := do
-  let s ← st.get
+def wantedNow (st : IO.Ref State) : App (List Nat) := do
+  let s ← App.getRef st
   if s.scroll == .page then return s.slots.toList.map (·.place.page)
   let some (top, bot, _, _) ← viewBand s | return [s.page]
   return s.page :: View.wantedPages s.places top bot
@@ -3171,28 +3237,28 @@ photo. Also records the time from the request to the display in the Tcl array
 the render time into the status line. Results for another document, zoom or rotation count
 in `staleDropped`. Returns whether the page was shown. -/
 def place (st : IO.Ref State) (want : List Nat) (j : Job) (r : Except Error Clip.Image)
-    (ns : Nat) : IO Bool := do
-  let s ← st.get
+    (ns : Nat) : App Bool := do
+  let s ← App.getRef st
   let p := j.key.page
   let stale := j.key.gen != s.gen || (match slotOf s p with
     | some sl => keyOf s sl != j.key
     | none => false)
   if stale then
-    st.modify fun s => { s with staleDropped := s.staleDropped + 1 }
+    App.modifyRef st fun s => { s with staleDropped := s.staleDropped + 1 }
     return false
   let some sl := slotOf s p | return false
   if s.doc.isNone || s.hasPhoto p || !want.contains p then return false
   showPhoto st sl r
-  let t ← IO.monoNanosNow
+  let t ← App.monoNanosNow
   discard <| run ["set", s!"::safepdf::ttd({p})", formatMs (t - j.start)]
   if p == s.page then showStatus st s!"rendered in {formatMs ns} ms"
   return true
 
 /-- Schedules a `poll` event while renders are running (task 8.8). -/
-def ensurePoll (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def ensurePoll (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   if (!s.jobs.isEmpty || !s.thJobs.isEmpty || s.budgetWait) && !s.pollQueued then
-    st.modify ({ · with pollQueued := true })
+    App.modifyRef st ({ · with pollQueued := true })
     discard <| run ["after", toString pollMs, "::safepdf::emit poll"]
 
 /-- Shows pages that must be on screen now (task 8.8: the current page, in the page scroll
@@ -3200,15 +3266,15 @@ mode its spread; the smoke tests' `settle`): from the cache at once, else render
 workers (`submit`, within `maxJobs`). The event waits for those renders at most `wait` ms
 (`none`: until they are done, then also for any render that holds a slot they need); pages
 still missing get the placeholder (`showWaiting`) and arrive through `poll`. -/
-def showNow (st : IO.Ref State) (pages : List Nat) (wait : Option Nat) : IO Unit := do
-  let some doc := (← st.get).doc | return
+def showNow (st : IO.Ref State) (pages : List Nat) (wait : Option Nat) : App Unit := do
+  let some doc := (← App.getRef st).doc | return
   cancelStale st
-  let t0 ← IO.monoNanosNow
+  let t0 ← App.monoNanosNow
   for _ in [0:64] do
     let mut keys : List View.Key := []
     let mut blocked := false
     for p in pages do
-      let s ← st.get
+      let s ← App.getRef st
       let some sl := slotOf s p | continue
       if s.hasPhoto p then continue
       let key := keyOf s sl
@@ -3219,26 +3285,26 @@ def showNow (st : IO.Ref State) (pages : List Nat) (wait : Option Nat) : IO Unit
       | none =>
         if !s.running key && s.jobs.size < maxJobs then submit st doc key 0
         else raiseJob st key 0
-        if (← st.get).running key then keys := key :: keys else blocked := true
+        if (← App.getRef st).running key then keys := key :: keys else blocked := true
     -- Wait for the renders of these pages (or, without a time limit and with a page still
     -- waiting for a slot, for every running render).
     let wanted (j : Job) : Bool := keys.contains j.key || (wait.isNone && blocked)
     for _ in [0:1000000] do
-      let js := (← st.get).jobs.filter wanted
+      let js := (← App.getRef st).jobs.filter wanted
       if js.isEmpty then break
-      let fin ← js.filterM (IO.hasFinished ·.task)
+      let fin ← App.filterM js (App.hasFinished ·.task)
       for j in fin do
         if let some (r, ns) ← finish st j then discard <| place st pages j r ns
       if fin.size == js.size then break
       match wait with
       | none =>
         if fin.isEmpty then
-          if let some j := js[0]? then discard <| IO.wait j.task
+          if let some j := js[0]? then discard <| App.wait j.task
       | some ms =>
-        if (← IO.monoNanosNow) - t0 ≥ ms * 1000000 then break
-        IO.sleep 1
+        if (← App.monoNanosNow) - t0 ≥ ms * 1000000 then break
+        App.sleep 1
     if wait.isSome || !blocked then break
-  let s ← st.get
+  let s ← App.getRef st
   for p in pages do
     if let some sl := slotOf s p then
       if !s.hasPhoto p then showWaiting sl
@@ -3249,15 +3315,15 @@ under the window centre (`View.pageAt`), unless the view is still where the view
 (`ownTop`); photos of pages no longer wanted (`View.wantedPages`) are deleted, which bounds the
 memory Tk holds; missing pages are rendered one per event-loop turn (`renderMore`), so the
 window stays responsive and shows the white page frames meanwhile. -/
-def viewChanged (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def viewChanged (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone || s.shown.isNone || s.slots.isEmpty then return
   let some (top, bot, left, right) ← viewBand s | return
   if s.scroll == .vertical && s.ownTop != some top then
-    st.modify ({ · with ownTop := none })
+    App.modifyRef st ({ · with ownTop := none })
     if let some p := View.pageAt s.places ((left + right) / 2) ((top + bot) / 2) then
       if p != s.page then setCurrent st p
-  let s ← st.get
+  let s ← App.getRef st
   let want := View.wantedPages s.places top bot
   let mut dropped := false
   for (p, _) in s.photos do
@@ -3265,22 +3331,22 @@ def viewChanged (st : IO.Ref State) : IO Unit := do
       dropPhoto st p
       dropped := true
   if dropped then drawOverlay st
-  let s ← st.get
+  let s ← App.getRef st
   if !s.renderQueued && want.any (!s.hasPhoto ·) then
-    st.modify ({ · with renderQueued := true })
+    App.modifyRef st ({ · with renderQueued := true })
     discard <| run ["after", "1", "::safepdf::emit renderMore"]
 
 /-- Shows the missing pages in view and their neighbours (`missingPages`, nearest to the
 current page first; task 9.3): cached ones at once, the others get a placeholder and a
 worker render while slots are free (task 8.8: the current page may use every slot of
 `maxJobs`, the others leave one free); `poll` shows them as they finish. -/
-def renderMore (st : IO.Ref State) : IO Unit := do
-  st.modify ({ · with renderQueued := false })
-  let some doc := (← st.get).doc | return
+def renderMore (st : IO.Ref State) : App Unit := do
+  App.modifyRef st ({ · with renderQueued := false })
+  let some doc := (← App.getRef st).doc | return
   cancelStale st
   let mut shown := false
   for p in ← missingPages st do
-    let s ← st.get
+    let s ← App.getRef st
     let some sl := slotOf s p | continue
     let key := keyOf s sl
     match ← cached st key with
@@ -3317,30 +3383,30 @@ def thumbZoom (s : State) (doc : Doc) (p : Nat) : Rat :=
   if pw ≤ 0 then 1 else (Sidebar.thumbW : Rat) / pw
 
 /-- Removes the thumbnail image of page `p` (eviction, task 9.r9). -/
-def dropThumb (st : IO.Ref State) (p : Nat) : IO Unit := do
+def dropThumb (st : IO.Ref State) (p : Nat) : App Unit := do
   try discard <| run ["image", "delete", thumbPhoto p] catch _ => pure ()
   discard <| photoUnreserve st (thumbPhoto p)
   discard <| run [".ol.th", "delete", s!"thi{p}"]
-  st.modify fun s => { s with thHave := s.thHave.filter (· != p) }
+  App.modifyRef st fun s => { s with thHave := s.thHave.filter (· != p) }
 
 /-- Deletes every thumbnail image and canvas item (a new document, a rotation, Close). Running
 thumbnail renders finish on their own; `thumbPoll` drops their results. -/
-def clearThumbs (st : IO.Ref State) : IO Unit := do
-  for p in (← st.get).thHave do
+def clearThumbs (st : IO.Ref State) : App Unit := do
+  for p in (← App.getRef st).thHave do
     try discard <| run ["image", "delete", thumbPhoto p] catch _ => pure ()
     discard <| photoUnreserve st (thumbPhoto p)
   discard <| run [".ol.th", "delete", "all"]
-  st.modify ({ · with thHave := [], thSlots := #[], thHeight := 0, thKey := none,
-                      thMarked := none, thSel := none })
+  App.modifyRef st ({ · with thHave := [], thSlots := #[], thHeight := 0, thKey := none,
+                             thMarked := none, thSel := none })
 
 /-- Lays the thumbnails of the open document out (`Sidebar.thumbLayout`, sizes from each
 page's rotated crop box, `Sidebar.thumbSize`): a white frame (the placeholder until the image
 arrives, tags `thf thfN`) and the page label (the page label when the document has labels,
 else the number; tags `thl thlN`) per page, the scroll region, the view at the top. Nothing is
 rendered here (`thumbView`). -/
-def buildThumbs (st : IO.Ref State) : IO Unit := do
+def buildThumbs (st : IO.Ref State) : App Unit := do
   clearThumbs st
-  let s ← st.get
+  let s ← App.getRef st
   let some doc := s.doc | return
   let sizes := (List.range doc.pages.size).map fun p =>
     let (pw, ph) := pageSizeRot s doc p
@@ -3357,11 +3423,11 @@ def buildThumbs (st : IO.Ref State) : IO Unit := do
   discard <| run ["set", "::safepdf::thH", toString h]
   discard <| run ["::safepdf::thRegion"]
   discard <| run [".ol.th", "yview", "moveto", "0"]
-  st.modify ({ · with thSlots := ts, thHeight := h, thKey := some (s.gen, s.rot) })
+  App.modifyRef st ({ · with thSlots := ts, thHeight := h, thKey := some (s.gen, s.rot) })
 
 /-- The visible band of the thumbnails panel (canvas pixels: top, bottom); `none` while the
 panel is not laid out on screen (so that nothing is rendered for an unmapped panel). -/
-def thumbBand (s : State) : IO (Option (Nat × Nat)) := do
+def thumbBand (s : State) : App (Option (Nat × Nat)) := do
   let some (a, _) := viewFracs (← run [".ol.th", "yview"]) | return none
   let some hgt := (← run ["winfo", "height", ".ol.th"]).toNat? | return none
   if hgt < 2 || (← run ["winfo", "ismapped", ".ol.th"]) != "1" then return none
@@ -3369,8 +3435,8 @@ def thumbBand (s : State) : IO (Option (Nat × Nat)) := do
   return some (top, top + hgt)
 
 /-- Scrolls the thumbnails panel so that slot `t` is fully visible (with a small margin). -/
-def thumbSee (st : IO.Ref State) (t : Sidebar.ThumbSlot) : IO Unit := do
-  let s ← st.get
+def thumbSee (st : IO.Ref State) (t : Sidebar.ThumbSlot) : App Unit := do
+  let s ← App.getRef st
   let some (top, bot) ← thumbBand s | return
   let hgt : Rat := (max s.thHeight 1 : Nat)
   let y0 := t.y - min t.y 8
@@ -3382,13 +3448,13 @@ def thumbSee (st : IO.Ref State) (t : Sidebar.ThumbSlot) : IO Unit := do
 
 /-- Highlights the current page's thumbnail (a rounded background, tag `thsel`, as PDF.js's
 selected thumbnail) and scrolls it into view (PDF.js `scrollThumbnailIntoView`). -/
-def markThumb (st : IO.Ref State) : IO Unit := do
+def markThumb (st : IO.Ref State) : App Unit := do
   discard <| run [".ol.th", "delete", "thsel"]
-  let s ← st.get
-  st.modify ({ · with thMarked := some s.page })
+  let s ← App.getRef st
+  App.modifyRef st ({ · with thMarked := some s.page })
   let some t := s.thSlots[s.page]? | return
   -- Until the panel is on screen it cannot be scrolled: try again after the next event.
-  if (← thumbBand s).isNone then st.modify ({ · with thMarked := none })
+  if (← thumbBand s).isNone then App.modifyRef st ({ · with thMarked := none })
   let x0 : Int := -((t.w / 2 : Nat) : Int) - 6
   discard <| run ["::safepdf::rrect", ".ol.th", toString x0, toString ((t.y : Int) - 6),
     toString (x0 + t.w + 12), toString (t.bottom + 2), "5", "-fill", "#d2d2d9", "-outline", "",
@@ -3397,9 +3463,9 @@ def markThumb (st : IO.Ref State) : IO Unit := do
   thumbSee st t
 
 /-- Draws the keyboard selection's focus ring (tag `thfocus`) around thumbnail `p`. -/
-def thumbFocus (st : IO.Ref State) (p : Nat) : IO Unit := do
+def thumbFocus (st : IO.Ref State) (p : Nat) : App Unit := do
   discard <| run [".ol.th", "delete", "thfocus"]
-  let some t := (← st.get).thSlots[p]? | return
+  let some t := (← App.getRef st).thSlots[p]? | return
   let x0 : Int := -((t.w / 2 : Nat) : Int) - 4
   discard <| run ["::safepdf::rrect", ".ol.th", toString x0, toString ((t.y : Int) - 4),
     toString (x0 + t.w + 8), toString t.bottom, "4", "-fill", "", "-outline", "#0a84ff",
@@ -3409,10 +3475,10 @@ def thumbFocus (st : IO.Ref State) (p : Nat) : IO Unit := do
 /-- Starts rendering the thumbnail `key` (as `submit`; priority 2 for the document worker,
 after every page render). -/
 def thumbSubmit (st : IO.Ref State) (doc : Doc) (key : View.Key)
-    (ticket : Option Budget.Ticket := none) : IO Unit := do
-  let start ← IO.monoNanosNow
+    (ticket : Option Budget.Ticket := none) : App Unit := do
+  let start ← App.monoNanosNow
   let (task, id) ← renderTask st doc key 2
-  st.modify fun s => { s with thJobs := s.thJobs.push ⟨key, start, task, id, ticket⟩ }
+  App.modifyRef st fun s => { s with thJobs := s.thJobs.push ⟨key, start, task, id, ticket⟩ }
 
 /-- **Lazy thumbnail rendering** (task 9.r9): for the visible band of the panel
 (`thumbBand`), the visible thumbnails and `Sidebar.thumbMargin` more on each side
@@ -3420,8 +3486,8 @@ def thumbSubmit (st : IO.Ref State) (doc : Doc) (key : View.Key)
 while the page renders leave a slot free (`maxJobs`) — and thumbnails beyond
 `Sidebar.thumbBudget` are dropped, farthest first (`Sidebar.thumbEvict`). Nothing while the
 panel is hidden. -/
-def thumbView (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def thumbView (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   if !s.outlineShown || s.panel != .thumbnails || s.thKey != some (s.gen, s.rot) then return
   let some doc := s.doc | return
   let some (top, bot) ← thumbBand s | return
@@ -3429,7 +3495,7 @@ def thumbView (st : IO.Ref State) : IO Unit := do
   let center := (want.head?).getD s.page
   for p in Sidebar.thumbEvict s.thHave want Sidebar.thumbBudget center do dropThumb st p
   for p in want do
-    let s ← st.get
+    let s ← App.getRef st
     if s.thHave.contains p then continue
     let key : View.Key := ⟨s.gen, p, thumbZoom s doc p, s.rot⟩
     if s.thJobs.any (fun j => j.key.page == p && j.key.gen == s.gen && j.key.rot == s.rot) then
@@ -3446,12 +3512,12 @@ def thumbView (st : IO.Ref State) : IO Unit := do
 /-- Takes the finished thumbnail renders (task 9.r9) and shows those still laid out for the
 open document and rotation: the image in photo `::safepdf::thN` on its frame (tags
 `thi thiN`); a page that cannot be rendered keeps its empty frame. Others are dropped. -/
-def thumbPoll (st : IO.Ref State) : IO Unit := do
-  let done ← (← st.get).thJobs.filterM (IO.hasFinished ·.task)
+def thumbPoll (st : IO.Ref State) : App Unit := do
+  let done ← App.filterM (← App.getRef st).thJobs (App.hasFinished ·.task)
   for j in done do
     releaseTicket st j.ticket
-    st.modify fun s => { s with thJobs := s.thJobs.filter (·.key != j.key) }
-    let s ← st.get
+    App.modifyRef st fun s => { s with thJobs := s.thJobs.filter (·.key != j.key) }
+    let s ← App.getRef st
     let p := j.key.page
     if s.thKey != some (j.key.gen, j.key.rot) || j.key.gen != s.gen || s.thHave.contains p then
       continue
@@ -3463,24 +3529,24 @@ def thumbPoll (st : IO.Ref State) : IO Unit := do
       -- Task 12.3b: a thumbnail reserves its photo in the photo pool (in the thumbnails'
       -- reserve, which the kept thumbnails always fit: `Budget.thumbs_fit_reserve`).
       if (← photoAdmit st (thumbPhoto p) (Budget.photoBytes img.w img.h) true []).isNone then
-        st.modify fun s => { s with photoRefused := s.photoRefused + 1 }
+        App.modifyRef st fun s => { s with photoRefused := s.photoRefused + 1 }
         continue
       discard <| run ["image", "create", "photo", thumbPhoto p]
-      Shim.photoPut (thumbPhoto p) img.w.toUInt32 img.h.toUInt32 img.data
+      photoPut (thumbPhoto p) img.w.toUInt32 img.h.toUInt32 img.data
       let x0 : Int := -((img.w / 2 : Nat) : Int)
       discard <| run [".ol.th", "create", "image", toString x0, toString t.y, "-anchor", "nw",
         "-image", thumbPhoto p, "-tags", s!"thi thi{p}"]
       discard <| run [".ol.th", "raise", s!"thi{p}", s!"thf{p}"]
     | _ => pure ()
-    let now ← IO.monoNanosNow
-    st.modify fun s => { s with thHave := p :: s.thHave, thRendered := s.thRendered + 1,
-                                thFirstNs := s.thFirstNs <|> some (now - s.thOpenNs) }
+    let now ← App.monoNanosNow
+    App.modifyRef st fun s => { s with thHave := p :: s.thHave, thRendered := s.thRendered + 1,
+                                       thFirstNs := s.thFirstNs <|> some (now - s.thOpenNs) }
 
 /-- Brings the thumbnails panel up to date (task 9.r9; after every event, `syncMenus`): while
 it is shown, lays the thumbnails out again for a new document or rotation and moves the
 current-page highlight with the main view. -/
-def syncThumbs (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def syncThumbs (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone || !s.outlineShown || s.panel != .thumbnails then return
   if s.thKey != some (s.gen, s.rot) then
     buildThumbs st
@@ -3491,15 +3557,15 @@ def syncThumbs (st : IO.Ref State) : IO Unit := do
 
 /-- Handles `poll` (task 8.8, every `pollMs` while renders run): takes the finished renders
 (`finish`, into the cache), shows those still wanted (`place`), starts more (`renderMore`). -/
-def poll (st : IO.Ref State) : IO Unit := do
-  st.modify ({ · with pollQueued := false })
+def poll (st : IO.Ref State) : App Unit := do
+  App.modifyRef st ({ · with pollQueued := false })
   cancelStale st
   sweepSide st
   -- Task 12.3: a page that waited for the pool is asked for again.
-  if (← st.get).budgetWait then
-    st.modify ({ · with budgetWait := false })
-    if (← st.get).doc.isSome then renderMore st
-  let done ← (← st.get).jobs.filterM (IO.hasFinished ·.task)
+  if (← App.getRef st).budgetWait then
+    App.modifyRef st ({ · with budgetWait := false })
+    if (← App.getRef st).doc.isSome then renderMore st
+  let done ← App.filterM (← App.getRef st).jobs (App.hasFinished ·.task)
   if !done.isEmpty then
     let want ← wantedNow st
     let mut shown := false
@@ -3507,7 +3573,7 @@ def poll (st : IO.Ref State) : IO Unit := do
       if let some (r, ns) ← finish st j then
         if ← place st want j r ns then shown := true
     if shown then drawOverlay st
-    if (← st.get).doc.isSome then renderMore st
+    if (← App.getRef st).doc.isSome then renderMore st
   -- Thumbnails (task 9.r9): finished ones shown, more started while page renders leave room.
   thumbPoll st
   thumbView st
@@ -3515,13 +3581,13 @@ def poll (st : IO.Ref State) : IO Unit := do
 
 /-- Renders every missing page now and waits for every running render (smoke tests and
 benchmarks). -/
-def settle (st : IO.Ref State) : IO Unit := do
+def settle (st : IO.Ref State) : App Unit := do
   cancelStale st
   viewChanged st
   for _ in [0:256] do
     let want ← wantedNow st
-    for j in (← st.get).jobs do
-      discard <| IO.wait j.task
+    for j in (← App.getRef st).jobs do
+      discard <| App.wait j.task
       if let some (r, ns) ← finish st j then discard <| place st want j r ns
     match ← missingPages st with
     | [] => break
@@ -3533,14 +3599,14 @@ top and bottom are the region's ends; in the vertical modes the current page's p
 (`View.topFor`, `View.bottomFor`). Anchors and destinations map page points with
 `Geom.toScreen` on their page's slot (C2). In the vertical modes the resulting view top is
 remembered (`ownTop`). -/
-def applyScroll (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def applyScroll (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let some pend := s.pending | return
-  st.modify ({ · with pending := none })
+  App.modifyRef st ({ · with pending := none })
   let rw : Rat := (max s.regionW 1 : Nat)
   let rh : Rat := (max s.regionH 1 : Nat)
-  let moveX (x : Rat) : IO Unit := discard <| run [".c", "xview", "moveto", fmtFrac (x / rw)]
-  let moveY (y : Rat) : IO Unit := discard <| run [".c", "yview", "moveto", fmtFrac (y / rh)]
+  let moveX (x : Rat) : App Unit := discard <| run [".c", "xview", "moveto", fmtFrac (x / rw)]
+  let moveY (y : Rat) : App Unit := discard <| run [".c", "yview", "moveto", fmtFrac (y / rh)]
   let cur := slotOf s s.page
   match pend with
   | .top =>
@@ -3571,11 +3637,11 @@ def applyScroll (st : IO.Ref State) : IO Unit := do
     if let some sl := slotOf s pg then
       moveY ((sl.place.y : Rat) + f * (sl.place.h : Rat))
   if s.scroll == .vertical then
-    if let some (top, _, _, _) ← viewBand s then st.modify ({ · with ownTop := some top })
+    if let some (top, _, _, _) ← viewBand s then App.modifyRef st ({ · with ownTop := some top })
 
 /-- Shows the current view mode on the view-mode drop-down (task 9.r4,
 `Toolbar.ViewChoice.ofModes`): its icon, tooltip and checked entry, enabled with a document. -/
-def showViewChoice (s : State) (on : Bool) : IO Unit := do
+def showViewChoice (s : State) (on : Bool) : App Unit := do
   let c := Toolbar.ViewChoice.ofModes s.scroll s.spread
   discard <| run ["::safepdf::viewShow", c.key, s!"View mode: {c.label}", if on then "1" else "0"]
 
@@ -3585,10 +3651,10 @@ mode, zoom, rotation, window size, or the spread shown in the page scroll mode) 
 `computeLayout` and drawn by `buildCanvas`. The current page (in the page scroll mode its
 whole spread) is rendered at once; the other pages in view follow one per event-loop turn
 (`viewChanged`, `renderMore`). -/
-def refresh (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
-  discard <| run ["wm", "title", ".", s.title]
-  st.modify ({ · with titleShown := s.title })
+def refresh (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
+  setTitle s.title
+  App.modifyRef st ({ · with titleShown := s.title })
   match s.path, s.doc with
   | some _, some doc =>
     showPageField s
@@ -3602,14 +3668,14 @@ def refresh (st : IO.Ref State) : IO Unit := do
       if s.scroll == .vertical && s.pending.isNone && s.layoutKey.isSome then
         if let (some sl, some (top, _, _, _)) := (slotOf s s.page, ← viewBand s) then
           if sl.place.h > 0 then
-            st.modify ({ · with pending := some (.within s.page
-              (((top : Int) - (sl.place.y : Int) : Rat) / (sl.place.h : Rat))) })
-      let s ← st.get
+            App.modifyRef st ({ · with pending := some (.within s.page
+                     (((top : Int) - (sl.place.y : Int) : Rat) / (sl.place.h : Rat))) })
+      let s ← App.getRef st
       let (slots, rw, rh) := computeLayout s doc
-      st.modify ({ · with slots, regionW := rw, regionH := rh, layoutKey := some key,
-                          ownTop := none, shown := none })
+      App.modifyRef st ({ · with slots, regionW := rw, regionH := rh, layoutKey := some key,
+                                 ownTop := none, shown := none })
       buildCanvas st
-    let s ← st.get
+    let s ← App.getRef st
     let some sl := slotOf s s.page | return
     let curKey : View.Key := ⟨s.gen, s.page, sl.vp.zoom, s.rot⟩
     if !relaid && s.shown == some curKey && s.pending.isNone then return
@@ -3623,10 +3689,10 @@ def refresh (st : IO.Ref State) : IO Unit := do
     applyScroll st
     viewChanged st
     drawOverlay st
-    let s ← st.get
+    let s ← App.getRef st
     if had || (s.hasPhoto s.page && s.renders == renders0) then showStatus st "from cache"
     else if !s.hasPhoto s.page then showStatus st "rendering..."
-    let s ← st.get
+    let s ← App.getRef st
     if s.scroll == .page && View.nextPage s.spread s.pageCount s.page != s.page then
       discard <| run ["after", "100", "::safepdf::emit prefetch"]
   | _, _ =>
@@ -3635,25 +3701,25 @@ def refresh (st : IO.Ref State) : IO Unit := do
     showViewChoice s false
     discard <| run [".c", "delete", "sel", "hit", "mark", "bub"]
     discard <| run ["::safepdf::tintGc"]
-    st.modify ({ · with bubble := none, pickerAt := none, slots := #[], layoutKey := none,
-                        shown := none })
+    App.modifyRef st ({ · with bubble := none, pickerAt := none, slots := #[], layoutKey := none,
+                               shown := none })
     clearPages st
 
 /-- Shows the page images again with the marks of each page multiplied in, and redraws the
 overlays (after a mark was added, removed or recoloured; task 9.4). -/
-def repaint (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def repaint (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   for (p, r) in s.photos do
     if let (.ok img, some sl) := (r, slotOf s p) then
-      Shim.photoPut (photoOf p) img.w.toUInt32 img.h.toUInt32
+      photoPut (photoOf p) img.w.toUInt32 img.h.toUInt32
         (Marks.composite sl.vp.zoom sl.vp.rot sl.vp.box img.w img.h img.data (drawnMarks s p))
   drawOverlay st
 
 /-- Renders the pages of the next spread (page scroll mode; the next page in the single-page
 view) into the cache when they are small enough (`prefetchPixels`) and not cached yet. The
 vertical modes render their neighbours through `viewChanged` instead. -/
-def prefetch (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def prefetch (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let some doc := s.doc | return
   if s.scroll != .page then return
   let q := View.nextPage s.spread s.pageCount s.page
@@ -3661,7 +3727,7 @@ def prefetch (st : IO.Ref State) : IO Unit := do
   let (slots, _, _) := computeLayout { s with page := q } doc
   for sl in slots do
     let key : View.Key := ⟨s.gen, sl.place.page, sl.vp.zoom, s.rot⟩
-    let s ← st.get
+    let s ← App.getRef st
     if !s.cache.contains key && !s.running key && sl.place.w * sl.place.h ≤ prefetchPixels &&
         s.jobs.size + 1 < maxJobs then
       submit st doc key
@@ -3674,8 +3740,8 @@ looks pressed while it is shown (PDF.js's `toggled`). The canvas's next width ch
 reported at once instead of after the 100 ms resize debounce (`::safepdf::resizeSoon`), so
 the pages are laid out for the new width before the canvas is painted at it: at Page Fit the
 page goes straight to its new place (task 9.r4). -/
-def showOutline (st : IO.Ref State) (on : Bool) : IO Unit := do
-  let s ← st.get
+def showOutline (st : IO.Ref State) (on : Bool) : App Unit := do
+  let s ← App.getRef st
   -- The View → Outline check entry toggles its variable before it runs the command; set it
   -- back to the panel's real state whatever happens below.
   discard <| run ["set", Menu.outlineVar, if s.outlineShown then "1" else "0"]
@@ -3687,18 +3753,18 @@ def showOutline (st : IO.Ref State) (on : Bool) : IO Unit := do
   else discard <| run [".pw", "forget", ".ol"]
   discard <| run ["set", Menu.outlineVar, if on then "1" else "0"]
   discard <| run ["::safepdf::btnToggled", ".bar.sidebar", if on then "1" else "0"]
-  st.modify ({ · with outlineShown := on })
+  App.modifyRef st ({ · with outlineShown := on })
 
 /-- Fills the outline tree `.ol.t` from `State.outline` (task 9.7, model `Sidebar.rows`): one
 line per entry — the disclosure triangle (tag `tK`, only for entries with children) and the
 title (tag `oK`, one quoted word) — indented by depth (margin tags `dN` for rows with a
 triangle, `lN` for leaves, aligned with their siblings' titles) and tagged `uA` for each
 ancestor `A`, so that closing `A` elides the whole subtree. -/
-def fillOutline (st : IO.Ref State) : IO Unit := do
-  let es := (← st.get).outline.toList
+def fillOutline (st : IO.Ref State) : App Unit := do
+  let es := (← App.getRef st).outline.toList
   let rs := Sidebar.rows es
   let isOpen := Sidebar.initialOpen es
-  st.modify ({ · with olRows := rs, olOpen := isOpen })
+  App.modifyRef st ({ · with olRows := rs, olOpen := isOpen })
   discard <| run ["::safepdf::olClear"]
   let triW := ((← run ["font", "measure", "::safepdf::fTri", Sidebar.triangle true false]).toNat?).getD 14
   let mut depths : List Nat := []
@@ -3722,12 +3788,12 @@ def fillOutline (st : IO.Ref State) : IO Unit := do
   discard <| run [".ol.t", "yview", "moveto", "0"]
 
 /-- Handles `olToggle K`: opens or closes outline row `K` (its disclosure triangle). -/
-def olToggle (st : IO.Ref State) (k : String) : IO Unit := do
+def olToggle (st : IO.Ref State) (k : String) : App Unit := do
   let some i := k.toNat? | return
-  let s ← st.get
+  let s ← App.getRef st
   let o := Sidebar.toggle s.olRows s.olOpen i
   if o == s.olOpen then return
-  st.modify ({ · with olOpen := o })
+  App.modifyRef st ({ · with olOpen := o })
   let on := o.getD i false
   discard <| run [".ol.t", "tag", "configure", s!"u{i}", "-elide", if on then "" else "1"]
   discard <| run ["::safepdf::olSetTri", toString i, Sidebar.triangle true on]
@@ -3741,36 +3807,36 @@ def contentOf (s : State) : Sidebar.Content :=
 
 /-- Shows the switcher buttons of the panels the document has (`Sidebar.buttons`, in order)
 and presses the shown panel's button (PDF.js's toggled view button). -/
-def syncPanelButtons (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def syncPanelButtons (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let bs := Sidebar.buttons (contentOf s)
   let keys := bs.map (·.key)
   if s.panelButtons != some keys then
     for i in Sidebar.panels do discard <| run ["pack", "forget", i.button]
     for i in bs do discard <| run ["pack", i.button, "-in", ".ol.sw", "-side", "left", "-padx", "1"]
-    st.modify ({ · with panelButtons := some keys })
+    App.modifyRef st ({ · with panelButtons := some keys })
   for i in Sidebar.panels do
     discard <| run ["::safepdf::btnToggled", i.button, if i.panel == s.panel then "1" else "0"]
 
 /-- Shows panel `p` in the sidebar (task 9.r9, `::safepdf::showPanel`): its widgets, heading
 and pressed button; the thumbnails are laid out and rendered when they become visible
 (`syncThumbs`). -/
-def showPanel (st : IO.Ref State) (p : Sidebar.Panel) : IO Unit := do
-  st.modify ({ · with panel := p })
+def showPanel (st : IO.Ref State) (p : Sidebar.Panel) : App Unit := do
+  App.modifyRef st ({ · with panel := p })
   discard <| run ["::safepdf::showPanel", p.info.key, p.info.title]
   syncPanelButtons st
   syncThumbs st
 
 /-- Opens the sidebar on panel `p`, or closes it (`none`) (task 9.r9; `showOutline` moves the
 pane). -/
-def showSidebar (st : IO.Ref State) (p : Option Sidebar.Panel) : IO Unit := do
+def showSidebar (st : IO.Ref State) (p : Option Sidebar.Panel) : App Unit := do
   if let some q := p then showPanel st q
   showOutline st p.isSome
   syncThumbs st
 
 /-- Handles `panel KEY` (a switcher button): shows that panel when the document has it. -/
-def panelClick (st : IO.Ref State) (k : String) : IO Unit := do
-  let s ← st.get
+def panelClick (st : IO.Ref State) (k : String) : App Unit := do
+  let s ← App.getRef st
   let some p := Sidebar.Panel.ofKey k | return
   if s.doc.isSome && p.available (contentOf s) then showPanel st p
 
@@ -3778,7 +3844,7 @@ def panelClick (st : IO.Ref State) (k : String) : IO Unit := do
 
 /-- Writes row `i` of the attachments list (`.ol.at` item `aN`): its size column and tooltip
 from what is known (`Attach.sizeColumn`, `Attach.tooltip`). -/
-def attRow (s : State) (i : Nat) : IO Unit := do
+def attRow (s : State) (i : Nat) : App Unit := do
   let some a := s.attList[i]? | return
   let pr := (s.attStatus[i]?).getD none
   discard <| run [".ol.at", "set", s!"a{i}", "size", Attach.sizeColumn a pr]
@@ -3787,28 +3853,28 @@ def attRow (s : State) (i : Nat) : IO Unit := do
 /-- Fills the attachments list `.ol.at` from `State.attList` (model `Attach`): one item `aN`
 per attachment with its name, size column and tooltip. Nothing is decoded here: sizes come
 from `/Params /Size`, `/DL` or an unfiltered stream's length (`Attachments.listedSize`). -/
-def fillAttachments (st : IO.Ref State) : IO Unit := do
+def fillAttachments (st : IO.Ref State) : App Unit := do
   discard <| run ["::safepdf::attClear"]
-  let s ← st.get
+  let s ← App.getRef st
   for i in [0:s.attList.size] do
     let some a := s.attList[i]? | continue
     discard <| run [".ol.at", "insert", "", "end", "-id", s!"a{i}", "-text", a.name]
     attRow s i
 
 /-- Keeps what decoding attachment `i` gave and updates its row. -/
-def attRecord (st : IO.Ref State) (i : Nat) (pr : Attach.Probe) : IO Unit := do
-  st.modify fun s => { s with attStatus := s.attStatus.modify i (fun _ => some pr) }
-  attRow (← st.get) i
+def attRecord (st : IO.Ref State) (i : Nat) (pr : Attach.Probe) : App Unit := do
+  App.modifyRef st fun s => { s with attStatus := s.attStatus.modify i (fun _ => some pr) }
+  attRow (← App.getRef st) i
 
 /-- Handles `attProbe N` (its tooltip is about to show): decodes attachment `N` once, under the
 viewer's limits with the per-stream cap lowered to `Attach.probeLimit`, so that hovering never
 decodes more than 16 MB (a larger file is decoded only when saved). -/
-def attProbe (st : IO.Ref State) (i : Nat) : IO Unit := do
-  let s ← st.get
+def attProbe (st : IO.Ref State) (i : Nat) : App Unit := do
+  let s ← App.getRef st
   let (some doc, some a) := (s.doc, s.attList[i]?) | return
   if ((s.attStatus[i]?).getD none).isSome || a.stream.isNone then return
   let lim := { limits with maxDecodedStreamBytes := min limits.maxDecodedStreamBytes Attach.probeLimit }
-  let r ← IO.lazyPure fun _ => (Core.Doc.Attachments.decode doc lim a).map ByteArray.size
+  let r ← App.lazy fun _ => (Core.Doc.Attachments.decode doc lim a).map ByteArray.size
   attRecord st i <| match r with
     | .ok n => .decoded n
     | .error (.limitExceeded .decodedStreamBytes) => .large
@@ -3820,19 +3886,19 @@ def attText (s : State) (i : Nat) : Option String :=
 
 /-- Selects attachment `i` (a click on its annotation's icon on the page): opens the sidebar
 on the attachments panel, selects and shows its row, describes it in the status line. -/
-def attSelect (st : IO.Ref State) (i : Nat) : IO Unit := do
-  if i ≥ (← st.get).attList.size then return
+def attSelect (st : IO.Ref State) (i : Nat) : App Unit := do
+  if i ≥ (← App.getRef st).attList.size then return
   showSidebar st (some .attachments)
   discard <| run [".ol.at", "selection", "set", s!"a{i}"]
   discard <| run [".ol.at", "focus", s!"a{i}"]
   discard <| run [".ol.at", "see", s!"a{i}"]
-  if let some t := attText (← st.get) i then setStatus t
+  if let some t := attText (← App.getRef st) i then setStatus t
 
 /-! ## Layers panel (task 9.r11b) -/
 
 /-- Sets every checkbox variable of the layers panel (`::safepdf::ly(K)`) from the state
 (`Sidebar.layerChecked`). -/
-def syncLayerVars (s : State) : IO Unit := do
+def syncLayerVars (s : State) : App Unit := do
   let some oc := s.oc | return
   let mut i := 0
   for r in s.lyRows do
@@ -3845,14 +3911,14 @@ def syncLayerVars (s : State) : IO Unit := do
 checkbox (a group; disabled when locked) or the bold label (a heading) — indented by depth,
 tagged with its ancestors as the outline is (`fillOutline`). Every heading starts open except
 Additional Layers (`Sidebar.layerEntries`). -/
-def fillLayers (st : IO.Ref State) : IO Unit := do
+def fillLayers (st : IO.Ref State) : App Unit := do
   discard <| run ["::safepdf::lyClear"]
-  let s ← st.get
+  let s ← App.getRef st
   let rs := s.lyRows
   let es := Sidebar.layerEntries rs
   let tree := Sidebar.rows es
   let isOpen := Sidebar.initialOpen es
-  st.modify ({ · with lyTree := tree, lyOpen := isOpen })
+  App.modifyRef st ({ · with lyTree := tree, lyOpen := isOpen })
   let some cfg := s.ocCfg | return
   let triW := ((← run ["font", "measure", "::safepdf::fTri", Sidebar.triangle true false]).toNat?).getD 14
   let mut depths : List Nat := []
@@ -3874,15 +3940,15 @@ def fillLayers (st : IO.Ref State) : IO Unit := do
     if t.hasKids && !isOpen.getD t.index false then
       discard <| run [".ol.ly", "tag", "configure", s!"u{t.index}", "-elide", "1"]
   discard <| run [".ol.ly", "yview", "moveto", "0"]
-  syncLayerVars (← st.get)
+  syncLayerVars (← App.getRef st)
 
 /-- Handles `lyToggle K`: opens or closes layers row `K` (its disclosure triangle). -/
-def lyToggle (st : IO.Ref State) (k : String) : IO Unit := do
+def lyToggle (st : IO.Ref State) (k : String) : App Unit := do
   let some i := k.toNat? | return
-  let s ← st.get
+  let s ← App.getRef st
   let o := Sidebar.toggle s.lyTree s.lyOpen i
   if o == s.lyOpen then return
-  st.modify ({ · with lyOpen := o })
+  App.modifyRef st ({ · with lyOpen := o })
   let on := o.getD i false
   discard <| run [".ol.ly", "tag", "configure", s!"u{i}", "-elide", if on then "" else "1"]
   discard <| run ["::safepdf::lySetTri", toString i, Sidebar.triangle true on]
@@ -3891,24 +3957,24 @@ def lyToggle (st : IO.Ref State) (k : String) : IO Unit := do
 render cache, running renders and the thumbnails are stale: `syncThumbs` lays them out again
 when the panel shows), the text indexes dropped (hidden text is neither selectable nor
 found), the selection and the search hit cleared. -/
-def applyLayers (st : IO.Ref State) : IO Unit := do
-  st.modify fun s => { s with gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), shown := none,
-                              texts := Array.replicate s.texts.size none, sel := none,
-                              hit := none, pressPt := none }
-  for (p, _) in (← st.get).photos do dropPhoto st p
+def applyLayers (st : IO.Ref State) : App Unit := do
+  App.modifyRef st fun s => { s with gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), shown := none,
+                                     texts := Array.replicate s.texts.size none, sel := none,
+                                     hit := none, pressPt := none }
+  for (p, _) in (← App.getRef st).photos do dropPhoto st p
   refresh st
   syncThumbs st
 
 /-- Handles `layer K` (a click on row `K`'s checkbox): `Sidebar.layerToggle` (radio buttons
 turn the others off; a locked group stays), every checkbox set from the result, the pages
 rendered again (`applyLayers`). -/
-def layerClick (st : IO.Ref State) (k : String) : IO Unit := do
+def layerClick (st : IO.Ref State) (k : String) : App Unit := do
   let some i := k.toNat? | return
-  let s ← st.get
+  let s ← App.getRef st
   let (some cfg, some oc) := (s.ocCfg, s.oc) | return
   let oc' := Sidebar.layerToggle cfg oc s.lyRows i
-  st.modify ({ · with oc := some oc' })
-  syncLayerVars (← st.get)
+  App.modifyRef st ({ · with oc := some oc' })
+  syncLayerVars (← App.getRef st)
   if oc' == oc then
     if let some r := s.lyRows[i]? then
       if Sidebar.layerLocked cfg r then setStatus s!"layer {r.label} is locked"
@@ -3919,8 +3985,8 @@ def layerClick (st : IO.Ref State) (k : String) : IO Unit := do
 panel: the state is the document's default (`Config.initial`), except on the reopen after a
 save where the previous state `keep` stays (when the groups are the same). -/
 def loadLayers (st : IO.Ref State) (doc : Doc) (keep : Option Core.Doc.OptionalContent.State) :
-    IO Unit := do
-  let cfg ← IO.lazyPure fun _ =>
+    App Unit := do
+  let cfg ← App.lazy fun _ =>
     (Core.Doc.OptionalContent.read (Core.Content.Run.resolve (Core.Text.docSource limits doc))
       limits (Core.Filter.Budget.init limits) doc.catalog).1
   let oc := cfg.map fun c =>
@@ -3928,14 +3994,14 @@ def loadLayers (st : IO.Ref State) (doc : Doc) (keep : Option Core.Doc.OptionalC
     match keep with
     | some k => if k.known == d.known then k else d
     | none => d
-  st.modify ({ · with ocCfg := cfg, oc, lyRows := (cfg.map Sidebar.layerRows).getD [] })
+  App.modifyRef st ({ · with ocCfg := cfg, oc, lyRows := (cfg.map Sidebar.layerRows).getD [] })
   fillLayers st
 
 /-! ## Document open settings (task 9.r8) -/
 
 /-- Sets the View menu's and the `»` menu's radio variables, `::safepdf::continuous` and the
 view-mode drop-down to the state's view mode (as `setViewMode` does). -/
-def syncViewVars (s : State) : IO Unit := do
+def syncViewVars (s : State) : App Unit := do
   discard <| run ["set", Menu.scrollVar, s.scroll.key]
   discard <| run ["set", Menu.spreadVar, s.spread.key]
   discard <| run ["set", "::safepdf::continuous", if s.scroll == .vertical then "1" else "0"]
@@ -3974,8 +4040,8 @@ def State.showsIdentity (s : State) : Bool :=
 the viewer's own window above the status line, outside the page canvas, so nothing the
 document draws can cover or imitate it in place (`identityLine`, `State.showsIdentity`).
 `setFullScreen` calls it before the window enters full screen, `applyChrome` after hiding. -/
-def syncIdentity (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def syncIdentity (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let packed := (← run ["winfo", "manager", ".ident"]) == "pack"
   if s.showsIdentity then
     discard <| run [".ident", "configure", "-text", identityLine s.path]
@@ -3988,9 +4054,9 @@ def syncIdentity (st : IO.Ref State) : IO Unit := do
 `/ViewerPreferences /HideToolbar`, `/HideMenubar`, `/HideWindowUI`; `(false, false, false)`
 shows them all). On aqua the menubar cannot be removed (Tk keeps a default one there). Task
 12.5: the identity line follows (`syncIdentity`). -/
-def applyChrome (st : IO.Ref State) (hidden : Bool × Bool × Bool) : IO Unit := do
+def applyChrome (st : IO.Ref State) (hidden : Bool × Bool × Bool) : App Unit := do
   let (tb, mb, ui) := hidden
-  let old := (← st.get).hidden
+  let old := (← App.getRef st).hidden
   if old == hidden then return
   if tb != old.1 then
     if tb then discard <| run ["pack", "forget", ".bar"]
@@ -4001,18 +4067,18 @@ def applyChrome (st : IO.Ref State) (hidden : Bool × Bool × Bool) : IO Unit :=
     if ui then discard <| run ["grid", "remove", ".ys", ".xs"]
     else discard <| run ["grid", ".ys", ".xs"]
   discard <| run ["::safepdf::resizeSoon"]
-  st.modify ({ · with hidden })
+  App.modifyRef st ({ · with hidden })
   syncIdentity st
 
 /-- Enters or leaves full screen (task 9.r8, `/PageMode /FullScreen`): `wm attributes .
 -fullscreen`. Leaving applies the document's `/NonFullScreenPageMode` to the sidebar (task
 9.r9: UseThumbs opens the thumbnails). Task 12.5: the identity line is shown before the window
 enters full screen and hidden after it leaves (`syncIdentity`). -/
-def setFullScreen (st : IO.Ref State) (on : Bool) : IO Unit := do
-  let s ← st.get
+def setFullScreen (st : IO.Ref State) (on : Bool) : App Unit := do
+  let s ← App.getRef st
   if on == s.fullScreen then return
   discard <| run ["::safepdf::resizeSoon"]
-  st.modify ({ · with fullScreen := on })
+  App.modifyRef st ({ · with fullScreen := on })
   if on then syncIdentity st
   discard <| run ["wm", "attributes", ".", "-fullscreen", if on then "1" else "0"]
   if !on then syncIdentity st
@@ -4021,19 +4087,19 @@ def setFullScreen (st : IO.Ref State) (on : Bool) : IO Unit := do
 
 /-- The view a document without open settings gets (task 9.r8): the default view mode, left
 to right, Automatic Zoom, full window UI, no document title, no notes. -/
-def resetOpenView (st : IO.Ref State) : IO Unit := do
+def resetOpenView (st : IO.Ref State) : App Unit := do
   setFullScreen st false
   applyChrome st (false, false, false)
-  st.modify fun s => { s with scroll := s.defaultView.1, spread := s.defaultView.2, rtl := false,
-                              zoomSel := .auto, docTitle := none, openNote := "",
-                              afterFullScreen := .useNone }
-  syncViewVars (← st.get)
+  App.modifyRef st fun s => { s with scroll := s.defaultView.1, spread := s.defaultView.2, rtl := false,
+                                     zoomSel := .auto, docTitle := none, openNote := "",
+                                     afterFullScreen := .useNone }
+  syncViewVars (← App.getRef st)
 
 /-- `/FitWindow` (task 9.r8): sizes the window so that the canvas shows page `p` at the zoom
 choice's percentage (100 % for the fit choices), both pages of a spread side by side, at most
 90 % of the screen. -/
-def fitWindow (st : IO.Ref State) (doc : Doc) (p : Nat) : IO Unit := do
-  let s ← st.get
+def fitWindow (st : IO.Ref State) (doc : Doc) (p : Nat) : App Unit := do
+  let s ← App.getRef st
   let some page := doc.pages[p]? | return
   let (pw, ph) := View.boxSize (rotAdd page.rotate s.rot) (Box.ofRect page.cropBox)
   let (fw, fh) := View.fitBox s.spread pw ph
@@ -4041,7 +4107,7 @@ def fitWindow (st : IO.Ref State) (doc : Doc) (p : Nat) : IO Unit := do
   let z := View.pctZoom pct s.scaling
   let cw := (fw * z).ceil.toNat + 2 * View.margin + (if s.spread == .none then 0 else View.pageGap)
   let ch := (fh * z).ceil.toNat + 2 * View.margin
-  let num (w : String) : IO (Option Nat) := return (← run ["winfo", w, "."]).toNat?
+  let num (w : String) : App (Option Nat) := return (← run ["winfo", w, "."]).toNat?
   let (some ww, some wh, some sw, some sh) :=
     (← num "width", ← num "height", ← num "screenwidth", ← num "screenheight") | return
   let w := min (sw * 9 / 10) (cw + (ww - s.canvasW))
@@ -4049,9 +4115,9 @@ def fitWindow (st : IO.Ref State) (doc : Doc) (p : Nat) : IO Unit := do
   discard <| run ["wm", "geometry", ".", s!"{max w 480}x{max h 240}"]
 
 /-- `/CenterWindow` (task 9.r8): puts the window in the middle of the screen. -/
-def centerWindow : IO Unit := do
+def centerWindow : App Unit := do
   discard <| run ["update", "idletasks"]
-  let get (w : String) : IO Nat := return ((← run ["winfo", w, "."]).toNat?).getD 0
+  let get (w : String) : App Nat := return ((← run ["winfo", w, "."]).toNat?).getD 0
   let (ww, wh, sw, sh) := (← get "width", ← get "height", ← get "screenwidth", ← get "screenheight")
   discard <| run ["wm", "geometry", ".", s!"+{(sw - ww) / 2}+{(sh - wh) / 2}"]
 
@@ -4069,22 +4135,22 @@ and position, `/DisplayDocTitle` → the window title from `/Title`, the hiding 
 CenterWindow are applied by `openWith` once the outline is laid out) and the notes for the
 status line (what was not honoured). -/
 def applyOpenSettings (st : IO.Ref State) (doc : Doc) :
-    IO (Option Core.Doc.OpenSettings.PageMode × Core.Doc.OpenSettings.Prefs × List String) := do
-  let o ← IO.lazyPure fun _ => Core.Doc.OpenSettings.read doc limits
+    App (Option Core.Doc.OpenSettings.PageMode × Core.Doc.OpenSettings.Prefs × List String) := do
+  let o ← App.lazy fun _ => Core.Doc.OpenSettings.read doc limits
   let pr := o.prefs
   if let some l := o.layout then
     let (sc, sp) := View.modesOf l
-    st.modify ({ · with scroll := sc, spread := sp })
+    App.modifyRef st ({ · with scroll := sc, spread := sp })
   let docTitle := if pr.displayDocTitle then
       (o.title.map Links.textString).filter (·.any (· != ' ')) else none
-  st.modify fun s => { s with rtl := pr.direction == .r2l, docTitle,
-                              afterFullScreen := pr.nonFullScreen }
+  App.modifyRef st fun s => { s with rtl := pr.direction == .r2l, docTitle,
+                                     afterFullScreen := pr.nonFullScreen }
   if let some d := o.dest then
     if let some j := Links.jumpOf d then
       let z := Core.Doc.OpenSettings.zoomOf d.fit
-      st.modify fun s => { s with page := j.page, pending := some (.dest j.left j.top),
-                                  zoomSel := Toolbar.zoomChoiceOf z s.zoomSel }
-  syncViewVars (← st.get)
+      App.modifyRef st fun s => { s with page := j.page, pending := some (.dest j.left j.top),
+                                         zoomSel := Toolbar.zoomChoiceOf z s.zoomSel }
+  syncViewVars (← App.getRef st)
   applyChrome st (pr.hideToolbar, pr.hideMenubar, pr.hideWindowUI)
   let mut notes := o.issues.map (·.message)
   if pr.hideToolbar || pr.hideMenubar || pr.hideWindowUI then
@@ -4094,17 +4160,17 @@ def applyOpenSettings (st : IO.Ref State) (doc : Doc) :
     -- Task 10.13: the note is stored before the window enters full screen: on Aqua that
     -- renders (and rebuilds the status line from `openNote`) at once, so storing it later
     -- left the old text until the next update. `openWith` stores the same value again.
-    st.modify ({ · with openNote := String.join (notes.map ("; " ++ ·)) })
+    App.modifyRef st ({ · with openNote := String.join (notes.map ("; " ++ ·)) })
     setFullScreen st true
   return (o.mode, pr, notes)
 
 /-- Escape's window part (task 9.r8): leaves full screen, else shows what the document's
 viewer preferences hid. Returns whether it did anything. -/
-def escapeWindow (st : IO.Ref State) : IO Bool := do
-  let s ← st.get
+def escapeWindow (st : IO.Ref State) : App Bool := do
+  let s ← App.getRef st
   -- The status notes that told how to get here are done.
-  st.modify fun s => { s with openNote := ((s.openNote.replace s!"; {fullScreenNote}" "").replace
-    s!"; {hiddenNote}" "") }
+  App.modifyRef st fun s => { s with openNote := ((s.openNote.replace s!"; {fullScreenNote}" "").replace
+           s!"; {hiddenNote}" "") }
   if s.fullScreen then
     setFullScreen st false
     return true
@@ -4142,32 +4208,32 @@ def entryOfItem (it : Worker.Protocol.OutlineItem) : Links.Entry :=
 bytes the viewer read (a new worker process for them) and a request for the outline. Returns
 the outline reply's task (`none` without a session, or when the bytes do not fit the
 protocol). -/
-def workerOpen (st : IO.Ref State) (bytes : ByteArray) : IO (Option (Task Worker.Reply)) := do
-  st.modify fun s => { s with srcSerial := s.srcSerial + 1, workerSrc := none }
-  let s ← st.get
+def workerOpen (st : IO.Ref State) (bytes : ByteArray) : App (Option (Task Worker.Reply)) := do
+  App.modifyRef st fun s => { s with srcSerial := s.srcSerial + 1, workerSrc := none }
+  let s ← App.getRef st
   let some ses := s.worker | return none
   if bytes.size > limits.maxInputBytes then
     ses.setDoc none
     return none
   ses.setDoc (some (s.srcSerial, bytes, true))
-  st.modify ({ · with workerSrc := some s.srcSerial })
+  App.modifyRef st ({ · with workerSrc := some s.srcSerial })
   let (_, t) ← ses.submit s.srcSerial .outline 0
   return some t
 
 /-- No document any more (a failed open, Close): the worker is stopped. -/
-def workerStop (st : IO.Ref State) : IO Unit := do
-  st.modify fun s => { s with srcSerial := s.srcSerial + 1, workerSrc := none }
-  if let some ses := (← st.get).worker then ses.setDoc none
+def workerStop (st : IO.Ref State) : App Unit := do
+  App.modifyRef st fun s => { s with srcSerial := s.srcSerial + 1, workerSrc := none }
+  if let some ses := (← App.getRef st).worker then ses.setDoc none
 
 /-- The outline of the open document: from the worker's reply `t?` (waits for it, at most the
 worker deadline), else read in this process (`Links.outlineEntries`) — without a session, or
 with a note when the worker gave no outline. -/
 def outlineFor (doc : Doc) (t? : Option (Task Worker.Reply)) :
-    IO (Array Links.Entry × Option String) := do
-  let here : IO (Array Links.Entry) :=
-    IO.lazyPure fun _ => (Links.outlineEntries doc limits).toArray
+    App (Array Links.Entry × Option String) := do
+  let here : App (Array Links.Entry) :=
+    App.lazy fun _ => (Links.outlineEntries doc limits).toArray
   let some t := t? | return (← here, none)
-  match ← IO.wait t with
+  match ← App.wait t with
   | .response (.outline items) _ =>
     return ((Links.clampDepths 0 (items.map entryOfItem)).toArray, none)
   | .response (.error _ m) _ =>
@@ -4187,26 +4253,26 @@ Automatic Zoom, page 1, full window UI) and applies the document's open settings
 (`applyOpenSettings`), so nothing carries over from the previous file. With `keepView` (the
 reopen after Save) the user's view mode, zoom, outline and window stay as
 they were and the document's settings are not applied again. -/
-def openWith (st : IO.Ref State) (path : String) (load : IO (Except String Doc))
-    (keepView : Bool := false) : IO Unit := do
-  let wasShown := (← st.get).outlineShown
+def openWith (st : IO.Ref State) (path : String) (load : App (Except String Doc))
+    (keepView : Bool := false) : App Unit := do
+  let wasShown := (← App.getRef st).outlineShown
   -- Task 9.r11b: the reopen after a save keeps the layers' state.
-  let curOC := (← st.get).oc
+  let curOC := (← App.getRef st).oc
   let prevOC := if keepView then curOC else none
   if !keepView then resetOpenView st
   clearThumbs st
-  let t0 ← IO.monoNanosNow
-  st.modify ({ · with thRendered := 0, thFirstNs := none, thOpenNs := t0 })
-  st.modify fun s => { s with path := some path, doc := none, view := none, page := 0,
-                              shown := none }
-  st.modify fun s => { s with gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := some .top,
-                              texts := #[], sel := none, pressPt := none, hit := none,
-                              labels := #[], outline := #[], links := #[], hover := none,
-                              history := {}, marks := {}, markSel := none, markHist := {},
-                              slots := #[], layoutKey := none, ownTop := none, ftEdit := none,
-                              inkSession := none, inkStroke := none, moveFrom := none,
-                              attList := #[], attIcons := [], attStatus := #[],
-                              ocCfg := none, oc := none, lyRows := [] }
+  let t0 ← App.monoNanosNow
+  App.modifyRef st ({ · with thRendered := 0, thFirstNs := none, thOpenNs := t0 })
+  App.modifyRef st fun s => { s with path := some path, grant := none, doc := none, view := none, page := 0,
+                                     shown := none }
+  App.modifyRef st fun s => { s with gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := some .top,
+                                     texts := #[], sel := none, pressPt := none, hit := none,
+                                     labels := #[], outline := #[], links := #[], hover := none,
+                                     history := {}, marks := {}, markSel := none, markHist := {},
+                                     slots := #[], layoutKey := none, ownTop := none, ftEdit := none,
+                                     inkSession := none, inkStroke := none, moveFrom := none,
+                                     attList := #[], attIcons := [], attStatus := #[],
+                                     ocCfg := none, oc := none, lyRows := [] }
   clearPages st
   discard <| run ["::safepdf::attClear"]
   fillLayers st
@@ -4215,7 +4281,7 @@ def openWith (st : IO.Ref State) (path : String) (load : IO (Except String Doc))
   discard <| run [".c", "delete", "ftedit", "inkcur"]
   fillOutline st
   showOutline st false
-  st.modify ({ · with toggleShown := none })
+  App.modifyRef st ({ · with toggleShown := none })
   match ← load with
   | .error msg =>
     workerStop st
@@ -4225,49 +4291,49 @@ def openWith (st : IO.Ref State) (path : String) (load : IO (Except String Doc))
     -- Task 12.2c: the worker opens the same bytes meanwhile and reads the outline.
     let outlineT ← workerOpen st doc.file.bytes
     -- Our marks already in the file (task 9.5c): restored with their ids, saved.
-    let marks ← IO.lazyPure fun _ => Marks.Store.load (Save.readMarks doc limits)
-    st.modify ({ · with doc := some doc, texts := Array.replicate doc.pages.size none,
-                        marks, markHist := Marks.History.start marks.marks })
-    let labels ← IO.lazyPure fun _ => Links.labels doc limits
-    st.modify ({ · with labels, links := Array.replicate doc.pages.size none })
+    let marks ← App.lazy fun _ => Marks.Store.load (Save.readMarks doc limits)
+    App.modifyRef st ({ · with doc := some doc, texts := Array.replicate doc.pages.size none,
+                               marks, markHist := Marks.History.start marks.marks })
+    let labels ← App.lazy fun _ => Links.labels doc limits
+    App.modifyRef st ({ · with labels, links := Array.replicate doc.pages.size none })
     -- Task 9.r10: the attachments, listed without decoding any.
-    let att ← IO.lazyPure fun _ => Core.Doc.Attachments.list doc limits
-    st.modify ({ · with attList := att.entries.toArray, attIcons := att.icons,
-                        attStatus := Array.replicate att.entries.length none })
+    let att ← App.lazy fun _ => Core.Doc.Attachments.list doc limits
+    App.modifyRef st ({ · with attList := att.entries.toArray, attIcons := att.icons,
+                               attStatus := Array.replicate att.entries.length none })
     fillAttachments st
     -- Task 9.r11b: the layers, in the document's default state (kept on the reopen after a
     -- save).
     loadLayers st doc prevOC
     -- Task 12.2c: the outline, from the worker (waited for here, after the work above).
     let (outline, olNote) ← outlineFor doc outlineT
-    st.modify ({ · with outline })
+    App.modifyRef st ({ · with outline })
     fillOutline st
     -- Task 9.r8: the document's open settings, on every open except the reopen after a save
     -- (`keepView`: the user's view stays, outline included).
     let (mode, prefs, notes) ← if keepView then pure (none, {}, [])
       else applyOpenSettings st doc
     -- Before anything lays the window out: a `<Configure>` refresh shows the status line.
-    let wNote := (← st.get).workerNote
+    let wNote := (← App.getRef st).workerNote
     let notes := notes ++ olNote.toList ++ (if wNote.isEmpty then [] else [wNote])
-    st.modify ({ · with openNote := String.join (notes.map ("; " ++ ·)) })
+    App.modifyRef st ({ · with openNote := String.join (notes.map ("; " ++ ·)) })
     -- Task 9.r9: the panel buttons for this document, the sidebar as the page mode says.
-    let s1 ← st.get
+    let s1 ← App.getRef st
     let content := contentOf s1
     syncPanelButtons st
     showSidebar st (if keepView then (if wasShown then some (Sidebar.pick s1.panel content)
         else none)
       else Sidebar.onLoad mode content)
-    let readCanvas : IO Unit := do
+    let readCanvas : App Unit := do
       discard <| run ["update", "idletasks"]
       if let (some w, some h) := ((← run ["winfo", "width", ".c"]).toNat?,
           (← run ["winfo", "height", ".c"]).toNat?) then
-        if w ≥ 2 && h ≥ 2 then st.modify ({ · with canvasW := w, canvasH := h })
+        if w ≥ 2 && h ≥ 2 then App.modifyRef st ({ · with canvasW := w, canvasH := h })
     -- Lay the window out again so that the first render uses the canvas size beside the
     -- outline panel.
     readCanvas
-    if !(← st.get).fullScreen then
+    if !(← App.getRef st).fullScreen then
       if prefs.fitWindow then
-        fitWindow st doc (← st.get).page
+        fitWindow st doc (← App.getRef st).page
         readCanvas
       if prefs.centerWindow then centerWindow
     if doc.pages.size == 0 then
@@ -4279,36 +4345,39 @@ def openWith (st : IO.Ref State) (path : String) (load : IO (Except String Doc))
         setStatus s!"{← run [".status", "cget", "-text"]}; {marks.marks.size} saved marks \
           restored from the file"
 
-/-- Opens the file `path` (`Inspect.load`: size check against `Limits.maxInputBytes`, then
+/-- Opens the file of the grant `g` (an open dialog's answer, the command line, or the file a
+save wrote; `Inspect.loadGrant`: size check against `Limits.maxInputBytes`, then
 `SafePdf.parseWith`). -/
-def openFile (st : IO.Ref State) (path : String) (keepView : Bool := false) : IO Unit := do
-  openWith st path (keepView := keepView) do
-    match ← Inspect.load {} path with
+def openFile (st : IO.Ref State) (g : Grant) (keepView : Bool := false) : App Unit := do
+  openWith st g.path (keepView := keepView) do
+    match ← Inspect.loadGrant {} g with
     | .error msg => return .error s!"cannot read: {msg}"
     | .ok input =>
       match Views.Pages.docOf limits input.result with
       | .error e => return .error s!"cannot open: {renderError e}"
-      | .ok doc => return .ok doc
+      | .ok doc =>
+        App.modifyRef st ({ · with grant := some g })
+        return .ok doc
 
 /-- Moves to page `p` (clamped to the document), scrolled to `where`, and refreshes. -/
-def goTo (st : IO.Ref State) (p : Nat) (whereTo : ScrollTo := .top) : IO Unit := do
-  let s ← st.get
+def goTo (st : IO.Ref State) (p : Nat) (whereTo : ScrollTo := .top) : App Unit := do
+  let s ← App.getRef st
   if s.pageCount == 0 then return
   let p := min p (s.pageCount - 1)
   if p != s.page then
     let keep := s.scroll == .vertical
-    st.modify ({ · with page := p, pending := some whereTo, sel := if keep then s.sel else none,
-                        pressPt := none, hover := none, wheel := {},
-                        markSel := if keep then s.markSel else none })
+    App.modifyRef st ({ · with page := p, pending := some whereTo, sel := if keep then s.sel else none,
+                               pressPt := none, hover := none, wheel := {},
+                               markSel := if keep then s.markSel else none })
     discard <| run [".c", "configure", "-cursor", ""]
     refresh st
 
 /-- Remembers the page point at window position `(wx, wy)` of the canvas (on the page under
 it, task 9.3), so that the next refresh keeps it there (C2 anchoring). Nothing when no page is
 shown. -/
-def anchorAt (st : IO.Ref State) (wx wy : Nat) : IO Unit := do
+def anchorAt (st : IO.Ref State) (wx wy : Nat) : App Unit := do
   let some (pg, p) ← pagePointAt st wx wy | return
-  st.modify ({ · with pending := some (.anchor pg wx wy p) })
+  App.modifyRef st ({ · with pending := some (.anchor pg wx wy p) })
 
 /-- The window position to anchor at: the given one, else the canvas centre. -/
 def anchorPos (s : State) (pos : Option (Nat × Nat)) : Nat × Nat :=
@@ -4317,18 +4386,18 @@ def anchorPos (s : State) (pos : Option (Nat × Nat)) : Nat × Nat :=
 /-- Changes the zoom mode, keeping the page point at `pos` (default: the window centre)
 in place. -/
 def setMode (st : IO.Ref State) (zoomSel : Toolbar.ZoomChoice) (pos : Option (Nat × Nat)) :
-    IO Unit := do
-  let s ← st.get
+    App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone then return
   let (wx, wy) := anchorPos s pos
   anchorAt st wx wy
-  st.modify ({ · with zoomSel })
+  App.modifyRef st ({ · with zoomSel })
   refresh st
 
 /-- Handles `zoom in|out|actual|fitpage|fitwidth|auto ?X Y?` and `zoom choose KEY` (the zoom
 drop-down, `Toolbar.ZoomChoice.ofKey`). -/
-def zoom (st : IO.Ref State) (what : String) (pos : Option (Nat × Nat)) : IO Unit := do
-  let s ← st.get
+def zoom (st : IO.Ref State) (what : String) (pos : Option (Nat × Nat)) : App Unit := do
+  let s ← App.getRef st
   -- The current effective (quantised) zoom: the fixed percentage's, or the one a fit mode
   -- came out at. Zoom in/out step on it (task 10.12, `View.stepInZ`/`stepOutZ`): the result
   -- is always strictly larger/smaller; at the end of the range nothing changes.
@@ -4345,7 +4414,7 @@ def zoom (st : IO.Ref State) (what : String) (pos : Option (Nat × Nat)) : IO Un
   | _ => setStatus s!"internal: unknown zoom {what}"
 
 /-- Handles `zoom choose KEY` from the zoom drop-down. -/
-def zoomChoose (st : IO.Ref State) (key : String) : IO Unit := do
+def zoomChoose (st : IO.Ref State) (key : String) : App Unit := do
   match Toolbar.ZoomChoice.ofKey key with
   | some c => setMode st c none
   | none => setStatus s!"internal: unknown zoom choice {key}"
@@ -4358,8 +4427,8 @@ or the bottom of the previous one, as the keys do. In the vertical modes the whe
 scrolls (task 9.3). Task 9.r1: each axis has its own state (`View.Wheels`), no event is
 swallowed after a turn, and the push beyond the threshold stays owed to the new page (kept
 across `goTo`, which resets the wheel); a turn at either end of the document owes nothing. -/
-def wheel (st : IO.Ref State) (axis kindS dS : String) : IO Unit := do
-  let s ← st.get
+def wheel (st : IO.Ref State) (axis kindS dS : String) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone || s.shown.isNone then return
   let some d := dS.toInt? | return
   let kind : View.WheelKind ← match kindS with
@@ -4373,13 +4442,13 @@ def wheel (st : IO.Ref State) (axis kindS dS : String) : IO Unit := do
   let r : Rat := region
   let top := (a * r + 1 / 2).floor.toNat
   let view := ((b - a) * r + 1 / 2).floor.toNat
-  let now ← IO.monoMsNow
+  let now ← App.monoMsNow
   -- In the vertical modes the wheel simply scrolls the whole document (task 9.3).
   let (w, act) := View.wheelStep (if isY then s.wheel.y else s.wheel.x) now
     (View.wheelPixels kind d view) (isY && s.scroll == .page) top view region
     (View.wheelThreshold kind view (region - view))
-  let save (w : View.Wheel) : IO Unit :=
-    st.modify fun s => { s with wheel := if isY then { s.wheel with y := w } else { s.wheel with x := w } }
+  let save (w : View.Wheel) : App Unit :=
+    App.modifyRef st fun s => { s with wheel := if isY then { s.wheel with y := w } else { s.wheel with x := w } }
   match act with
   | .none => save w
   | .scrollTo p =>
@@ -4403,12 +4472,12 @@ def wheel (st : IO.Ref State) (axis kindS dS : String) : IO Unit := do
 
 /-- Rotates the view by a quarter turn (`cw` or `ccw`), keeping the window centre's page
 point at the centre. -/
-def rotate (st : IO.Ref State) (cw : Bool) : IO Unit := do
-  let s ← st.get
+def rotate (st : IO.Ref State) (cw : Bool) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone then return
   let (wx, wy) := anchorPos s none
   anchorAt st wx wy
-  st.modify fun s => { s with rot := if cw then View.rotCw s.rot else View.rotCcw s.rot }
+  App.modifyRef st fun s => { s with rot := if cw then View.rotCw s.rot else View.rotCcw s.rot }
   refresh st
 
 /-- Handles `viewMode scroll KEY` / `viewMode spread KEY` (task 9.3; View menu and the overflow
@@ -4418,8 +4487,8 @@ menu's radio entries) and `viewMode view KEY` (task 9.r4, the toolbar's view-mod
 variables (`Menu.scrollVar`, `Menu.spreadVar`, the drop-down's `::safepdf::viewSel` with its
 icon) and `::safepdf::continuous` (which makes key scrolling report `viewChanged`) are set to
 the state whatever happens, so the View menu, the `»` menu and the drop-down agree. -/
-def setViewMode (st : IO.Ref State) (what key : String) : IO Unit := do
-  let s ← st.get
+def setViewMode (st : IO.Ref State) (what key : String) : App Unit := do
+  let s ← App.getRef st
   let s' := match what with
     | "scroll" => (View.ScrollMode.ofKey key).map fun m => { s with scroll := m }
     | "spread" => (View.SpreadMode.ofKey key).map fun m => { s with spread := m }
@@ -4432,9 +4501,9 @@ def setViewMode (st : IO.Ref State) (what key : String) : IO Unit := do
     | none => false
   if changed then
     if let some s' := s' then
-      st.modify ({ · with scroll := s'.scroll, spread := s'.spread, pending := some .top,
-                          wheel := {} })
-  let s ← st.get
+      App.modifyRef st ({ · with scroll := s'.scroll, spread := s'.spread, pending := some .top,
+                                 wheel := {} })
+  let s ← App.getRef st
   discard <| run ["set", Menu.scrollVar, s.scroll.key]
   discard <| run ["set", Menu.spreadVar, s.spread.key]
   discard <| run ["set", "::safepdf::continuous", if s.scroll == .vertical then "1" else "0"]
@@ -4447,61 +4516,61 @@ def setViewMode (st : IO.Ref State) (what key : String) : IO Unit := do
 from the preview (`Save.preview`: the document as the next save writes those edits); else
 from the document itself. On a preview error the pages stay as they are and the status line
 says why (Save would report the same error). Returns whether the preview changed. -/
-def updatePreview (st : IO.Ref State) : IO Bool := do
-  let s ← st.get
+def updatePreview (st : IO.Ref State) : App Bool := do
+  let s ← App.getRef st
   let some doc := s.doc | return false
   let had := s.view.isSome
   let edited := !s.marks.changedSaved.isEmpty || !s.marks.deletedSaved.isEmpty
   if !edited && !had then return false
-  let date ← Save.nowDate
+  let date ← nowDate
   let mut v : Option Doc := none
   if edited then
-    match ← IO.lazyPure fun _ => Save.preview limits doc s.marks date with
+    match ← App.lazy fun _ => Save.preview limits doc s.marks date with
     | .ok v' => v := v'
     | .error e =>
       setStatus s!"cannot show the change of a saved mark: {e}"
       return false
-  st.modify fun s => { s with view := v, gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache),
-                              shown := none, srcSerial := s.srcSerial + 1 }
-  for (p, _) in (← st.get).photos do dropPhoto st p
+  App.modifyRef st fun s => { s with view := v, gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache),
+                                     shown := none, srcSerial := s.srcSerial + 1 }
+  for (p, _) in (← App.getRef st).photos do dropPhoto st p
   refresh st
   return true
 
 /-- Asks `msg` in a Tk message box of `type` (`yesno`, `yesnocancel`) titled `title`
 (`::safepdf::ask`; smoke mode answers with `::safepdf::autoAnswer`). Returns `yes`, `no` or
-`cancel`. -/
-def ask (type title msg : String) : IO String := run ["::safepdf::ask", type, title, msg]
+`cancel`. A question whose answer authorizes a write is `chooseGrant` instead. -/
+def ask (type title msg : String) : App String := run ["::safepdf::ask", type, title, msg]
 
-/-- Whether two paths name the same file (resolved when they exist, else compared as text). -/
-def samePath (a b : String) : IO Bool := do
-  let r (p : String) : IO String := do
-    try return (← IO.FS.realPath p).toString catch _ => return p
+/-- Whether two paths name the same file (resolved when they exist, else compared as text;
+both must be paths the monitor lets the viewer ask about: granted paths). -/
+def samePath (a b : String) : App Bool := do
+  let r (p : String) : App String :=
+    App.tryCatch (App.perform (.query .realPath p)) fun _ => pure p
   return (← r a) == (← r b)
 
-/-- Whether this session wrote `path` (a further save into it asks nothing). -/
-def isOwn (st : IO.Ref State) (path : String) : IO Bool := do
-  for f in (← st.get).ownFiles do
-    if ← samePath f path then return true
-  return false
+/-- The writable grant this session already wrote `path` with (a further save into it asks
+nothing), if any. -/
+def ownGrant (st : IO.Ref State) (path : String) : App (Option Grant) := do
+  for g in (← App.getRef st).ownGrants do
+    if ← samePath g.path path then return some g
+  return none
 
 /-- Whether the window runs on aqua (macOS): the dialogs' button order follows it. -/
-def isAqua : IO Bool := return (← run ["tk", "windowingsystem"]) == "aqua"
+def isAqua : App Bool := return (← run ["tk", "windowingsystem"]) == "aqua"
 
 /-- Asks `msg` in the three-way dialog `::safepdf::choose` titled `title` with `buttons`
 (key, label; display order from `Save.*Buttons`), `dflt` the default key, `cancel` the key of
 Escape and the dialog's close button; smoke mode answers with `::safepdf::autoAnswer`. Returns
 the chosen key. -/
-def choose (title msg dflt : String) (buttons : List (String × String)) : IO String :=
+def choose (title msg dflt : String) (buttons : List (String × String)) : App String :=
   run (["::safepdf::choose", title, msg, dflt, "cancel"] ++ buttons.flatMap fun (k, l) => [k, l])
 
-/-- Before the rename of a save (task 9.r2): copies the permissions of `target`, when it exists,
-onto the temporary file `tmp` (Tcl `file attributes -permissions`; Unix only), so an
-overwritten file keeps its mode. A failure aborts the save (the temporary file is removed). -/
-def keepPermissions (target : String) (tmp : System.FilePath) : IO Unit := do
-  if (← run ["set", "::tcl_platform(platform)"]) != "unix" then return
-  if !(← System.FilePath.pathExists target) then return
-  let mode ← run ["file", "attributes", target, "-permissions"]
-  discard <| run ["file", "attributes", tmp.toString, "-permissions", mode]
+/-- `choose` as the monitor's choice dialog (`Op.askChoice`, task 17.4b): answering
+`grantKey` authorizes writing into `target` (the opened file's grant) and mints the writable
+grant `⟨target.path, .confirmed⟩`. -/
+def chooseGrant (title msg dflt : String) (buttons : List (String × String)) (grantKey : String)
+    (target : Grant) : App String :=
+  App.perform (.askChoice { title, msg, dflt, buttons, grantKey } (some target))
 
 /-- **Revision-retention notice** (task 12.5): appended to the status of a Save that deleted
 `n` saved marks. The update is incremental — the original bytes stay a prefix of the file
@@ -4514,73 +4583,74 @@ def retentionNote (n : Nat) : String := Save.retentionNote n
 #guard retentionNote 2 == "; note: the 2 deleted mark(s) are still in the file's earlier \
   revision (Save only appends an update) and can be recovered from it"
 
-/-- After a save wrote `o.path`: remembers it as written by this session (a further Save into
-it asks nothing), reopens it on page `page` (the viewer goes on with the new bytes, so a second
-Save works) and reports — with the revision-retention notice (`retentionNote`, task 12.5) when
-saved marks were deleted. -/
-def afterWrite (st : IO.Ref State) (page : Nat) (o : Save.Outcome) : IO Unit := do
-  let deleted := (← st.get).marks.deletedSaved.length
-  let own := (← st.get).ownFiles
-  st.modify ({ · with ownFiles := o.path :: own.filter (· != o.path) })
+/-- After a save wrote `o.path` through the grant `g`: remembers the grant (a further Save
+into it asks nothing), reopens the file through it on page `page` (the viewer goes on with the
+new bytes, so a second Save works) and reports — with the revision-retention notice
+(`retentionNote`, task 12.5) when saved marks were deleted. -/
+def afterWrite (st : IO.Ref State) (page : Nat) (g : Grant) (o : Save.Outcome) : App Unit := do
+  let deleted := (← App.getRef st).marks.deletedSaved.length
+  let own := (← App.getRef st).ownGrants
+  App.modifyRef st ({ · with ownGrants := g :: own.filter (·.path != g.path) })
   -- Task 9.r8: the reopen keeps the user's view (the document's open settings are not
   -- applied again).
-  openFile st o.path (keepView := true)
+  openFile st g (keepView := true)
   goTo st page
   setStatus (Save.savedStatus o.path o.marks o.appended o.total o.notes deleted)
 
-/-- Writes the document with its unsaved marks to another file `target` (Save As…;
-`Save.write`: the incremental update, checked by a strict reopen before anything is written,
-then an atomic rename keeping the permissions of a file it replaces) and opens the written
-file on the same page. Errors (an encrypted or repaired document, a failed check, a write
-error) go to the status line; returns whether the file was written. -/
-def saveTo (st : IO.Ref State) (target : String) : IO Bool := do
-  let s ← st.get
+/-- Writes the document with its unsaved marks to another file, the save dialog's grant `g`
+(Save As…; `Save.writeApp`: the incremental update, checked by a strict reopen before anything
+is written, then an atomic rename keeping the permissions of a file it replaces) and opens the
+written file on the same page. Errors (an encrypted or repaired document, a failed check, a
+write error) go to the status line; returns whether the file was written. -/
+def saveTo (st : IO.Ref State) (g : Grant) : App Bool := do
+  let s ← App.getRef st
   let some doc := s.doc | return false
+  let target := g.path
   -- Task 12.3b: the output (original bytes plus the update) is reserved in the work pool.
   withOutput st (Save.outputEstimate doc s.marks)
     (fun m => do setStatus s!"cannot save to {baseName target}: {m}"; return false) do
   setStatus s!"saving to {target}..."
-  match ← Save.write limits doc s.marks target (keepPermissions target) with
+  match ← Save.writeApp limits doc s.marks g (← nowDate) with
   | .error e =>
     setStatus s!"cannot save to {baseName target}: {e}"
     return false
   | .ok o =>
-    afterWrite st s.page o
+    afterWrite st s.page g o
     return true
 
-/-- **Save into the opened file** `path` (task 9.r2, Decision 2026-11-23): builds and checks
-the bytes first (`Save.build`: original bytes a prefix, strict reopen, read-back — an
-encrypted or repaired document is refused here, before any question); refuses a read-only
-file or folder (`Save.writeProblem`); refuses when the file on disk no longer holds the bytes
-the document was opened from (`Save.diskState`, checked before the question and again just
-before writing) and then offers Save As…; with `ask` asks Overwrite / Save As… / Cancel; then
-writes atomically (`Save.writeAtomic` to the resolved path, so a symbolic link stays one,
-permissions kept) and reopens in place. Returns `some saved`, or `none` when the user chose
-Save As…. -/
-def overwriteInto (st : IO.Ref State) (path : String) (ask : Bool) : IO (Option Bool) := do
-  let s ← st.get
-  let some doc := s.doc | return some false
+/-- **Save into the opened file** (task 9.r2, Decision 2026-11-23): builds and checks the
+bytes first (`Save.buildApp`: original bytes a prefix, strict reopen, read-back — an encrypted
+or repaired document is refused here, before any question); refuses a read-only file or folder
+(`Save.writeProblem`); refuses when the file on disk no longer holds the bytes the document
+was opened from (`Save.diskStateApp`, checked before the question and again just before
+writing) and then offers Save As…; without a writable grant `wg?` asks Overwrite / Save As… /
+Cancel (`chooseGrant`: Overwrite mints the `confirmed` grant of the opened file); then writes
+atomically (`Op.writeFileAtomic` resolving the path, so a symbolic link stays one, permissions
+kept) and reopens in place. Returns `some saved`, or `none` when the user chose Save As…. -/
+def overwriteInto (st : IO.Ref State) (wg? : Option Grant) : App (Option Bool) := do
+  let s ← App.getRef st
+  let (some doc, some og) := (s.doc, s.grant) | return some false
+  let path := og.path
   let name := baseName path
   -- Task 12.3b: the output (original bytes plus the update) is reserved in the work pool.
   withOutput st (Save.outputEstimate doc s.marks)
     (fun m => do setStatus s!"cannot save to {name}: {m}"; return some false) do
-  match ← Save.buildNow limits doc s.marks with
+  match ← Save.buildApp limits doc s.marks (← nowDate) with
   | .error e =>
     setStatus s!"cannot save to {name}: {e}"
     return some false
   | .ok (bytes, got, n) =>
-    let real ← try pure (← IO.FS.realPath path).toString catch _ => pure path
-    let dir := match (real : System.FilePath).parent with
-      | some d => if d.toString.isEmpty then "." else d.toString
-      | none => "."
-    if ← System.FilePath.pathExists real then
-      let fw := (← run ["file", "writable", real]) == "1"
-      let dw := (← run ["file", "writable", dir]) == "1"
+    let real ← App.tryCatch (App.perform (.query .realPath path)) fun _ => pure path
+    let dir := Effect.parentOf real
+    let exists_ : Bool ← App.perform (.query .pathExists real)
+    if exists_ then
+      let fw : Bool ← App.perform (.query .writable real)
+      let dw : Bool ← App.perform (.query .writable dir)
       if let some p := Save.writeProblem name fw dw then
         setStatus s!"cannot save: {p}"
         return some false
-    let disk : IO Save.DiskState := Save.diskStateAt doc.file.bytes real
-    let changed (ds : Save.DiskState) : IO (Option Bool) := do
+    let disk : App Save.DiskState := Save.diskStateApp doc.file.bytes og
+    let changed (ds : Save.DiskState) : App (Option Bool) := do
       let a ← choose "File changed on disk" (Save.changedQuestion name ds) "saveas"
         (Save.changedButtons (← isAqua))
       if a == "saveas" then return none
@@ -4589,68 +4659,71 @@ def overwriteInto (st : IO.Ref State) (path : String) (ask : Bool) : IO (Option 
       return some false
     let d0 ← disk
     if d0 != .same then return ← changed d0
-    if ask then
-      let a ← choose "Save" (Save.overwriteQuestion name s.marks.pending) "overwrite"
-        (Save.overwriteButtons (← isAqua))
+    let mut wg := og
+    match wg? with
+    | some g => wg := g
+    | none =>
+      let a ← chooseGrant "Save" (Save.overwriteQuestion name s.marks.pending) "overwrite"
+        (Save.overwriteButtons (← isAqua)) "overwrite" og
       if a == "saveas" then return none
       if a != "overwrite" then
         setStatus "save cancelled"
         return some false
+      wg := ⟨path, .confirmed⟩
     let d1 ← disk
     if d1 != .same then return ← changed d1
     setStatus s!"saving to {path}..."
-    try
-      Save.writeAtomic real bytes (keepPermissions real)
-    catch e =>
+    let w ← App.tryCatch (do Save.writeAtomicApp wg bytes (resolve := true); pure none)
+      fun e => pure (some e)
+    if let some e := w then
       setStatus s!"cannot save to {name}: {Save.oneLine (toString e)}"
       return some false
-    afterWrite st s.page { path, marks := n, appended := bytes.size - doc.file.bytes.size,
-                           size := bytes.size, total := got.length,
-                           notes := Save.notesFor limits doc n }
+    afterWrite st s.page wg { path, marks := n, appended := bytes.size - doc.file.bytes.size,
+                              size := bytes.size, total := got.length,
+                              notes := Save.notesFor limits doc n }
     return some true
 
 /-- The directory of `path` for a file dialog (`.` when it has none). -/
-def dirOf (path : String) : String :=
-  match (path : System.FilePath).parent with
-  | some d => if d.toString.isEmpty then "." else d.toString
-  | none => "."
+def dirOf (path : String) : String := Effect.parentOf path
 
 #guard dirOf "paper.pdf" == "." && dirOf "/tmp/x/paper.pdf" == "/tmp/x"
 
 /-- Whether the file dialogs take the aqua form (task 9.r6): the platform the keys were set
 up for (`platformRef`, which the smoke test can force to aqua on X11). -/
-def onAqua : IO Bool := return (← platformRef.get) == .aqua
+def onAqua : App Bool := return (← App.getRef platformRef) == .aqua
 
-/-- The folder a file dialog for the document `path` starts in (task 9.r6, `Save.dialogDir`):
-the folder of the opened file when that folder exists (and, with `write`, is writable), else
-the home folder. -/
-def dialogDirOf (path : String) (write : Bool := true) : IO String := do
+/-- The folder a file dialog for the document `path` (the opened file, a granted path)
+starts in (task 9.r6, `Save.dialogDir`): the folder of the opened file when that folder exists
+(and, with `write`, is writable), else the home folder. -/
+def dialogDirOf (path : String) (write : Bool := true) : App String := do
   let dir := dirOf path
-  let isDir := (← run ["file", "isdirectory", dir]) == "1"
-  let w := (← run ["file", "writable", dir]) == "1"
+  let isDir : Bool ← App.perform (.query .isDir dir)
+  let w : Bool ← App.perform (.query .writable dir)
   let usable := isDir && (w || !write)
-  return Save.dialogDir dir usable (← IO.getEnv "HOME")
+  return Save.dialogDir dir usable (← App.getEnv .home)
 
-/-- The file a Save As… or Export dialog returned, made ready to write (task 9.r6): the
-type's extension `ext` added when missing (`Save.withExt`; when that names an existing file,
-which the dialog did not confirm, the user is asked first), then refused with a status
-message when it is a folder, a read-only file, in a folder that is not writable or —
-`export` — the opened document itself (`Save.targetProblem`). `none`: nothing is written. -/
-def checkTarget (st : IO.Ref State) (chosen ext : String) (isExport : Bool) :
-    IO (Option String) := do
-  let s ← st.get
+/-- The file a Save As… or Export dialog returned (its grant `g`), made ready to write (task
+9.r6): the type's extension `ext` added when missing (`Save.withExt`, a name the dialog's grant
+covers, `DialogSpec.ext`; when that names an existing file, which the dialog did not confirm,
+the user is asked first), then refused with a status message when it is a folder, a read-only
+file, in a folder that is not writable or — `export` — the opened document itself
+(`Save.targetProblem`). `none`: nothing is written. -/
+def checkTarget (st : IO.Ref State) (g : Grant) (ext : String) (isExport : Bool) :
+    App (Option Grant) := do
+  let s ← App.getRef st
   let what := if isExport then "export" else "save"
+  let chosen := g.path
   let target := Save.withExt chosen ext
   let name := baseName target
-  if target != chosen && (← System.FilePath.pathExists target) then
+  if target != chosen && (← App.perform (.query .pathExists target)) then
     if (← ask "yesno" (if isExport then "Export annotations" else "Save As")
         (Save.replaceQuestion name)) != "yes" then
       setStatus s!"{what} cancelled"
       return none
-  let isDir ← System.FilePath.isDir target
-  let ex ← System.FilePath.pathExists target
-  let fw := ex && (← run ["file", "writable", target]) == "1"
-  let dw := (← run ["file", "writable", dirOf target]) == "1"
+  let isDir : Bool ← App.perform (.query .isDir target)
+  let ex : Bool ← App.perform (.query .pathExists target)
+  let fw ← if ex then App.perform (.query .writable target) else pure false
+  let dw : Bool ← App.perform (.query .writable (dirOf target))
   let mut opened := false
   if isExport then
     if let some pdf := s.path then opened ← samePath target pdf
@@ -4658,38 +4731,40 @@ def checkTarget (st : IO.Ref State) (chosen ext : String) (isExport : Bool) :
   | some p =>
     setStatus s!"cannot {what}: {p}"
     return none
-  | none => return some target
+  | none => return some ⟨target, g.source⟩
 
-/-- One round of Save As…: asks for a file (`tk_getSaveFile`, which confirms replacing an
-existing file; options `Save.saveDialogOptions`, starting in `dialogDirOf`), proposing
-`Save.defaultTarget` (`STEM-annotated.pdf`), checks it (`checkTarget`: `.pdf` added, folder /
-read-only / unwritable folder refused; task 9.r6) and writes the unsaved marks there (a plain
-copy when there are none). The opened file itself needs an explicit yes
-(unless this session wrote it) and goes through `overwriteInto` (changed-on-disk check);
-`none` when that asks for another file. -/
-def saveAsOnce (st : IO.Ref State) : IO (Option Bool) := do
-  let s ← st.get
+/-- One round of Save As…: asks for a file (the save dialog `Op.askSave`, kind `saveAs`:
+`tk_getSaveFile`, which confirms replacing an existing file; options `Save.saveDialogOptions`,
+starting in `dialogDirOf`), proposing `Save.defaultTarget` (`STEM-annotated.pdf`), checks it
+(`checkTarget`: `.pdf` added, folder / read-only / unwritable folder refused; task 9.r6) and
+writes the unsaved marks there (a plain copy when there are none). The opened file itself needs
+an explicit yes (unless this session wrote it) and goes through `overwriteInto`
+(changed-on-disk check); `none` when that asks for another file. -/
+def saveAsOnce (st : IO.Ref State) : App (Option Bool) := do
+  let s ← App.getRef st
   let (some path, some _) := (s.path, s.doc) | return some false
   let fp : System.FilePath := Save.defaultTarget path
-  let chosen ← run (["::safepdf::askSavePath", ← dialogDirOf path,
-    fp.fileName.getD "document.pdf"] ++ Save.saveDialogOptions (← onAqua) "PDF files" "pdf")
-  if chosen.isEmpty then
-    setStatus "save cancelled"
-    return some false
-  let some chosen ← checkTarget st chosen "pdf" false | return some false
-  if ← samePath chosen path then
-    if !(← isOwn st chosen) then
+  let spec : DialogSpec :=
+    { title := "Save As", initialDir := some (← dialogDirOf path),
+      initialFile := some (fp.fileName.getD "document.pdf"),
+      options := Save.saveDialogOptions (← onAqua) "PDF files" "pdf", ext := some "pdf",
+      kind := "saveAs" }
+  let some g ← App.perform (.askSave spec)
+    | setStatus "save cancelled"; return some false
+  let some tg ← checkTarget st g "pdf" false | return some false
+  if ← samePath tg.path path then
+    if (← ownGrant st tg.path).isNone then
       let a ← ask "yesno" "Save As" (Save.openedOverwriteQuestion (baseName path))
       if a != "yes" then
         setStatus "save cancelled"
         return some false
-    return ← overwriteInto st path (ask := false)
-  return some (← saveTo st chosen)
+    return ← overwriteInto st (some tg)
+  return some (← saveTo st tg)
 
 /-- **Save As…** (Ctrl+Shift+S, File → Save As…): `saveAsOnce`, asked again (at most three
 times) while the chosen file is the opened one and it changed on disk. Returns whether the
 marks were written. -/
-def saveAs (st : IO.Ref State) : IO Bool := do
+def saveAs (st : IO.Ref State) : App Bool := do
   for _ in [0:3] do
     if let some r ← saveAsOnce st then return r
   return false
@@ -4697,38 +4772,43 @@ def saveAs (st : IO.Ref State) : IO Bool := do
 /-- **Save** (Ctrl+S, File → Save, the toolbar's Save; task 9.r2): `Save.route` — nothing to
 do without unsaved marks; otherwise the marks are written **into the opened file**
 (`overwriteInto`), asking Overwrite / Save As… / Cancel before the first overwrite of this
-session (`confirmed`: the unsaved-changes prompt already said so). Returns whether the marks
-are saved afterwards. -/
-def save (st : IO.Ref State) (confirmed : Bool := false) : IO Bool := do
-  let s ← st.get
+session (`confirmed`: the writable grant the unsaved-changes prompt minted). Returns whether
+the marks are saved afterwards. -/
+def save (st : IO.Ref State) (confirmed : Option Grant := none) : App Bool := do
+  let s ← App.getRef st
   let (some path, some _) := (s.path, s.doc) | return false
+  let own ← ownGrant st path
+  let wg := confirmed <|> own
   -- `Save.route`'s `library` and `inMemory` routes are unused here since task 17.10 (they
   -- stay for the macOS front end's FFI, `FfiMarks.route`).
-  match Save.route s.marks.dirty false false (confirmed || (← isOwn st path)) with
+  match Save.route s.marks.dirty false false wg.isSome with
   | .nothing =>
     setStatus "no unsaved marks: nothing to save"
     return true
   | .library => return false
   | .saveAs => saveAs st
   | .overwrite q =>
-    match ← overwriteInto st path q with
+    match ← overwriteInto st (if q then none else wg) with
     | some r => return r
     | none => saveAs st
 
 /-- **The unsaved-changes prompt** (task 9.r2) before `what` (closing, quitting, opening
 another file — every way a document goes away): with unsaved marks asks Save / Don't Save /
-Cancel (`Save.unsavedQuestion`, `Save.unsavedButtons`: the macOS order on aqua). Save saves
-(into the opened file without a second question); a failed or cancelled save and Cancel abort `what`
-(`Save.closeGoesOn`). Returns whether to go on. Nothing is ever saved without this answer. -/
-def confirmDiscard (st : IO.Ref State) (what : String) : IO Bool := do
-  let s ← st.get
-  let (some path, some _) := (s.path, s.doc) | return true
+Cancel (`Save.unsavedQuestion`, `Save.unsavedButtons`: the macOS order on aqua; `chooseGrant`:
+Save mints the writable grant of the opened file). Save saves (into the opened file without a
+second question); a failed or cancelled save and Cancel abort `what` (`Save.closeGoesOn`).
+Returns whether to go on. Nothing is ever saved without this answer. -/
+def confirmDiscard (st : IO.Ref State) (what : String) : App Bool := do
+  let s ← App.getRef st
+  let (some path, some _, some og) := (s.path, s.doc, s.grant) | return true
   if !s.marks.dirty then return true
   let name := baseName path
-  let own ← isOwn st path
-  let msg := Save.unsavedQuestion name what s.marks.pending false false (!own)
-  let ans := Save.onUnsavedAnswer (← choose "Unsaved marks" msg "save" (Save.unsavedButtons (← isAqua)))
-  let saved ← if ans == some true then save st (confirmed := true) else pure false
+  let own ← ownGrant st path
+  let msg := Save.unsavedQuestion name what s.marks.pending false false own.isNone
+  let ans := Save.onUnsavedAnswer
+    (← chooseGrant "Unsaved marks" msg "save" (Save.unsavedButtons (← isAqua)) "save" og)
+  let saved ← if ans == some true then save st (confirmed := some ⟨og.path, .confirmed⟩)
+    else pure false
   let go := Save.closeGoesOn true ans saved
   if !go then
     if ans.isNone then setStatus s!"{what} cancelled: there are unsaved marks"
@@ -4750,72 +4830,75 @@ def importStatus (name : String) (added dups : Nat) (rep : Xfdf.Report) : String
 
 #guard importStatus "a.xfdf" 3 1 {} == "a.xfdf: 3 imported, 1 already present, 0 skipped"
 
-/-- **Import annotations…** (File menu, `»` menu): reads the XFDF file `path` (else asks for
-one, `::safepdf::askXfdfOpen`) with the document's page count as bound, adds its marks to the
-store as unsaved marks (`Xfdf.importItems`: marks already present are not added again) and
-redraws. A refused or unreadable file only shows its error in the status line. -/
-def importXfdf (st : IO.Ref State) (path : Option String := none) : IO Unit := do
-  let s ← st.get
+/-- **Import annotations…** (File menu, `»` menu): asks for an XFDF file (the open dialog,
+kind `xfdf`: `::safepdf::askXfdfOpen`), reads it through the dialog's grant
+(`Xfdf.readGrant`) with the document's page count as bound, adds its marks to the store as
+unsaved marks (`Xfdf.importItems`: marks already present are not added again) and redraws. A
+refused or unreadable file only shows its error in the status line. -/
+def importXfdf (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let (some pdf, some _) := (s.path, s.doc) | return
-  let path ← match path with
-    | some p => pure p
-    | none => run ["::safepdf::askXfdfOpen", ← dialogDirOf pdf (write := false)]
-  if path.isEmpty then
-    setStatus "import cancelled"
-    return
-  match ← Xfdf.readFile {} path (pages := some s.pageCount) with
+  let spec : DialogSpec :=
+    { title := "Import annotations", initialDir := some (← dialogDirOf pdf (write := false)),
+      kind := "xfdf" }
+  let some g ← App.perform (.askOpen spec)
+    | setStatus "import cancelled"
+  let path := g.path
+  match ← Xfdf.readGrant {} g (pages := some s.pageCount) with
   | .error e => setStatus s!"cannot import {baseName path}: {e}"
   | .ok rep =>
-    let s ← st.get
+    let s ← App.getRef st
     let (marks, ids, dups) := Xfdf.importItems s.marks rep.items
-    st.modify ({ · with marks })
+    App.modifyRef st ({ · with marks })
     if !ids.isEmpty then
       marksChanged st
       if !(← updatePreview st) then repaint st
     setStatus (importStatus (baseName path) ids.length dups rep)
 
 /-- **Export annotations…** (File menu, `»` menu): writes every mark of the store (saved or
-not; `Xfdf.toXfdf`, dated now, `<f href>` the PDF's file name) to `path` (else asks,
-`::safepdf::askXfdfSave`, proposing `xfdfTarget`) through `Save.writeAtomic`, after
-`checkTarget` (`.xfdf` added; never onto the opened PDF, a folder or a read-only file; task
-9.r6), keeping the permissions of a file it replaces. Errors go to the status line. -/
-def exportXfdf (st : IO.Ref State) (path : Option String := none) : IO Unit := do
-  let s ← st.get
+not; `Xfdf.toXfdf`, dated now, `<f href>` the PDF's file name) to the file the save dialog
+(kind `xfdfExport`: `::safepdf::askXfdfSave`, proposing `xfdfTarget`) grants, atomically
+(`Op.writeFileAtomic`), after `checkTarget` (`.xfdf` added; never onto the opened PDF, a
+folder or a read-only file; task 9.r6), keeping the permissions of a file it replaces. Errors
+go to the status line. -/
+def exportXfdf (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let (some pdf, some doc) := (s.path, s.doc) | return
-  let path ← match path with
-    | some p => pure p
-    | none =>
-      let fp : System.FilePath := xfdfTarget pdf
-      run (["::safepdf::askXfdfSave", ← dialogDirOf pdf, fp.fileName.getD "annotations.xfdf"]
-        ++ Save.saveDialogOptions (← onAqua) "XFDF" "xfdf")
-  if path.isEmpty then
-    setStatus "export cancelled"
-    return
-  let some path ← checkTarget st path "xfdf" true | return
+  let fp : System.FilePath := xfdfTarget pdf
+  let spec : DialogSpec :=
+    { title := "Export annotations", initialDir := some (← dialogDirOf pdf),
+      initialFile := some (fp.fileName.getD "annotations.xfdf"),
+      options := Save.saveDialogOptions (← onAqua) "XFDF" "xfdf", ext := some "xfdf",
+      kind := "xfdfExport" }
+  let some g ← App.perform (.askSave spec)
+    | setStatus "export cancelled"
+  let some tg ← checkTarget st g "xfdf" true | return
+  let path := tg.path
   -- Task 12.3b: the text (and its UTF-8 bytes) is reserved in the work pool first.
   withOutput st (2 * Xfdf.exportEstimate s.marks)
     (fun m => setStatus s!"cannot export to {baseName path}: {m}") do
-  let xml := Xfdf.toXfdf s.marks (Save.pageBox doc) (← Save.nowDate) (some (baseName pdf))
-  try
-    Save.writeAtomic path xml.toUTF8 (keepPermissions path)
-    setStatus s!"exported {s.marks.marks.size} mark(s) to {baseName path}"
-  catch e => setStatus s!"cannot export to {baseName path}: {Save.oneLine (toString e)}"
+  let xml := Xfdf.toXfdf s.marks (Save.pageBox doc) (← nowDate) (some (baseName pdf))
+  App.tryCatch (do
+      Save.writeAtomicApp tg xml.toUTF8
+      setStatus s!"exported {s.marks.marks.size} mark(s) to {baseName path}")
+    fun e => setStatus s!"cannot export to {baseName path}: {Save.oneLine (toString e)}"
 
 /-- **Save attachment as…** (task 9.r10; double-click, Return or the context menu in the
 attachments panel): decodes attachment `i` (`Core.Doc.Attachments.decode`: the filter chain
 under the viewer's limits; an error is reported and nothing is asked; the result is kept for
-its row), asks for a file (`::safepdf::askAttachSave`: `tk_getSaveFile` without `-filetypes`,
-starting in the opened file's folder with the sanitized `Attachment.fileName`; Tk confirms
-replacing a file), refuses a folder, the opened PDF, a read-only file and an unwritable folder
-(`Attach.targetProblem`, the rules of task 9.r6) and writes exactly the decoded bytes
-atomically (`Save.writeAtomic`). The attachment is never opened, launched or executed. -/
-def saveAttachment (st : IO.Ref State) (i : Nat) : IO Unit := do
-  let s ← st.get
-  let (some doc, some a) := (s.doc, s.attList[i]?) | return
+its row), asks for a file (the save dialog, kind `attachment`: `::safepdf::askAttachSave`,
+`tk_getSaveFile` without `-filetypes`, starting in the opened file's folder with the sanitized
+`Attachment.fileName`; Tk confirms replacing a file), refuses a folder, the opened PDF, a
+read-only file and an unwritable folder (`Attach.targetProblem`, the rules of task 9.r6) and
+writes exactly the decoded bytes atomically through the dialog's grant. The attachment is never
+opened, launched or executed. -/
+def saveAttachment (st : IO.Ref State) (i : Nat) : App Unit := do
+  let s ← App.getRef st
+  let (some doc, some a, some path) := (s.doc, s.attList[i]?, s.path) | return
   if let some p := a.problem then
     setStatus s!"cannot save attachment {a.name}: {p.message}"
     return
-  let bytes ← match ← IO.lazyPure fun _ => Core.Doc.Attachments.decode doc limits a with
+  let bytes ← match ← App.lazy fun _ => Core.Doc.Attachments.decode doc limits a with
     | .ok b =>
       attRecord st i (.decoded b.size)
       pure b
@@ -4823,58 +4906,67 @@ def saveAttachment (st : IO.Ref State) (i : Nat) : IO Unit := do
       attRecord st i (.failed (renderError e))
       setStatus s!"cannot save attachment {a.name}: {renderError e}"
       return
-  let dir ← dialogDirOf (s.path.getD "")
-  let chosen ← run ["::safepdf::askAttachSave", dir, a.fileName]
-  if chosen.isEmpty then
-    setStatus "save attachment cancelled"
-    return
+  let spec : DialogSpec :=
+    { title := "Save attachment as", initialDir := some (← dialogDirOf path),
+      initialFile := some a.fileName, kind := "attachment" }
+  let some g ← App.perform (.askSave spec)
+    | setStatus "save attachment cancelled"
+  let chosen := g.path
   let name := baseName chosen
-  let isDir ← System.FilePath.isDir chosen
-  let ex ← System.FilePath.pathExists chosen
-  let fw := ex && (← run ["file", "writable", chosen]) == "1"
-  let dw := (← run ["file", "writable", dirOf chosen]) == "1"
-  let opened ← match s.path with
-    | some p => samePath chosen p
-    | none => pure false
+  let isDir : Bool ← App.perform (.query .isDir chosen)
+  let ex : Bool ← App.perform (.query .pathExists chosen)
+  let fw ← if ex then App.perform (.query .writable chosen) else pure false
+  let dw : Bool ← App.perform (.query .writable (dirOf chosen))
+  let opened ← samePath chosen path
   match Attach.targetProblem name isDir ex fw dw opened with
   | some p => setStatus s!"cannot save attachment: {p}"
   | none =>
-    try
-      Save.writeAtomic chosen bytes (keepPermissions chosen)
-      setStatus s!"saved attachment {a.name} ({bytes.size} bytes) to {name}"
-    catch e => setStatus s!"cannot save attachment to {name}: {Save.oneLine (toString e)}"
+    App.tryCatch (do
+        Save.writeAtomicApp g bytes
+        setStatus s!"saved attachment {a.name} ({bytes.size} bytes) to {name}")
+      fun e => setStatus s!"cannot save attachment to {name}: {Save.oneLine (toString e)}"
 
-/-- The `tk_getOpenFile` dialog (after the unsaved-marks question), starting in the opened
-file's folder; opens the chosen file (nothing when cancelled). -/
-def openDialog (st : IO.Ref State) : IO Unit := do
-  if !(← confirmDiscard st "opening another file") then return
-  let s ← st.get
+/-- Asks for a PDF (the open dialog `Op.askOpen`: `::safepdf::askOpenPath`, i.e.
+`tk_getOpenFile`, starting in the opened file's folder) and opens the chosen file through the
+dialog's grant (`keepView`: as `openFile`). Returns whether a file was chosen. Smoke runs
+answer it with `::safepdf::autoPath`. -/
+def openChosen (st : IO.Ref State) (keepView : Bool := false) : App Bool := do
+  let s ← App.getRef st
   -- Start in the opened file's folder (task 9.r6); without a file Tk's own choice (the last
   -- folder of this session, else the working directory).
   let dir ← match s.path with
-    | some p => pure ["-initialdir", ← dialogDirOf p (write := false)]
-    | none => pure []
-  let path ← run (["tk_getOpenFile", "-parent", ".", "-title", "Open PDF"] ++ dir ++
-    ["-filetypes", "{{PDF files} {.pdf .PDF}} {{All files} *}"])
-  if path.isEmpty then setStatus "open cancelled"
-  else openFile st path
+    | some p => pure (some (← dialogDirOf p (write := false)))
+    | none => pure none
+  let spec : DialogSpec :=
+    { title := "Open PDF", initialDir := dir,
+      options := ["-filetypes", "{{PDF files} {.pdf .PDF}} {{All files} *}"] }
+  match ← App.perform (.askOpen spec) with
+  | some g => openFile st g keepView; return true
+  | none => return false
+
+/-- The open dialog (after the unsaved-marks question); opens the chosen file (nothing when
+cancelled). -/
+def openDialog (st : IO.Ref State) : App Unit := do
+  if !(← confirmDiscard st "opening another file") then return
+  if !(← openChosen st) then setStatus "open cancelled"
+
 
 /-! ## Menubar (task 9.1) -/
 
 /-- Closes the document (File → Close, Ctrl+W): the window stays, empty, as after starting
 without a file. -/
-def closeFile (st : IO.Ref State) : IO Unit := do
-  st.modify fun s => { s with path := none, doc := none, view := none, page := 0, shown := none,
-                              gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := none,
-                              texts := #[], sel := none, pressPt := none, query := #[],
-                              hit := none, labels := #[], outline := #[], links := #[],
-                              hover := none, history := {}, toggleShown := none,
-                              marks := {}, markSel := none, markHist := {}, slots := #[],
-                              layoutKey := none, ownTop := none,
-                              ui := { s.ui with tool := false, popover := false,
-                                                picker := false },
-                              bubble := none, pickerAt := none, bubblePress := false,
-                              ocCfg := none, oc := none, lyRows := [] }
+def closeFile (st : IO.Ref State) : App Unit := do
+  App.modifyRef st fun s => { s with path := none, grant := none, doc := none, view := none, page := 0, shown := none,
+                                     gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := none,
+                                     texts := #[], sel := none, pressPt := none, query := #[],
+                                     hit := none, labels := #[], outline := #[], links := #[],
+                                     hover := none, history := {}, toggleShown := none,
+                                     marks := {}, markSel := none, markHist := {}, slots := #[],
+                                     layoutKey := none, ownTop := none,
+                                     ui := { s.ui with tool := false, popover := false,
+                                                       picker := false },
+                                     bubble := none, pickerAt := none, bubblePress := false,
+                                     ocCfg := none, oc := none, lyRows := [] }
   workerStop st
   fillLayers st
   discard <| run ["pack", "forget", ".find", ".goto"]
@@ -4882,7 +4974,7 @@ def closeFile (st : IO.Ref State) : IO Unit := do
   discard <| run ["::safepdf::popHide"]
   discard <| run ["::safepdf::btnToggled", ".bar.highlight", "0"]
   discard <| run ["::safepdf::btnToggled", ".bar.select",
-    if Toolbar.Mode.of (← st.get).ui == .select then "1" else "0"]
+    if Toolbar.Mode.of (← App.getRef st).ui == .select then "1" else "0"]
   discard <| run ["set", Menu.hlToolVar, "0"]
   fillOutline st
   showOutline st false
@@ -4896,7 +4988,7 @@ def swatch (c : Marks.Color) : String := s!"::safepdf::sw::{c.name}"
 
 /-- Creates the colour menu `path` (task 9.4): one radio entry per `Marks.Color` with its
 swatch, on the shared variable `Menu.colorVar`, running `Menu.colorScript`. -/
-def colorMenu (path : String) : IO Unit := do
+def colorMenu (path : String) : App Unit := do
   discard <| run ["menu", path, "-tearoff", "0"]
   for c in Marks.Color.all do
     discard <| run [path, "add", "radiobutton", "-label", c.label, "-image", swatch c,
@@ -4910,20 +5002,20 @@ Windows: the window icons; macOS: the first image becomes the Dock and dialog ic
 unbundled app). Embedded rather than read from `docs/branding/` so that an installed
 `viewer` does not need the source tree (about 160 KB of base64 in the binary). A failure
 only leaves Tk's default icon. -/
-def setIcon : IO Unit := do
+def setIcon : App Unit := do
   try
     for (n, d) in Icons.all do
       discard <| run ["image", "create", "photo", s!"::safepdf::icon{n}", "-format", "png",
         "-data", d]
     discard <| run (["wm", "iconphoto", ".", "-default"] ++
       Icons.all.map fun (n, _) => s!"::safepdf::icon{n}")
-  catch e => IO.eprintln s!"viewer: no icon: {e}"
+  catch e => App.eprintln s!"viewer: no icon: {e}"
 
 /-- Builds the menubar `.menubar` from `Menu.menubar` (every word a literal through
 `Tcl.quote`; the `-command` scripts are the model's constants) and attaches it to the main
 window; then the mark entries of the context menu (`Menu.popupMarks`, task 9.4). -/
-def buildMenus : IO Unit := do
-  let plat ← platformRef.get
+def buildMenus : App Unit := do
+  let plat ← App.getRef platformRef
   for c in Marks.Color.all do
     discard <| run ["image", "create", "photo", swatch c, "-width", "14", "-height", "14"]
     discard <| run [swatch c, "put", "#8f8f9d", "-to", "0", "0", "14", "14"]
@@ -4976,8 +5068,8 @@ with the model's constant icon name, tooltip and script), separators, the page f
 zoom drop-down (its menu `.zoommenu` lists `ZoomChoice.presets` as radio entries on
 `::safepdf::zoomSel`), the view-mode drop-down (task 9.r4: `.bar.vmode`, menu `.viewmenu`
 with `ViewChoice.all` as radio entries on `::safepdf::viewSel`), and the overflow menu `.more` (`Toolbar.overflow`). -/
-def buildToolbar : IO Unit := do
-  let plat ← platformRef.get
+def buildToolbar : App Unit := do
+  let plat ← App.getRef platformRef
   for (g, items) in Toolbar.layout do
     for it in items do
       match it with
@@ -5034,10 +5126,10 @@ toggle (`Sidebar.toggleVisible`). Runs after every event. Does nothing once the 
 gone (the menubar command deleted): a handler that destroyed `.` (a smoke case ending, a quit) is followed by this sync, and
 configuring the destroyed menubar would only print `invalid command name ".menubar.edit"`
 (task 10.20). -/
-def syncMenus (st : IO.Ref State) : IO Unit := do
+def syncMenus (st : IO.Ref State) : App Unit := do
   -- Tk deletes the widget commands (`.menubar…`) with the main window.
   if (← run ["info", "commands", Menu.barPath]) == "" then return
-  let s ← st.get
+  let s ← App.getRef st
   let c := menuCtx s
   let now := Toolbar.states c
   let old := if s.menuStates.length == now.length then s.menuStates else now.map (!·)
@@ -5051,8 +5143,8 @@ def syncMenus (st : IO.Ref State) : IO Unit := do
   if s.toggleShown != some vis then
     discard <| run ["::safepdf::showToggle", if vis then "1" else "0"]
   let title := s.title
-  if title != s.titleShown then discard <| run ["wm", "title", ".", title]
-  st.modify ({ · with menuStates := now, toggleShown := some vis, titleShown := title })
+  if title != s.titleShown then setTitle title
+  App.modifyRef st ({ · with menuStates := now, toggleShown := some vis, titleShown := title })
   syncThumbs st
 
 /-! ## Links, jumps, history, go to page (task 8.2d) -/
@@ -5083,29 +5175,29 @@ document worker (`workerForText`) the worker reads them (`Request.viewLinks`; `s
 them when the page is rendered); with `wait := false` (pointer motion) nothing waits: `#[]`
 until the reply is there. A failed request is cached as no links (never read in this
 process). -/
-def linksOf (st : IO.Ref State) (p : Nat) (wait : Bool := true) : IO (Array Links.Link) := do
-  let s ← st.get
+def linksOf (st : IO.Ref State) (p : Nat) (wait : Bool := true) : App (Array Links.Link) := do
+  let s ← App.getRef st
   let some doc := s.doc | return #[]
   match s.links[p]? with
   | some (some ls) => return ls
   | _ =>
     if let some (ses, src) ← workerForText st doc then
       let some j ← sideJob st ses src true p (if wait then 0 else 1) | return #[]
-      if !wait && !(← IO.hasFinished j.task) then return #[]
-      let reply ← IO.wait j.task
+      if !wait && !(← App.hasFinished j.task) then return #[]
+      let reply ← App.wait j.task
       dropSideJob st true j
       let ls? : Option (Array Links.Link) := match reply with
         | .response (.viewLinks ls) _ => some (ls.map (linkOfWire doc.pages.size)).toArray
         | .cancelled => none
         | _ => some #[]
       let some ls := ls? | return #[]
-      st.modify fun s =>
+      App.modifyRef st fun s =>
         if s.gen == j.gen then { s with links := s.links.modify p (fun _ => some ls),
                                         workerLinks := s.workerLinks + 1 } else s
       return ls
-    let ls ← IO.lazyPure fun _ => Links.pageLinks doc limits p
+    let ls ← App.lazy fun _ => Links.pageLinks doc limits p
     let gen := s.gen
-    st.modify fun s =>
+    App.modifyRef st fun s =>
       if s.gen == gen then { s with links := s.links.modify p (fun _ => some ls) } else s
     return ls
 
@@ -5114,93 +5206,94 @@ def firstFrac (s : String) : Rat :=
   ((s.splitOn " ").head?.bind View.parseDecimal).getD 0
 
 /-- Where the view is now (page and scroll fractions), for the history. -/
-def curLoc (st : IO.Ref State) : IO Links.Loc := do
-  let s ← st.get
+def curLoc (st : IO.Ref State) : App Links.Loc := do
+  let s ← App.getRef st
   return ⟨s.page, firstFrac (← run [".c", "xview"]), firstFrac (← run [".c", "yview"])⟩
 
 /-- Shows page `p` (clamped) scrolled as `whereTo`, also when it is the current page. -/
-def showAt (st : IO.Ref State) (p : Nat) (whereTo : ScrollTo) : IO Unit := do
-  let s ← st.get
+def showAt (st : IO.Ref State) (p : Nat) (whereTo : ScrollTo) : App Unit := do
+  let s ← App.getRef st
   if s.pageCount == 0 then return
   let p := min p (s.pageCount - 1)
-  st.modify fun s => { s with page := p, pending := some whereTo, pressPt := none, hover := none,
-                              sel := if p == s.page || s.scroll == .vertical then s.sel else none,
-                              wheel := {} }
+  App.modifyRef st fun s => { s with page := p, pending := some whereTo, pressPt := none, hover := none,
+                                     sel := if p == s.page || s.scroll == .vertical then s.sel else none,
+                                     wheel := {} }
   discard <| run [".c", "configure", "-cursor", ""]
   refresh st
 
 /-- Jumps to `j` (a link, an outline item, Ctrl+G), recording the current place in the
 history. -/
-def jumpTo (st : IO.Ref State) (j : Links.Jump) : IO Unit := do
-  let s ← st.get
+def jumpTo (st : IO.Ref State) (j : Links.Jump) : App Unit := do
+  let s ← App.getRef st
   if j.page ≥ s.pageCount then
     setStatus s!"destination page {j.page + 1} is not in the document"
     return
   let here ← curLoc st
-  st.modify fun s => { s with history := s.history.push here }
+  App.modifyRef st fun s => { s with history := s.history.push here }
   showAt st j.page (.dest j.left j.top)
 
 /-- Handles `thClick Y` (task 9.r9): a click at canvas y `Y` of the thumbnails panel goes to
 that thumbnail's page (recorded in the history, as PDF.js's thumbnail links). -/
-def thumbClick (st : IO.Ref State) (ys : String) : IO Unit := do
-  let s ← st.get
+def thumbClick (st : IO.Ref State) (ys : String) : App Unit := do
+  let s ← App.getRef st
   let some y := (ys.splitOn ".").head?.bind (·.toInt?) | return
   let half : Int := (Sidebar.thumbGap / 2 : Nat)
   let some t := s.thSlots.find? fun t => (t.y : Int) - half ≤ y && y < (t.bottom : Int) + half
     | return
-  st.modify ({ · with thSel := none })
+  App.modifyRef st ({ · with thSel := none })
   discard <| run [".ol.th", "delete", "thfocus"]
   if t.page != s.page then jumpTo st { page := t.page }
 
 /-- Handles `thKey up|down|go` (task 9.r9): Up and Down move the keyboard selection in the
 thumbnails panel (from the current page when there is none; `Sidebar.thumbStep`), Return goes
 to the selected page. -/
-def thumbKey (st : IO.Ref State) (k : String) : IO Unit := do
-  let s ← st.get
+def thumbKey (st : IO.Ref State) (k : String) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone || s.thSlots.isEmpty then return
   let cur := s.thSel.getD s.page
   match k with
   | "go" =>
-    st.modify ({ · with thSel := none })
+    App.modifyRef st ({ · with thSel := none })
     discard <| run [".ol.th", "delete", "thfocus"]
     if cur != s.page then jumpTo st { page := cur }
   | _ =>
     let p := Sidebar.thumbStep s.thSlots.size cur (k == "down")
-    st.modify ({ · with thSel := some p })
+    App.modifyRef st ({ · with thSel := some p })
     thumbFocus st p
 
 /-- Back (`back = true`, Alt+Left) or Forward (Alt+Right) in the history. -/
-def histMove (st : IO.Ref State) (back : Bool) : IO Unit := do
-  let s ← st.get
+def histMove (st : IO.Ref State) (back : Bool) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone then return
   let here ← curLoc st
   match (if back then s.history.goBack here else s.history.goForward here) with
   | some (l, h) =>
-    st.modify ({ · with history := h })
+    App.modifyRef st ({ · with history := h })
     showAt st l.page (.frac l.x l.y)
   | none => setStatus (if back then "nothing to go back to" else "nothing to go forward to")
 
 /-- Asks whether to copy an external link's address (dialog `::safepdf::askUri`, which shows
 the exact address); copies it to the clipboard only when confirmed. Nothing is opened. -/
-def confirmUri (u : String) : IO Unit := do
+def confirmUri (u : String) : App Unit := do
   let ans ← run ["::safepdf::askUri", u]
   if ans == "1" then
     discard <| run ["clipboard", "clear"]
-    discard <| run ["clipboard", "append", "--", u]
+    setVar "::safepdf::clip" u
+    discard <| script "clipboard append -- $::safepdf::clip"
     setStatus s!"copied the link address to the clipboard (not opened): {u}"
   else setStatus s!"external link not followed: {u}"
 
 /-- Activates a link or outline action. -/
-def activate (st : IO.Ref State) (a : Links.Action) : IO Unit := do
+def activate (st : IO.Ref State) (a : Links.Action) : App Unit := do
   match a with
   | .goto j => jumpTo st j
   | .uri u => confirmUri u
   | a =>
-    let s ← st.get
+    let s ← App.getRef st
     setStatus (Links.describe s.labels s.pageCount a)
 
 /-- The link under window position `(wx, wy)` (on the page under it, task 9.3), if any. -/
-def linkUnder (st : IO.Ref State) (wx wy : Int) : IO (Option ((Nat × Nat) × Links.Link)) := do
+def linkUnder (st : IO.Ref State) (wx wy : Int) : App (Option ((Nat × Nat) × Links.Link)) := do
   let some (pg, p) ← pagePointAt st wx wy | return none
   return (Links.linkAt (← linksOf st pg) p).map fun (i, l) => ((pg, i), l)
 
@@ -5209,10 +5302,10 @@ def linkUnder (st : IO.Ref State) (wx wy : Int) : IO (Option ((Nat × Nat) × Li
 The text index is consulted only when the cursor depends on it (Select text and Highlight,
 nothing above the text); it is the per-page cached index of the selection. -/
 def pointerHit (st : IO.Ref State) (pos : Option (Int × Int)) :
-    IO (Toolbar.Hit × Option ((Nat × Nat) × Links.Link)) := do
+    App (Toolbar.Hit × Option ((Nat × Nat) × Links.Link)) := do
   let some (x, y) := pos | return (.empty, none)
   let some (pg, p) ← pagePointAt st x y | return (.empty, none)
-  let s ← st.get
+  let s ← App.getRef st
   let l := (Links.linkAt (← linksOf st pg (wait := false)) p).map fun (i, l) => ((pg, i), l)
   let store := if s.ui.showAll then s.marks
     else { s.marks with marks := s.marks.marks.filter (!·.isHighlight) }
@@ -5227,14 +5320,14 @@ def pointerHit (st : IO.Ref State) (pos : Option (Int × Int)) :
   return (Toolbar.hitOf mark l.isSome text, l)
 
 /-- Sets the page canvas cursor to `c`, calling Tk only when it changes. -/
-def setCursor (c : String) : IO Unit := do
+def setCursor (c : String) : App Unit := do
   if (← run [".c", "cget", "-cursor"]) != c then
     discard <| run [".c", "configure", "-cursor", c]
 
 /-- Brings the page canvas cursor in step with the active tool at the last pointer position
 (task 10.8; after a tool change without pointer motion). -/
-def refreshCursor (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def refreshCursor (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let (h, _) ← pointerHit st s.pointer
   setCursor (Toolbar.cursorFor (Toolbar.Mode.of s.ui) h)
 
@@ -5242,25 +5335,25 @@ def refreshCursor (st : IO.Ref State) : IO Unit := do
 `Toolbar.cursorFor`: I-beam over text, hand over links and marks, crosshair in Draw); over a
 link the status line shows the target (the full address of a URI); leaving it restores the
 status line. -/
-def hover (st : IO.Ref State) (pos : Option (Int × Int)) : IO Unit := do
-  let s ← st.get
+def hover (st : IO.Ref State) (pos : Option (Int × Int)) : App Unit := do
+  let s ← App.getRef st
   if s.pressPt.isSome then return
-  st.modify ({ · with pointer := pos })
+  App.modifyRef st ({ · with pointer := pos })
   let (h, l) ← pointerHit st pos
   setCursor (Toolbar.cursorFor (Toolbar.Mode.of s.ui) h)
   let idx := l.map (·.1)
   if idx == s.hover then return
   if s.hover.isNone then
     let cur ← run [".status", "cget", "-text"]
-    st.modify ({ · with savedStatus := cur })
-  st.modify ({ · with hover := idx })
+    App.modifyRef st ({ · with savedStatus := cur })
+  App.modifyRef st ({ · with hover := idx })
   match l with
   | some (_, k) => setStatus (Links.describe s.labels s.pageCount k.action)
-  | none => setStatus (← st.get).savedStatus
+  | none => setStatus (← App.getRef st).savedStatus
 
 /-- Handles `outline ID`: activates the outline entry of outline row `oK`. -/
-def outlineClick (st : IO.Ref State) (id : String) : IO Unit := do
-  let s ← st.get
+def outlineClick (st : IO.Ref State) (id : String) : App Unit := do
+  let s ← App.getRef st
   let some k := (id.drop 1).toString.toNat? | return
   if !id.startsWith "o" then return
   let some e := s.outline[k]? | return
@@ -5268,8 +5361,8 @@ def outlineClick (st : IO.Ref State) (id : String) : IO Unit := do
   activate st e.action
 
 /-- Handles `goto TEXT` (Ctrl+G): a page label or number (`Links.gotoPage`). -/
-def gotoText (st : IO.Ref State) (txt : String) : IO Unit := do
-  let s ← st.get
+def gotoText (st : IO.Ref State) (txt : String) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone then return
   match Links.gotoPage s.labels txt with
   | some p =>
@@ -5280,8 +5373,8 @@ def gotoText (st : IO.Ref State) (txt : String) : IO Unit := do
 /-- Handles `pageEntry TEXT` (Enter in the toolbar's page field, task 9.7): jumps to the page
 it names (`Toolbar.pageEntry`: label, number, label ignoring case; recorded in the history as
 PDF.js does); an invalid entry reverts the field to the current page. -/
-def pageEntry (st : IO.Ref State) (txt : String) : IO Unit := do
-  let s ← st.get
+def pageEntry (st : IO.Ref State) (txt : String) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone || s.pageCount == 0 then return
   let (p, ok) := Toolbar.pageEntry s.labels s.pageCount s.page txt
   if ok && p != s.page then jumpTo st ⟨p, none, none⟩
@@ -5303,13 +5396,13 @@ def markName (m : Marks.Mark) : String :=
 `#editorHighlightParamsToolbar`): "Highlight color" with the five swatches (the current colour
 ringed), "Thickness" with the small and large example dots and the slider, a divider, and the
 "Show all" switch. -/
-def drawPopover (s : State) : IO Unit := do
+def drawPopover (s : State) : App Unit := do
   let c := ".hlbar"
   let W := Bubble.Popover.width
   let H := Bubble.Popover.height
   let px := Bubble.Popover.padX
   let sy := Bubble.Popover.sliderY
-  let text (y : Rat) (t : String) : IO Unit := do
+  let text (y : Rat) (t : String) : App Unit := do
     discard <| run [c, "create", "text", num px, num y, "-anchor", "w", "-text", t, "-font",
       "::safepdf::fBar", "-fill", "#15141a"]
   discard <| run [c, "delete", "all"]
@@ -5356,13 +5449,13 @@ def edSlider (u : Bubble.Ui) (row : Nat) : Bubble.Slider × Nat :=
 `.editorParamsToolbar`: 220 px, 10 px padding, a label per row with its control): the colour
 swatches (`Bubble.EdPop.palette`, the current one ringed), then Font size, or Thickness and
 Opacity, as sliders with their value at the right. -/
-def drawEdPop (s : State) : IO Unit := do
+def drawEdPop (s : State) : App Unit := do
   let c := ".edbar"
   let e := s.ui.editor
   let W := Bubble.EdPop.width
   let H := Bubble.EdPop.height e
   let px := Bubble.EdPop.padX
-  let text (x y : Rat) (anchor t : String) : IO Unit := do
+  let text (x y : Rat) (anchor t : String) : App Unit := do
     discard <| run [c, "create", "text", num x, num y, "-anchor", anchor, "-text", t, "-font",
       "::safepdf::fBar", "-fill", "#15141a"]
   discard <| run [c, "delete", "all"]
@@ -5392,15 +5485,15 @@ def drawEdPop (s : State) : IO Unit := do
 /-- Brings the Tk side in step with the Add text / Draw mode (task 9.9): the toggled look of
 their buttons and the pop-over `.edbar`, placed under the active button (right-aligned, as the
 Highlight pop-over). -/
-def syncEditor (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def syncEditor (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let b (v : Bool) : String := if v then "1" else "0"
   discard <| run ["::safepdf::btnToggled", ".bar.text", b (s.ui.editor == .text)]
   discard <| run ["::safepdf::btnToggled", ".bar.draw", b (s.ui.editor == .draw)]
   if s.ui.edPop && s.ui.editor != .none && s.doc.isSome then
     drawEdPop s
     let w := if s.ui.editor == .draw then ".bar.draw" else ".bar.text"
-    let num? (ws : List String) : IO Rat := return (View.parseDecimal (← run ws)).getD 0
+    let num? (ws : List String) : App Rat := return (View.parseDecimal (← run ws)).getD 0
     let bx := (← num? ["winfo", "rootx", w]) - (← num? ["winfo", "rootx", "."])
     let bw ← num? ["winfo", "width", w]
     let ww ← num? ["winfo", "width", "."]
@@ -5411,8 +5504,8 @@ def syncEditor (st : IO.Ref State) : IO Unit := do
 /-- Brings the Tk side in step with the Highlight tool state (task 9.8): the Edit menu's check
 variables, the toolbar button's toggled look, and the pop-over (drawn and placed under the
 Highlight button, right-aligned with it, `Bubble.Popover.left`; hidden when closed). -/
-def syncTool (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def syncTool (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let b (v : Bool) : String := if v then "1" else "0"
   discard <| run ["set", Menu.hlToolVar, b s.ui.tool]
   discard <| run ["set", Menu.showAllVar, b s.ui.showAll]
@@ -5420,7 +5513,7 @@ def syncTool (st : IO.Ref State) : IO Unit := do
   discard <| run ["::safepdf::btnToggled", ".bar.highlight", b s.ui.tool]
   if s.ui.popover && s.doc.isSome then
     drawPopover s
-    let num? (w : List String) : IO Rat := return (View.parseDecimal (← run w)).getD 0
+    let num? (w : List String) : App Rat := return (View.parseDecimal (← run w)).getD 0
     let bx := (← num? ["winfo", "rootx", ".bar.highlight"]) - (← num? ["winfo", "rootx", "."])
     let bw ← num? ["winfo", "width", ".bar.highlight"]
     let ww ← num? ["winfo", "width", "."]
@@ -5431,18 +5524,18 @@ def syncTool (st : IO.Ref State) : IO Unit := do
 
 /-- Sets the current highlight colour (and the colour menus' radio variable; the pop-over's
 ring follows). -/
-def setColor (st : IO.Ref State) (c : Marks.Color) : IO Unit := do
-  st.modify ({ · with hlColor := c })
+def setColor (st : IO.Ref State) (c : Marks.Color) : App Unit := do
+  App.modifyRef st ({ · with hlColor := c })
   discard <| run ["set", Menu.colorVar, c.name]
-  if (← st.get).ui.popover then syncTool st
+  if (← App.getRef st).ui.popover then syncTool st
 
 /-- Handles `highlight [COLOR]` (toolbar, `h`, Edit → Highlight selection, a colour entry):
 with a selection, highlights it (its quads are the C3 glyph boxes of the selected line runs,
 `Select.rangeBoxes`) in `COLOR` or the current colour, selects the new mark and clears the
 text selection; else, with a selected mark and a colour, recolours that mark; else only
 makes `COLOR` the current colour. Hook for the selection bubble (task 9.8). -/
-def highlight (st : IO.Ref State) (color : Option String) : IO Unit := do
-  let s ← st.get
+def highlight (st : IO.Ref State) (color : Option String) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone then return
   let chosen := color.bind Marks.Color.ofName
   let c := chosen.getD s.hlColor
@@ -5452,7 +5545,7 @@ def highlight (st : IO.Ref State) (color : Option String) : IO Unit := do
     let .ok ix ← pageIndex st p | return
     match s.marks.addHighlight p c (Select.rangeBoxes ix.cells a b) with
     | some (marks, id) =>
-      st.modify ({ · with marks, markSel := some id, sel := none })
+      App.modifyRef st ({ · with marks, markSel := some id, sel := none })
       marksChanged st
       repaint st
       setStatus s!"page {p + 1}: highlighted {(Select.rangeText ix.cells a b).length} \
@@ -5465,7 +5558,7 @@ def highlight (st : IO.Ref State) (color : Option String) : IO Unit := do
         setStatus s!"highlight colour: {c.name} (a text box or drawing takes its colour from \
           its own pop-over)"
       else
-      st.modify ({ · with marks := s.marks.recolor id c })
+      App.modifyRef st ({ · with marks := s.marks.recolor id c })
       marksChanged st
       if !(← updatePreview st) then repaint st
       setStatus s!"mark recoloured: {c.name}"
@@ -5473,8 +5566,8 @@ def highlight (st : IO.Ref State) (color : Option String) : IO Unit := do
     | _, none => setStatus "select text first (drag over it or double-click a word), then Highlight"
 
 /-- Opens the popup of note `id` next to its icon. -/
-def openNote (st : IO.Ref State) (id : Nat) : IO Unit := do
-  let s ← st.get
+def openNote (st : IO.Ref State) (id : Nat) : App Unit := do
+  let s ← App.getRef st
   let some m := s.marks.find? id | return
   let some sl := slotOf s m.page | return
   let some ib := m.iconBox sl.vp.box | return
@@ -5495,8 +5588,8 @@ comment (the note anchored to its quads, `Marks.Store.noteOn`) or adds one in it
 9.8); else a note at the window centre. With a position (right-click → Add note…, task 10.17):
 a note at the page point under it, unless the click is inside the selection's highlight boxes
 (`Marks.noteAnchor`), which makes it a comment on the selection. Selects it, opens its popup. -/
-def addNote (st : IO.Ref State) (pos : Option (Int × Int)) : IO Unit := do
-  let s ← st.get
+def addNote (st : IO.Ref State) (pos : Option (Int × Int)) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone || (shownBox s).isNone then return
   let mut anchor : Option Marks.Anchor := none
   let mut page := s.page
@@ -5538,68 +5631,68 @@ def addNote (st : IO.Ref State) (pos : Option (Int × Int)) : IO Unit := do
       page := pg
   let some anc := anchor | return
   let (marks, id) := s.marks.addNote page color "" anc
-  st.modify ({ · with marks, markSel := some id, sel := none })
+  App.modifyRef st ({ · with marks, markSel := some id, sel := none })
   marksChanged st
   repaint st
   setStatus s!"page {page + 1}: note added (type its text, then Save)"
   openNote st id
 
 /-- Handles `noteSave ID TEXT` from the note popup. -/
-def noteSave (st : IO.Ref State) (idS text : String) : IO Unit := do
+def noteSave (st : IO.Ref State) (idS text : String) : App Unit := do
   let some id := idS.toNat? | return
-  let s ← st.get
+  let s ← App.getRef st
   let some m := s.marks.find? id | return
   if m.text == text then
     setStatus "note unchanged"
     return
-  st.modify ({ · with marks := s.marks.setText id text })
+  App.modifyRef st ({ · with marks := s.marks.setText id text })
   marksChanged st
   if !(← updatePreview st) then drawOverlay st
   setStatus s!"note saved ({text.length} characters)"
 
 /-- Removes mark `id` (Delete, Edit → Delete mark, the note popup's Delete). -/
-def deleteMark (st : IO.Ref State) (id : Nat) : IO Unit := do
-  let s ← st.get
+def deleteMark (st : IO.Ref State) (id : Nat) : App Unit := do
+  let s ← App.getRef st
   let some m := s.marks.find? id | return
-  st.modify ({ · with marks := s.marks.removeWithComment id,
-                      markSel := if s.markSel == some id then none else s.markSel })
+  App.modifyRef st ({ · with marks := s.marks.removeWithComment id,
+                             markSel := if s.markSel == some id then none else s.markSel })
   marksChanged st
   if !(← updatePreview st) then repaint st
   -- An open popup of a note that is gone now (the note, or a deleted highlight's comment).
   if let some nid := (← run ["set", "::safepdf::noteId"]).toNat? then
-    if ((← st.get).marks.find? nid).isNone then discard <| run ["::safepdf::noteGone", toString nid]
+    if ((← App.getRef st).marks.find? nid).isNone then discard <| run ["::safepdf::noteGone", toString nid]
   setStatus s!"{markName m} deleted"
 
 /-- Handles `noteClose ID TEXT`: the note popup closed without Save (Escape, Cancel, the
 window's close button; task 9.r12) showing `TEXT`; `Marks.Store.onUnsavedClose` decides
 between keeping the stored text, saving the typed text of a new note, and deleting an empty
 note (the Delete path: a highlight's comment goes, the highlight stays). -/
-def noteClose (st : IO.Ref State) (idS text : String) : IO Unit := do
+def noteClose (st : IO.Ref State) (idS text : String) : App Unit := do
   let some id := idS.toNat? | return
-  match (← st.get).marks.onUnsavedClose id text with
-  | .keep => if ((← st.get).marks.find? id).isSome then setStatus "note edits discarded"
+  match (← App.getRef st).marks.onUnsavedClose id text with
+  | .keep => if ((← App.getRef st).marks.find? id).isSome then setStatus "note edits discarded"
   | .save t => noteSave st idS t
   | .delete =>
     deleteMark st id
     setStatus "empty note removed"
 
 /-- Handles `markDelete`: removes the selected mark. -/
-def markDelete (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def markDelete (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   match s.markSel with
   | some id => deleteMark st id
   | none => if s.doc.isSome then setStatus "no mark selected (click a highlight or note)"
 
 /-- Selects the mark under point `p` of page `pg`, if any (a note also opens its
 popup when `openIt` is set). Returns whether there was one. -/
-def selectMarkAt (st : IO.Ref State) (pg : Nat) (p : Pt) (openIt : Bool) : IO Bool := do
-  let s ← st.get
+def selectMarkAt (st : IO.Ref State) (pg : Nat) (p : Pt) (openIt : Bool) : App Bool := do
+  let s ← App.getRef st
   let some sl := slotOf s pg | return false
   let store := if s.ui.showAll then s.marks
     else { s.marks with marks := s.marks.marks.filter (!·.isHighlight) }
   match store.hitAt sl.vp.box pg p with
   | some id =>
-    st.modify ({ · with markSel := some id })
+    App.modifyRef st ({ · with markSel := some id })
     drawOverlay st
     if let some m := s.marks.find? id then
       setStatus s!"{markName m} selected (Delete removes it; a colour in the Highlight menu \
@@ -5612,15 +5705,15 @@ def selectMarkAt (st : IO.Ref State) (pg : Nat) (p : Pt) (openIt : Bool) : IO Bo
 the point for Add note…, selects the mark under it (or deselects the selected one when there
 is none), sets the states of the mark entries and
 posts the context menu. -/
-def popup (st : IO.Ref State) (x y rx ry : String) : IO Unit := do
+def popup (st : IO.Ref State) (x y rx ry : String) : App Unit := do
   discard <| run ["set", "::safepdf::popX", x]
   discard <| run ["set", "::safepdf::popY", y]
   if let (some wx, some wy) := (x.toInt?, y.toInt?) then
     if let some (pg, p) ← pagePointAt st wx wy then
-      if !(← selectMarkAt st pg p false) && (← st.get).markSel.isSome then
-        st.modify ({ · with markSel := none })
+      if !(← selectMarkAt st pg p false) && (← App.getRef st).markSel.isSome then
+        App.modifyRef st ({ · with markSel := none })
         drawOverlay st
-  let s ← st.get
+  let s ← App.getRef st
   let on (b : Bool) : String := if b then "normal" else "disabled"
   let doc := s.doc.isSome && s.shown.isSome
   discard <| run [Menu.popPath, "entryconfigure", Menu.popColorsLabel, "-state", on doc]
@@ -5630,8 +5723,8 @@ def popup (st : IO.Ref State) (x y rx ry : String) : IO Unit := do
   if s.smokeDir.isNone then discard <| run ["tk_popup", Menu.popPath, rx, ry]
 
 /-- Status line after the Highlight tool was turned on or off. -/
-def toolStatus (st : IO.Ref State) : IO Unit := do
-  if (← st.get).ui.tool then
+def toolStatus (st : IO.Ref State) : App Unit := do
+  if (← App.getRef st).ui.tool then
     setStatus "Highlight tool on: choose the highlight colour, then select text (it is \
       highlighted at once; Escape closes the pop-over, the button ends the tool)"
   else setStatus "Highlight tool off"
@@ -5639,69 +5732,69 @@ def toolStatus (st : IO.Ref State) : IO Unit := do
 /-- The toolbar's Highlight button (`Bubble.Ui.toolClick`): with a selection, highlights it in
 the current colour (task 9.4); without one, turns the Highlight tool on with its pop-over, or
 off (task 9.8, PDF.js's editor mode button). -/
-def toolHighlight (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def toolHighlight (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let (u, hl) := s.ui.toolClick s.sel.isSome
   if hl then highlight st none
   else
-    st.modify ({ · with ui := u })
+    App.modifyRef st ({ · with ui := u })
     syncTool st
     toolStatus st
 
 /-- Edit → Highlight tool: turns the tool (and its pop-over) on or off (task 9.8). -/
-def hlToolToggle (st : IO.Ref State) : IO Unit := do
-  if (← st.get).doc.isNone then return
-  st.modify fun s => { s with ui := s.ui.toggleTool }
+def hlToolToggle (st : IO.Ref State) : App Unit := do
+  if (← App.getRef st).doc.isNone then return
+  App.modifyRef st fun s => { s with ui := s.ui.toggleTool }
   syncTool st
   toolStatus st
 
 /-- "Show all" (the pop-over switch, Edit → Show all highlights; task 9.8): hides or shows all
 highlights of the page view (notes stay); a hidden highlight cannot stay selected. -/
-def toggleShowAll (st : IO.Ref State) : IO Unit := do
-  st.modify fun s =>
+def toggleShowAll (st : IO.Ref State) : App Unit := do
+  App.modifyRef st fun s =>
     let on := !s.ui.showAll
     let keep := on || ((s.markSel.bind s.marks.find?).map (!·.isHighlight)).getD true
     { s with ui := { s.ui with showAll := on }, markSel := if keep then s.markSel else none }
   repaint st
   syncTool st
-  setStatus (if (← st.get).ui.showAll then "highlights shown" else "highlights hidden (Show all is off)")
+  setStatus (if (← App.getRef st).ui.showAll then "highlights shown" else "highlights hidden (Show all is off)")
 
 /-- A press in the pop-over at `(x, y)` (`Bubble.Popover.hit`): a swatch makes its colour the
 current one and recolours a selected highlight (PDF.js applies the parameters to the selected
 editor); the slider sets the thickness (and follows drags, `popDrag`); the switch toggles
 "Show all". -/
-def popClick (st : IO.Ref State) (xs ys : String) : IO Unit := do
+def popClick (st : IO.Ref State) (xs ys : String) : App Unit := do
   let (some x, some y) := (xs.toInt?, ys.toInt?) | return
-  st.modify ({ · with popSlide := false })
+  App.modifyRef st ({ · with popSlide := false })
   match Bubble.Popover.hit x y with
   | some (.color c) =>
     setColor st c
-    let s ← st.get
+    let s ← App.getRef st
     match s.markSel.bind s.marks.find? with
     | some m =>
       if m.isHighlight then
-        st.modify ({ · with marks := s.marks.recolor m.id c })
+        App.modifyRef st ({ · with marks := s.marks.recolor m.id c })
         marksChanged st
         if !(← updatePreview st) then repaint st
         setStatus s!"highlight recoloured: {c.name}"
       else setStatus s!"highlight colour: {c.name}"
     | none => setStatus s!"highlight colour: {c.name}"
   | some .slider =>
-    st.modify fun s => { s with popSlide := true,
-                                ui := s.ui.setThickness (Bubble.Popover.thicknessAt x) }
+    App.modifyRef st fun s => { s with popSlide := true,
+                                       ui := s.ui.setThickness (Bubble.Popover.thicknessAt x) }
     syncTool st
-    setStatus s!"thickness {(← st.get).ui.thickness} (used by free highlights)"
+    setStatus s!"thickness {(← App.getRef st).ui.thickness} (used by free highlights)"
   | some .toggle => toggleShowAll st
   | none => pure ()
 
 /-- A drag in the pop-over after a press on the slider moves it (`Bubble.Popover.thicknessAt`). -/
-def popDrag (st : IO.Ref State) (xs _ys : String) : IO Unit := do
+def popDrag (st : IO.Ref State) (xs _ys : String) : App Unit := do
   let some x := xs.toInt? | return
-  let s ← st.get
+  let s ← App.getRef st
   if !s.popSlide then return
   let v := Bubble.Popover.thicknessAt x
   if v == s.ui.thickness then return
-  st.modify fun s => { s with ui := s.ui.setThickness v }
+  App.modifyRef st fun s => { s with ui := s.ui.setThickness v }
   syncTool st
   setStatus s!"thickness {v} (used by free highlights)"
 
@@ -5710,9 +5803,9 @@ def popDrag (st : IO.Ref State) (xs _ys : String) : IO Unit := do
 /-- The transients open now (`Toolbar.Transient`, in `Transient.order`): the note popup and
 the bars from Tk (a bar counts as open while it is packed), the picker and the pop-overs
 from the tool state (a pop-over only with a document, as `syncTool` shows it). -/
-def openTransients (st : IO.Ref State) : IO (List Toolbar.Transient) := do
-  let s ← st.get
-  let packed (w : String) : IO Bool := do
+def openTransients (st : IO.Ref State) : App (List Toolbar.Transient) := do
+  let s ← App.getRef st
+  let packed (w : String) : App Bool := do
     return !(← try run ["winfo", "manager", w] catch _ => pure "").isEmpty
   let note := (← try run ["winfo", "exists", ".note"] catch _ => pure "0") == "1"
   let goto ← packed ".goto"
@@ -5731,7 +5824,7 @@ def openTransients (st : IO.Ref State) : IO (List Toolbar.Transient) := do
 (task 9.r12: a typed text is kept, an empty new note removed; never a bare `destroy .note`),
 the bars through `hideFind` / `hideGoto`, the picker and the pop-overs in the tool state
 (`Transient.closeUi`: the tool and the mode stay on). -/
-def dismiss (st : IO.Ref State) (t : Toolbar.Transient) : IO Unit := do
+def dismiss (st : IO.Ref State) (t : Toolbar.Transient) : App Unit := do
   match t with
   | .note =>
     let id ← try run ["set", "::safepdf::noteId"] catch _ => pure ""
@@ -5739,21 +5832,21 @@ def dismiss (st : IO.Ref State) (t : Toolbar.Transient) : IO Unit := do
   | .goto => discard <| run ["::safepdf::hideGoto"]
   | .find => discard <| run ["::safepdf::hideFind"]
   | .picker =>
-    st.modify fun s => { s with ui := t.closeUi s.ui }
+    App.modifyRef st fun s => { s with ui := t.closeUi s.ui }
     drawOverlay st
   | .hlPop | .edPop =>
-    st.modify fun s => { s with ui := t.closeUi s.ui }
+    App.modifyRef st fun s => { s with ui := t.closeUi s.ui }
     syncTool st
 
 /-- Handles `clickAway W` (task 10.6): a mouse press on widget `W` of the main window closes
 the open transients it lies outside of (`Toolbar.onClick`). The press is not consumed: the
 widget's own bindings have already run (the binding sits on the tag `all`). -/
-def clickAway (st : IO.Ref State) (w : String) : IO Unit := do
+def clickAway (st : IO.Ref State) (w : String) : App Unit := do
   for t in Toolbar.onClick (← openTransients st) w do dismiss st t
 
 /-- Handles `opening find` / `opening goto` (task 10.6): before a bar opens, its rival closes
 (`Toolbar.onOpen`; the pop-overs' rivalry is in `Bubble.Ui`). -/
-def opening (st : IO.Ref State) (name : String) : IO Unit := do
+def opening (st : IO.Ref State) (name : String) : App Unit := do
   let t : Option Toolbar.Transient := match name with
     | "find" => some .find
     | "goto" => some .goto
@@ -5767,12 +5860,12 @@ leave full screen or bring back what the document hid (task 9.r8, `escapeWindow`
 Escape also dismisses the bubble (the text selection and the selected mark are cleared, the
 picker with it) and ends a drawing session; the Highlight tool and the Add text / Draw mode
 stay on. -/
-def escape (st : IO.Ref State) : IO Unit := do
+def escape (st : IO.Ref State) : App Unit := do
   let closed := Toolbar.onEscape (← openTransients st)
   for t in closed do dismiss st t
   if closed.isEmpty then discard <| escapeWindow st
-  st.modify fun s => { s with ui := { s.ui with picker := false }, sel := none, markSel := none,
-                              pressPt := none, inkSession := none }
+  App.modifyRef st fun s => { s with ui := { s.ui with picker := false }, sel := none, markSel := none,
+                                     pressPt := none, inkSession := none }
   drawOverlay st
   syncTool st
 
@@ -5780,24 +5873,24 @@ def escape (st : IO.Ref State) : IO Unit := do
 row recolours the selected highlight; the colour button opens or closes the picker; the other
 buttons run their `Menu.Cmd` script (`Bubble.Btn.cmd?`) at the next idle moment, as a menu
 entry would. Returns whether the press was on them (then it is not a text selection). -/
-def bubbleClick (st : IO.Ref State) (wx wy : Int) : IO Bool := do
-  let s ← st.get
+def bubbleClick (st : IO.Ref State) (wx wy : Int) : App Bool := do
+  let s ← App.getRef st
   if s.bubble.isNone && s.pickerAt.isNone then return false
   let some (cx, cy) ← canvasPos wx wy | return false
   if let some pr := s.pickerAt then
     if pr.contains cx cy then
-      st.modify ({ · with bubblePress := true })
+      App.modifyRef st ({ · with bubblePress := true })
       if let some c := Bubble.pickerHit pr cx cy then
-        st.modify fun s => { s with ui := { s.ui with picker := false } }
+        App.modifyRef st fun s => { s with ui := { s.ui with picker := false } }
         highlight st (some c.name)
       return true
   if let some (k, r) := s.bubble then
     if r.contains cx cy then
-      st.modify ({ · with bubblePress := true })
+      App.modifyRef st ({ · with bubblePress := true })
       discard <| run ["::safepdf::bubTipHide"]
       match Bubble.hit k r cx cy with
       | some .color =>
-        st.modify fun s => { s with ui := { s.ui with picker := !s.ui.picker } }
+        App.modifyRef st fun s => { s with ui := { s.ui with picker := !s.ui.picker } }
         drawOverlay st
       | some b =>
         if let some c := b.cmd? then discard <| run ["after", "idle", c.script]
@@ -5811,28 +5904,28 @@ def bubbleClick (st : IO.Ref State) (wx wy : Int) : IO Bool := do
 space), holding `text`, at font size `size` in colour `rgb`; `id` is the mark it edits
 (`none`: a new one). -/
 def ftOpenAt (st : IO.Ref State) (id : Option Nat) (pg : Nat) (pos : Pt) (text : String)
-    (size : Nat) (rgb : Marks.Rgb) : IO Unit := do
-  let s ← st.get
+    (size : Nat) (rgb : Marks.Rgb) : App Unit := do
+  let s ← App.getRef st
   let some sl := slotOf s pg | return
   let pad := SafePdf.Core.Write.Annots.ftPad
   let (x, y, _, _) := sl.rect ⟨pos.x + pad, pos.y - pad, pos.x + pad, pos.y - pad⟩
   discard <| run ["::safepdf::ftOpen", num x, num y, text,
     toString (max 1 (((size : Rat) * sl.vp.zoom + 1 / 2).floor.toNat)), Marks.rgbHex rgb]
-  st.modify ({ · with ftEdit := some ⟨id, pg, pos, size, rgb⟩, sel := none, pressPt := none })
+  App.modifyRef st ({ · with ftEdit := some ⟨id, pg, pos, size, rgb⟩, sel := none, pressPt := none })
   drawOverlay st
   setStatus s!"page {pg + 1}: type the text (a click elsewhere or Escape finishes it)"
 
 /-- Commits the open free-text editor (a click elsewhere, Escape, a tool change, Save): a new
 box becomes a free-text mark (dropped when empty); an edited one gets the new text (deleted
 when emptied). Returns whether an editor was open. -/
-def commitFt (st : IO.Ref State) : IO Bool := do
-  let s ← st.get
+def commitFt (st : IO.Ref State) : App Bool := do
+  let s ← App.getRef st
   let some fe := s.ftEdit | return false
   let raw ← try run [".c.ft", "get", "1.0", "end - 1 chars"] catch _ => pure ""
   discard <| run ["destroy", ".c.ft"]
   discard <| run [".c", "delete", "ftedit"]
   discard <| run ["focus", ".c"]
-  st.modify ({ · with ftEdit := none })
+  App.modifyRef st ({ · with ftEdit := none })
   let t := String.ofList ((raw.toList.reverse.dropWhile (· == '\n')).reverse)
   let blank := t.all Char.isWhitespace
   match fe.id with
@@ -5842,15 +5935,15 @@ def commitFt (st : IO.Ref State) : IO Bool := do
       setStatus "empty text box discarded"
     else
       let (marks, id) := s.marks.add fe.page .yellow (.freeText t fe.pos fe.size fe.rgb)
-      st.modify ({ · with marks, markSel := some id })
+      App.modifyRef st ({ · with marks, markSel := some id })
       marksChanged st
       drawOverlay st
       setStatus s!"page {fe.page + 1}: text added ({t.length} characters; drag it to move it, \
         double-click to edit, Delete removes it)"
   | some id =>
     if blank then
-      st.modify fun s => { s with marks := s.marks.remove id,
-                                  markSel := if s.markSel == some id then none else s.markSel }
+      App.modifyRef st fun s => { s with marks := s.marks.remove id,
+                                         markSel := if s.markSel == some id then none else s.markSel }
       marksChanged st
       if !(← updatePreview st) then drawOverlay st
       setStatus "text box deleted (emptied)"
@@ -5858,15 +5951,15 @@ def commitFt (st : IO.Ref State) : IO Bool := do
       drawOverlay st
       setStatus "text unchanged"
     else
-      st.modify ({ · with marks := s.marks.setText id t, markSel := some id })
+      App.modifyRef st ({ · with marks := s.marks.setText id t, markSel := some id })
       marksChanged st
       if !(← updatePreview st) then drawOverlay st
       setStatus s!"text edited ({t.length} characters)"
   return true
 
 /-- Status line after the Add text / Draw mode changed. -/
-def editorStatus (st : IO.Ref State) : IO Unit := do
-  match (← st.get).ui.editor with
+def editorStatus (st : IO.Ref State) : App Unit := do
+  match (← App.getRef st).ui.editor with
   | .text => setStatus "Add text: click on the page to place a text box (font colour and size in \
       the pop-over; Escape closes it, the button ends the mode)"
   | .draw => setStatus "Draw: drag on the page to draw (colour, thickness and opacity in the \
@@ -5876,10 +5969,10 @@ def editorStatus (st : IO.Ref State) : IO Unit := do
 /-- The toolbar's Add text or Draw button: turns that mode on (with its pop-over; the Highlight
 tool off) or off (`Bubble.Ui.selectEditor`); an open text box is committed and a drawing
 session ends. -/
-def toggleEditor (st : IO.Ref State) (e : Bubble.Editor) : IO Unit := do
-  if (← st.get).doc.isNone then return
+def toggleEditor (st : IO.Ref State) (e : Bubble.Editor) : App Unit := do
+  if (← App.getRef st).doc.isNone then return
   discard <| commitFt st
-  st.modify fun s => { s with ui := s.ui.selectEditor e, inkSession := none }
+  App.modifyRef st fun s => { s with ui := s.ui.selectEditor e, inkSession := none }
   syncTool st
   editorStatus st
 
@@ -5887,11 +5980,11 @@ def toggleEditor (st : IO.Ref State) (e : Bubble.Editor) : IO Unit := do
 as PDF.js applies the parameters to the selected editor. `merge`: a step of a slider drag
 (one undo step per drag, task 10.7). -/
 def edApply (st : IO.Ref State) (pred : Marks.Mark → Bool)
-    (f : Marks.Store → Nat → Marks.Store) (merge : Bool := false) : IO Unit := do
-  let s ← st.get
+    (f : Marks.Store → Nat → Marks.Store) (merge : Bool := false) : App Unit := do
+  let s ← App.getRef st
   let some m := s.markSel.bind s.marks.find? | return
   if !pred m then return
-  st.modify ({ · with marks := f s.marks m.id })
+  App.modifyRef st ({ · with marks := f s.marks m.id })
   marksChanged st merge
   if !(← updatePreview st) then drawOverlay st
 
@@ -5901,23 +5994,23 @@ def isFt (m : Marks.Mark) : Bool := match m.kind with | .freeText .. => true | _
 def isInk (m : Marks.Mark) : Bool := match m.kind with | .ink .. => true | _ => false
 
 /-- Sets slider `row` of the pop-over to the value at x position `x`. -/
-def edSlideTo (st : IO.Ref State) (row : Nat) (x : Rat) : IO Unit := do
-  let s ← st.get
+def edSlideTo (st : IO.Ref State) (row : Nat) (x : Rat) : App Unit := do
+  let s ← App.getRef st
   let (sl, old) := edSlider s.ui row
   let v := sl.valueAt x
   if v == old then return
   match s.ui.editor, row with
   | .draw, 2 =>
-    st.modify fun s => { s with ui := { s.ui with inkOpacity := v } }
+    App.modifyRef st fun s => { s with ui := { s.ui with inkOpacity := v } }
     edApply st isInk (fun ms id => ms.setOpacity id v) (merge := true)
     setStatus s!"opacity {v}%"
   | .draw, _ =>
-    st.modify fun s => { s with ui := { s.ui with inkThick := v } }
+    App.modifyRef st fun s => { s with ui := { s.ui with inkThick := v } }
     edApply st isInk (fun ms id => ms.setSize id v) (merge := true)
     setStatus s!"thickness {v}"
   | _, _ =>
-    st.modify fun s => { s with ui := { s.ui with ftSize := v },
-                                ftEdit := s.ftEdit.map ({ · with size := v }) }
+    App.modifyRef st fun s => { s with ui := { s.ui with ftSize := v },
+                                       ftEdit := s.ftEdit.map ({ · with size := v }) }
     edApply st isFt (fun ms id => ms.setSize id v) (merge := true)
     setStatus s!"font size {v}"
   syncTool st
@@ -5926,53 +6019,53 @@ def edSlideTo (st : IO.Ref State) (row : Nat) (x : Rat) : IO Unit := do
 /-- A press in the Add text / Draw pop-over at `(x, y)` (`Bubble.EdPop.hit`): a swatch sets
 the colour, a slider row its value (drags follow, `edDrag`); both apply to the selected mark
 of the mode's kind and to an open text box. -/
-def edClick (st : IO.Ref State) (xs ys : String) : IO Unit := do
+def edClick (st : IO.Ref State) (xs ys : String) : App Unit := do
   let (some x, some y) := (xs.toInt?, ys.toInt?) | return
-  st.modify ({ · with edSlide := none })
-  let s ← st.get
+  App.modifyRef st ({ · with edSlide := none })
+  let s ← App.getRef st
   match Bubble.EdPop.hit s.ui.editor x y with
   | some (.color i) =>
     let some c := Bubble.EdPop.palette[i]? | return
     if s.ui.editor == .draw then
-      st.modify fun s => { s with ui := { s.ui with inkColor := c } }
+      App.modifyRef st fun s => { s with ui := { s.ui with inkColor := c } }
       edApply st isInk fun ms id => ms.setRgb id c
     else
-      st.modify fun s => { s with ui := { s.ui with ftColor := c },
-                                  ftEdit := s.ftEdit.map ({ · with rgb := c }) }
+      App.modifyRef st fun s => { s with ui := { s.ui with ftColor := c },
+                                         ftEdit := s.ftEdit.map ({ · with rgb := c }) }
       edApply st isFt fun ms id => ms.setRgb id c
     syncTool st
     drawOverlay st
     setStatus s!"colour {Marks.rgbHex c}"
   | some (.slider row) =>
     -- A new drag: its steps form one undo step of their own (task 10.7).
-    st.modify fun s => { s with edSlide := some row, markHist := s.markHist.seal }
+    App.modifyRef st fun s => { s with edSlide := some row, markHist := s.markHist.seal }
     edSlideTo st row x
   | none => pure ()
 
 /-- A drag in the pop-over after a press on a slider moves it. -/
-def edDrag (st : IO.Ref State) (xs _ys : String) : IO Unit := do
+def edDrag (st : IO.Ref State) (xs _ys : String) : App Unit := do
   let some x := xs.toInt? | return
-  let some row := (← st.get).edSlide | return
+  let some row := (← App.getRef st).edSlide | return
   edSlideTo st row x
 
 /-- Starts a stroke at point `p` of page `pg` (Draw mode, task 9.9): canvas line `inkcur` in
 the drawing's colour and thickness. -/
-def inkBegin (st : IO.Ref State) (pg : Nat) (p : Pt) : IO Unit := do
-  let s ← st.get
+def inkBegin (st : IO.Ref State) (pg : Nat) (p : Pt) : App Unit := do
+  let s ← App.getRef st
   let some sl := slotOf s pg | return
   let (x, y, _, _) := sl.rect ⟨p.x, p.y, p.x, p.y⟩
-  st.modify ({ · with inkStroke := some (pg, #[p]), sel := none, pressPt := none,
-                      bubble := none })
+  App.modifyRef st ({ · with inkStroke := some (pg, #[p]), sel := none, pressPt := none,
+                             bubble := none })
   discard <| run [".c", "delete", "bub"]
   discard <| run ["::safepdf::inkStart", num x, num y,
     num (max 1 ((s.ui.inkThick : Rat) * sl.vp.zoom)), Marks.rgbHex s.ui.inkColor]
 
 /-- Ends the stroke being drawn: it joins the session's drawing when that is still unsaved and
 on the same page, else it starts a new drawing (one ink mark per session, as PDF.js). -/
-def inkEnd (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def inkEnd (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let some (pg, pts) := s.inkStroke | return
-  st.modify ({ · with inkStroke := none })
+  App.modifyRef st ({ · with inkStroke := none })
   discard <| run [".c", "delete", "inkcur"]
   let stroke := pts.toList
   let joins := s.inkSession.bind fun id => (s.marks.find? id).filter fun m =>
@@ -5985,29 +6078,29 @@ def inkEnd (st : IO.Ref State) : IO Unit := do
       let (ms, id) := s.marks.add pg .yellow
         (.ink [stroke] s.ui.inkThick s.ui.inkOpacity s.ui.inkColor)
       (ms, id, 1)
-  st.modify ({ · with marks, inkSession := some id, markSel := some id })
+  App.modifyRef st ({ · with marks, inkSession := some id, markSel := some id })
   marksChanged st
   drawOverlay st
   setStatus s!"page {pg + 1}: drawing with {n} stroke(s) (Escape ends it; Delete removes it)"
 
 /-- A drag to window `(wx, wy)` while a stroke is drawn: adds the point when it is at least a
 pixel away from the last one; on release the stroke ends (`inkEnd`). -/
-def inkMove (st : IO.Ref State) (wx wy : Int) (final : Bool) : IO Unit := do
-  let s ← st.get
+def inkMove (st : IO.Ref State) (wx wy : Int) (final : Bool) : App Unit := do
+  let s ← App.getRef st
   let some (pg, pts) := s.inkStroke | return
   if let some p ← pagePointOn st pg wx wy then
     if let (some sl, some last) := (slotOf s pg, pts.back?) then
       let d := sl.vp.zoom * (max (p.x - last.x) (last.x - p.x) + max (p.y - last.y) (last.y - p.y))
       if d ≥ 1 then
-        st.modify ({ · with inkStroke := some (pg, pts.push p) })
+        App.modifyRef st ({ · with inkStroke := some (pg, pts.push p) })
         let (x, y, _, _) := sl.rect ⟨p.x, p.y, p.x, p.y⟩
         discard <| run ["::safepdf::inkAdd", num x, num y]
   if final then inkEnd st
 
 /-- A drag of a free text or drawing (task 9.9): its canvas items follow the pointer; on
 release the mark is moved by the distance dragged (`Marks.Store.translate`). -/
-def moveDrag (st : IO.Ref State) (wx wy : Int) (final : Bool) : IO Unit := do
-  let s ← st.get
+def moveDrag (st : IO.Ref State) (wx wy : Int) (final : Bool) : App Unit := do
+  let s ← App.getRef st
   let some (id, p0, last) := s.moveFrom | return
   let some m := s.marks.find? id | return
   let some sl := slotOf s m.page | return
@@ -6015,12 +6108,12 @@ def moveDrag (st : IO.Ref State) (wx wy : Int) (final : Bool) : IO Unit := do
   let (ax, ay, _, _) := sl.rect ⟨last.x, last.y, last.x, last.y⟩
   let (bx, by', _, _) := sl.rect ⟨p.x, p.y, p.x, p.y⟩
   discard <| run [".c", "move", s!"m{id}", num (bx - ax), num (by' - ay)]
-  st.modify ({ · with moveFrom := if final then none else some (id, p0, p) })
+  App.modifyRef st ({ · with moveFrom := if final then none else some (id, p0, p) })
   if final then
     let dx := p.x - p0.x
     let dy := p.y - p0.y
     if sl.vp.zoom * (max dx (-dx) + max dy (-dy)) ≥ 2 then
-      st.modify fun s => { s with marks := s.marks.translate id dx dy }
+      App.modifyRef st fun s => { s with marks := s.marks.translate id dx dy }
       marksChanged st
       if !(← updatePreview st) then drawOverlay st
       setStatus s!"{markName m} moved"
@@ -6032,17 +6125,17 @@ step undone); the marks go back (forward) one step and are drawn again — saved
 the preview (9.5g), so a saved mark whose edit or deletion is undone shows as in the file and
 the title's `*` goes when nothing is left to save. The selection is kept when its mark is
 still there; a drawing session ends; an open note popup whose note is gone or changed closes. -/
-def undoRedo (st : IO.Ref State) (undo : Bool) : IO Unit := do
-  if (← st.get).doc.isNone then return
+def undoRedo (st : IO.Ref State) (undo : Bool) : App Unit := do
+  if (← App.getRef st).doc.isNone then return
   discard <| commitFt st
   -- In step with the store (every edit records itself; this only makes sure).
-  st.modify fun s => { s with markHist := s.markHist.record s.marks.marks }
-  let s ← st.get
+  App.modifyRef st fun s => { s with markHist := s.markHist.record s.marks.marks }
+  let s ← App.getRef st
   let some (h, marks) := (if undo then s.markHist.undo s.marks else s.markHist.redo s.marks) | do
     setStatus (if undo then "nothing to undo" else "nothing to redo")
   let sel := s.markSel.filter fun id => (marks.find? id).isSome
-  st.modify ({ · with marks, markHist := h, markSel := sel, inkSession := none,
-                      moveFrom := none })
+  App.modifyRef st ({ · with marks, markHist := h, markSel := sel, inkSession := none,
+                             moveFrom := none })
   marksChanged st
   if !(← updatePreview st) then repaint st
   if let some nid := (← run ["set", "::safepdf::noteId"]).toNat? then
@@ -6063,17 +6156,17 @@ def editorAt (s : State) (pg : Nat) (p : Pt) : Option Marks.Mark := do
 /-- The Select text button (task 10.8, `Toolbar.selectTool`): turns Highlight, Add text and
 Draw off with their pop-overs (an open text box is committed, a drawing session ends); Select
 text is then the active tool. Pressing it while it is active changes nothing. -/
-def selectToolOn (st : IO.Ref State) : IO Unit := do
-  if (← st.get).doc.isNone then return
+def selectToolOn (st : IO.Ref State) : App Unit := do
+  if (← App.getRef st).doc.isNone then return
   discard <| commitFt st
-  st.modify fun s => { s with ui := Toolbar.selectTool s.ui, inkSession := none }
+  App.modifyRef st fun s => { s with ui := Toolbar.selectTool s.ui, inkSession := none }
   syncTool st
   setStatus "Select text: drag over the text to select it; click a link to follow it, a mark \
     to select it"
 
 /-- Handles `tool NAME` (an annotation tool or Save): Select text (task 10.8), Highlight (task 9.4), Add comment
 (a note, `addNote`), Add text and Draw (task 9.9); Add image is not available yet (Print has no button for now). -/
-def tool (st : IO.Ref State) (name : String) : IO Unit := do
+def tool (st : IO.Ref State) (name : String) : App Unit := do
   match Toolbar.toolOf name with
   | some .select => selectToolOn st
   | some .highlight => toolHighlight st
@@ -6086,8 +6179,8 @@ def tool (st : IO.Ref State) (name : String) : IO Unit := do
 /-! ## Selection, copy and search (task 8.2c) -/
 
 /-- Status line after a selection change. -/
-def selStatus (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def selStatus (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let some (p, a, b) := s.sel | return
   if let .ok ix ← pageIndex st p then
     setStatus s!"page {p + 1}: selected {(Select.rangeText ix.cells a b).length} characters \
@@ -6095,44 +6188,44 @@ def selStatus (st : IO.Ref State) : IO Unit := do
 
 /-- Mouse press at window position `(wx, wy)`: clears the selection and remembers the page
 point where a drag starts. -/
-def press (st : IO.Ref State) (wx wy : Int) : IO Unit := do
-  st.modify ({ · with bubblePress := false, moveFrom := none })
+def press (st : IO.Ref State) (wx wy : Int) : App Unit := do
+  App.modifyRef st ({ · with bubblePress := false, moveFrom := none })
   if ← bubbleClick st wx wy then return
   -- Task 9.9: a click elsewhere commits an open text box (and does nothing else, as PDF.js);
   -- in Draw mode a press starts a stroke; a press on a free text or drawing selects it and
   -- starts moving it.
   if ← commitFt st then
-    st.modify ({ · with bubblePress := true })
+    App.modifyRef st ({ · with bubblePress := true })
     return
-  if (← st.get).ui.editor == .draw then
+  if (← App.getRef st).ui.editor == .draw then
     if let some (pg, p) ← pagePointAt st wx wy then inkBegin st pg p
     return
   if let some (pg, p) ← pagePointAt st wx wy then
-    if let some m := editorAt (← st.get) pg p then
-      st.modify fun s => { s with sel := none, pressPt := none, markSel := some m.id,
-                                  moveFrom := some (m.id, p, p), ui := { s.ui with picker := false } }
+    if let some m := editorAt (← App.getRef st) pg p then
+      App.modifyRef st fun s => { s with sel := none, pressPt := none, markSel := some m.id,
+                                         moveFrom := some (m.id, p, p), ui := { s.ui with picker := false } }
       drawOverlay st
       let dbl := if isFt m then "; double-click edits it" else ""
       setStatus s!"{markName m} selected (drag to move it; Delete removes it{dbl})"
       return
-  st.modify fun s => { s with sel := none, pressPt := none, markSel := none,
-                              ui := { s.ui with picker := false } }
+  App.modifyRef st fun s => { s with sel := none, pressPt := none, markSel := none,
+                                     ui := { s.ui with picker := false } }
   if let some (pg, p) ← pagePointAt st wx wy then
-    st.modify ({ · with pressPt := some p, pressPage := pg })
+    App.modifyRef st ({ · with pressPt := some p, pressPage := pg })
   drawOverlay st
 
 /-- Mouse drag (`final`: release) to `(wx, wy)`: selects the glyphs from the one nearest to
 the press point to the one nearest to this point, in reading order. A release where the press
 was (a click) selects nothing. -/
-def dragTo (st : IO.Ref State) (wx wy : Int) (final : Bool) : IO Unit := do
-  let s ← st.get
+def dragTo (st : IO.Ref State) (wx wy : Int) (final : Bool) : App Unit := do
+  let s ← App.getRef st
   if s.bubblePress then
-    if final then st.modify ({ · with bubblePress := false })
+    if final then App.modifyRef st ({ · with bubblePress := false })
     return
   if s.inkStroke.isSome then inkMove st wx wy final; return
   if s.moveFrom.isSome then moveDrag st wx wy final; return
   let some p0 := s.pressPt | return
-  if final then st.modify ({ · with pressPt := none })
+  if final then App.modifyRef st ({ · with pressPt := none })
   -- The drag selects on the page it started on (task 9.3).
   let pg := s.pressPage
   let some p1 ← pagePointOn st pg wx wy | return
@@ -6156,18 +6249,18 @@ def dragTo (st : IO.Ref State) (wx wy : Int) (final : Bool) : IO Unit := do
   match ← pageIndex st pg with
   | .ok ix =>
     if let some (a, b) := Select.dragRange ix.cells p0 p1 then
-      st.modify ({ · with sel := some (pg, a, b) })
+      App.modifyRef st ({ · with sel := some (pg, a, b) })
       drawOverlay st
       if final then
         selStatus st
         -- With the Highlight tool on, the mouse-up highlights at once (PDF.js, task 9.8).
-        if (← st.get).ui.highlightOnRelease true then highlight st none
+        if (← App.getRef st).ui.highlightOnRelease true then highlight st none
   | .error e => setStatus s!"page {pg + 1}: no text: {e}"
 
 /-- Double click at `(wx, wy)`: selects the word of the nearest glyph (`Select.wordAt`). -/
-def selectWord (st : IO.Ref State) (wx wy : Int) : IO Unit := do
-  st.modify ({ · with pressPt := none, moveFrom := none })
-  let s ← st.get
+def selectWord (st : IO.Ref State) (wx wy : Int) : App Unit := do
+  App.modifyRef st ({ · with pressPt := none, moveFrom := none })
+  let s ← App.getRef st
   -- The second click of a double click on the bubble is not a word selection (task 9.8).
   if let some (cx, cy) ← canvasPos wx wy then
     if (s.bubble.any fun (_, r) => r.contains cx cy) || (s.pickerAt.any (·.contains cx cy)) then
@@ -6181,7 +6274,7 @@ def selectWord (st : IO.Ref State) (wx wy : Int) : IO Unit := do
   if let some (pg, p) ← pagePointAt st wx wy then
     if let some m := editorAt s pg p then
       if let .freeText t pos sz c := m.kind then
-        st.modify ({ · with markSel := some m.id })
+        App.modifyRef st ({ · with markSel := some m.id })
         ftOpenAt st (some m.id) pg pos t sz c
       return
   let some (pg, p) ← pagePointAt st wx wy | return
@@ -6189,21 +6282,21 @@ def selectWord (st : IO.Ref State) (wx wy : Int) : IO Unit := do
   | .ok ix =>
     if let some i := Select.nearest ix.cells p then
       let (a, b) := Select.wordAt ix.cells i
-      st.modify ({ · with sel := some (pg, a, b) })
+      App.modifyRef st ({ · with sel := some (pg, a, b) })
       drawOverlay st
       selStatus st
-      if (← st.get).ui.highlightOnRelease true then highlight st none
+      if (← App.getRef st).ui.highlightOnRelease true then highlight st none
   | .error e => setStatus s!"page {pg + 1}: no text: {e}"
 
 /-- Selects all the text of the current page (Ctrl+A). -/
-def selectAll (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def selectAll (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   if s.doc.isNone then return
   match ← pageIndex st s.page with
   | .ok ix =>
     if ix.cells.size == 0 then setStatus s!"page {s.page + 1}: no text"
     else
-      st.modify ({ · with sel := some (s.page, 0, ix.cells.size - 1) })
+      App.modifyRef st ({ · with sel := some (s.page, 0, ix.cells.size - 1) })
       drawOverlay st
       selStatus st
   | .error e => setStatus s!"page {s.page + 1}: no text: {e}"
@@ -6211,20 +6304,21 @@ def selectAll (st : IO.Ref State) : IO Unit := do
 /-- Copies the selected text to the clipboard (Ctrl+C); the text is one quoted Tcl word.
 Invisible text (`Tr 3`/`Tr 7`) is copied and counted in the status (`copyStatus`, task 12.5);
 text outside the CropBox or clipped away is never in the selection. -/
-def copySel (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def copySel (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   match s.sel with
   | some (p, a, b) =>
     if let .ok ix ← pageIndex st p then
       let t := Select.rangeText ix.cells a b
       discard <| run ["clipboard", "clear"]
-      discard <| run ["clipboard", "append", "--", t]
+      setVar "::safepdf::clip" t
+      discard <| script "clipboard append -- $::safepdf::clip"
       setStatus (Select.copyStatus t.length (ix.hiddenChars a b))
   | none => setStatus (← keyText "nothing selected (drag over text, double-click a word, or Ctrl+A)")
 
 /-- Scrolls the current search hit into view (centred on an axis where it is not visible). -/
-def scrollToHit (st : IO.Ref State) : IO Unit := do
-  let s ← st.get
+def scrollToHit (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
   let some (p, k) := s.hit | return
   let some sl := slotOf s p | return
   let .ok ix ← pageIndex st p | return
@@ -6265,28 +6359,28 @@ the whole search shares **one work allowance** (`Budget.Allowance`: pages to ind
 time); a page whose index is cached costs nothing, every other page spends one page of it, and
 when it is used up the search stops (`SearchEnd.stopped`; the next Find goes on from where the
 indexed pages end, since they are cached now). -/
-def nextHit (st : IO.Ref State) (forward : Bool) : IO SearchEnd := do
-  let s ← st.get
+def nextHit (st : IO.Ref State) (forward : Bool) : App SearchEnd := do
+  let s ← App.getRef st
   let n := s.pageCount
   let q := s.query
   let cur := match s.hit with
     | some (p, k) => if p == s.page then some k else none
     | none => none
-  let mut allow := Budget.Allowance.start Budget.ceilings (← IO.monoMsNow)
+  let mut allow := Budget.Allowance.start Budget.ceilings (← App.monoMsNow)
   let mut spent := 0
   if !textCached s s.page then
-    match allow.spend (← IO.monoMsNow) with
+    match allow.spend (← App.monoMsNow) with
     | some a => allow := a; spent := spent + 1
     | none => return .stopped spent
   if let .ok ix ← pageIndex st s.page then
     let c := (ix.hits q).size
     if let some k := Select.hitOnCurrent c cur forward then return .hit s.page k c false
   for p in Select.searchPages n s.page forward do
-    if !textCached (← st.get) p then
-      match allow.spend (← IO.monoMsNow) with
+    if !textCached (← App.getRef st) p then
+      match allow.spend (← App.monoMsNow) with
       | some a => allow := a; spent := spent + 1
       | none =>
-        st.modify fun s => { s with searchStops := s.searchStops + 1 }
+        App.modifyRef st fun s => { s with searchStops := s.searchStops + 1 }
         return .stopped spent
     if let .ok ix ← pageIndex st p then
       let c := (ix.hits q).size
@@ -6295,25 +6389,25 @@ def nextHit (st : IO.Ref State) (forward : Bool) : IO SearchEnd := do
   return .none
 
 /-- Handles `find next|prev QUERY` and `find close`. -/
-def find (st : IO.Ref State) (args : List String) : IO Unit := do
+def find (st : IO.Ref State) (args : List String) : App Unit := do
   match args with
   | ["close"] =>
-    st.modify ({ · with query := #[], hit := none })
+    App.modifyRef st ({ · with query := #[], hit := none })
     drawOverlay st
   | [dir, query] =>
-    let s ← st.get
+    let s ← App.getRef st
     if s.doc.isNone then return
     let q := Select.normQuery query
     let qs := String.ofList q.toList
     if q.isEmpty then
-      st.modify ({ · with query := #[], hit := none })
+      App.modifyRef st ({ · with query := #[], hit := none })
       drawOverlay st
       setStatus "search: empty query"
       return
-    if q != s.query then st.modify ({ · with query := q, hit := none })
+    if q != s.query then App.modifyRef st ({ · with query := q, hit := none })
     match ← nextHit st (dir != "prev") with
     | .none =>
-      st.modify ({ · with hit := none })
+      App.modifyRef st ({ · with hit := none })
       drawOverlay st
       setStatus s!"\"{qs}\": not found"
     | .stopped n =>
@@ -6321,7 +6415,7 @@ def find (st : IO.Ref State) (args : List String) : IO Unit := do
       setStatus s!"\"{qs}\": not found in the {n} pages searched so far (this search's work \
         allowance is used up); search again to go on"
     | .hit p k c wrapped =>
-      st.modify ({ · with hit := some (p, k) })
+      App.modifyRef st ({ · with hit := some (p, k) })
       if p != s.page then goTo st p
       drawOverlay st
       scrollToHit st
@@ -6345,8 +6439,10 @@ structure Hooks where
   forceAqua : Bool := false
   /-- Deadline of a worker request (ms) instead of `workerDeadlineMs`. -/
   workerDeadlineMs : Option Nat := none
-  /-- Runs one smoke step (the `smoke` event). -/
-  step : IO.Ref State → IO Unit := fun _ => pure ()
+  /-- The state reference to use (task 17.4b: `viewer-test` makes it, so its smoke steps,
+which run in the test executable's backend around the `smoke` event, can read the state); the
+shipped viewer makes its own (`Op.newRef`). -/
+  state : Option (IO.Ref State) := none
   /-- Lines appended to the usage text (the test executable's variables). -/
   usage : String := ""
 
@@ -6365,9 +6461,10 @@ def intPos (x y : String) : Option (Int × Int) :=
   | some x, some y => some (x, y)
   | _, _ => none
 
-/-- Handles one `::safepdf::emit` call (`hooks.step` runs the `smoke` event of a smoke run). -/
-def handle (hooks : Hooks) (st : IO.Ref State) (args : Array String) : IO Unit := do
-  let s ← st.get
+/-- Handles one `::safepdf::emit` call. The `smoke` event of a smoke run does nothing here:
+`viewer-test`'s backend runs the smoke step before it (task 17.4b). -/
+def handle (hooks : Hooks) (st : IO.Ref State) (args : Array String) : App Unit := do
+  let s ← App.getRef st
   match args.toList with
   | ["next"] => goTo st (View.nextPage s.spread s.pageCount s.page)
   | ["prev"] => goTo st (View.prevPage s.spread s.page)
@@ -6379,7 +6476,7 @@ def handle (hooks : Hooks) (st : IO.Ref State) (args : Array String) : IO Unit :
   | ["first"] => goTo st 0
   | ["last"] => goTo st (s.pageCount - 1)
   | ["openFile"] => openDialog st
-  | ["smoke"] => hooks.step st
+  | ["smoke"] => pure ()
   | ["prefetch"] => prefetch st
   | ["zoom", "choose", key] => zoomChoose st key
   | "zoom" :: what :: pos => zoom st what (posOf pos)
@@ -6407,7 +6504,7 @@ def handle (hooks : Hooks) (st : IO.Ref State) (args : Array String) : IO Unit :
   | ["thClick", y] => thumbClick st y
   | ["thKey", k] => thumbKey st k
   | ["thBlur"] =>
-    st.modify ({ · with thSel := none })
+    App.modifyRef st ({ · with thSel := none })
     discard <| run [".ol.th", "delete", "thfocus"]
   | ["olToggle", k] => olToggle st k
   | ["layer", k] => layerClick st k
@@ -6456,52 +6553,48 @@ def handle (hooks : Hooks) (st : IO.Ref State) (args : Array String) : IO Unit :
     match w.toNat?, h.toNat? with
     | some w, some h =>
       if w ≥ 2 && h ≥ 2 && (w, h) != (s.canvasW, s.canvasH) then
-        st.modify ({ · with canvasW := w, canvasH := h })
+        App.modifyRef st ({ · with canvasW := w, canvasH := h })
         refresh st
-        if (← st.get).ui.popover then syncTool st
+        if (← App.getRef st).ui.popover then syncTool st
     | _, _ => pure ()
   | _ => setStatus s!"internal: unknown event {args}"
 
 /-- Runs `act`, showing an exception in the status line instead of letting it escape into
 Tk (stderr when even the status line fails). -/
-def guarded (act : IO Unit) : IO Unit := do
-  try act
-  catch e =>
-    try setStatus s!"error: {e}" catch _ => IO.eprintln s!"viewer: {e}"
+def guarded (act : App Unit) : App Unit :=
+  App.tryCatch act fun e =>
+    App.tryCatch (setStatus s!"error: {e}") fun _ => App.eprintln s!"viewer: {e}"
 
 /-- `handle`, with every exception shown in the status line instead of escaping into Tk;
 then the menubar and toolbar enabled states are brought up to date (`syncMenus`). -/
-def safeHandle (hooks : Hooks) (st : IO.Ref State) (args : Array String) : IO Unit := do
+def safeHandle (hooks : Hooks) (st : IO.Ref State) (args : Array String) : App Unit := do
   guarded (handle hooks st args)
   guarded (syncMenus st)
-
-/-- The document worker executable (task 12.2c): `worker` next to the viewer's executable
-(`.lake/build/bin/worker` after `lake build`). -/
-def workerExe : IO System.FilePath := do
-  return (← IO.appDir) / "worker"
 
 /-- The worker's font search, from this process's environment (task 12.2d): the worker reads
 no environment, so `SAFEPDF_SUBST_FONTS=0`, `$HOME` (for `~/Library/Fonts`) and
 `$SAFEPDF_FONT_DIR` become its flags `--no-subst`, `--home=`, `--font-dir=` — the search
-`Fonts.loadSubstFonts` makes here, so both render with the same substitute fonts. -/
-def workerStart : IO Worker.Protocol.StartConfig := do
-  let noSubst := (← IO.getEnv "SAFEPDF_SUBST_FONTS") == some "0"
-  let home := (← IO.getEnv "HOME").filter (!·.isEmpty)
-  return { limits, noSubst, home, fontDirs := ← Fonts.userDirs,
+`Fonts.substFontsApp` makes here, so both render with the same substitute fonts. -/
+def workerStart : App Worker.Protocol.StartConfig := do
+  let noSubst := (← App.getEnv .substFonts) == some "0"
+  let home := (← App.getEnv .home).filter (!·.isEmpty)
+  let fontDirs := Fonts.splitDirs (← App.getEnv .fontDir)
+  return { limits, noSubst, home, fontDirs,
            memLimitMiB := Budget.ceilings.workerMemMiB, cpuLimitS := Budget.ceilings.workerCpuS }
 
-/-- Starts the document worker session (task 12.2c), or says why pages render in this process:
-`SAFEPDF_VIEWER_WORKER=0`, or no worker executable (a development build of only the viewer;
-the viewer keeps working, with the reason in the status line). `deadlineMs` overrides
-`workerDeadlineMs` (`Hooks.workerDeadlineMs`: only `viewer-test` sets it). -/
-def startWorker (deadlineMs : Option Nat) : IO (Option Worker.Session × String) := do
-  if (← IO.getEnv "SAFEPDF_VIEWER_WORKER") == some "0" then
+/-- Starts the document worker session (task 12.2c; `Worker.ClientApp`), or says why pages
+render in this process: `SAFEPDF_VIEWER_WORKER=0`, or no worker executable next to the viewer
+(`Op.workerFound`; a development build of only the viewer: the viewer keeps working, with the
+reason in the status line). `deadlineMs` overrides `workerDeadlineMs`
+(`Hooks.workerDeadlineMs`: only `viewer-test` sets it). -/
+def startWorker (deadlineMs : Option Nat) : App (Option Worker.ClientApp.Session × String) := do
+  if (← App.getEnv .viewerWorker) == some "0" then
     return (none, "pages render in this process (SAFEPDF_VIEWER_WORKER=0)")
-  let exe ← workerExe
-  if !(← exe.pathExists) then
+  let (exe, found) ← App.perform .workerFound
+  if !found then
     return (none, s!"no document worker at {exe}: pages render in this process")
   let deadlineMs := deadlineMs.getD workerDeadlineMs
-  let ses ← Worker.Session.start { exe, limits, deadlineMs, start := ← workerStart }
+  let ses ← Worker.ClientApp.Session.start { limits, deadlineMs, start := ← workerStart }
   return (some ses, "")
 
 /-- Parses a window size `WxH` (`SAFEPDF_VIEWER_GEOMETRY`), each side 200–10000 pixels. -/
@@ -6598,90 +6691,100 @@ SAFEPDF_VIEWER_GEOMETRY=WxH: initial window size (default 1200x960).
 SAFEPDF_VIEWER_VIEW=single|continuous|facing|continuous-facing: view mode of files without
 /PageLayout (facing: odd spreads; View menu: Page/Vertical Scrolling, No/Odd/Even Spreads)."
 
-/-- Runs the viewer with `init` run once the window is built, after the file named in `args`,
-if any.
-When neither opened anything, the window asks for a file (`tk_getOpenFile`, not in a smoke
-run). `hooks` are the test hooks (`Hooks`): empty in the shipped `viewer`. Exit codes: 0 after
-the window closes; 2 usage error; 3 Tk failed to start (no display, missing Tk). -/
-def mainWith (args : List String) (init : IO.Ref State → IO Unit) (hooks : Hooks := {}) :
-    IO UInt32 := do
+/-- Builds the window (the constant setup script, platform keys, icon, menus, toolbar) and
+reads its first size and the start-up settings (`SAFEPDF_VIEWER_GEOMETRY`,
+`SAFEPDF_VIEWER_VIEW`). -/
+def buildWindow (st : IO.Ref State) (hooks : Hooks) (smoke : Bool) : App Unit := do
+  discard <| script setupScript
+  -- Task 9.r3: keys and labels for the platform (Command on macOS), then the icon. A
+  -- smoke run can ask for the aqua mapping on X11 (`Hooks.forceAqua`).
+  let ws ← script "tk windowingsystem"
+  let plat := if hooks.forceAqua then .aqua else Menu.Platform.ofWindowingSystem ws
+  App.setRef platformRef plat
+  setIcon
+  buildMenus
+  buildToolbar
+  discard <| script (Menu.platformScript plat)
+  if let some g ← App.getEnv .viewerGeometry then
+    if let some (w, h) := parseGeometry g then
+      discard <| run ["wm", "geometry", ".", s!"{w}x{h}"]
+  if smoke then discard <| run ["set", "::safepdf::autoConfirm", "1"]
+  -- The initial view mode (task 9.3).
+  if let some v ← App.getEnv .viewerView then
+    if let some (sc, sp) := View.viewModeOf v then
+      App.modifyRef st ({ · with scroll := sc, spread := sp, defaultView := (sc, sp) })
+      discard <| run ["set", Menu.scrollVar, sc.key]
+      discard <| run ["set", Menu.spreadVar, sp.key]
+      discard <| run ["set", "::safepdf::continuous", if sc == .vertical then "1" else "0"]
+  showViewChoice (← App.getRef st) false
+  if (← script "tk windowingsystem") == "aqua" then App.modifyRef st ({ · with stipple := false })
+  -- Screen scale (pixels per point), kept in [1/2, 8].
+  if let some sc := View.parseDecimal (← script "tk scaling") then
+    App.modifyRef st ({ · with scaling := max (1 / 2) (min 8 sc) })
+  -- Lay the window out so that the first render uses the real canvas size.
+  discard <| script "update"
+  let w ← script "winfo width .c"
+  let h ← script "winfo height .c"
+  if let (some w, some h) := (w.toNat?, h.toNat?) then
+    if w ≥ 2 && h ≥ 2 then App.modifyRef st ({ · with canvasW := w, canvasH := h })
+
+/-- **The viewer as an `App` program** (task 17.4b; `apps/SafePdfViewer.lean` runs it with
+`Run.run Run.Tk.backend {args}`). Startup: Tk (`Op.uiInit`), the substitute fonts (the
+startup exception `Op.startupFonts`, `Fonts.substFontsApp`), the worker session, the state
+reference and the event handler (`Op.uiSetHandler`, which ends the startup phase); then the
+window, the file named in `args` (its command-line grant, `Op.cliGrant`), and the Tk event loop
+(`Op.uiMainLoop`), whose callbacks are `safeHandle`. When nothing was opened the window asks
+for a file (the open dialog, not in a smoke run). `hooks` are the test hooks (`Hooks`): empty in
+the shipped `viewer`. Exit codes: 0 after the window closes; 2 usage error; 3 Tk failed to start
+(no display, missing Tk). -/
+def program (args : List String) (hooks : Hooks := {}) : App UInt32 := do
   let file ← match args with
     | [] => pure none
-    | ["--help"] | ["-h"] => IO.println (usage ++ hooks.usage); return 0
+    | ["--help"] | ["-h"] => App.println (usage ++ hooks.usage); return 0
     | [f] => pure (some f)
-    | _ => IO.eprintln (usage ++ hooks.usage); return 2
-  try
-    -- Task 8.7/17.6: `Shim.init` also deletes `send`, `exec` and `socket` (the belt), before
-    -- any event loop runs (Tk handles incoming sends only there).
-    Shim.init
-  catch e =>
-    IO.eprintln s!"viewer: cannot start Tk: {e}"
+    | _ => App.eprintln (usage ++ hooks.usage); return 2
+  -- Task 8.7/17.6: `uiInit` also deletes `send`, `exec` and `socket` (the belt), before any
+  -- event loop runs (Tk handles incoming sends only there).
+  let tk ← App.tryCatch (do App.perform .uiInit; pure none) fun e => pure (some e)
+  if let some e := tk then
+    App.eprintln s!"viewer: cannot start Tk: {e}"
     return 3
   let smokeDir := hooks.smoke.map (·.1)
   let smokeMode := (hooks.smoke.map (·.2)).getD ""
-  let subst ← Fonts.loadSubstFonts limits
+  let subst ← Fonts.substFontsApp limits
   -- Task 8.8: an event waits at most 100 ms for the renders of the pages it shows; in smoke
   -- mode until they are done (the steps look at the pages at once), except in the `async` test.
   let syncWaitMs := if smokeDir.isNone || smokeMode == "async" then
     some (if smokeMode == "async" then 0 else 100) else none
   let (worker, workerNote) ← startWorker hooks.workerDeadlineMs
-  let st ← IO.mkRef ({ smokeDir, smokeMode, subst, syncWaitMs, worker, workerNote } : State)
-  Shim.setEmitHandler (safeHandle hooks st)
-  try
-    discard <| Shim.eval setupScript
-    -- Task 9.r3: keys and labels for the platform (Command on macOS), then the icon. A
-    -- smoke run can ask for the aqua mapping on X11 (`Hooks.forceAqua`).
-    let forced := hooks.forceAqua
-    let ws ← Shim.eval "tk windowingsystem"
-    let plat := if forced then .aqua else Menu.Platform.ofWindowingSystem ws
-    platformRef.set plat
-    setIcon
-    buildMenus
-    buildToolbar
-    discard <| Shim.eval (Menu.platformScript plat)
-    if let some g ← IO.getEnv "SAFEPDF_VIEWER_GEOMETRY" then
-      if let some (w, h) := parseGeometry g then
-        discard <| run ["wm", "geometry", ".", s!"{w}x{h}"]
-    if smokeDir.isSome then discard <| run ["set", "::safepdf::autoConfirm", "1"]
-    -- The initial view mode (task 9.3).
-    if let some v ← IO.getEnv "SAFEPDF_VIEWER_VIEW" then
-      if let some (sc, sp) := View.viewModeOf v then
-        st.modify ({ · with scroll := sc, spread := sp, defaultView := (sc, sp) })
-        discard <| run ["set", Menu.scrollVar, sc.key]
-        discard <| run ["set", Menu.spreadVar, sp.key]
-        discard <| run ["set", "::safepdf::continuous", if sc == .vertical then "1" else "0"]
-    showViewChoice (← st.get) false
-    if (← Shim.eval "tk windowingsystem") == "aqua" then st.modify ({ · with stipple := false })
-    -- Screen scale (pixels per point), kept in [1/2, 8].
-    if let some sc := View.parseDecimal (← Shim.eval "tk scaling") then
-      st.modify ({ · with scaling := max (1 / 2) (min 8 sc) })
-    -- Lay the window out so that the first render uses the real canvas size.
-    discard <| Shim.eval "update"
-    let w ← Shim.eval "winfo width .c"
-    let h ← Shim.eval "winfo height .c"
-    if let (some w, some h) := (w.toNat?, h.toNat?) then
-      if w ≥ 2 && h ≥ 2 then st.modify ({ · with canvasW := w, canvasH := h })
-  catch e =>
-    IO.eprintln s!"viewer: cannot build the window: {e}"
+  let init : State := { smokeDir, smokeMode, subst, syncWaitMs, worker, workerNote }
+  let st ← match hooks.state with
+    | some r => do App.setRef r init; pure r
+    | none => App.mkRef init
+  App.perform (.uiSetHandler (safeHandle hooks st))
+  let built ← App.tryCatch (do buildWindow st hooks smokeDir.isSome; pure none)
+    fun e => pure (some e)
+  if let some e := built then
+    App.eprintln s!"viewer: cannot build the window: {e}"
     return 3
-  if let some f := file then guarded (openFile st f)
-  guarded (init st)
-  if (← st.get).path.isNone then
+  if let some f := file then
+    guarded do openFile st (← App.perform (.cliGrant f false))
+  if (← App.getRef st).path.isNone then
     setStatus (← keyText "No file. Press Ctrl+O or Open... to choose a PDF.")
     if smokeDir.isNone then discard <| run startupOpenCmd
   guarded (syncMenus st)
   if smokeDir.isSome then discard <| run ["after", "300", "::safepdf::emit smoke"]
-  Shim.mainLoop
+  App.perform .uiMainLoop
   -- Task 12.2c: the worker is killed with the window (waited for at most 2 s).
-  if let some w := (← st.get).worker then w.shutdown
+  if let some w := (← App.getRef st).worker then w.shutdown
   return 0
 
-/-- Runs the viewer (`mainWith` without an `init`, with the test hooks `hooks`, empty in the
-shipped `viewer`): opens the file named in `args`, else asks for one. Exits the process as soon
-as the window is closed (task 8.8): a page render still running on a worker thread cannot be
+/-- Runs the viewer (`program`, with the test hooks `hooks`, empty in the shipped `viewer`):
+opens the file named in `args`, else asks for one. Exits the process as soon as the window is
+closed (task 8.8: `Op.exit`): a page render still running on a worker thread cannot be
 interrupted, and the Lean runtime would wait for it. -/
-def main (args : List String) (hooks : Hooks := {}) : IO UInt32 := do
-  let code ← mainWith args (fun _ => pure ()) hooks
-  IO.Process.exit (if code > 255 then 1 else code.toUInt8)
+def main (args : List String) (hooks : Hooks := {}) : App UInt32 := do
+  let code ← program args hooks
+  App.exit (if code > 255 then 1 else code.toUInt8)
 
 end SafePdf.Shell.App.Viewer

@@ -511,7 +511,7 @@ def smokeM9 (st : IO.Ref State) (dir : String) : IO Unit := do
   out := out.push s!"saved-status: {← k.status}"
   discard <| run [".menubar.file", "invoke", Menu.Cmd.close.label]
   out := out.push s!"closed: {(← st.get).doc.isNone} {(← st.get).marks.marks.size} {← run ["wm", "title", "."]}"
-  openFile st target
+  openPath st target
   choose "Page Fit"
   let s1 ← st.get
   out := out.push s!"reopened: {s1.path == some target} {s1.marks.marks.size} {s1.marks.saved.length} {s1.marks.dirty} {← k.star}"

@@ -306,6 +306,9 @@ partial def runPrim {α : Type} (c : Ctx) : Op α → IO α
     readExact (IO.FS.Stream.ofHandle p.child.stdout) n presize
   | .workerPoll w => do (← c.worker w).exited?
   | .workerKill w => do (← c.worker w).kill
+  | .workerFound => do
+    let exe ← c.backend.workerExe
+    return (exe.toString, ← exe.pathExists)
   | .readStdin n => do (← c.backend.stdin).read n.toUSize
   | .writeStdout b fl => do
     let s ← c.backend.stdout
@@ -338,6 +341,8 @@ partial def runPrim {α : Type} (c : Ctx) : Op α → IO α
   | .awaitAny t ts => IO.waitAny (t :: ts) (by simp)
   | .poll t => IO.hasFinished t
   | .cancel t => IO.cancel t
+  | @Op.newPromise _ _ => IO.Promise.new
+  | .resolve p a => p.resolve a
 end
 
 /-- A fresh interpreter context. -/

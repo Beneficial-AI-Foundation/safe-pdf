@@ -1,7 +1,6 @@
 import SafePdf.Shell.Fonts
 import SafePdf.Shell.Effect
 import SafePdf.Shell.Worker.Protocol
-import SafePdf.Shell.Worker.Stream
 
 /-!
 # Document worker: frame I/O shared by the worker and the client (task 12.2a)
@@ -9,8 +8,8 @@ import SafePdf.Shell.Worker.Stream
 Plan.md §6 Phase 12 ("Restricted, stoppable document worker"); since task 17.2 also
 Plan.md §6 "Phase 17 — Capability theorems". Reading and writing the frames of
 `SafePdf.Shell.Worker.Protocol`: the worker's side as `App` programs over `Op.readStdin` /
-`Op.writeStdout` (`stdinFrame`, `stdoutWrite`; no raw `IO`), the viewer's side on a raw stream
-in `SafePdf.Shell.Worker.Stream` (until task 17.4b ports the client). Reading
+`Op.writeStdout` (`stdinFrame`, `stdoutWrite`; no raw `IO`), the viewer's side as `App`
+programs over `Op.workerSend`/`Op.workerRecv` in `SafePdf.Shell.Worker.ClientApp` (task 17.4b). Reading
 is exactly `Protocol.decodeFrame` split into its two steps — the 4-byte header
 (`Protocol.readHeader`, checked against the cap **before** any payload byte is read, so an
 over-long header costs nothing) and then the payload (`Protocol.decodeBody`).

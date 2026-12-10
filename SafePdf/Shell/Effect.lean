@@ -242,6 +242,9 @@ structure ChoiceSpec where
   buttons : List (String × String)
   /-- The key that authorizes writing into the target. -/
   grantKey : String
+  /-- Which of the program's questions this is (e.g. `yesno`: a two-button message box); a
+  backend may render it its own way. -/
+  kind : String := ""
   deriving Repr
 
 /-- The substitute-font search (`Fonts.SearchConfig`, `Worker.workerFaces`). -/
@@ -329,6 +332,8 @@ inductive Op : Type → Type 1 where
   | workerPoll (w : WorkerId) : Op (Option UInt32)
   /-- Kill (unless exited) and reap the worker; its exit status. -/
   | workerKill (w : WorkerId) : Op (Option UInt32)
+  /-- Where our worker executable is and whether it exists (nothing else is asked about it). -/
+  | workerFound : Op (String × Bool)
   /-- One read of at most `n` bytes from stdin (empty at end of input). -/
   | readStdin (n : Nat) : Op ByteArray
   /-- Write to stdout (and flush). -/
@@ -374,6 +379,10 @@ inductive Op : Type → Type 1 where
   | poll {α : Type} (t : Task α) : Op Bool
   /-- Request cancellation of a task. -/
   | cancel {α : Type} (t : Task α) : Op Unit
+  /-- A new promise (its task: `IO.Promise.result?`). -/
+  | newPromise {α : Type} [Nonempty α] : Op (IO.Promise α)
+  /-- Resolve a promise. -/
+  | resolve {α : Type} (p : IO.Promise α) (a : α) : Op Unit
 
 /-- **A program**: a deep embedding, so a `bind` never re-traverses its left side. -/
 inductive App : Type → Type 1 where
@@ -427,14 +436,15 @@ def Op.cap {α : Type} : Op α → Capability
   | .query .. => .fsMeta
   | .askOpen _ | .askSave _ | .askChoice .. | .uiInit | .tcl _ | .tclScript _ | .photoPut ..
   | .uiSetHandler _ | .uiMainLoop | .uiQuit => .ui
-  | .workerSpawn _ | .workerSend .. | .workerRecv .. | .workerPoll _ | .workerKill _ => .worker
+  | .workerSpawn _ | .workerSend .. | .workerRecv .. | .workerPoll _ | .workerKill _
+  | .workerFound => .worker
   | .readStdin _ | .writeStdout .. | .writeStderr .. => .stdio
   | .monoNanos | .sleep _ => .clock
   | .randomBytes _ => .random
   | .getEnv _ | .cliGrant .. => .env
   | .exit _ | .endStartup | .selfEnvCount | .selfFence .. | .selfConfine | .selfArmCpu
   | .newRef _ | .getRef _ | .setRef .. | .modifyGetRef .. | .fork .. | .await _ | .awaitAny ..
-  | .poll _ | .cancel _ => .lifecycle
+  | .poll _ | .cancel _ | @Op.newPromise _ _ | .resolve .. => .lifecycle
 
 /-- **No operation uses a camera.** -/
 theorem no_camera : ∀ {α : Type} (o : Op α), o.cap ≠ .camera := by
@@ -672,6 +682,7 @@ def Op.label {α : Type} : Op α → String
   | .workerRecv w n _ => s!"workerRecv {w.id} {n}"
   | .workerPoll w => s!"workerPoll {w.id}"
   | .workerKill w => s!"workerKill {w.id}"
+  | .workerFound => "workerFound"
   | .readStdin n => s!"readStdin {n}"
   | .writeStdout b _ => s!"writeStdout {b.size}"
   | .writeStderr b _ => s!"writeStderr {b.size}"
@@ -694,6 +705,8 @@ def Op.label {α : Type} : Op α → String
   | .awaitAny .. => "awaitAny"
   | .poll _ => "poll"
   | .cancel _ => "cancel"
+  | @Op.newPromise _ _ => "newPromise"
+  | .resolve .. => "resolve"
 
 /-- A printable form of a result (`_` where it is not data worth comparing). -/
 def Op.retLabel : {α : Type} → Op α → α → String
@@ -820,10 +833,10 @@ def Policy.refusalError (why : String) : IO.Error :=
 skip the monitor for them when it does not record (`passive_transparent`). -/
 def Op.passive {α : Type} : Op α → Bool
   | .uiInit | .photoPut .. | .uiMainLoop | .uiQuit | .workerSpawn _ | .workerSend ..
-  | .workerRecv .. | .workerPoll _ | .workerKill _ | .readStdin _ | .writeStdout ..
+  | .workerRecv .. | .workerPoll _ | .workerKill _ | .workerFound | .readStdin _ | .writeStdout ..
   | .writeStderr .. | .monoNanos | .sleep _ | .randomBytes _ | .exit _ | .selfEnvCount
   | .selfFence .. | .selfArmCpu | .newRef _ | .getRef _ | .setRef .. | .modifyGetRef ..
-  | .fork .. | .await _ | .awaitAny .. | .poll _ | .cancel _ => true
+  | .fork .. | .await _ | .awaitAny .. | .poll _ | .cancel _ | @Op.newPromise _ _ | .resolve .. => true
   | _ => false
 
 /-- A passive operation is allowed in every state and changes nothing. -/

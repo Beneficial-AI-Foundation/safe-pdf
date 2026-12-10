@@ -1388,7 +1388,9 @@ links. Continuous scrolling: see *View modes (9.3)*.
 | File | Role |
 |---|---|
 | `c/tk_shim.c` | Tcl interpreter, Tk init, `::safepdf::emit` → Lean callback, `Tk_PhotoPutBlock` from an RGBA `ByteArray`, event loop. Adapted from bib-lean's `c/tk_shim.c`. |
-| `SafePdf/Shell/App/Shim.lean` | `@[extern]` bindings and the exported dispatcher `safepdf_gui_dispatch`. Only the `viewer` executable may import it. |
+| `SafePdf/Shell/App/Shim.lean` | `@[extern]` bindings and the exported dispatcher `safepdf_gui_dispatch`. Only the `viewer` executable may import it; since task 17.4b only the interpreter's Tk backend (`SafePdf/Shell/Run/Tk.lean`) calls them. |
+| `SafePdf/Shell/Run/Tk.lean` | The Tk backend of the interpreter (task 17.4b): `Run.Backend` filled from the shim (Tcl eval, photos, the emit handler, the event loop), the file and choice dialogs (`Op.askOpen`/`askSave`/`askChoice`, rendered by the viewer's `::safepdf::ask*`/`choose` procs), `file writable` and the permission copy of an atomic write. An interpreter module: raw IO allowed. |
+| `SafePdf/Shell/App/Ops.lean` | One-operation `App` helpers with the names of the `IO` functions they replace (`App.getRef`, `App.asTask`, `App.monoNanosNow`, …). |
 | `SafePdf/Shell/App/Tcl.lean`, `TclLemmas.lean` | Tcl scripts as data and the proof that `Tcl.quote` is injection-free (`parseWordStr_quote`, `parseScript_render`, …). Copied from bib-lean `BibLean/Gui/Tcl.lean` + `Tcl/Lemmas.lean`. Built by default (lib `SafePdfApp`). |
 | `SafePdf/Shell/App/View.lean` | Tk-free viewing logic with `#guard` checks: zoom modes/steps/cap, C2 re-anchoring (`reanchor`, `reanchor_self`), Tcl number parsing, wheel scrolling across pages (`wheelStep`, `wheelPages`, 9.2, 9.r1), view modes (9.3: spreads, paging by spread, page layout, visible and wanted pages, page at a point, scroll positions, fit box; theorems `mem_spreadPages`, `nextPage_spread`, `stack_pairwise`), the LRU page cache. |
 | `SafePdf/Shell/App/Select.lean` | Tk-free selection and search logic with `#guard` checks: glyph cells in reading order (`cellsOf`, text equal to `Text.layout`'s), boxes, nearest glyph, drag range, word, copy text, highlight boxes, normalised search with hits mapped back to glyphs (`findAll_sound`). Lib `SafePdfApp`. |
@@ -1401,8 +1403,9 @@ links. Continuous scrolling: see *View modes (9.3)*.
 | `SafePdf/Core/Doc/OpenSettings.lean` | The document's open settings (task 9.r8; pure, total, verified-core rules): `/PageLayout`, `/PageMode`, `/OpenAction` as a destination or GoTo only, `/ViewerPreferences`, `/Info /Title`; the zoom of a fit, the outline rule; theorems `read_dest_page`, `titleOf_le`, `zoomOf_percent_bounds`; | `SafePdf/Core/Doc/Attachments.lean` | Embedded files (task 9.r10; pure, total, bounded): the `/EmbeddedFiles` tree and `/FileAttachment` annotations, sanitized names and default file names, sizes, MIME types, dates, decoding under the limits; theorems `list_entries_le`, `clean_safe`, `clean_length_le`, `fileNameOf_noSlash`, `decode_size_le`; tests `Tests/Attachments.lean`. |
 | `SafePdf/Shell/App/Attach.lean` | Tk-free attachments-panel model with `#guard` checks: size column, tooltip, status text, refused save targets, the icon under a click (task 9.r10). |
 | `SafePdf/Shell/App/Sidebar.lean` | Tk-free sidebar model with `#guard` checks: the panel list and switcher buttons per content, the panel opened by page mode and by the toggle (9.r8, 9.r9), thumbnail sizes, layout, lazy band, eviction and keyboard steps (9.r9), the layers tree from `/Order`, checkbox states, locked rows and toggling (9.r11b), tree rows (parents, ancestors, children), open/closed state, visible rows, triangles, indentation (task 9.7). |
-| `SafePdf/Shell/App/Viewer.lean` | State, menubar, toolbar and sidebar (built from the models), page layout on the canvas (9.3: slots, per-page photos, deferred rendering), scrolling/zoom/rotation/view-mode handlers, prefetch, selection/copy/search handlers and highlights, outline panel, link hover/activation, history, go-to bar; the test-hook seam `Viewer.Hooks` (task 17.4a), empty in the shipped viewer. |
-| `SafePdf/Shell/App/Main.lean` | `main` of the `viewer` executable. |
+| `SafePdf/Shell/App/Viewer.lean` | State, menubar, toolbar and sidebar (built from the models), page layout on the canvas (9.3: slots, per-page photos, deferred rendering), scrolling/zoom/rotation/view-mode handlers, prefetch, selection/copy/search handlers and highlights, outline panel, link hover/activation, history, go-to bar; the test-hook seam `Viewer.Hooks` (task 17.4a), empty in the shipped viewer. Since task 17.4b an `App` program (`Viewer.program`). |
+| `SafePdf/Shell/App/Main.lean` | The `viewer` executable's program; `apps/SafePdfViewer.lean`'s `main` runs it with `Run.run Run.Tk.backend {args}` (task 17.4b). |
+| `SafePdf/Shell/Worker/ClientApp.lean` | The document-worker session as an `App` program over `Op.workerSpawn/Send/Recv/Poll/Kill` (task 17.4b; the `IO` client `Worker/Client.lean` stays for the macOS FFI, `worker-probe` and the worker tests). |
 | `SafePdf/Shell/App/Smoke/*.lean` | The smoke drivers (`Viewer.Smoke.smoke*`, task 17.4a: moved out of `Viewer.lean`) and `Smoke/Main.lean`: the test hooks read from the environment (`hooksOfEnv`) and `main` of the test executable `viewer-test` (`apps/SafePdfViewerTest.lean`). Never part of the shipped `viewer`. |
 
 **No data in script text.** Every Tcl command that carries data (file names, error text,
@@ -1471,6 +1474,36 @@ inputs only trigger UI actions (`WM_DELETE_WINDOW` → Quit, which asks about un
 synthetic key events), and clipboard/selection requests from other clients only read data.
 The smoke test's `lockdown` case checks all of this from a second interpreter on the display.
 
+**The viewer as an `App` program** (task 17.4b, Plan.md §6 "Phase 17 — Capability
+theorems"). The shipped `viewer`'s `main` is `Run.run Run.Tk.backend {args} (Viewer.main
+args)`: every effect of the viewer is an `Op` checked by the reference monitor
+(`Effect.Policy.check`) before the interpreter performs it, and the capability scan
+(`scripts/capscan.lean`) has an empty allowlist. Startup: `uiInit` (Tk and the belt), the
+substitute fonts (`Fonts.substFontsApp`: the startup exception `startupFonts`), the worker
+session (`Worker.ClientApp`), the state reference (`newRef`; `IO.Ref State` as before) and
+`uiSetHandler`, which ends the startup phase; then the window, the file named on the command
+line (`cliGrant path false`), and `uiMainLoop`, whose callbacks are `safeHandle`. Files are
+touched only through **grants**: Open… and Import annotations… read the open dialog's answer
+(`askOpen`); Save As…, Export annotations… and Save attachment as… write the save dialog's
+answer (`askSave`, which also grants the name with the type's extension added); Save into the
+opened file needs the overwrite question (or the unsaved-changes prompt) answered through
+`askChoice` with the opened file's grant as target, which mints a `confirmed` writable grant
+kept for the session's later saves (`State.ownGrants`); the reopen after a save reads through
+the grant it wrote with. Writes are `writeFileAtomic` (temporary sibling, read-back,
+permissions kept, rename: one primitive, no delete in the trace); the changed-on-disk check
+reads the opened file's grant; metadata questions (`query`: exists, folder, writable, resolved
+name) name only granted paths and their folders. `file writable`/`file attributes` are no
+longer in the program's Tcl stream (they are the backend's `writable`/`copyMode`). Data words
+next to deeply scanned commands go through a variable: the window title (`setTitle`:
+`set ::safepdf::title …`, then the constant `wm title . $::safepdf::title`) and the clipboard
+text; a data word equal to a refused word (a copied word `open`) is sent as character codes to
+the constant proc `::safepdf::setCodes` (`Viewer.setVar`). A data word equal to `open`, `file`,
+`exec`, `socket` or `send` in any other command (e.g. an outline title that is exactly
+`open`) is still refused by the monitor: the event's handler shows the refusal in the status
+line. Clock, randomness (the IV seed: `randomBytes`), environment (the fixed `EnvKey` set),
+tasks (`fork`/`await`/`poll`) and promises (`newPromise`/`resolve`, added for the worker
+session) are ops too; the PDF date of a save comes from Tcl's `clock seconds`.
+
 **Threads.** The shim's interpreter is used only from the thread running Lean's `main`. On
 macOS (Cocoa must run on the main thread) the shim sets `LEAN_MAIN_USE_THREAD=0` from a
 constructor, as bib-lean does; on Linux Lean's `main` keeps its large-stack thread.
@@ -1504,6 +1537,19 @@ and smoke case `17.4a shipped viewer` checks the shipped `viewer` from outside: 
 variable names in its binary (task 17.6: on macOS too, and neither the background-mode
 variables), none in its usage text, and under `SAFEPDF_VIEWER_SMOKE` it
 runs no step and keeps running.
+
+**Smoke steps and the monitor** (task 17.4b). `viewer-test` runs the same `Viewer.program`
+in an interpreter context it keeps (`Smoke.liveCtx`, with a backend whose event handler runs
+the smoke step before the viewer's handler on a `smoke` event); the smoke steps stay raw `IO`
+and call viewer functions through `MonadLift App IO` in that context, so every operation they
+cause passes the same monitor. Files are opened and imported through the viewer's own dialogs,
+answered by `::safepdf::autoPath` (`Smoke.openPath`, `Smoke.importPath`), so the grants are
+minted as for a user. At exit `viewer-test` reports the monitor's refusal count and checks
+that a forged grant (a read claimed to be an open dialog's answer) is refused
+(`Smoke.refusalReport`, appended to `$SAFEPDF_SMOKE_REFUSALS`; `SAFEPDF_SMOKE_TRACE=1`
+records the run and prints the refused operations). Smoke case `17.4b zero refusals` requires
+every run to report `refusals 0 forged refused`; `scripts/viewer-corpus.sh` has the same
+threshold (`zero_refusals`).
 
 Builds `viewer`, `viewer-test` and `worker`, then runs `viewer-test` with `SAFEPDF_VIEWER_SMOKE=DIR` (on Linux: uses `$DISPLAY` when
 an X server answers, else `xvfb-run -a`; on macOS see below). It ends with a summary: cases
