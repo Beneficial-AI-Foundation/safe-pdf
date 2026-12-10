@@ -125,12 +125,7 @@ outside `SafePdf.Shell.Run`, one per line, with the task that ports them to the 
 An entry whose module no longer violates is reported as stale and fails the scan. -/
 def allowlist : List (Name × String) := [
   -- ALLOWLIST-BEGIN (one module per line: module, task that removes it; -- count (executables))
-  (`SafePdf.Shell.App.Save, "17.4b"),               -- 10 (viewer)
-  (`SafePdf.Shell.App.Shim, "17.4b"),               -- 4 (viewer)
-  (`SafePdf.Shell.App.Viewer, "17.4a/17.4b"),       -- 125 (viewer)
-  (`SafePdf.Shell.App.Xfdf, "17.4b"),               -- 1 (viewer)
-  (`SafePdf.Shell.Worker.Client, "17.4b"),          -- 17 (viewer)
-  (`SafePdf.Shell.Worker.Stream, "17.4b")           -- 1 (viewer; the client's readExact)
+  -- (empty since task 17.4b: every shipped executable reaches capability IO only through Run)
   -- ALLOWLIST-END
 ]
 

@@ -241,6 +241,9 @@ export SAFEPDF_SMOKE_BG
 
 work="$(mktemp -d)"
 tcl_log="$work/tcl-errors.log"
+# Task 17.4b: every `viewer-test` run appends its capability monitor's refusal count and a
+# forged-grant check here (`Viewer.Smoke.refusalReport`); case "17.4b zero refusals" checks it.
+export SAFEPDF_SMOKE_REFUSALS="$work/refusals.log"
 if [ -n "${SAFEPDF_SMOKE_KEEP:-}" ]; then
   echo "viewer-smoke: keeping the outputs in $work (SAFEPDF_SMOKE_KEEP)"
 else
@@ -3047,6 +3050,25 @@ rc=0
 echo "shipped viewer under SAFEPDF_VIEWER_SMOKE: exit $rc, files: $(ls -A "$work/out-shipped" | wc -l | tr -d ' ')"
 [ "$rc" = 124 ] || { echo "FAIL: the shipped viewer did not keep running under SAFEPDF_VIEWER_SMOKE (exit $rc)" >&2; fail=1; }
 [ -z "$(ls -A "$work/out-shipped")" ] || { echo "FAIL: the shipped viewer wrote smoke files" >&2; fail=1; }
+
+case_begin "17.4b zero refusals"
+# 17.4b. The viewer runs as an `App` program through the interpreter's reference monitor
+#     (Plan.md §6 "Phase 17 — Capability theorems"): every `viewer-test` run above reported its
+#     monitor's refusal count at exit — it must be 0 (the viewer only touches files the user
+#     chose, only Tcl the check allows) — and a forged grant (a read of a path no dialog named,
+#     claimed to be an open dialog's answer) issued afterwards must have been refused.
+runs=0; bad=0
+if [ -f "$SAFEPDF_SMOKE_REFUSALS" ]; then
+  runs=$(wc -l < "$SAFEPDF_SMOKE_REFUSALS" | tr -d ' ')
+  bad=$(grep -cv '^refusals 0 forged refused ' "$SAFEPDF_SMOKE_REFUSALS" || true)
+fi
+echo "zero refusals: $runs viewer-test runs reported, $bad with a refusal or an allowed forged grant"
+[ "$runs" -ge 30 ] || { echo "FAIL: only $runs viewer-test runs reported their monitor" >&2; fail=1; }
+if [ "$bad" != 0 ]; then
+  echo "FAIL: monitor refusals:" >&2
+  grep -v '^refusals 0 forged refused ' "$SAFEPDF_SMOKE_REFUSALS" | sed 's/^/  /' >&2
+  fail=1
+fi
 
 # Summary (task 10.11): cases passed / skipped (with the reason) / failed on this platform.
 case_end

@@ -130,7 +130,7 @@ def smokeSave (st : IO.Ref State) (dir : String) : IO Unit := do
   let wmDelete ← run ["wm", "protocol", ".", "WM_DELETE_WINDOW"]
   out := out.push s!"wm-delete: {wmDelete}"
   discard <| run ["set", "::safepdf::lastAsk", ""]
-  discard <| Shim.eval wmDelete
+  discard <| Run.Tk.eval wmDelete
   discard <| run ["update"]
   out := out.push s!"wm-close-cancel: {← run ["winfo", "exists", "."]} {(← st.get).doc.isSome} {(← st.get).marks.dirty} {(← k.lastAsk).startsWith "2 mark(s) on text.pdf are not saved. Save them before quitting?"}"
   -- 3. Ctrl+S: the first overwrite asks; Cancel writes nothing, Overwrite writes into the
@@ -178,12 +178,12 @@ def smokeSave (st : IO.Ref State) (dir : String) : IO Unit := do
   let saBytes ← IO.FS.readBinFile sa
   smokeNoteAt st 400 200 "discard me"
   out := out.push s!"dirty3: {(← st.get).marks.dirty} {← k.star}"
-  let mode ← run ["file", "attributes", sa, "-permissions"]
-  discard <| run ["file", "attributes", sa, "-permissions", "0444"]
+  let mode ← Run.Tk.cmd ["file", "attributes", sa, "-permissions"]
+  discard <| Run.Tk.cmd ["file", "attributes", sa, "-permissions", "0444"]
   discard <| run ["set", "::safepdf::lastAsk", ""]
   sendEvent ".c" "<Control-Key-s>"
   out := out.push s!"read-only: {(← k.status).startsWith "cannot save: saveas.pdf is read-only"} {(← IO.FS.readBinFile sa).data == saBytes.data} {(← st.get).marks.dirty} {(← k.lastAsk).isEmpty}"
-  discard <| run ["file", "attributes", sa, "-permissions", mode]
+  discard <| Run.Tk.cmd ["file", "attributes", sa, "-permissions", mode]
   -- 9. Changed on disk behind the viewer's back: refused, Save As… offered (Cancel).
   let tampered := saBytes ++ "% changed by another program\n".toUTF8
   IO.FS.writeBinFile sa tampered
@@ -435,25 +435,25 @@ def smokeXfdf (st : IO.Ref State) (dir : String) : IO Unit := do
   for m in (← st.get).marks.marks.toList do deleteMark st m.id
   out := out.push s!"removed: {(← st.get).marks.marks.size} {← k.px worldC}"
   -- 4. Import: the marks are back.
-  importXfdf st (some (file "marks.xfdf"))
+  importPath st (file "marks.xfdf")
   out := out.push s!"import-status: {← k.status}"
   out := out.push s!"imported: {← summary}"
   out := out.push s!"imported-px: {← k.px worldC} {← k.star}"
   -- 5. Again: nothing new.
-  importXfdf st (some (file "marks.xfdf"))
+  importPath st (file "marks.xfdf")
   out := out.push s!"reimport-status: {← k.status}"
   out := out.push s!"reimported: {← summary}"
   -- 6. Hostile and broken files: an error, nothing changed.
   for name in ["billion-laughs.xfdf", "xxe.xfdf", "undeclared-entity.xfdf", "missing.xfdf",
       "not-xfdf.xfdf"] do
     let before ← summary
-    importXfdf st (some (file name))
+    importPath st (file name)
     let refused := (← k.status).startsWith s!"cannot import {name}: "
     let same := before == (← summary)
     out := out.push s!"hostile {name}: {refused} {same} {← run ["winfo", "exists", "."]}"
     out := out.push s!"hostile-status {name}: {← k.status}"
   -- 7. Another tool's export (Acrobat style): 3 marks, 2 skipped.
-  importXfdf st (some (file "acrobat.xfdf"))
+  importPath st (file "acrobat.xfdf")
   out := out.push s!"acrobat-status: {← k.status}"
   out := out.push s!"acrobat: {(← st.get).marks.marks.size}"
   IO.FS.writeFile (file "xfdf.txt") ("\n".intercalate out.toList ++ "\n")

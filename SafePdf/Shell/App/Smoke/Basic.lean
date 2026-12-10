@@ -1,4 +1,5 @@
 import SafePdf.Shell.App.Viewer
+import SafePdf.Shell.Run.Tk
 
 /-!
 # Viewer smoke drivers: the event helpers and the text, toolbar, navigation, menubar, marks and bubble steps (task 17.4a)
@@ -8,11 +9,56 @@ steps of `scripts/viewer-smoke.sh`, moved out of `SafePdf.Shell.App.Viewer` so t
 `viewer` contains no test driver. Only the test executable `viewer-test`
 (`apps/SafePdfViewerTest.lean`, `SafePdf.Shell.App.Smoke.Main`) imports these modules; the
 dispatcher of the steps is `SafePdf.Shell.App.Viewer.Smoke.smoke`.
+
+Since task 17.4b the viewer is an `App` program run by the interpreter (`SafePdf.Shell.Run`).
+The smoke steps stay raw `IO` (test-only code, not scanned) and run the viewer's `App`
+functions **in the same interpreter context** as the running viewer (`liveCtx`, set by
+`viewer-test`'s `main`; the `MonadLift App IO` instance below), so every operation they cause
+goes through the same reference monitor, whose refusal count the run reports at its end.
+Files are opened, imported and saved through the viewer's dialogs answered by
+`::safepdf::autoPath` (`withAutoPath`), so the grants are minted as for a user.
 -/
 
 namespace SafePdf.Shell.App.Viewer.Smoke
 
 open SafePdf.Shell
+open SafePdf.Shell.Effect (App Grant)
+
+/-- The running viewer's interpreter context (`viewer-test`'s `main` sets it before the
+program starts). -/
+initialize liveCtx : IO.Ref (Option Run.Ctx) ← IO.mkRef none
+
+/-- Runs a viewer `App` function from a smoke step, in the running viewer's interpreter context
+(its monitor, its workers). -/
+def inViewer {α : Type} (p : App α) : IO α := do
+  match ← liveCtx.get with
+  | some c => c.run p
+  | none => throw (IO.userError "viewer-test: no interpreter context")
+
+instance : MonadLift App IO := ⟨inViewer⟩
+
+/-- The monitor's refusal count of the running viewer so far. -/
+def refusals : IO Nat := do
+  match ← liveCtx.get with
+  | some c => return (← c.state.get).mon.refusals
+  | none => return 0
+
+/-- Runs `act` with the viewer's dialogs answered by `path` (`::safepdf::autoPath`), restoring
+the previous answer afterwards. -/
+def withAutoPath {α : Type} (path : String) (act : IO α) : IO α := do
+  let old ← inViewer (run ["set", "::safepdf::autoPath"])
+  discard <| inViewer (run ["set", "::safepdf::autoPath", path])
+  try act finally discard <| inViewer (run ["set", "::safepdf::autoPath", old])
+
+/-- Opens the file `path` as a user would (the open dialog, answered by `withAutoPath`; no
+unsaved-marks question), `keepView` as `openFile`. -/
+def openPath (st : IO.Ref State) (path : String) (keepView : Bool := false) : IO Unit :=
+  withAutoPath path do discard <| inViewer (openChosen st keepView)
+
+/-- XFDF import of `path` through the import dialog (`importXfdf`, answered by
+`withAutoPath`). -/
+def importPath (st : IO.Ref State) (path : String) : IO Unit :=
+  withAutoPath path (inViewer (importXfdf st))
 open SafePdf.Core.Doc (Doc)
 open SafePdf.Core.Raster (Clip.Image)
 open SafePdf.Core.Raster.Geom (Pt Box rotAdd toPage toScreen)
