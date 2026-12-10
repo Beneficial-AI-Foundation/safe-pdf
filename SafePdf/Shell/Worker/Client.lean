@@ -492,6 +492,20 @@ def Session.submit (s : Session) (doc : Nat) (req : Protocol.Request) (prio : Na
   Session.wakeUp wake
   return (id, p.resultD .cancelled)
 
+/-- **Queues a region request** (task 16.11, issue #38): the window `(x, y, w, h)` of page
+`page` (page-image pixels, `App.View.tilesFor`'s tiles) rendered at `zoom` with `rot` extra
+quarter turns under `oc`, for document `doc` with priority `prio` — a render in every other
+respect (the same queue, priorities, cancellation, preemption and deadline; `Session.cancel`
+and `Session.raise` take its id). `none` without queueing when the window is empty or above
+`Protocol.maxRegionPixels` (`Protocol.Request.region?`); the worker refuses a window past the
+page. The caller reserves its work as for an image, `App.Budget.workBytes w h`. -/
+def Session.submitRegion (s : Session) (doc page : Nat) (zoom : Rat) (rot : Nat)
+    (oc : Option Core.Doc.OptionalContent.State) (x y w h prio : Nat) :
+    IO (Option (Nat × Task Reply)) :=
+  match Protocol.Request.region? page zoom rot oc x y w h with
+  | none => pure none
+  | some req => some <$> s.submit doc req prio
+
 /-- **Cancels** request `id`: dropped if still queued, killed after `preemptMs` if in flight. -/
 def Session.cancel (s : Session) (id : Nat) : IO Unit :=
   s.state.modify fun st =>

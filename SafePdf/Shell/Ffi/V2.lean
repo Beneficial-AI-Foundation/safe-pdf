@@ -28,6 +28,11 @@ the handle before each call.
   (`docs/viewer.md`: "the parse the GUI keeps for layout, page labels, open settings,
   attachments, the layers panel and Save"), they are computed from the in-process parse on a
   dedicated Lean task and delivered the same way. Their priority is ignored.
+* **Regions** (task 16.11, issue #38). `submitRegion` (`safepdf_doc_render_region`) queues a
+  `renderRegion` request — the window `(x, y, w, h)` of a page in page-image pixels, the
+  tiles of `safepdf_view_tiles` — with the render's priorities, cancellation, deadline and
+  image delivery (kind `region`). An empty window or one above `maxRegionPixels` is delivered
+  as an error without being queued; the worker refuses a window past the page.
 * **Delivery.** Every accepted request is delivered **exactly once** (`deliver`): OK with its
   blob, an error with its text, or cancelled. Worker requests are delivered from a task mapped
   over the session's reply (`IO.mapTask`); in-process ones from their own task. The tasks are
@@ -100,16 +105,19 @@ opaque deliver (token : USize) (status : UInt8) (msg : @& String) (blob : @& Byt
 /-- The kinds of request (`safepdf_core.c` passes the number). -/
 inductive Kind where
   | render | pageIndex | links | outline | labels | attachments | attachmentBytes | layers
+  /-- Task 16.11: a window of a page (`safepdf_doc_render_region`), answered by an image. -/
+  | region
   deriving DecidableEq, Repr
 
 /-- The kind of a C kind number. -/
 def Kind.ofNat? : Nat → Option Kind
   | 0 => some .render | 1 => some .pageIndex | 2 => some .links | 3 => some .outline
   | 4 => some .labels | 5 => some .attachments | 6 => some .attachmentBytes | 7 => some .layers
+  | 8 => some .region
   | _ => none
 
-#guard (List.range 9).map (fun n => (Kind.ofNat? n).isSome) ==
-  [true, true, true, true, true, true, true, true, false]
+#guard (List.range 10).map (fun n => (Kind.ofNat? n).isSome) ==
+  [true, true, true, true, true, true, true, true, true, false]
 
 /-- What is delivered: status (0 OK, 1 error, 2 cancelled), message, blob, image size. -/
 structure Out where
@@ -155,7 +163,7 @@ def outOfReply (k : Kind) (deadlineMs : Nat) : Reply → Out
   | .response (.error _ msg) _ => .err msg
   | .response r _ =>
     match k, r with
-    | .render, .image w h data =>
+    | .render, .image w h data | .region, .image w h data =>
       if data.size == 4 * w * h then { status := 0, blob := data, w, h }
       else .err s!"the document worker sent a malformed image ({w}x{h}, {data.size} bytes)"
     | .pageIndex, .pageIndex cs ds hs => .ok (Flat.pageIndex cs ds hs)
@@ -168,6 +176,9 @@ def outOfReply (k : Kind) (deadlineMs : Nat) : Reply → Out
   "the document took too long (no answer within 20 s; its worker was stopped)"
 #guard (outOfReply .render 500 (.response (.image 1 1 (ByteArray.mk #[1, 2, 3, 4])) 0)).status == 0
 #guard (outOfReply .render 500 (.response (.image 2 1 (ByteArray.mk #[1, 2, 3, 4])) 0)).status == 1
+#guard (outOfReply .region 500 (.response (.image 1 1 (ByteArray.mk #[1, 2, 3, 4])) 0)).status == 0
+#guard (outOfReply .region 500 (.response (.error .pageFailed "region outside the page") 0)).msg ==
+  "region outside the page"
 #guard (outOfReply .links 500 (.response (.outline []) 0)).msg ==
   "the document worker answered with another message"
 
@@ -205,8 +216,11 @@ def Handle.keep (d : Handle) (t : Task (Except IO.Error Unit)) : IO Unit := do
   d.tasks.set live
 
 /-- The worker request of kind `k` (`none`: answered in this process, or a bad argument with
-its message). -/
-def workerRequest (k : Kind) (page num den rot : Nat) (layers : ByteArray) :
+its message). `win` is the window `(x, y, w, h)` of a region (task 16.11; page-image pixels):
+an empty one or one above `Protocol.maxRegionPixels` is refused here, before it is queued
+(`Protocol.Request.region?`); one past the page is the worker's error. -/
+def workerRequest (k : Kind) (page num den rot : Nat) (layers : ByteArray)
+    (win : Nat × Nat × Nat × Nat := (0, 0, 0, 0)) :
     Except String (Option Worker.Protocol.Request) := do
   let oc ← if layers.isEmpty then pure none else
     match Flat.decodeState layers with
@@ -217,25 +231,27 @@ def workerRequest (k : Kind) (page num den rot : Nat) (layers : ByteArray) :
     if num == 0 || den == 0 then throw "zoom must be positive"
     if rot > 3 then throw s!"rotation must be 0–3 quarter turns (got {rot})"
     return some (.render page ((num : Rat) / (den : Rat)) rot oc)
+  | .region =>
+    if num == 0 || den == 0 then throw "zoom must be positive"
+    if rot > 3 then throw s!"rotation must be 0–3 quarter turns (got {rot})"
+    let (x, y, w, h) := win
+    match Worker.Protocol.Request.region? page ((num : Rat) / (den : Rat)) rot oc x y w h with
+    | some req => return some req
+    | none =>
+      throw s!"the window must hold 1 to {Worker.Protocol.maxRegionPixels} pixels (got {w}x{h})"
   | .pageIndex => return some (.pageIndex page oc)
   | .links => return some (.viewLinks page)
   | .outline => return some .outline
   | _ => return none
 
-/-- **Submits a request** of kind number `kind` for document `d`, delivered to the C record
-`token` (C id `cid`). `page` is the page (or the attachment index), `num/den` the zoom and
-`rot` the extra rotation of a render, `layers` an encoded layers state (`Flat.encodeState`;
-empty: the document's default), `prio` the worker priority (0 most urgent). Never throws: every
-call delivers exactly once (a bad argument is delivered as an error). -/
-@[export safepdf_lean_doc_submit]
-def submit (d : Handle) (token : USize) (cid : UInt64) (kind : UInt8) (page : USize)
-    (num den : USize) (rot : UInt8) (layers : ByteArray) (prio : UInt8) : IO Unit := do
-  let some k := Kind.ofNat? kind.toNat
-    | deliverOut token (.err s!"unknown request kind {kind}")
+/-- The body of `submit` and `submitRegion` for kind `k` (window `win` for a region). -/
+def submitKind (d : Handle) (token : USize) (cid : UInt64) (k : Kind) (page : USize)
+    (num den : USize) (rot : UInt8) (layers : ByteArray) (prio : UInt8)
+    (win : Nat × Nat × Nat × Nat) : IO Unit := do
   if ← d.closed.get then
     deliverOut token .cancelled
     return
-  match workerRequest k page.toNat num.toNat den.toNat rot.toNat layers with
+  match workerRequest k page.toNat num.toNat den.toNat rot.toNat layers win with
   | .error m => deliverOut token (.err m)
   | .ok (some req) =>
     try
@@ -260,6 +276,26 @@ def submit (d : Handle) (token : USize) (cid : UInt64) (kind : UInt8) (page : US
     catch e =>
       d.forget cid
       deliverOut token (.err s!"cannot start the request: {e}")
+
+/-- **Submits a request** of kind number `kind` for document `d`, delivered to the C record
+`token` (C id `cid`). `page` is the page (or the attachment index), `num/den` the zoom and
+`rot` the extra rotation of a render, `layers` an encoded layers state (`Flat.encodeState`;
+empty: the document's default), `prio` the worker priority (0 most urgent). Never throws: every
+call delivers exactly once (a bad argument is delivered as an error). -/
+@[export safepdf_lean_doc_submit]
+def submit (d : Handle) (token : USize) (cid : UInt64) (kind : UInt8) (page : USize)
+    (num den : USize) (rot : UInt8) (layers : ByteArray) (prio : UInt8) : IO Unit := do
+  let some k := Kind.ofNat? kind.toNat
+    | deliverOut token (.err s!"unknown request kind {kind}")
+  submitKind d token cid k page num den rot layers prio (0, 0, 0, 0)
+
+/-- **Submits a region request** (task 16.11, `safepdf_doc_render_region`): as `submit` of a
+render (same queue, priorities, cancellation, deadline and delivery: an image, `w × h`), for
+the window `(x, y, w, h)` of page `page` in page-image pixels. Never throws. -/
+@[export safepdf_lean_doc_submit_region]
+def submitRegion (d : Handle) (token : USize) (cid : UInt64) (page : USize) (num den : USize)
+    (rot : UInt8) (x y w h : USize) (layers : ByteArray) (prio : UInt8) : IO Unit :=
+  submitKind d token cid .region page num den rot layers prio (x.toNat, y.toNat, w.toNat, h.toNat)
 
 /-- **Cancels** request `cid`: a worker request is dropped while queued and its worker killed
 after `SessionConfig.preemptMs` when in flight; an in-process request that has not started is

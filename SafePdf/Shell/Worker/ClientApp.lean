@@ -15,6 +15,11 @@ reply promises are `Op.fork`, `Op.poll`, `Op.await`, `Op.monoNanos`, `Op.sleep`,
 `Op.newPromise` and `Op.resolve`. Behaviour, queueing, deadlines, cancellation and preemption
 are exactly those of `Worker.Session` (see its section doc); the pure types (`ClientError`,
 `Reply`, `Queued`, `SessionState`, `bestIndex`) are shared with it.
+
+Task 16.11 (issue #38): `Session.submitRegion` queues a window of a page (a tile of
+`App.View.tilesFor`) as a `renderRegion` request with a render's priority, cancellation and
+deadline; the viewer reserves it in its work pool as `regionOp w h` (`workBytes w h`, never
+refused: `region_fits_pool`) before submitting, as it does for a page.
 -/
 
 namespace SafePdf.Shell.Worker.ClientApp
@@ -294,6 +299,33 @@ def Session.submit (s : Session) (doc : Nat) (req : Protocol.Request) (prio : Na
   if closed then App.resolve p .cancelled
   Session.wakeUp wake
   return (id, p.resultD .cancelled)
+
+/-! ### Region requests (task 16.11, issue #38) -/
+
+/-- **The pool operation of a region** of `w × h` pixels: a page image of that size, so the
+viewer's work pool reserves `App.Budget.workBytes w h` (its reply frame and decoded pixels)
+before the request is submitted, as for a whole page. -/
+def regionOp (w h : Nat) : App.Budget.Op := .page w h
+
+/-- **A region is never refused by the work pool**: a window the client sends
+(`Protocol.Request.region?`, at most `Protocol.maxRegionPixels` = 2²⁰ pixels, 8 MiB of work)
+fits the images' room of an empty pool, so it is reserved or waits for a release. -/
+theorem region_fits_pool (w h : Nat) (hp : w * h ≤ Protocol.maxRegionPixels) :
+    App.Budget.workBytes w h ≤ App.Budget.ceilings.poolBytes - App.Budget.ceilings.textReserve :=
+  App.Budget.page_fits_pool w h (Nat.le_trans hp (by decide))
+
+/-- **Queues a region request** (`Worker.Session.submitRegion` on the effect layer): the window
+`(x, y, w, h)` of page `page` (page-image pixels, `App.View.tilesFor`'s tiles) at `zoom`,
+`rot`, `oc`, for document `doc` with priority `prio` — queued, prioritised, cancelled
+(`Session.cancel`), raised (`Session.raise`) and killed at the deadline exactly as a render.
+`none` without queueing when the window is empty or above `Protocol.maxRegionPixels`. Reserve
+`regionOp w h` in the work pool first, as for a page. -/
+def Session.submitRegion (s : Session) (doc page : Nat) (zoom : Rat) (rot : Nat)
+    (oc : Option Core.Doc.OptionalContent.State) (x y w h prio : Nat) :
+    App (Option (Nat × Task Reply)) :=
+  match Protocol.Request.region? page zoom rot oc x y w h with
+  | none => pure none
+  | some req => some <$> s.submit doc req prio
 
 /-- **Cancels** request `id` (`Worker.Session.cancel`). -/
 def Session.cancel (s : Session) (id : Nat) : App Unit :=

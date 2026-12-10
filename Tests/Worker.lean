@@ -49,6 +49,16 @@ executable (`.lake/build/bin/worker`, a default build target) through
   the 64 MiB case, and every fence check that fails, is run once more with the worker's
   stderr piped (`diagnose`) and its lines printed (`worker stderr: …`): the fences installed
   and the step that ended it.
+* **Task 16.11, region requests** (`regionsPure` on the worker's pure handler `Serve.answer`,
+  `regionsWorker` through the process): tiles (inner, origin, clipped corner, a 2²⁰-pixel
+  window, rotated, under two layers states) equal the crop of the whole render of the same
+  request byte for byte, on text and vector pages (latin.pdf, unicode.pdf, the
+  optional-content fixture: no images, shadings or tiling patterns, whose tile edges task 16.9b
+  makes exact); three tiles of one page prepare once (`State.prepares`), another key prepares
+  again; a window past the page (right, below), a too-large window (1025 × 1024, 2048²), a
+  bad page, zoom or rotation are `pageFailed` and prepare nothing; after `openDoc` of another
+  document the cache is gone and a region is the new document's crop; `Request.region?`
+  refuses an empty or too-large window; a full region answer fits `responseCap`.
 -/
 
 namespace SafePdf.Tests.Worker
@@ -585,6 +595,194 @@ def fences (exe : System.FilePath) : IO Nat := do
   f := f + k
   return f
 
+/-! ## Task 16.11: region requests -/
+
+/-- The window `(x, y, w, h)` of a `W`-pixel-wide RGBA image `data` (rows from the top). -/
+def crop (W : Nat) (data : ByteArray) (x y w h : Nat) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (4 * w * h)
+  for j in [0:h] do
+    let a := 4 * ((y + j) * W + x)
+    out := out ++ data.extract a (a + 4 * w)
+  return out
+
+/-- Whether `r` is the `w × h` image equal to the window `(x, y, w, h)` of the whole render
+`(W, data)`. -/
+def isCrop (W : Nat) (data : ByteArray) (x y w h : Nat) : Response → Bool
+  | .image w' h' d => w' == w && h' == h && d == crop W data x y w h
+  | _ => false
+
+/-- A short description of a response (pure). -/
+def describeR (r : Response) : String := describe (.ok r)
+
+/-- **Region requests answered by `Serve.answer`** (in process: the worker's own pure handler,
+so the prepared-page cache and its counter `State.prepares` are visible): tiles equal the crop
+of the whole render of the same request; two tiles of one key prepare once, another key
+prepares again; refused windows (past the page, too large, empty) prepare nothing; `openDoc`
+drops the cache; a layers state reaches the preparation. Content: text and vector pages only
+(latin.pdf, unicode.pdf, the optional-content fixture), where tiles are byte-equal to the crop
+also before task 16.9b's tile-exact images, shadings and tilings. -/
+def regionsPure : IO Nat := do
+  let mut f := 0
+  let limits := Limits.default
+  let subst ← workerFonts limits
+  let latin ← IO.FS.readBinFile "Tests/golden/text/latin.pdf"
+  let st : Serve.State := { subst }
+  -- No document: a region is `noDocument`.
+  let (st, r) := Serve.answer st (.renderRegion 0 1 0 none 0 0 8 8) limits
+  f := f + (← check s!"region before open is noDocument ({describeR r})"
+    (match r with | .error .noDocument _ => true | _ => false))
+  let (st, _) := Serve.answer st (.openDoc latin true) limits
+  -- The whole page at zoom 2 (1224 × 1584 for Letter).
+  let (st, whole) := Serve.answer st (.render 0 2 0 none) limits
+  let .image W H full := whole | return f + (← check s!"latin whole render ({describeR whole})" false)
+  f := f + (← check s!"whole render is {W}x{H}" (W ≥ 1000 && H ≥ 1000))
+  -- Two tiles of the view: equal to the crop, one preparation.
+  let (st, t1) := Serve.answer st (.renderRegion 0 2 0 none 512 512 512 512) limits
+  f := f + (← check s!"tile (512, 512) equals the crop ({describeR t1})" (isCrop W full 512 512 512 512 t1))
+  let (st, t2) := Serve.answer st (.renderRegion 0 2 0 none 0 0 512 512) limits
+  f := f + (← check s!"tile (0, 0) equals the crop ({describeR t2})" (isCrop W full 0 0 512 512 t2))
+  let (st, t3) := Serve.answer st (.renderRegion 0 2 0 none 1024 1536 (W - 1024) (H - 1536)) limits
+  f := f + (← check s!"the clipped corner tile equals the crop ({describeR t3})"
+    (isCrop W full 1024 1536 (W - 1024) (H - 1536) t3))
+  let ink : Response → Bool
+    | .image _ _ d => d.toList.any (· < 128)
+    | _ => false
+  if !subst.faces.isEmpty then
+    f := f + (← check "some tile is not blank" (ink t1 || ink t2 || ink t3))
+  f := f + (← check s!"three tiles of one page prepare once ({st.prepares})" (st.prepares == 1))
+  f := f + (← check "the cache holds the key" (st.prepared.map (·.key) == some ⟨0, 2, 0, none⟩))
+  -- Refused windows: past the page, too large, empty; no preparation, the cache kept.
+  let (st, r) := Serve.answer st (.renderRegion 0 2 0 none (W - 10) 0 20 20) limits
+  f := f + (← check s!"a window past the page's right edge is refused ({describeR r})"
+    (match r with | .error .pageFailed m => (m.splitOn "outside").length > 1 | _ => false))
+  let (st, r) := Serve.answer st (.renderRegion 0 2 0 none 0 H 1 1) limits
+  f := f + (← check s!"a window below the page is refused ({describeR r})"
+    (match r with | .error .pageFailed _ => true | _ => false))
+  let (st, r) := Serve.answer st (.renderRegion 0 2 0 none 0 0 1025 1024) limits
+  f := f + (← check s!"a window of 1025 × 1024 pixels is refused ({describeR r})"
+    (match r with | .error .pageFailed _ => true | _ => false))
+  let (st, r) := Serve.answer st (.renderRegion 0 2 0 none 0 0 1024 1024) limits
+  f := f + (← check s!"a window of 2²⁰ pixels is answered ({describeR r})" (isCrop W full 0 0 1024 1024 r))
+  f := f + (← check s!"refused windows prepare nothing ({st.prepares})" (st.prepares == 1))
+  let (st, r) := Serve.answer st (.renderRegion 7 2 0 none 0 0 8 8) limits
+  f := f + (← check s!"a page out of range is pageFailed ({describeR r})"
+    (match r with | .error .pageFailed _ => true | _ => false))
+  let (st, r) := Serve.answer st (.renderRegion 0 0 0 none 0 0 8 8) limits
+  f := f + (← check s!"zoom 0 is pageFailed ({describeR r})"
+    (match r with | .error .pageFailed _ => true | _ => false))
+  let (st, r) := Serve.answer st (.renderRegion 0 2 4 none 0 0 8 8) limits
+  f := f + (← check s!"rotation 4 is pageFailed ({describeR r})"
+    (match r with | .error .pageFailed _ => true | _ => false))
+  -- Another key (rotation): prepares again, equals the crop of the rotated render.
+  let (st, wholeR) := Serve.answer st (.render 0 2 1 none) limits
+  let .image WR _ fullR := wholeR | return f + (← check "rotated whole render" false)
+  let (st, r) := Serve.answer st (.renderRegion 0 2 1 none 600 300 512 400) limits
+  f := f + (← check s!"a rotated tile equals the crop ({describeR r})" (isCrop WR fullR 600 300 512 400 r))
+  f := f + (← check s!"another key prepares again ({st.prepares})" (st.prepares == 2))
+  -- `openDoc` of another document drops the cache: the same key now renders unicode.pdf.
+  let ob ← IO.FS.readBinFile "Tests/golden/text/unicode.pdf"
+  let (st, _) := Serve.answer st (.openDoc ob true) limits
+  f := f + (← check "openDoc drops the prepared page" st.prepared.isNone)
+  let (st, wholeO) := Serve.answer st (.render 0 2 1 none) limits
+  let .image WO _ fullO := wholeO | return f + (← check "unicode.pdf whole render" false)
+  let (st, r) := Serve.answer st (.renderRegion 0 2 1 none 0 0 1024 1024) limits
+  f := f + (← check s!"after openDoc the tile is the new document's crop ({describeR r})"
+    (isCrop WO fullO 0 0 1024 1024 r))
+  f := f + (← check "… and not the previous document's" (!isCrop WR fullR 0 0 1024 1024 r))
+  f := f + (← check s!"after openDoc the page is prepared again ({st.prepares})" (st.prepares == 3))
+  -- A layers state reaches the preparation: each state's tile is its own render's crop.
+  let ocBytes := OptionalContent.fixture
+    "<< /OCGs [5 0 R 6 0 R] /D << /Name (Default) /OFF [6 0 R] >> >>"
+  let allOn : Doc.OptionalContent.State := { known := [(5, 0), (6, 0)], off := [] }
+  let (st, _) := Serve.answer st (.openDoc ocBytes true) limits
+  let mut st := st
+  let mut tiles : List ByteArray := []
+  for oc in [none, some allOn] do
+    let (st1, wholeL) := Serve.answer st (.render 0 1 0 oc) limits
+    let .image WL HL fullL := wholeL | return f + (← check "layered whole render" false)
+    let (st2, r) := Serve.answer st1 (.renderRegion 0 1 0 oc 0 0 WL HL) limits
+    st := st2
+    f := f + (← check s!"the layered window {reprStr oc} equals its render ({describeR r})"
+      (isCrop WL fullL 0 0 WL HL r))
+    if let .image _ _ d := r then tiles := tiles ++ [d]
+  f := f + (← check "the layers states give different windows"
+    (match tiles with | [a, b] => a != b | _ => false))
+  -- The cache invariant holds along the way (a sanity check of the theorem's premise).
+  f := f + (← check "the cache entry is the open document's key" (st.prepared.map (·.key.oc) == some (some allOn)))
+  return f
+
+/-- **Region requests through the worker process**: the same tiles as `regionsPure` equal the
+crop of the worker's own whole render; refused windows get `error .pageFailed` and the worker
+keeps serving; after `openDoc` of another document a region is that document's; the clients
+refuse an empty or too-large window without sending (`Request.region?`); a region answer fits
+the response cap. -/
+def regionsWorker (exe : System.FilePath) : IO Nat := do
+  let mut f := 0
+  let c ← spawn exe
+  let latin ← IO.FS.readBinFile "Tests/golden/text/latin.pdf"
+  discard <| c.request (.openDoc latin true)
+  let whole ← c.request (.render 0 2 0 none)
+  let .ok (.image W H full) := whole
+    | c.close; return f + (← check s!"worker whole render ({describe whole})" false)
+  for (x, y, w, h) in [(512, 512, 512, 512), (0, 0, 512, 512), (1024, 1536, W - 1024, H - 1536),
+      (0, 0, 1024, 1024)] do
+    let r ← c.request (.renderRegion 0 2 0 none x y w h)
+    f := f + (← check s!"worker tile ({x}, {y}, {w}, {h}) equals the crop ({describe r})"
+      (match r with | .ok r => isCrop W full x y w h r | .error _ => false))
+  f := f + (← check "worker: a window past the page is pageFailed"
+    (isErr .pageFailed (← c.request (.renderRegion 0 2 0 none W 0 1 1))))
+  f := f + (← check "worker: a window too large is pageFailed"
+    (isErr .pageFailed (← c.request (.renderRegion 0 2 0 none 0 0 2048 2048))))
+  -- Still serving after the refusals.
+  let r ← c.request (.renderRegion 0 2 0 none 100 100 64 64)
+  f := f + (← check s!"worker serves after refusals ({describe r})"
+    (match r with | .ok r => isCrop W full 100 100 64 64 r | .error _ => false))
+  -- Another document: its crop, not the cached page's.
+  let ob ← IO.FS.readBinFile "Tests/golden/text/unicode.pdf"
+  discard <| c.request (.openDoc ob true)
+  let wholeO ← c.request (.render 0 2 0 none)
+  let .ok (.image WO _ fullO) := wholeO
+    | c.close; return f + (← check s!"worker unicode.pdf render ({describe wholeO})" false)
+  let r ← c.request (.renderRegion 0 2 0 none 0 0 1024 1024)
+  f := f + (← check s!"worker: after openDoc a region is the new document's crop ({describe r})"
+    (match r with
+     | .ok r => isCrop WO fullO 0 0 1024 1024 r && !isCrop W full 0 0 1024 1024 r
+     | .error _ => false))
+  -- The clients refuse what the protocol bounds.
+  f := f + (← check "Request.region? refuses 2048 × 2048 and an empty window"
+    ((Request.region? 0 2 0 none 0 0 2048 2048).isNone && (Request.region? 0 2 0 none 0 0 0 9).isNone))
+  -- Through a session (`Session.submitRegion`, the macOS FFI's client): answered as the crop,
+  -- a too-large window refused without queueing, a queued region cancelled.
+  let ses ← Session.start { exe }
+  ses.setDoc (some (1, latin, true))
+  match ← ses.submitRegion 1 0 2 0 none 512 512 512 512 0 with
+  | some (_, t) =>
+    match t.get with
+    | .response r _ =>
+      f := f + (← check s!"session region equals the crop ({describe (.ok r)})" (isCrop W full 512 512 512 512 r))
+    | _ => f := f + (← check "session region answered" false)
+  | none => f := f + (← check "session region queued" false)
+  f := f + (← check "session: a too-large region is not queued"
+    (← ses.submitRegion 1 0 2 0 none 0 0 1025 1024 0).isNone)
+  -- Two regions queued behind a render; the second is cancelled while queued.
+  let (_, tr) ← ses.submit 1 (.render 0 2 0 none) 0
+  let some (_, ta) ← ses.submitRegion 1 0 2 0 none 0 0 64 64 1
+    | f := f + (← check "session region a" false); ses.shutdown; c.close; return f
+  let some (ib, tb) ← ses.submitRegion 1 0 2 0 none 64 0 64 64 1
+    | f := f + (← check "session region b" false); ses.shutdown; c.close; return f
+  ses.cancel ib
+  let ok (r : Reply) : Bool := match r with | .response (.image ..) _ => true | _ => false
+  f := f + (← check "session: the render and the first region answered" (ok tr.get && ok ta.get))
+  f := f + (← check "session: the cancelled region is cancelled"
+    (match tb.get with | .cancelled => true | _ => false))
+  ses.shutdown
+  -- A full region answer fits the response cap.
+  f := f + (← check "a 2²⁰-pixel region answer frames within the response cap"
+    ((Protocol.response.enc (.image 1024 1024 (ByteArray.mk (Array.replicate (4 * 1048576) 0)))).size ≤
+      Protocol.responseCap Limits.default))
+  c.close
+  return f
+
 /-- Run the suite. -/
 def run : IO Nat := do
   let some exe ← workerExe
@@ -597,6 +795,8 @@ def run : IO Nat := do
   f := f + (← textLinksLayers exe)
   f := f + (← startupFlags exe)
   f := f + (← fences exe)
+  f := f + (← regionsPure)
+  f := f + (← regionsWorker exe)
   return f
 
 end SafePdf.Tests.Worker

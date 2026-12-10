@@ -42,6 +42,12 @@ structurally bounded by the frame: malformed input gives a `DecodeError`, never 
   responses, are covered by the same round-trip and framing theorems (their codecs carry
   `rt`); the startup configuration (`StartConfig`, command-line flags) carries the limits as
   hexadecimal `limitsC` bytes: `hexDec_hexEnc`, `limitsOfHex_limitsHex` (round trip).
+* task 16.11 (issue #38): the request `renderRegion` (tag 11: page, zoom, rotation, layers
+  state, then the window `x y w h` in page-image pixels), answered by `image`; the same
+  theorems cover it (`renderRegion_roundtrip` at the new tag). `responseCap` grows to hold a
+  `maxRegionPixels` window whatever `Limits.maxPageSide` is (`region_le_responseCap`), and
+  `Request.region?` refuses an empty window or one above `maxRegionPixels` before sending
+  (`Request.region?_pixels`); the worker refuses the same, and windows past the page.
 
 The proofs track one invariant, `At bs p e` (the bytes `e` occur in `bs` at `p`); every
 combinator (`pair`, `iso`, `sigma`, `list`, …) carries its round trip, so a message type's
@@ -701,9 +707,18 @@ def frameMax : Nat := 2 ^ 32 - 1
 an `openDoc` (`Limits.maxInputBytes`) plus 64 bytes of framing fields, at most `frameMax`. -/
 def requestCap (l : Limits) : Nat := min (l.maxInputBytes + 64) frameMax
 
+/-- **Most pixels of one `renderRegion` window** (task 16.11): 2²⁰, four 512 × 512 tiles —
+the core's `Core.Raster.Region.maxRegionPixels` (equal by `Serve.maxRegionPixels_eq`; the
+protocol module does not import the rasterizer). A larger window is refused by the worker
+before any preparation, and by the clients before sending (`Request.region?`). -/
+def maxRegionPixels : Nat := 1048576
+
 /-- **Response cap**: the largest response payload the client accepts — an RGBA page image
-of `Limits.maxPageSide` pixels square plus 1 MiB, at most `frameMax`. -/
-def responseCap (l : Limits) : Nat := min (4 * l.maxPageSide * l.maxPageSide + (1 <<< 20)) frameMax
+of `Limits.maxPageSide` pixels square, or a region of `maxRegionPixels` pixels when that is
+larger (task 16.11: a region answer fits whatever the side cap), plus 1 MiB, at most
+`frameMax`. -/
+def responseCap (l : Limits) : Nat :=
+  min (4 * max (l.maxPageSide * l.maxPageSide) maxRegionPixels + (1 <<< 20)) frameMax
 
 /-- Both caps fit the 4-byte header. -/
 theorem requestCap_lt (l : Limits) : requestCap l < 2 ^ 32 := by
@@ -712,6 +727,16 @@ theorem requestCap_lt (l : Limits) : requestCap l < 2 ^ 32 := by
 /-- Both caps fit the 4-byte header. -/
 theorem responseCap_lt (l : Limits) : responseCap l < 2 ^ 32 := by
   unfold responseCap frameMax; omega
+
+/-- **A region answer always fits** (task 16.11): for every `Limits`, the response cap holds the
+RGBA bytes of a `maxRegionPixels` window with 1 MiB to spare for the tag and the numbers. -/
+theorem region_le_responseCap (l : Limits) {w h : Nat} (hp : w * h ≤ maxRegionPixels) :
+    4 * (w * h) + (1 <<< 20) ≤ responseCap l := by
+  have hm : maxRegionPixels ≤ max (l.maxPageSide * l.maxPageSide) maxRegionPixels :=
+    Nat.le_max_right _ _
+  unfold responseCap frameMax
+  simp only [maxRegionPixels] at hp hm ⊢
+  omega
 
 /-! ## Message payload types -/
 
@@ -1229,9 +1254,17 @@ inductive Request where
   /-- Task 12.2d: the links of page `page` as the viewer reads them (`App.Links.pageLinks`).
   Answered by `viewLinks`. -/
   | viewLinks (page : Nat)
+  /-- Task 16.11 (issue #38, deep zoom): the window `(x, y, w, h)` of page `page` rendered as
+  `render page zoom rotation oc` renders the whole page, in **page-image pixels** (the page's
+  whole, uncropped image at that zoom and rotation, origin at its top-left corner; the
+  coordinates of `App.View.tilesFor` and `Core.Raster.Region.renderRegion`). The window must
+  lie inside the page image and hold at most `maxRegionPixels` pixels; otherwise the answer is
+  `error .pageFailed`. Answered by `image` (`w × h`). -/
+  | renderRegion (page : Nat) (zoom : Rat) (rotation : Nat) (oc : Option Doc.OptionalContent.State)
+      (x y w h : Nat)
   deriving DecidableEq, Inhabited
 
-/-- The payload of each request tag (tag 0 and tags above 10 are invalid). -/
+/-- The payload of each request tag (tag 0 and tags above 11 are invalid). -/
 def RequestP : Nat → Type
   | 1 => ByteArray × Bool
   | 2 => Unit
@@ -1243,6 +1276,7 @@ def RequestP : Nat → Type
   | 8 => Unit
   | 9 => Nat × Option Doc.OptionalContent.State
   | 10 => Nat
+  | 11 => Nat × Rat × Nat × Option Doc.OptionalContent.State × Nat × Nat × Nat × Nat
   | _ => Empty
 
 /-- The payload codec of each request tag. -/
@@ -1258,7 +1292,9 @@ def requestCs : (t : Nat) → Codec (RequestP t)
   | 8 => unit
   | 9 => pair nat (option ocState)
   | 10 => nat
-  | t + 11 => reject (t + 11)
+  | 11 =>
+    pair nat (pair rat (pair nat (pair (option ocState) (pair nat (pair nat (pair nat nat))))))
+  | t + 12 => reject (t + 12)
 
 /-- `Request` as a tagged payload. -/
 def Request.toSig : Request → (t : Nat) × RequestP t
@@ -1272,6 +1308,7 @@ def Request.toSig : Request → (t : Nat) × RequestP t
   | .quit => ⟨8, ()⟩
   | .pageIndex i oc => ⟨9, (i, oc)⟩
   | .viewLinks i => ⟨10, i⟩
+  | .renderRegion i z r oc x y w h => ⟨11, (i, z, r, oc, x, y, w, h)⟩
 
 /-- The inverse of `Request.toSig`. -/
 def Request.ofSig : (t : Nat) × RequestP t → Request
@@ -1286,11 +1323,36 @@ def Request.ofSig : (t : Nat) × RequestP t → Request
   | ⟨8, _⟩ => .quit
   | ⟨9, (i, oc)⟩ => .pageIndex i oc
   | ⟨10, i⟩ => .viewLinks i
-  | ⟨_ + 11, e⟩ => e.elim
+  | ⟨11, (i, z, r, oc, x, y, w, h)⟩ => .renderRegion i z r oc x y w h
+  | ⟨_ + 12, e⟩ => e.elim
 
 /-- **The request codec**: one tag byte, then the fields. -/
 def request : Codec Request :=
   iso (sigma requestCs) Request.toSig Request.ofSig (fun x => by cases x <;> rfl)
+
+/-- **The request for a window** (task 16.11) of page `page` rendered at `zoom` with `rotation`
+extra quarter turns under `oc`, when it can be answered: `none` for an empty window or one of
+more than `maxRegionPixels` pixels (the clients refuse it without sending). Whether it lies
+inside the page image is the worker's check (it needs the page box). -/
+def Request.region? (page : Nat) (zoom : Rat) (rotation : Nat)
+    (oc : Option Doc.OptionalContent.State) (x y w h : Nat) : Option Request :=
+  if 0 < w && 0 < h && w * h ≤ maxRegionPixels then
+    some (.renderRegion page zoom rotation oc x y w h)
+  else none
+
+/-- A window the clients send holds at most `maxRegionPixels` pixels. -/
+theorem Request.region?_pixels {page : Nat} {zoom : Rat} {rotation : Nat}
+    {oc : Option Doc.OptionalContent.State} {x y w h : Nat} {r : Request}
+    (hr : Request.region? page zoom rotation oc x y w h = some r) :
+    r = .renderRegion page zoom rotation oc x y w h ∧ 0 < w ∧ 0 < h ∧
+      w * h ≤ maxRegionPixels := by
+  unfold Request.region? at hr
+  split at hr
+  · rename_i hc
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    cases hr
+    exact ⟨rfl, hc.1.1, hc.1.2, hc.2⟩
+  · cases hr
 
 /-- Error kinds carried by `Response.error`. -/
 inductive ErrorKind where
@@ -1417,6 +1479,15 @@ theorem request_roundtrip (m : Request) (hv : request.valid m = true) :
     decodeBody request (request.enc m) = .ok m :=
   decodeBody_rt request m hv
 
+/-- **Round trip of the region request** (task 16.11, tag 11): a `renderRegion` request whose
+numbers are in range decodes from its encoding (`request_roundtrip` at the new tag). -/
+theorem renderRegion_roundtrip (page : Nat) (zoom : Rat) (rotation : Nat)
+    (oc : Option Doc.OptionalContent.State) (x y w h : Nat)
+    (hv : request.valid (.renderRegion page zoom rotation oc x y w h) = true) :
+    decodeBody request (request.enc (.renderRegion page zoom rotation oc x y w h)) =
+      .ok (.renderRegion page zoom rotation oc x y w h) :=
+  request_roundtrip _ hv
+
 /-- **Round trip (responses)**. -/
 theorem response_roundtrip (m : Response) (hv : response.valid m = true) :
     decodeBody response (response.enc m) = .ok m :=
@@ -1525,7 +1596,8 @@ private def sampleRequests : List Request :=
   [.openDoc ⟨#[37, 80, 68, 70]⟩ false, .info, .pageInfo 0, .render 2 (3/2) 1 none,
    .render 0 1 0 (some { known := [(5, 0), (6, 0)], off := [(6, 0)] }), .text 0 true,
    .outline, .links 300, .quit, .pageIndex 4 none, .pageIndex 0 (some { known := [(1, 2)] }),
-   .viewLinks 7]
+   .viewLinks 7, .renderRegion 0 8 0 none 512 1024 512 512,
+   .renderRegion 3 (15 / 2) 3 (some { known := [(5, 0), (6, 0)], off := [(6, 0)] }) 0 0 1 1048576]
 
 #guard sampleRequests.all fun m => roundTrip request (requestCap {}) m == some m
 #guard sampleResponses.all fun m => roundTrip response (responseCap {}) m == some m
@@ -1540,7 +1612,9 @@ private def sampleRequests : List Request :=
 -- Malformed payloads are errors: tag 0, unknown tag 9, truncated field, trailing byte, bad UTF-8,
 -- zero denominator, an over-long number, a list count above the bytes left.
 #guard errOf (decodeBody request ⟨#[0]⟩) == some (.badTag 1 0)
-#guard errOf (decodeBody request ⟨#[11]⟩) == some (.badTag 1 11)
+#guard errOf (decodeBody request ⟨#[12]⟩) == some (.badTag 1 12)
+-- Task 16.11: a region request cut after its fields' start is truncated.
+#guard errOf (decodeBody request ⟨#[11, 0, 2, 1, 0]⟩) == some (.truncated 5)
 #guard errOf (decodeBody request ⟨#[3]⟩) == some (.truncated 1)
 #guard errOf (decodeBody request ⟨#[2, 0]⟩) == some (.trailing 1)
 #guard errOf (decodeBody request ⟨#[1, 5, 1, 2]⟩) == some (.truncated 2)
@@ -1575,5 +1649,12 @@ private def sampleStart : StartConfig :=
 -- Out-of-range numbers are not valid (so the worker never sends them).
 #guard !request.valid (.pageInfo (2 ^ 140)) && request.valid (.pageInfo (2 ^ 140 - 1))
 #guard (frameRequest {} (.pageInfo (2 ^ 140))).isNone
+-- Task 16.11: a 512² tile and a 2²⁰-pixel window are requests; an empty or a larger window is
+-- not; a full region answer frames within the cap, also under a small side cap.
+#guard (Request.region? 0 8 0 none 0 0 512 512).isSome &&
+  (Request.region? 0 8 0 none 0 0 1024 1024).isSome &&
+  (Request.region? 0 8 0 none 0 0 1025 1024).isNone && (Request.region? 0 8 0 none 0 0 0 5).isNone
+#guard (response.enc (.image 1024 1024 (ByteArray.mk (Array.replicate (4 * 1048576) 255)))).size ≤
+  responseCap { maxPageSide := 100 }
 
 end SafePdf.Shell.Worker.Protocol
