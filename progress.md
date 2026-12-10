@@ -35,7 +35,7 @@ Design document: Plan.md
 | 10 | `phase-10-polish` | `origin/main` | [#15](https://github.com/Beneficial-AI-Foundation/safe-pdf/pull/15) | merged (2026-11-24, merge commit e638a83 — rebase-merge refused by GitHub, the branch holds task merges; was ready 2026-11-23; M10 ticked; the descoped bib-lean tasks 10.1–10.4 landed on #7–#9; the polish branch is cut from main, where the whole stack #1–#10 merged 2026-11-23) |
 | 11 | `phase-11-macos-shell` | `origin/main` (was `phase-10-polish` until #15 merged; main merged in 2026-11-24) | [#16](https://github.com/Beneficial-AI-Foundation/safe-pdf/pull/16) | merged (2026-11-24; ready after CI green on 235f47b, merged into main with a merge commit at the human's request; carries Phase 12 too) |
 | 12 | `phase-11-macos-shell` (no separate branch: Phase 12 was built on the Phase 11 branch) | `origin/main` | [#16](https://github.com/Beneficial-AI-Foundation/safe-pdf/pull/16) | merged (2026-11-24, with Phase 11; M12 ticked) |
-| 17 | `phase-17-capability-theorems` | `origin/main` (independent of the in-flight #25/#35 at the human's request) | [#37](https://github.com/Beneficial-AI-Foundation/safe-pdf/pull/37) | draft |
+| 17 | `phase-17-capability-theorems` | `origin/main` (independent of the in-flight #25/#35 at the human's request) | [#37](https://github.com/Beneficial-AI-Foundation/safe-pdf/pull/37) | ready (2026-12-10; M17 ticked; CI green on 2f25e2d incl. macos) |
 States: none · draft · awaiting-ci · ready (<date>) · changes-requested · merged · closed.
 
 ## Phase 0 — Infrastructure
@@ -959,3 +959,4 @@ Tasks the human has deferred; the loop does not select them and they do not keep
 * 2026-12-10 — wave 3 (phase 17, PR #37): 17.4b done (capscan allowlist empty: viewer/worker/inspect 0 violations); gate 783 jobs, 0 FAIL, axioms 1243 OK, capability-scan clean, worker-confinement PASS, smoke 38/38 incl. zero refusals; commit "Merge 17.4b …"
 * 2026-12-10 — wave 4 (phase 17, PR #37): 17.8 done; gate 775 jobs, 0 FAIL, axioms 1247 OK, capscan 0 allowlisted, capability-scan clean, smoke 39/39; CI on 92ea0f4 green (build, viewer, macos, lean4lean, differential-objects); commit "wave 4: 17.8 …"
 * 2026-12-10 — wave 5 (phase 17, PR #37): 17.11 (solo, speed within noise), 17.9 (solo, docs) done; M17 exit criterion ticked; commit "wave 5: 17.11, 17.9 …"
+* 2026-12-10 — phase 17 milestone: PR #37 marked ready for review (CI green on 2f25e2d: build, viewer, macos, lean4lean, differential-objects, compiled-vs-interpreted)
