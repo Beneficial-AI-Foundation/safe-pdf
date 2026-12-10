@@ -6,8 +6,10 @@ import SafePdf.Shell.App.Smoke.Panels
 Plan.md §6 "Phase 17 — Capability theorems" (ledger Decisions 17.1 §8): `viewer-test`
 (`apps/SafePdfViewerTest.lean`) is the viewer plus its test drivers and is never shipped. It
 reads the test-only environment (`SAFEPDF_VIEWER_SMOKE`, `SAFEPDF_VIEWER_SMOKE_MODE`,
-`SAFEPDF_VIEWER_DRIVE`, `SAFEPDF_VIEWER_PLATFORM`, `SAFEPDF_WORKER_DEADLINE_MS`) into a
-`Viewer.Hooks` record (`hooksOfEnv`) and runs `Viewer.main` with it. The shipped `viewer` runs
+`SAFEPDF_VIEWER_DRIVE`, `SAFEPDF_VIEWER_PLATFORM`, `SAFEPDF_WORKER_DEADLINE_MS`, and on macOS
+`SAFEPDF_SMOKE_FOREGROUND`, `SAFEPDF_SMOKE_TRACE_ACTIVATION`) into a `Viewer.Hooks` record
+(`hooksOfEnv`) and the shim's test options (`shimOptionsOfEnv`, task 17.6) and runs
+`Viewer.main` with them. The shipped `viewer` runs
 `Viewer.main` with the empty record, so none of this code or these variables is in it.
 -/
 
@@ -286,12 +288,14 @@ SAFEPDF_VIEWER_DRIVE=1: test hook keeping Tk's send command (scripts/viewer-corp
 the viewer through it); without it other X clients cannot send Tcl to the viewer.
 SAFEPDF_VIEWER_SMOKE_MODE=opensettings: the document open settings steps (task 9.r8).
 SAFEPDF_VIEWER_PLATFORM=aqua (smoke runs only): the aqua key mapping on X11.
-SAFEPDF_WORKER_DEADLINE_MS=N (smoke runs only): the worker request deadline."
+SAFEPDF_WORKER_DEADLINE_MS=N (smoke runs only): the worker request deadline.
+macOS: a smoke run stays in the background (never activated, windows transparent and off
+screen) unless SAFEPDF_SMOKE_FOREGROUND=1; SAFEPDF_SMOKE_TRACE_ACTIVATION=1 logs each blocked
+activation call."
 
 /-- The test hooks from this process's environment: a smoke run under `SAFEPDF_VIEWER_SMOKE=DIR`
 (mode `SAFEPDF_VIEWER_SMOKE_MODE`, the aqua mapping under `SAFEPDF_VIEWER_PLATFORM=aqua`, the
-worker deadline `SAFEPDF_WORKER_DEADLINE_MS`), Tk's `send` kept under
-`SAFEPDF_VIEWER_DRIVE=1` (the drive mode of `scripts/viewer-corpus.sh`). -/
+worker deadline `SAFEPDF_WORKER_DEADLINE_MS`). -/
 def hooksOfEnv : IO Hooks := do
   let smokeDir ← IO.getEnv "SAFEPDF_VIEWER_SMOKE"
   let smokeMode := (← IO.getEnv "SAFEPDF_VIEWER_SMOKE_MODE").getD ""
@@ -300,11 +304,25 @@ def hooksOfEnv : IO Hooks := do
   let deadline ← if smk.isSome then
       pure ((← IO.getEnv "SAFEPDF_WORKER_DEADLINE_MS").bind String.toNat?)
     else pure none
-  return { keepSend := (← IO.getEnv "SAFEPDF_VIEWER_DRIVE") == some "1", smoke := smk, forceAqua,
-           workerDeadlineMs := deadline, step := smoke, usage := testUsage }
+  return { smoke := smk, forceAqua, workerDeadlineMs := deadline, step := smoke,
+           usage := testUsage }
 
-/-- Entry point of `viewer-test`: the viewer with the hooks of `hooksOfEnv`. -/
+/-- The shim's test options from this process's environment (task 17.6; before task 17.4a/17.6
+`c/tk_shim.c` read them itself, so the shipped viewer did): Tk's `send` kept under
+`SAFEPDF_VIEWER_DRIVE=1` (the drive mode of `scripts/viewer-corpus.sh`); on macOS the
+background mode of a smoke run (task 10.11: `SAFEPDF_VIEWER_SMOKE` set and not empty, unless
+`SAFEPDF_SMOKE_FOREGROUND=1`) and its activation trace (`SAFEPDF_SMOKE_TRACE_ACTIVATION=1`). -/
+def shimOptionsOfEnv : IO Unit := do
+  let keepSend := (← IO.getEnv "SAFEPDF_VIEWER_DRIVE") == some "1"
+  let smoke := ((← IO.getEnv "SAFEPDF_VIEWER_SMOKE").getD "") != ""
+  let background := smoke && (← IO.getEnv "SAFEPDF_SMOKE_FOREGROUND") != some "1"
+  let trace := (← IO.getEnv "SAFEPDF_SMOKE_TRACE_ACTIVATION") == some "1"
+  Shim.setTestOptions keepSend background trace
+
+/-- Entry point of `viewer-test`: the shim's test options (`shimOptionsOfEnv`), then the viewer
+with the hooks of `hooksOfEnv`. -/
 def main (args : List String) : IO UInt32 := do
+  shimOptionsOfEnv
   Viewer.main args (← hooksOfEnv)
 
 end SafePdf.Shell.App.Viewer.Smoke

@@ -215,10 +215,11 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   numbers) is built with `Tcl.cmd`/`Script.render`, whose literal words go through the proved
   `Tcl.quote` (`Tcl.parseScript_render`); the only raw script text is the constant UI setup.
 * **No Tcl from other X clients** (task 8.7, defence in depth): Tk's `send` would let any
-  client of the display evaluate Tcl (`exec` included) in the viewer, so `mainWith` deletes
-  the `send` command right after Tk starts (`sendOffScript`), which also withdraws the
-  application from the display's registry (`winfo interps`); only the test executable
-  `viewer-test` can keep it (`Hooks.keepSend`, for `scripts/viewer-corpus.sh`). The X resource database
+  client of the display evaluate Tcl in the viewer, so the shim deletes the `send` command
+  inside `Shim.init`, right after Tk starts (`c/tk_shim.c`, the belt of task 17.6, together
+  with `exec` and `socket`), which also withdraws the application from the display's registry
+  (`winfo interps`); only the test executable `viewer-test` can keep `send`
+  (`Shim.setTestOptions`, for `scripts/viewer-corpus.sh`). The X resource database
   (also writable by any client of the display) could give widgets script-valued options
   (`*Entry.validateCommand`, `*Menu.postCommand`, `*takeFocus`, …); `setupScript` first
   overrides every such option name (`resourceGuardScript`).
@@ -866,13 +867,6 @@ def setStatus (msg : String) : IO Unit := do
 def marksChanged (st : IO.Ref State) (merge : Bool := false) : IO Unit := do
   st.modify fun s => { s with markHist := s.markHist.record s.marks.marks merge }
 
-/-- Deletes Tk's `send` command (task 8.7). Tk's delete callback for `send` also removes the
-application from the display's interpreter registry, so other X clients no longer find it
-(`winfo interps`) and a `send` to its name fails with "no application named …". Tk on
-Windows has no `send`; then nothing happens. -/
-def sendOffScript : String :=
-  "if {[llength [info commands ::send]]} { rename ::send {} }"
-
 /-- The X resource database guard (task 8.7, run first in `setupScript`). Tk fills widget
 options not given at creation from the option database, which Tk loads from the display's
 `RESOURCE_MANAGER` property (any client of the display can set it) or `~/.Xdefaults`, at
@@ -1408,7 +1402,7 @@ bind .ol.th <Configure> {::safepdf::thRegion}
 # Attachments panel (9.r10): the embedded files as a list .ol.at in row 1 of .ol.p (item aN =
 # attachment N: name and size; description and details as a tooltip, ::safepdf::attTip(aN),
 # refreshed by `attProbe N` before it shows). Double-click, Return and the context menu's
-# Save attachment as... save the decoded bytes to a chosen file; nothing here ever opens or
+# Save attachment as... save the decoded bytes to a chosen path; nothing here ever starts or
 # runs an attachment.
 ttk::style configure Att.Treeview -font ::safepdf::fOl -background $::safepdf::col(panel) -fieldbackground $::safepdf::col(panel) -foreground $::safepdf::col(text) -borderwidth 0 -rowheight [expr {[font metrics ::safepdf::fOl -linespace] + 10}]
 ttk::treeview .ol.at -style Att.Treeview -columns size -show tree -selectmode browse -height 10 -yscrollcommand ::safepdf::attScroll
@@ -1482,12 +1476,12 @@ if {[tk windowingsystem] eq {aqua}} {
 }
 bind .ol.at <Motion> {::safepdf::attHover %x %y}
 bind .ol.at <Leave> ::safepdf::attTipHide
-# The save dialog of an attachment (no -filetypes: any file type; on aqua the Format pop-up
+# The save dialog of an attachment (no -filetypes: any type; on aqua the Format pop-up
 # would overflow, 9.r6); ::safepdf::autoPath answers it in smoke mode.
-proc ::safepdf::askAttachSave {dir file args} {
-  set ::safepdf::lastDialog [list $dir $file {*}$args]
+proc ::safepdf::askAttachSave {dir name args} {
+  set ::safepdf::lastDialog [list $dir $name {*}$args]
   if {$::safepdf::autoPath ne {}} { return $::safepdf::autoPath }
-  return [tk_getSaveFile -parent . -title {Save attachment as} -initialdir $dir -initialfile $file {*}$args]
+  return [tk_getSaveFile -parent . -title {Save attachment as} -initialdir $dir -initialfile $name {*}$args]
 }
 # Layers panel (9.r11b, after PDF.js's layer viewer): a text widget .ol.ly drawn as a tree as
 # the outline is. Row K is a heading (tag hK: an /Order label) or a group with a
@@ -1753,7 +1747,7 @@ catch {
 }
 bind .c <Control-Button-4> {::safepdf::wheelZoom 1 %x %y; break}
 bind .c <Control-Button-5> {::safepdf::wheelZoom -1 %x %y; break}
-bind . <Control-o> {::safepdf::emit open}
+bind . <Control-o> {::safepdf::emit openFile}
 bind . <Control-w> {::safepdf::emit close}
 bind . <Control-q> {::safepdf::emit quit}
 # Resizes are debounced (a window drag sends many); for 300 ms after ::safepdf::resizeSoon
@@ -1968,21 +1962,21 @@ if {[tk windowingsystem] eq {aqua}} {
 # -filetypes on aqua, whose Format: pop-up overflows the panel); the last options are kept in
 # ::safepdf::lastDialog for the smoke test.
 set ::safepdf::lastDialog {}
-proc ::safepdf::askSavePath {dir file args} {
-  set ::safepdf::lastDialog [list $dir $file {*}$args]
+proc ::safepdf::askSavePath {dir name args} {
+  set ::safepdf::lastDialog [list $dir $name {*}$args]
   if {$::safepdf::autoPath ne {}} { return $::safepdf::autoPath }
-  return [tk_getSaveFile -parent . -title {Save As} -initialdir $dir -initialfile $file {*}$args]
+  return [tk_getSaveFile -parent . -title {Save As} -initialdir $dir -initialfile $name {*}$args]
 }
-# XFDF import/export (9.11): the file dialogs; ::safepdf::autoPath answers them in smoke mode.
+# XFDF import/export (9.11): the path dialogs; ::safepdf::autoPath answers them in smoke mode.
 proc ::safepdf::askXfdfOpen {dir} {
   if {$::safepdf::autoPath ne {}} { return $::safepdf::autoPath }
   return [tk_getOpenFile -parent . -title {Import annotations} -initialdir $dir \\
     -filetypes {{XFDF {.xfdf}} {{All files} *}}]
 }
-proc ::safepdf::askXfdfSave {dir file args} {
-  set ::safepdf::lastDialog [list $dir $file {*}$args]
+proc ::safepdf::askXfdfSave {dir name args} {
+  set ::safepdf::lastDialog [list $dir $name {*}$args]
   if {$::safepdf::autoPath ne {}} { return $::safepdf::autoPath }
-  return [tk_getSaveFile -parent . -title {Export annotations} -initialdir $dir -initialfile $file \\
+  return [tk_getSaveFile -parent . -title {Export annotations} -initialdir $dir -initialfile $name \\
     {*}$args]
 }
 wm protocol . WM_DELETE_WINDOW ::safepdf::quit
@@ -2064,7 +2058,7 @@ proc ::safepdf::noteDone {id what} {
   }
 }
 # Note id was deleted elsewhere (Delete key, Edit → Delete mark, its highlight deleted): its
-# open popup goes too (called by Lean's deleteMark).
+# popup goes too, if shown (called by Lean's deleteMark).
 proc ::safepdf::noteGone {id} {
   if {[winfo exists .note] && $::safepdf::noteId eq $id} { destroy .note; set ::safepdf::noteId {} }
 }
@@ -2103,10 +2097,10 @@ proc ::safepdf::bubBox {c x0 y0 x1 y1 r tags} {
 proc ::safepdf::bubDivider {c x y0 y1 tags} {
   $c create line $x $y0 $x $y1 -fill $::safepdf::col(bubLine) -width 1 -tags $tags
 }
-# The colour button: a 16 px swatch and a chevron (pointing up while the picker is open).
-proc ::safepdf::bubColor {c bx cy hex open tags} {
+# The colour button: a 16 px swatch and a chevron (pointing up while the picker is shown).
+proc ::safepdf::bubColor {c bx cy hex up tags} {
   $c create oval [expr {$bx + 4}] [expr {$cy - 8}] [expr {$bx + 20}] [expr {$cy + 8}] -fill $hex -outline $::safepdf::col(swLine) -width 1 -tags $tags
-  set d [expr {$open ? -1.8 : 1.8}]
+  set d [expr {$up ? -1.8 : 1.8}]
   $c create line [expr {$bx + 26.5}] [expr {$cy - $d}] [expr {$bx + 30}] [expr {$cy + $d}] [expr {$bx + 33.5}] [expr {$cy - $d}] -fill $::safepdf::col(bubInk) -width 1.3 -capstyle round -joinstyle round -tags $tags
 }
 # A swatch at cx cy of diameter d; the selected one ringed (2 px, 2 px away).
@@ -2200,7 +2194,7 @@ proc ::safepdf::inkAdd {x y} {
   .c coords inkcur {*}$::safepdf::inkPts
 }
 bind . <Key-Escape> {::safepdf::emit escape}
-# Click-away (task 10.6, Toolbar.onClick): a press anywhere in the main window closes the open
+# Click-away (task 10.6, Toolbar.onClick): a press anywhere in the main window closes the shown
 # transients it lies outside of. Bound on the tag all, so it runs after the widget's own
 # bindings and the press still does its job; presses in other toplevels (the note popup,
 # menus, dialogs) are not click-aways.
@@ -4971,6 +4965,12 @@ def buildMenus : IO Unit := do
       discard <| run [Menu.popPath, "insert", ix, "command", "-label", c.label,
         "-accelerator", c.accelOn plat, "-command", c.popScript]
 
+/-- The script of the view-mode menu's radio entries (`.viewmenu`, task 9.r4). -/
+def viewMenuScript : String := "::safepdf::emit viewMode view $::safepdf::viewSel"
+
+/-- The script of the zoom menu's radio entries (`.zoommenu`, task 9.7). -/
+def zoomMenuScript : String := "::safepdf::emit zoom choose $::safepdf::zoomSel"
+
 /-- Builds the toolbar from `Toolbar.layout` (task 9.7): icon buttons (`::safepdf::iconButton`
 with the model's constant icon name, tooltip and script), separators, the page field and the
 zoom drop-down (its menu `.zoommenu` lists `ZoomChoice.presets` as radio entries on
@@ -5000,11 +5000,11 @@ def buildToolbar : IO Unit := do
   for c in Toolbar.ViewChoice.all do
     discard <| run [".viewmenu", "add", "radiobutton", "-label", c.label, "-value", c.key,
       "-variable", "::safepdf::viewSel",
-      "-command", "::safepdf::emit viewMode view $::safepdf::viewSel"]
+      "-command", viewMenuScript]
   for c in Toolbar.ZoomChoice.presets do
     discard <| run [".zoommenu", "add", "radiobutton", "-label", c.label, "-value", c.key,
       "-variable", "::safepdf::zoomSel",
-      "-command", "::safepdf::emit zoom choose $::safepdf::zoomSel"]
+      "-command", zoomMenuScript]
   for e in Toolbar.overflow do
     match e with
     | none => discard <| run [Toolbar.morePath, "add", "separator"]
@@ -6333,11 +6333,10 @@ def find (st : IO.Ref State) (args : List String) : IO Unit := do
 /-- The seam between the viewer and its test executable (task 17.4a, ledger Decisions 17.1
 §8). The shipped `viewer` runs with the empty record `{}`: no smoke driver, no Tk `send`, no
 test-only environment variable. `viewer-test` (`SafePdf.Shell.App.Smoke.Main`) fills it from
-its environment, with the smoke steps of `SafePdf.Shell.App.Smoke`. -/
+its environment, with the smoke steps of `SafePdf.Shell.App.Smoke`; it keeps Tk's `send` (the
+corpus driver's drive mode) through `Shim.setTestOptions` before the viewer starts (task 17.6:
+the shim deletes `send` at Tk start-up otherwise). -/
 structure Hooks where
-  /-- Keep Tk's `send` command (the corpus driver's drive mode); otherwise `mainWith` deletes
-  it right after Tk starts (`sendOffScript`, task 8.7). -/
-  keepSend : Bool := false
   /-- Smoke run: the output directory and the mode (`State.smokeDir`, `State.smokeMode`). The
   run answers its own dialogs (`::safepdf::autoConfirm`), never asks for a file and schedules
   the first `smoke` event 300 ms after start. -/
@@ -6379,7 +6378,7 @@ def handle (hooks : Hooks) (st : IO.Ref State) (args : Array String) : IO Unit :
   | ["viewMode", what, key] => setViewMode st what key
   | ["first"] => goTo st 0
   | ["last"] => goTo st (s.pageCount - 1)
-  | ["open"] => openDialog st
+  | ["openFile"] => openDialog st
   | ["smoke"] => hooks.step st
   | ["prefetch"] => prefetch st
   | ["zoom", "choose", key] => zoomChoose st key
@@ -6518,6 +6517,56 @@ def parseGeometry (g : String) : Option (Nat × Nat) :=
 #guard parseGeometry "1900x" == none && parseGeometry "10x10" == none &&
   parseGeometry "1x2x3" == none
 
+/-! ## The constant scripts pass the monitor's Tcl check (task 17.6) -/
+
+/-- The command that asks for a file once the window is up, when none was opened (the
+`openFile` event: an event named `open` would be the forbidden Tcl word). -/
+def startupOpenCmd : List String := ["after", "idle", "::safepdf::emit openFile"]
+
+-- `tclStream_safe` on the viewer side (Plan.md §6 "Phase 17 — Capability theorems"): every
+-- constant script and every constant command the viewer issues passes the reference monitor's
+-- check (`Menu.scriptPasses`/`Menu.wordsPass`, i.e. `Effect.Policy.check`): no `socket`,
+-- `open`, `exec`, `file` or `send` as a Tcl word, no numeric escape. (The menubar, context menu,
+-- key bindings and `Menu.platformScript` are checked in `Menu`.)
+#guard Menu.scriptPasses resourceGuardScript && Menu.scriptPasses setupScript
+#guard Menu.wordsPass startupOpenCmd && Menu.wordsPass ["after", "300", "::safepdf::emit smoke"] &&
+  Menu.wordsPass ["after", "0", "destroy ."] && Menu.wordsPass ["after", "1", "::safepdf::emit renderMore"] &&
+  Menu.wordsPass ["after", "idle", "::safepdf::emit thView"] &&
+  Menu.wordsPass ["after", "100", "::safepdf::emit prefetch"] &&
+  Menu.wordsPass ["after", toString pollMs, "::safepdf::emit poll"]
+#guard ["tk windowingsystem", "tk scaling", "update", "winfo width .c", "winfo height .c"].all
+  Menu.scriptPasses
+-- The colour menus (`colorMenu`), the view and zoom menus and the overflow menu (`buildToolbar`).
+#guard Marks.Color.all.all fun c => Menu.wordsPass [".menubar.edit.hl", "add", "radiobutton",
+  "-label", c.label, "-image", swatch c, "-compound", "left", "-variable", Menu.colorVar,
+  "-value", c.name, "-command", Menu.colorScript]
+#guard Toolbar.ViewChoice.all.all fun c => Menu.wordsPass [".viewmenu", "add", "radiobutton",
+  "-label", c.label, "-value", c.key, "-variable", "::safepdf::viewSel", "-command", viewMenuScript]
+#guard Toolbar.ZoomChoice.presets.all fun c => Menu.wordsPass [".zoommenu", "add",
+  "radiobutton", "-label", c.label, "-value", c.key, "-variable", "::safepdf::zoomSel",
+  "-command", zoomMenuScript]
+#guard [Menu.Platform.other, .aqua].all fun p => Toolbar.overflow.all fun
+  | none => true
+  | some c => Menu.wordsPass [Toolbar.morePath, "add", "command", "-label", c.label,
+      "-accelerator", c.accelOn p, "-variable", (c.radio?.map (·.1)).getD "", "-value",
+      (c.radio?.map (·.2)).getD "", "-command", c.script]
+-- The toolbar and sidebar buttons (`::safepdf::iconButton`: path, icon, tooltip, script; the
+-- script also checked as a script, since `::safepdf::btnInvoke` evaluates it), and the
+-- bubble's buttons (`after idle` of a command's script).
+#guard [Menu.Platform.other, .aqua].all fun p => Toolbar.layout.all fun (g, items) =>
+  items.all fun
+    | .button b => Menu.wordsPass ["::safepdf::iconButton", b.path, b.icon, p.keyText b.tip,
+        b.script] && Menu.scriptPasses b.script &&
+        Menu.wordsPass ["::safepdf::barPack", b.path, g, "-padx", "2", "-pady", "4"]
+    | .sep w => Menu.wordsPass ["::safepdf::vsep", w]
+    | _ => true
+#guard Sidebar.panels.all fun i => Menu.wordsPass ["::safepdf::iconButton", i.button, i.icon,
+  i.tip, s!"::safepdf::emit panel {i.key}", "body"] &&
+  Menu.scriptPasses s!"::safepdf::emit panel {i.key}"
+#guard [Bubble.Btn.highlight, .color, .comment, .delete].all fun b =>
+  (b.cmd?.all fun c => Menu.wordsPass ["after", "idle", c.script]) &&
+  Menu.wordsPass [".c", "bind", s!"b:{b.name}", "<Enter>", s!"::safepdf::bubTip b:{b.name} \{{b.tip}}"]
+
 /-- Usage text. -/
 def usage : String :=
   "usage: viewer [FILE.pdf]
@@ -6562,12 +6611,9 @@ def mainWith (args : List String) (init : IO.Ref State → IO Unit) (hooks : Hoo
     | [f] => pure (some f)
     | _ => IO.eprintln (usage ++ hooks.usage); return 2
   try
+    -- Task 8.7/17.6: `Shim.init` also deletes `send`, `exec` and `socket` (the belt), before
+    -- any event loop runs (Tk handles incoming sends only there).
     Shim.init
-    -- Task 8.7: no Tcl from other X clients through `send`, unless the test executable's
-    -- drive mode (`scripts/viewer-corpus.sh`, task 17.4a) keeps it. Before anything else:
-    -- Tk handles incoming sends only in the event loop, which has not run yet.
-    if !hooks.keepSend then
-      discard <| Shim.eval sendOffScript
   catch e =>
     IO.eprintln s!"viewer: cannot start Tk: {e}"
     return 3
@@ -6622,7 +6668,7 @@ def mainWith (args : List String) (init : IO.Ref State → IO Unit) (hooks : Hoo
   guarded (init st)
   if (← st.get).path.isNone then
     setStatus (← keyText "No file. Press Ctrl+O or Open... to choose a PDF.")
-    if smokeDir.isNone then discard <| run ["after", "idle", "::safepdf::emit open"]
+    if smokeDir.isNone then discard <| run startupOpenCmd
   guarded (syncMenus st)
   if smokeDir.isSome then discard <| run ["after", "300", "::safepdf::emit smoke"]
   Shim.mainLoop

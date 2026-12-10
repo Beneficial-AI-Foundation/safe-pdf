@@ -1,4 +1,5 @@
 import SafePdf.Shell.App.Tcl
+import SafePdf.Shell.Effect
 
 /-!
 # Viewer commands and the menubar model (task 9.1; Plan.md §6 Phase 9 "Menu bar", §8 native app, §10 `SafePdf/Shell/`)
@@ -39,6 +40,14 @@ and an enabled rule over a small view of the viewer state (`Ctx`).
 
 Scripts are constants (no data in script text, `docs/viewer.md`): they are passed to Tk as
 one `Tcl.quote`d word of `-command` and evaluated by Tk when the entry is invoked.
+
+* **The monitor's Tcl check** (task 17.6; Plan.md §6 "Phase 17 — Capability theorems",
+  `tclStream_safe`): `scriptPasses` and `wordsPass` apply the reference monitor itself
+  (`Effect.Policy.check` on a `tclScript`/`tcl` operation) to a script or a command of literal
+  words. The `#guard`s at the end check that every constant script here (`Cmd.script`,
+  `Cmd.popScript`, `Action.script`, `colorScript`, `platformScript` on both platforms) and
+  every menu entry command `Viewer.buildMenus` issues passes it: none names `socket`, `open`,
+  `exec`, `file` or `send` as a Tcl word (so the Open command's event is `openFile`).
 -/
 
 namespace SafePdf.Shell.App.Menu
@@ -454,7 +463,7 @@ def Cmd.underline : Cmd → Nat
 /-- The constant Tcl script that runs the command. `next`/`prev` move a whole page (the
 menu's Previous page lands on the top of the page, as the toolbar button does). -/
 def Cmd.script : Cmd → String
-  | .openFile => "::safepdf::emit open"
+  | .openFile => "::safepdf::emit openFile"
   | .save => "::safepdf::emit save"
   | .saveAs => "::safepdf::emit saveAs"
   | .importXfdf => "::safepdf::emit importXfdf"
@@ -905,5 +914,50 @@ def Platform.keyText (p : Platform) (s : String) : String :=
   Platform.other.keyText "Save (Ctrl+S)" == "Save (Ctrl+S)"
 #guard Platform.aqua.keyText "Toggle sidebar (F9)" == "Toggle sidebar (⌃⌘S)" &&
   Platform.other.keyText "Toggle sidebar (F9)" == "Toggle sidebar (F9)"
+
+/-! ## The monitor's Tcl check (task 17.6) -/
+
+/-- Whether the reference monitor (`Effect.Policy.check`, the function `Run` applies before
+every operation) lets the script `s` through as a `tclScript` operation: no word of it is
+`socket`, `open`, `exec`, `file` or `send` (`Effect.Tcl.scriptTokens`), and it has no numeric
+backslash escape. The Tcl check reads no monitor state, so the initial monitor stands for
+every one. -/
+def scriptPasses (s : String) : Bool :=
+  match Effect.Policy.check (Effect.Monitor.init {}) (Effect.Op.tclScript s) with
+  | .allow => true
+  | .refuse _ => false
+
+/-- Whether the reference monitor lets the command of literal words `ws` through as a `tcl`
+operation (`Effect.Tcl.wordsTokens`: each word as it is, the command name's tokens, and every
+word's tokens when the command evaluates a script, as `-command` and `bind` do). -/
+def wordsPass (ws : List String) : Bool :=
+  match Effect.Policy.check (Effect.Monitor.init {}) (Effect.Op.tcl ws) with
+  | .allow => true
+  | .refuse _ => false
+
+-- The check itself: the forbidden words are refused, in a script and in a command.
+#guard !scriptPasses "::safepdf::emit open" && !scriptPasses "rename ::send {}" &&
+  !scriptPasses "proc p {file} {}" && !wordsPass ["after", "idle", "::safepdf::emit open"]
+#guard wordsPass [".status", "configure", "-text", "open cancelled"]
+-- Every command's script, its context-menu variant and the actions' scripts pass.
+#guard Cmd.all.all fun c => scriptPasses c.script && scriptPasses c.popScript
+#guard Action.all.all fun a => scriptPasses a.script
+#guard scriptPasses colorScript
+-- The key bindings, About and the helper procs of both platforms pass.
+#guard scriptPasses (platformScript .other) && scriptPasses (platformScript .aqua)
+-- The menubar entries `Viewer.buildMenus` creates pass as commands (labels, accelerators and
+-- the `-command` script, tokenized deeply because of `-command`).
+#guard [Platform.other, .aqua].all fun p => menubar.all fun m =>
+  wordsPass [barPath, "add", "cascade", "-label", m.label, "-underline", toString m.underline,
+    "-menu", m.path] &&
+  m.entries.all fun
+    | .cmd c | .check c _ =>
+      wordsPass [m.path, "add", "command", "-label", c.label, "-accelerator", c.accelOn p,
+        "-underline", toString c.underline, "-variable", (c.radio?.map (·.1)).getD "",
+        "-value", (c.radio?.map (·.2)).getD "", "-command", c.script] &&
+      wordsPass [popPath, "insert", "3", "command", "-label", c.label, "-accelerator",
+        c.accelOn p, "-command", c.popScript]
+    | .colors path => wordsPass [m.path, "add", "cascade", "-label", colorsLabel, "-menu", path]
+    | .sep => true
 
 end SafePdf.Shell.App.Menu

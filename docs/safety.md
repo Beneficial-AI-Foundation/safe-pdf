@@ -62,7 +62,11 @@ no panics, no `sorry` — and the properties are machine-checked theorems, not g
 * **The shell is thin and outside the TCB for document data**: Tk UI code makes no parsing
   decisions; its Tk-free logic modules carry `#guard`s and theorems (e.g. the proven
   injection-free `Tcl.quote`, so no document data is ever spliced into script text; URI
-  links are never auto-opened and are displayed as proven-printable ASCII).
+  links are never auto-opened and are displayed as proven-printable ASCII). Every constant
+  Tcl script and command the viewer defines passes the reference monitor's Tcl check (no
+  `socket`, `open`, `exec`, `file` or `send` as a Tcl word: `#guard`s in `Menu`/`Viewer`,
+  task 17.6), and as a belt the Tk shim deletes `exec`, `socket` and `send` right after Tk
+  starts. `open` and `file` stay, because Tk's own file dialog uses them.
 * **The write path is held to the same bar**: the annotation writer is a core function with
   C7; encrypted files are annotated with the document's own handler; the result is strictly
   re-parsed before a byte reaches disk.
