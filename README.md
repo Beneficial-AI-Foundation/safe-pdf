@@ -67,8 +67,9 @@ so a deleted note's text remains recoverable from the earlier revision; the view
 
 ## Status
 
-Phases 0–12 of the roadmap are complete and merged (milestones M0–M12); Phase 13 is in
-progress (per-task record in [progress.md](progress.md)):
+Phases 0–12 and 17 of the roadmap are complete and merged (milestones M0–M12, M17); Phase 13
+is complete (M13 checked) and awaiting merge; Phase 14, signature verification, is in progress
+(per-task record in [progress.md](progress.md)):
 
 * **Core (Phases 0–7):** lexer and object model, cross-reference tables and incremental
   updates, filters, document structure, encryption, the content-stream interpreter, fonts and
@@ -89,7 +90,7 @@ progress (per-task record in [progress.md](progress.md)):
   * the viewer shows when a file was repaired or encrypted, and flags text that is hidden on
     the page;
   * CI re-checks every proof with an independent kernel (lean4lean) and runs a native macOS job.
-* **Hardening II (Phase 13, in progress; M13 not yet checked),** so that the binary matches the
+* **Hardening II (Phase 13, complete; M13 checked, awaiting merge),** so that the binary matches the
   claims ([docs/safety.md](docs/safety.md) §2.2 says what is proven, enforced and measured):
   * memory safety rests on Lean's safe fragment with proof-carrying indexing; CI enforces its
     premises on the built environment (no `unsafe`, `partial`, `@[extern]`,
@@ -101,6 +102,18 @@ progress (per-task record in [progress.md](progress.md)):
   * both viewers open, save and preview through the sandboxed worker, and a CI scan shows
     their release code does not reach the parser, renderer or writer; the GUI process itself
     is not sandboxed.
+* **Signature verification (Phase 14, in progress; M14 not yet checked),** verification only,
+  never signing ([docs/signatures.md](docs/signatures.md)):
+  * RSA (PKCS#1 v1.5, PSS) and ECDSA (P-256, P-384) over SHA-1/256/384/512, X.509 chains and
+    CMS for the four common SubFilters, in pure Lean, run in the sandboxed worker;
+  * what a signature covers is proven: the revisions it signs, and exactly which objects and
+    trailer entries changed afterwards — the property signature-wrapping and shadow attacks
+    break; all 60 adversarial signature files get their expected verdict;
+  * both viewers show a badge and a details panel with honest statuses ("signer not trusted",
+    "revocation not checked", the signing time as the signer's claim); trust anchors are
+    certificate files the user chooses — no list is bundled, no system store is read;
+  * crypto primitives are tested against published vectors; the differential against
+    `pdfsig`/OpenSSL/NSS runs on generated signed files, since the corpus has none yet.
 * **Measured on the 81-file corpus:** every page of every file displays, 0 render errors.
   * Tk viewer: median 73 ms per page.
   * macOS app: median 103 ms, 95th percentile 401 ms; peak memory 308 MiB.

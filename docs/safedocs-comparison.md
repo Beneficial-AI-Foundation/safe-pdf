@@ -5,7 +5,8 @@ What each effort guarantees, and on what evidence. safe-pdf status as of 2026-12
 progress). Revised 2026-11-30: the rows on writes (annotations are saved into the PDF),
 broken-file repair (C4) and rendering faithfulness (M7). Revised 2026-12-05 (task 13.21): the
 memory-safety row says what is proven, what CI enforces and what is only exercised
-([safety.md](safety.md) §2.2).
+([safety.md](safety.md) §2.2). Revised 2026-12-11 (task 14.14): the signature verification row
+(Phase 14, in progress; [signatures.md](signatures.md)).
 [Plan.md](../Plan.md) §2 already credits SafeDocs for the subset-first strategy and the
 format-description starting point; this compares the *guarantees*.
 
@@ -44,6 +45,7 @@ Legend: ✓ held today (with the evidence named) · ◐ partial / in progress ·
 | Failure behavior | Parse errors reported | Structured `Error` values, page-local failure, `repaired := true` flag, proven structured cycle errors | ✓ S7; `Error.cycle` theorems (2.13) |
 | Broken-file repair | — | Lenient path proven total and bounded; a successful strict parse always wins; C4 as first sketched is false (`Tests/golden/xref/repair-diff.pdf`), so agreement with the strict parser is proven under explicit hypotheses | ✓ totality + bounds (2.6); C4 with hypotheses (`Spec/RepairAgree*.lean`) |
 | Coordinates, text ↔ position, extracted = displayed | Out of scope | C2 zoom/rotate round-trips, C3 glyph provenance, C6 one interpreter pass feeds both raster and text | ✓ `toPage_toScreen`/`toScreen_toPage`, `glyph_provenance`, `pageText_glyphs` (`SafePdf.Api`) |
+| Signature verification: what a signature covers | Not among the cited artifacts | Proven at the file level: a valid ByteRange covers revisions 0..i, and the objects and trailer entries that differ between the signed and the displayed document are listed exactly (anti-shadow, on the same revision model as unambiguity); "valid" ⇒ every check passed and a trusted chain over the user's anchors at the given time; anchors and time are data; revocation never checked and always said | ◐ Phase 14 built, M14 not yet checked: `verifyCoverage_sound`, `sigCoverage_spec`, `verifySignatures_valid`, `verifySignatures_whole` (`Spec/SigCoverage.lean`, `Core/Sig/Verify.lean`); DER ≡ spec (`parseIn_spec`); RSA/ECDSA/SHA-1 by vectors; 60/60 adversarial signature files as expected; differential vs `pdfsig`/OpenSSL/NSS on generated files only (no signed corpus file yet) |
 | Rendering faithfulness | Out of scope | Tested, not proven: pixel differential vs MuPDF, perceptual threshold | ✓ M7 met: 2,435 of 2,450 corpus pages within threshold (99.39%; target ≥ 95%) |
 
 ## Trusted computing base

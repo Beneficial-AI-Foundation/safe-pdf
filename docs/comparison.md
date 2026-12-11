@@ -7,7 +7,9 @@ recorded exit criteria, a mix of machine-checked proofs and measurements (see pr
 for which is which); Phase 13 (M13) is in progress. Revised 2026-11-30: the rows on features
 (annotations are saved) and compromise containment (the confined worker, Phase 12). Revised
 2026-12-05 (task 13.21): the memory-safety, resource-bound, repair and containment rows say
-what is proven, what CI enforces and what is measured ([safety.md](safety.md) §2.2).
+what is proven, what CI enforces and what is measured ([safety.md](safety.md) §2.2). Revised
+2026-12-11 (task 14.14): signature verification (Phase 14, in progress; M14 not yet checked;
+[signatures.md](signatures.md)).
 
 Legend: **proven** = machine-checked proof; **by construction** = follows from the
 architecture or language, no separate proof artifact; **enforced** = checked by CI on every build (not a theorem); **tested** /
@@ -30,6 +32,7 @@ architecture or language, no separate proof artifact; **enforced** = checked by 
 | Device and network capabilities | **Proven** for the shipped Lean executables: no `Op` reaches the camera, the microphone or the network; every file read and write is justified by an open/save dialog, the command line or the inspector's output variables; complete files-touched list of issued operations (`no_network`, `fs_ops_user_justified`, `filesTouched_eq_fsOps`; safety.md §2.6). The Swift/Tcl layers are CI-scanned | — | — | — | — |
 | Scripting/forms surface | Excluded by design (no JS, no AcroForm/XFA, no launch actions) | n/a | n/a | Detects/reports | n/a |
 | Encryption | RC4-40/128, AES-128/256 open and decrypt (M4, tested against gov't corpus) | — | — | Partial (detects) | In the driver |
+| Signature verification | Phase 14 (M14 not yet checked): what a signature covers is **proven** — revisions 0..i, and the objects and trailer entries that differ afterwards listed exactly (`verifyCoverage_sound`, `sigCoverage_spec`); "valid" ⇒ every check passed and a trusted chain (`verifySignatures_valid`); DER ≡ spec; RSA/ECDSA **tested** by vectors | — (parser study) | — | — | — (parsers; not in the cited sources) |
 | Evidence | Machine-checked proofs (axioms: `propext`/`Classical.choice`/`Quot.sound` only) + fuzzing + differential vs qpdf/MuPDF/pdftotext + adversarial suite + corpus dashboard | Coq proofs | ACL2 proofs | Formal grammar on paper, corpus testing | Formal language semantics + red team: the only PDF parser found **free of defects** in SafeDocs red-teaming |
 | Trusted base | Lean kernel (re-checked by lean4lean) + Lean→C compiler and runtime (exercised, not proven) + limits config + OS sandbox of the worker; shell/Tk outside the core | Coq kernel + extraction | ACL2 | OCaml toolchain | DaeDaLus compiler + host toolchain (C++/Haskell) |
 
@@ -44,6 +47,7 @@ architecture or language, no separate proof artifact; **enforced** = checked by 
 | Compromise containment | Core: nothing to contain (no IO by type); all document processing — open, render, text, save — runs in a separate worker confined by the OS sandbox (macOS seatbelt, Linux seccomp) with an empty environment, killed on deadline or memory/CPU limits (safety.md §2.4); a CI scan shows the release GUI code does not reach the parser, renderer or writer; the GUI process itself (Tk or AppKit, file and clipboard access) is not sandboxed | Browser origin sandbox | OS process sandbox (Chrome) or none (library use) | **The** guarantee: compromise stays in the container/VM; trusts kernel/container runtime |
 | Fidelity & text | Extracted text provably from the rendering pass (C6, annotations off; invisible OCR text kept by default); positions proven (C3) | Text layer is a separate pass from rendering (poisoning mismatch possible) | High fidelity, no guarantees | Lossy: pixels only; text restored by OCR ≠ original text |
 | Scripting/forms | Excluded by design | AcroForm JS executed (sandboxed interpreter) — surface present | Optional JS engines (V8/mujs) — surface present | Stripped by reconstruction |
+| Signatures | Verified in the confined worker against user-chosen anchors (no bundled list, no system store); coverage proven (above); honest statuses ("signer not trusted", "revocation not checked", claimed signing time unverified); 60/60 wrapping, shadow, tampering, ByteRange and certificate attack files flagged; 0 unexplained disagreements with `pdfsig`/OpenSSL/NSS on generated files | Not verified | Poppler (`pdfsig`, NSS) and MuPDF verify; what is covered is checked by each reader's own code, not proven | Lost: pixels only |
 | Features | Viewing plus annotations (highlights, notes, free text, ink) saved as an incremental update; academic/office corpus (target); no JS/forms/multimedia | Full-featured | Full-featured, fastest | Read-only output |
 | Evidence | Proofs + tests (above) | Massive deployment, fuzzing | Massive deployment, OSS-Fuzz | Audits of the sandbox |
 
@@ -75,12 +79,18 @@ architecture or language, no separate proof artifact; **enforced** = checked by 
    default).
 5. A **proven-total, bounded repair path** that never overrides a successful strict parse
    and agrees with it under explicit hypotheses (C4).
+6. **Proven signature coverage** (Phase 14): which revisions a signature covers and exactly
+   which objects and trailer entries changed after signing — the property the signature
+   wrapping, incremental-saving and shadow attacks broke in other readers.
 
 ## Honest gaps (ours)
 
 * Raster pixel faithfulness and font quality are **tested** (differential vs MuPDF), not
   proven — deliberate (Plan.md §4 "Tested, not proven").
-* Crypto primitives tested against vectors, not proven.
+* Crypto primitives tested against vectors, not proven (for signatures: SHA-1, RSA PKCS#1
+  v1.5/PSS, ECDSA P-256/P-384; RSA's modular exponentiation is proven).
+* Signatures: no bundled trust list, no revocation, timestamp, name-constraint or policy
+  checks; the differential runs on generated signed files only (no signed corpus file yet).
 * Reading-order heuristic for text extraction is tested, not proven (M6: text similarity
   0.9949 vs MuPDF).
 * Wall-clock time and memory of the compiled code are measured, not proven: the S3 theorems

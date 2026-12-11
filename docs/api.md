@@ -92,6 +92,8 @@ All coordinates are exact rationals (`Rat`) in PDF page space (points, origin bo
 | `pageLinks d i` | `List Link`: `rect`, `target` |
 | `pageAnnotations d i` | `List Annotation`: `subtype`, `rect`, `contents`, `name` (`/NM`), `author` (`/T`), `flags`, `quadPoints`, `ref` (object number, a stable anchor key), `target` |
 | `textString bytes` | decode a PDF text string (UTF-16BE / UTF-8 with BOM, else PDFDocEncoding) |
+| `verifySignatures bytes anchors now (limits := {})` | `Except Error (List SigVerdict)`: one verdict per signature field (task 14.8; [below](#signatures)). `anchors : List ByteArray` (DER certificates), `now : Time` (Unix seconds: `SafePdf.Core.Sig.X509.Time.ofUnix secs`) |
+| `SigVerdict.fieldText v` | the field name of a verdict, decoded as a PDF text string |
 
 **Page labels (task 13.35).** `pageInfo d i` reads the label from the document's label index
 (`Document.labels`, built lazily on the first label request: one walk of the `/PageLabels`
@@ -137,11 +139,53 @@ is enforced by CI rather than stated as one theorem ([safety.md](safety.md) §2.
 | API glyphs are the core glyphs, one to one | `SafePdf.Api.pageText_glyphs_ofCore` |
 | Rendered buffer shape `4·w·h` | `SafePdf.Api.renderPage_size` (`Core.Raster.Glyph.renderPage_size`) |
 | Outline walk bounded, cycle-safe | `SafePdf.Api.outline_bounded` (`Core.Doc.Nav.outline_items_le`) |
+| A valid signature verdict: ByteRange, coverage (that of `Core.Sig.Coverage.verifyCoverage` on the same bytes), container, digest, signature, ESS and key checks all passed, and the chain is a trusted `buildChain` over the given anchors at `now` | `SafePdf.Api.verifySignatures_valid` (`Core.Sig.Verify.verifySignatures_valid`; coverage theorems `Spec.SigCoverage.verifyCoverage_sound`, `sigCoverage_spec`; chain `Core.Sig.X509.buildChain_trusted`) |
 
 **Not proved** (tested): the reading order and line grouping of `pageText` (a heuristic
 matched against MuPDF), glyph box heights (0.2 em below to 0.8 em above the baseline, as the
 viewer's selection), pixel accuracy of `renderPage` (compared with MuPDF in CI),
 `textString`, annotation and link listing (lenient, rule N1).
+
+## Signatures
+
+`verifySignatures bytes anchors now` (task 14.8) verifies every signature form field of a PDF,
+purely: the trust anchors are DER certificates you pass (`anchors`) and `now` is the time to
+judge certificate validity at — the API reads no certificate store and no clock (S4). It
+needs the **raw file bytes** (not a `Document`) because the ByteRange is about bytes, and the
+file must open on the strict path: otherwise the result is `Error.pdf e` and nothing about the
+file's signatures was checked (show it as "not verified", never as unsigned or invalid). A
+repaired file is never verified.
+
+```lean
+match verifySignatures bytes [rootDer] (SafePdf.Core.Sig.X509.Time.ofUnix 1796472000) with
+| .error e => IO.println s!"not verified ({e})"
+| .ok vs => for v in vs do
+    IO.println s!"{v.fieldText.getD "?"}: {v.headline}"
+    for n in v.notes do IO.println s!"  {n}"
+```
+
+Each `SigVerdict` (an alias of `Core.Sig.Verify.SigVerdict`) carries the field name and page,
+the SubFilter, the ByteRange status, the coverage (revisions 0..i of n and the objects changed
+after signing), the trailer changes and the bytes after the signed revision, the container,
+digest, signature, ESS and key-match results, the chain (status, reason, path), `revocation`
+(always `notChecked`), the claimed signing times (unverified) and weak-algorithm warnings.
+`v.summary.text`, `v.headline` (the summary, then "; revocation not checked") and `v.notes`
+are the exact texts the viewers show; `v.summary.isValid` is the test for "valid" — prefer
+the summary over reading the fields, since the fields are core types outside the stability
+promise below. The vocabulary, the trust model, the algorithms and limits, and what is proven
+are in [signatures.md](signatures.md).
+
+**The inspector view.** `inspect --view signatures FILE` prints the verdicts as stable text
+(the golden files `Tests/golden/sig/*.expected`), `--json` as JSON lines (one object per
+signature, then a summary line, or `{"path", "open", "error"}` when the file does not open
+strictly). Anchors are `--anchor=CERT` options (repeatable; DER or PEM, a PEM file may hold
+several certificates); the time is the environment variable `SAFEPDF_NOW` (Unix seconds),
+which is required — unset, the view writes a message on stderr and nothing on stdout:
+
+```
+SAFEPDF_NOW=1796472000 .lake/build/bin/inspect --anchor=Tests/golden/sig/root.der \
+  --view signatures Tests/golden/sig/annotated.pdf
+```
 
 ## Limits and costs
 
@@ -160,6 +204,10 @@ viewer's selection), pixel accuracy of `renderPage` (compared with MuPDF in CI),
   DeviceN colour (approximated); optional-content visibility of page content; scripting and
   actions (never). Unsupported parts degrade (placeholder image, substitute font); they do
   not fail the page.
+* `verifySignatures` is bounded by `Limits` (the signature-field walk, DER size and depth,
+  chain length, a certificate bag of at most `maxCertBag` = 32, RSA exponents below 2⁶⁴); the
+  number of anchors is yours. It hashes the covered bytes in place, but a signature that does
+  not cover the whole file costs a copy of the signed prefix (about twice the file at peak).
 * Pure functions run in the caller's thread; Lean values are immutable, so a `Document` can
   be shared between tasks (`Task.spawn`) freely.
 

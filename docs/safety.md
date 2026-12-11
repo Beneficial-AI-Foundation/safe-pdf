@@ -10,7 +10,8 @@ other projects) and [safedocs-comparison.md](safedocs-comparison.md) (the SafeDo
 deep dive). Revised 2026-11-23 to incorporate corrections from an independent security
 review of commit `1c7927a`; revised 2026-12-05 (task 13.21) to say, for S1–S5, what is
 proven, what CI enforces and what is only measured, after the Phase 13 check of the S1 and S3
-arguments against the compiled binary.
+arguments against the compiled binary; revised 2026-12-11 (task 14.14) for signature
+verification (Phase 14, in progress: [signatures.md](signatures.md)).
 
 Words used below: **proven** — a Lean theorem states it; **enforced** — a CI check fails
 the build when it does not hold; **measured** — a test or benchmark shows it on the inputs it
@@ -51,7 +52,8 @@ what is only measured:
 | S3 resource bounds | **proven** on modelled steps and bytes, per operation; wall-clock time **measured** and **contained** | decode output and work bounds (`decodeStream_size_le`, `flateDecodeW_steps_le`), a decode budget per call, ops/page bounds, the render work allowance (`renderItemsCountedAt_steps_le_limit`, 13.4b); 74 decompression-bomb cases rejected with `limitExceeded` (M3); time: the scaling suite, the adversarial time budgets and long-input fuzzing (measured), the worker's deadline and fences (contained); budgets per user operation: §5 item 0c |
 | S4 no ambient authority | holds; **enforced** | the core's type contains no `IO` — compiler-checked; the environment scan rejects `IO`, `BaseIO`, `EIO` and `ST` in the type of every strict constant (one listed exception, `Api.openFile`) |
 | S5 unverified-code isolation | holds | no FFI decoders at all (JPEG and CCITT are pure Lean in `Quarantine/`, held to the core's rules; JPEG 2000 is the pinned pure-Lean dependency); since Phase 12 also a process boundary: the viewers' document work runs in the confined worker (§2.4), and since tasks 13.14–13.16 the release GUI processes do not reach the parser, interpreter, rasterizer or writer (the reach guard; exceptions in §4); the GUI process itself is not sandboxed (§5 item 7) |
-| S6 unambiguity | **proven** | one winner per object id across incremental updates, newest-revision-wins (`Spec.Unambiguous`) — the *ambiguity* half of shadow attacks: it settles which revision we display; signatures and other viewers' precedence rules are out of scope |
+| S6 unambiguity | **proven** | one winner per object id across incremental updates, newest-revision-wins (`Spec.Unambiguous`) — the *ambiguity* half of shadow attacks: it settles which revision we display; other viewers' precedence rules are out of scope; what a signature covers is the next row |
+| Signature verification (Phase 14, M14 not yet checked) | **proven** for structure and verdict logic; crypto primitives **tested** (vectors); trust **differential-tested** | coverage theorems (1) and (2): a valid ByteRange covers revisions 0..i, and an object is listed as changed after signing iff its value differs between the signed and the displayed document (`verifyCoverage_sound`, `sigCoverage_spec`, `getObject_unchanged`); trailer changes and undisplayed bytes reported (`reach_iff`, `trailingBytes_eq_zero_iff`); "valid" implies every check passed and a trusted chain over the given anchors and time (`verifySignatures_valid`, `verifySignatures_whole`, `buildChain_trusted`); DER ≡ spec (`parseIn_spec`, `decode_encode`); anchors and time are data (S4); revocation never checked and always said; RSA/ECDSA/SHA-1 by CAVP, Wycheproof and NIST vectors; 60/60 adversarial signature files as expected; 0 unexplained disagreements with `pdfsig`/OpenSSL/NSS on generated files (no signed corpus file yet) — [signatures.md](signatures.md) |
 | S7 local, visible failure | holds | structured `Error` values; page-local failure; `repaired` flag |
 | S8 never modify in place | holds | explicit save emits `bytes ++ update` to a new file (or atomic temp+rename after the user confirms); the original bytes are a prefix |
 | C2/C3/C6 text & geometry | **proven**, scoped | coordinate round-trips, glyph provenance; C6 (`pageText_glyphs`, stated for page content with annotations off) ties extracted glyphs to the same interpreter pass that renders — a *provenance* theorem: invisible text (`Tr 3`, OCR layers) is kept by default (`includeInvisible`), so search and copy can surface text not visible on the page |
@@ -502,7 +504,11 @@ Four groups attack the "hostile PDF" problem (full tables in [comparison.md](com
 What no other project provides: machine-checked termination of full xref resolution,
 proven decompression-bomb rejection, proven unambiguity across revisions, same-pass text
 provenance (C6), a repair path proven total and bounded that never overrides a strict parse
-— and an *annotation writer* with machine-checked conservativity theorems (C7).
+— and an *annotation writer* with machine-checked conservativity theorems (C7). For signed
+documents, what a signature covers is a theorem (Phase 14): the objects and trailer entries
+that differ between the signed and the displayed document are listed exactly, so the
+wrapping, incremental-saving and shadow attacks that fooled other readers show as "changed
+after signing" or "invalid" ([signatures.md](signatures.md)).
 
 ## 4. Residual trust (what a honest attacker model still includes)
 
@@ -542,7 +548,9 @@ provenance (C6), a repair path proven total and bounded that never overrides a s
   testing and `deviations-from-spec.md` are the mitigation, not a proof.
 * **Floats in the rasterizer.** The ℚ model is the proven reference; the compiled float
   path is tested (by design).
-* **Crypto primitives** (RC4, AES, MD5/SHA-2): tested against published vectors, not proven.
+* **Crypto primitives** (RC4, AES, MD5/SHA-2; for signatures SHA-1, RSA PKCS#1 v1.5/PSS,
+  ECDSA P-256/P-384): tested against published vectors, not proven (RSA's modular
+  exponentiation is proven, `powMod_eq`; the ECDSA group law is not).
   Since task 12.4 every encrypted save gets a fresh IV seed of OS randomness from the GUI
   (the pure writer derives each IV from it; the worker never chooses it, and refuses an
   encrypted save whose seed is shorter than 32 bytes, task 13.13b); RC4 files are still
@@ -554,6 +562,11 @@ provenance (C6), a repair path proven total and bounded that never overrides a s
 * **Limits configuration**: the S3 theorems are relative to `Limits`; absurd limits would
   weaken them (defaults are measured, e.g. 256 MiB per decoded stream and 1 GiB per call; the
   render work allowance is calibrated on papers and reports, not maps or CAD drawings).
+* **Signature trust is the user's anchors.** No trust list is bundled (AATL/EUTL is the
+  human's open decision) and no system store is read, so without anchors every signature reads
+  "signer not trusted"; revocation, timestamps and name constraints are not checked
+  ([signatures.md](signatures.md) §Out of scope). The signature differential runs on
+  generated files only: the corpus has no signed form field yet.
 * **Process**: one project's self-run tests; no independent red team or audit yet.
 
 ### Known limits (measured or recorded, not closed)
