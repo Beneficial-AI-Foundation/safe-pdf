@@ -6,10 +6,13 @@
 // safepdf_doc_verify_sigs (SafePdf/Shell/Ffi/Sigs.lean makes it from the worker's verdicts, so
 // the words are the Tk viewer's); this file only lays the strings out.
 //
-// * TrustAnchors: the certificate files the user chose (File → Trust Anchors…, an NSOpenPanel;
-//   DER or PEM, the PEM split into certificates in pure Lean), read once with the capped read
-//   and kept for the session only — they are not persisted (no bookmark, no defaults), so the
-//   next launch starts with none. Each read is recorded in the Files Touched log.
+// * TrustAnchors: the certificate files or folders the user chose (File → Trust Anchors…, an
+//   NSOpenPanel; DER or PEM, the PEM split into certificates in pure Lean). Task 14.22b: a
+//   folder is remembered across launches (its path in the defaults; the app is not sandboxed,
+//   so no security-scoped bookmark) and read again at launch and at every document open; files
+//   stay for the session only. The folder's filter and order and the bounded set are the 14.22a
+//   rules, decided in Lean (safepdf_anchor_names, safepdf_anchor_set_*). Each read (and each
+//   folder listing) is recorded in the Files Touched log.
 // * SigVerify: the C call and its callback (as Rendering's); the time is `Date()`, passed as data.
 // * SigBadge: the titlebar accessory (valid / changed after signing / unsupported / signer not
 //   trusted / not verified / invalid — the classes and ranking both shells share; none for a document without signature fields; "checking
@@ -108,7 +111,7 @@ struct SigReport: Sendable {
     }
 
     /// The details panel's text: what was checked against what, then one block per signature.
-    func text(document: String, anchors: Int, checkedAt: Date) -> String {
+    func text(document: String, anchors: [String], checkedAt: Date) -> String {
         var out: [String] = ["Signatures of \(document)"]
         if badge == Self.badgeNone {
             out.append("The document has no signature fields.")
@@ -117,8 +120,7 @@ struct SigReport: Sendable {
         }
         if state != Self.stateVerdicts { out.append(detail) }
         let f = ISO8601DateFormatter()
-        out.append("Trust anchors: \(anchors) certificate file(s) chosen for this session (File → Trust Anchors…); "
-            + "no bundled list and no system store are used.")
+        out.append(contentsOf: anchors)
         out.append("Checked at \(f.string(from: checkedAt)) (this computer's clock). Revocation is never checked; "
             + "signing times are the signer's claims, not verified.")
         for (i, e) in entries.enumerated() {
@@ -199,57 +201,192 @@ enum SigVerify {
     init(deliver: @escaping @MainActor (SigReport?) -> Void) { self.deliver = deliver }
 }
 
-/// The trust anchors of this session (docs/signatures.md, "Anchor sources"): the certificate
-/// files the user chose, nothing else. Not persisted.
+/// The trust anchors (docs/signatures.md, "Anchor sources"): the certificate files and folders
+/// the user chose, nothing else. A chosen **folder** is remembered across launches (its path in
+/// the app's defaults: the app is not under App Sandbox, so no security-scoped bookmark is
+/// needed) and read again at launch and at every document open, so certificates added to it
+/// count; chosen **files** are kept for the session only. What is kept follows the inspector's
+/// and the Tk viewer's rules (task 14.22a), decided in Lean through the C API: the folder's
+/// `*.der/*.cer/*.crt/*.pem` files (any case, sorted by name, not recursive, symbolic links
+/// followed; `safepdf_anchor_names`), each DER or PEM, the set bounded by `maxSigAnchors` /
+/// `maxSigAnchorBytes` keeping the first certificates with a note (`safepdf_anchor_set_*`).
 @MainActor enum TrustAnchors {
-    /// One chosen file.
-    struct Anchor {
-        let path: String
-        let data: Data
-    }
-
-    /// The files chosen, in order (empty: every chain is "signer not trusted").
-    private(set) static var anchors: [Anchor] = []
+    /// The certificate files chosen (session only), in order.
+    private(set) static var files: [String] = []
+    /// The folders chosen (remembered across launches), in order.
+    private(set) static var folders: [String] = []
+    /// The certificates in use (DER), at most the limits.
+    private(set) static var certs: [Data] = []
+    /// The files read by the last load, in order.
+    private(set) static var read: [String] = []
+    /// What the last load could not use ("SOURCE: why": unreadable files, the limit reached).
+    private(set) static var notes: [String] = []
     /// Posted after the anchors changed (every document window verifies again).
     static let changed = Notification.Name("SafePdfTrustAnchorsChanged")
-    /// The largest anchor file read (bytes); a larger one is skipped.
+    /// The largest anchor file read (bytes, `Limits.maxDerBytes`); a larger one is skipped.
     static let readCap = 4 * 1024 * 1024
     /// The most files taken from one choice.
     static let maxFiles = 1024
+    /// The defaults key of the remembered folders.
+    static let foldersKey = "TrustAnchorFolders"
     /// TESTS ONLY (the smoke session's `sig-now`): the time verifications use; nil: the clock.
     static var fixedNow: Date?
+
+    /// Where the folders are remembered: the app's defaults. The self-test and a smoke session
+    /// never touch them: they use the suite `SAFEPDF_TEST_DEFAULTS_SUITE` names, else nothing
+    /// is remembered.
+    static let store: UserDefaults? = {
+        let env = ProcessInfo.processInfo.environment
+        guard env["SAFEPDF_MACOS_SELFTEST"] != nil || env["SAFEPDF_MACOS_SESSION"] != nil else {
+            return .standard
+        }
+        return env["SAFEPDF_TEST_DEFAULTS_SUITE"].flatMap { $0.isEmpty ? nil : UserDefaults(suiteName: $0) }
+    }()
 
     /// The time a verification starts with: the computer's clock (or the test's fixed time).
     static var now: Date { fixedNow ?? Date() }
 
-    /// The anchors' bytes.
-    static var data: [Data] { anchors.map(\.data) }
+    /// The anchors' bytes (what a verification sends).
+    static var data: [Data] { certs }
 
-    /// Makes the files at `urls` the session's anchors (each read once, at most `readCap`
-    /// bytes, recorded in Files Touched); returns the status line. Posts `changed`.
+    /// Whether anything is chosen.
+    static var isEmpty: Bool { files.isEmpty && folders.isEmpty }
+
+    /// At launch: the remembered folders, read.
+    static func restore() {
+        folders = store?.stringArray(forKey: foldersKey) ?? []
+        if !folders.isEmpty { load() }
+    }
+
+    /// At a document open: the folders read again (certificates added since count). Files are
+    /// not read again.
+    static func reload() {
+        if !folders.isEmpty { load() }
+    }
+
+    /// Makes the panel's choice the anchors: the folders among `urls` (remembered) and the other
+    /// files (this session); they replace the previous choice. Reads them (each read recorded
+    /// in Files Touched), posts `changed` and returns the status line.
     @discardableResult
     static func set(_ urls: [URL]) -> String {
-        var got: [Anchor] = []
-        var skipped: [String] = []
+        var fs: [String] = []
+        var ds: [String] = []
         for u in urls.prefix(maxFiles) {
-            guard let d = SaveController.readCapped(u.path, cap: readCap + 1), !d.isEmpty, d.count <= readCap else {
-                skipped.append(u.lastPathComponent)
-                continue
+            var dir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: u.path, isDirectory: &dir), dir.boolValue {
+                ds.append(u.path)
+            } else {
+                fs.append(u.path)
             }
-            FilesTouched.record(.anchorRead, u.path)
-            got.append(Anchor(path: u.path, data: d))
         }
-        anchors = got
+        files = fs
+        folders = ds
+        store?.set(ds, forKey: foldersKey)
+        load()
         NotificationCenter.default.post(name: changed, object: nil)
-        var s = "\(got.count) trust anchor file(s) for this session"
-        if !skipped.isEmpty { s += "; not read (empty, unreadable or above 4 MiB): \(skipped.joined(separator: ", "))" }
+        return status
+    }
+
+    /// Forgets the anchors and the remembered folders (posts `changed`).
+    static func clear() {
+        files = []
+        folders = []
+        certs = []
+        read = []
+        notes = []
+        store?.removeObject(forKey: foldersKey)
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
+
+    /// The status line: what is in use, then the notes.
+    static var status: String {
+        var s = "\(certs.count) trust anchor certificate(s) from \(read.count) file(s)"
+        if !folders.isEmpty { s += "; folder(s) kept across launches: \(folders.joined(separator: ", "))" }
+        if !files.isEmpty { s += "; \(files.count) file(s) for this session" }
+        if !notes.isEmpty { s += "; " + notes.joined(separator: "; ") }
         return s
     }
 
-    /// Forgets the anchors (posts `changed`).
-    static func clear() {
-        anchors = []
-        NotificationCenter.default.post(name: changed, object: nil)
+    /// The details panel's lines about the anchors: what is in use and from where, then what
+    /// could not be used.
+    static var detailLines: [String] {
+        var s = "Trust anchors: \(certs.count) certificate(s) from \(read.count) file(s) (File → Trust Anchors…"
+        if !folders.isEmpty {
+            s += "; folder(s) kept across launches, read again at every document open: "
+                + folders.joined(separator: ", ")
+        }
+        if !files.isEmpty { s += "; \(files.count) file(s) chosen for this session" }
+        s += "); no bundled list and no system store are used."
+        return [s] + notes.map { "  not used: \($0)" }
+    }
+
+    /// Reads the files, then each folder's certificate files, into the bounded set; stops
+    /// reading once it is full (as `Views.Signatures.loadAnchors`).
+    private static func load() {
+        certs = []
+        read = []
+        notes = []
+        guard let acc = safepdf_anchor_set_new() else {
+            notes = ["the core is not initialised"]
+            return
+        }
+        defer { safepdf_free_anchor_set(acc) }
+        var got: [String] = []
+        func add(_ path: String) {
+            guard let d = SaveController.readCapped(path, cap: readCap + 1), !d.isEmpty, d.count <= readCap else {
+                _ = safepdf_anchor_set_skip(acc, path, "empty, unreadable or above 4 MiB")
+                return
+            }
+            FilesTouched.record(.anchorRead, path)
+            got.append(path)
+            _ = d.withUnsafeBytes { raw in
+                safepdf_anchor_set_add(acc, path, raw.bindMemory(to: UInt8.self).baseAddress, raw.count)
+            }
+        }
+        for f in files {
+            if safepdf_anchor_set_full(acc) { break }
+            add(f)
+        }
+        for dir in folders {
+            if safepdf_anchor_set_full(acc) { break }
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
+                _ = safepdf_anchor_set_skip(acc, dir, "the folder cannot be read")
+                continue
+            }
+            FilesTouched.record(.anchorFolder, dir)
+            for name in ordered(names) {
+                if safepdf_anchor_set_full(acc) { break }
+                let path = (dir as NSString).appendingPathComponent(name)
+                // Regular files only, symbolic links followed (Op.listDir).
+                let target = (path as NSString).resolvingSymlinksInPath
+                guard let t = try? FileManager.default.attributesOfItem(atPath: target)[.type] as? FileAttributeType,
+                      t == .typeRegular else { continue }
+                add(path)
+            }
+        }
+        var list: UnsafeMutablePointer<safepdf_bytes>?
+        var n = 0
+        if safepdf_anchor_set_certs(acc, &list, &n) == 0 {
+            if let list {
+                certs = (0..<n).map { Data(bytes: list[$0].data, count: list[$0].len) }
+            }
+            safepdf_free_anchor_certs(list, n)
+        } else {
+            _ = safepdf_anchor_set_skip(acc, "anchors", "the certificates could not be copied")
+        }
+        read = got
+        notes = (Core.take(safepdf_anchor_set_notes(acc)) ?? "").split(separator: "\n").map(String.init)
+    }
+
+    /// A folder's anchor files in reading order (`safepdf_anchor_names`; nothing on an error).
+    static func ordered(_ names: [String]) -> [String] {
+        var order = [Int](repeating: 0, count: names.count)
+        var count = 0
+        let ok = PageText.withCStrings(names) { ptrs, n in
+            order.withUnsafeMutableBufferPointer { safepdf_anchor_names(ptrs, n, $0.baseAddress, &count) == 0 }
+        } ?? false
+        guard ok else { return [] }
+        return order.prefix(count).map { names[$0] }
     }
 }
 
@@ -258,14 +395,16 @@ enum SigVerify {
 @MainActor final class TrustAnchorsMenu: NSObject, NSMenuItemValidation {
     static let shared = TrustAnchorsMenu()
 
-    /// Asks for the anchor files (DER or PEM certificates; several at once) and takes them.
+    /// Asks for an anchor folder or anchor files (DER or PEM certificates; several at once) and
+    /// takes them.
     @objc func chooseAnchors(_ sender: Any?) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.canChooseFiles = true
-        panel.message = "Choose the certificates you trust to identify signers (DER or PEM). "
-            + "They replace the current choice and are kept until SafePDF quits."
+        panel.message = "Choose the certificates you trust to identify signers (DER or PEM): a folder, "
+            + "remembered and read again at every launch and document open, or files, kept until SafePDF "
+            + "quits. The choice replaces the current one."
         panel.prompt = "Trust"
         if let window = NSApp.keyWindow {
             panel.beginSheetModal(for: window) { response in
@@ -279,7 +418,7 @@ enum SigVerify {
     @objc func clearAnchors(_ sender: Any?) { TrustAnchors.clear() }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(clearAnchors(_:)) { return !TrustAnchors.anchors.isEmpty }
+        if item.action == #selector(clearAnchors(_:)) { return !TrustAnchors.isEmpty }
         return true
     }
 }
@@ -365,7 +504,7 @@ enum SigVerify {
         if checking {
             text = "Signatures of \(document)\nchecking signatures…"
         } else if let report {
-            text = report.text(document: document, anchors: TrustAnchors.anchors.count, checkedAt: checkedAt)
+            text = report.text(document: document, anchors: TrustAnchors.detailLines, checkedAt: checkedAt)
         } else {
             text = "Signatures of \(document)\nnot checked yet"
         }

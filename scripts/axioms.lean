@@ -2443,3 +2443,9 @@ import SafePdf.Shell.Ffi.Sigs
 #print axioms SafePdf.Shell.Views.Signatures.takeFit_fits
 #print axioms SafePdf.Shell.Views.Signatures.AnchorSet.add_bounded
 #print axioms SafePdf.Shell.Views.Signatures.AnchorSet.empty_bounded
+-- Task 14.22b: the macOS anchor folder order (the 14.22a rule) and its bounded anchor set
+#print axioms SafePdf.Shell.Ffi.Sigs.map_nameAt_range
+#print axioms SafePdf.Shell.Ffi.Sigs.anchorOrder_names
+#print axioms SafePdf.Shell.Ffi.Sigs.AnchorSet_skip_bounded
+#print axioms SafePdf.Shell.Ffi.Sigs.Built.bounded
+#print axioms SafePdf.Shell.Ffi.Sigs.anchorSet_ok

@@ -204,6 +204,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         updateChrome()
         if keep == nil { applyFullScreenSetting(doc) }
+        // Task 14.22b: the anchor folders are read again at every open (new certificates count).
+        TrustAnchors.reload()
         verifySignatures()
     }
 

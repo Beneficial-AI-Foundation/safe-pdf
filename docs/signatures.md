@@ -64,14 +64,18 @@ further file is read, and the shell says so (inspector: stderr; Tk viewer: stder
 |---|---|---|
 | Inspector (`inspect --view signatures FILE`) | `--anchor=FILE`, repeatable; each a command-line read grant (`Op.cliGrant FILE false`, Phase 17); `--anchor-dir=DIR`, repeatable (above) | `SAFEPDF_NOW=SECONDS` (Unix seconds), **required** — unset, the view prints a message on stderr and nothing on stdout |
 | Tk viewer | `--anchor=FILE` and `--anchor-dir=DIR`, repeatable, as the inspector; listed in Help → Files touched… | the wall clock, `Op.wallSeconds` (capability `clock`, interpreted only in `Shell/Run.lean`) |
-| macOS app | File ▸ Trust Anchors… (an open panel, several files), File ▸ Clear Trust Anchors; each read recorded in Files Touched | `Date()` as Unix seconds, passed through the C API as data |
+| macOS app | File ▸ Trust Anchors… (an open panel: folders and files, several at once), File ▸ Clear Trust Anchors (forgets the folder); a folder is **remembered across launches** (a plain path in the defaults: the app is not sandboxed) and read again at launch and at every document open, by the `--anchor-dir` rule and limits (decided in Lean, `safepdf_anchor_names`, `safepdf_anchor_set_*`; task 14.22b); files are kept for the session only; each listing and read recorded in Files Touched | `Date()` as Unix seconds, passed through the C API as data |
 
-The macOS anchors are kept **for the session only** (no security-scoped bookmark, nothing in
-the defaults), so every launch starts without anchors. No shell reads a system store.
-Decision 14.11 planned a user-set anchor *directory* and an opt-in export of the macOS
-Keychain. The directory is built for the inspector and the Tk viewer (`--anchor-dir`, task
-14.22a); the macOS app still takes individual files (row 14.22b) and the Keychain export is
-not built (optional: the Plan says "and/or").
+On macOS a chosen anchor folder is remembered across launches (task 14.22b: its path in the
+app's defaults, key `TrustAnchorFolders`; the app runs without App Sandbox, so no
+security-scoped bookmark is needed) and is listed and read again at launch and at every document
+open, so certificates added to it count; anchor files chosen one by one are kept for the session
+only. The folder's filter, order and the limits are the inspector's (`Sigs.anchorOrder_names`:
+the same rule as `anchorNames`; `Sigs.anchorSet_ok`: the set the app sends is within
+`maxSigAnchors`/`maxSigAnchorBytes`). No shell reads a system store. Decision 14.11 planned a
+user-set anchor *directory* and an opt-in export of the macOS Keychain. The directory is built
+in all three shells (`--anchor-dir`, task 14.22a; the macOS folder, task 14.22b); the Keychain
+export is not built (optional: the Plan says "and/or").
 
 **No bundled list.** Whether to ship Adobe's Approved Trust List (AATL) and/or the EU Trusted
 Lists (EUTL) is the human's decision (licensing, update cadence, size); it is open in the
