@@ -923,6 +923,42 @@ def composite (z : Rat) (rot : Doc.Rotation) (pb : Box) (w h : Nat) (data : Byte
         | none => d) d
     | _ => d) data
 
+/-- `pixelRect` on a **tile** (task 16.12): the pixel rectangle a page-space box covers on the
+`w × h` window whose top-left corner is page-image pixel `(ox, oy)`, in the window's
+coordinates (end exclusive, clipped to the window). For a window inside the page image it is
+`pixelRect`'s rectangle on the whole image, moved by `(−ox, −oy)` and cut to the window (the
+`#guard`s below), so a tile's marks land on the same pixels as on the whole page. -/
+def pixelRectAt (z : Rat) (rot : Doc.Rotation) (pb : Box) (ox oy w h : Nat) (b : Box) :
+    Option (Nat × Nat × Nat × Nat) :=
+  let p0 := toScreen z rot pb ⟨b.llx, b.lly⟩
+  let p1 := toScreen z rot pb ⟨b.urx, b.ury⟩
+  let cl (v : Rat) (o n : Nat) : Nat := min n (((v + 1 / 2).floor - (o : Int)).toNat)
+  let x0 := cl (min p0.x p1.x) ox w
+  let x1 := cl (max p0.x p1.x) ox w
+  let y0 := cl (min p0.y p1.y) oy h
+  let y1 := cl (max p0.y p1.y) oy h
+  if x0 < x1 && y0 < y1 then some (x0, y0, x1, y1) else none
+
+/-- `composite` on a **tile** (task 16.12): the `w × h` window at page-image pixel `(ox, oy)`
+with the highlights of `ms` multiplied in (`pixelRectAt`). On a window inside the page image
+it equals the same crop of `composite` on the whole image (the `#guard` below). -/
+def compositeAt (z : Rat) (rot : Doc.Rotation) (pb : Box) (ox oy w h : Nat) (data : ByteArray)
+    (ms : List Mark) : ByteArray :=
+  ms.foldl (fun d m =>
+    match m.kind with
+    | .highlight qs => qs.foldl (fun d q =>
+        match pixelRectAt z rot pb ox oy w h q with
+        | some (x0, y0, x1, y1) => multiplyRect d w x0 y0 x1 y1 m.color.rgb
+        | none => d) d
+    | _ => d) data
+
+/-- The `w × h` window at `(ox, oy)` of an RGBA image of width `W` (for the `#guard`s). -/
+def cropRgba (data : ByteArray) (W ox oy w h : Nat) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (4 * w * h)
+  for y in [oy:oy + h] do
+    out := data.copySlice (4 * (y * W + ox)) out out.size (4 * w)
+  return out
+
 /-! ## Checks -/
 
 private def pb : Box := ⟨0, 0, 612, 792⟩
@@ -1167,5 +1203,34 @@ private def edits150 : History × Store :=
 #guard (pixelRect 1 .r90 pb 792 612 q1).map (fun (x0, y0, x1, y1) => (x1 - x0, y1 - y0)) ==
   some (10, 66)
 #guard pixelRect 1 .r0 pb 612 792 ⟨700, 0, 800, 10⟩ == none
+-- Task 16.12: on a window, `pixelRectAt` is `pixelRect` moved by the window's corner.
+#guard pixelRectAt 2 .r0 pb 0 0 1224 1584 q1 == pixelRect 2 .r0 pb 1224 1584 q1
+#guard pixelRectAt 2 .r0 pb 256 128 64 64 q1 == some (0, 40, 64, 60)
+
+/-- A non-uniform test image (`W × H`, RGBA), so that a multiply lands differently per pixel. -/
+private def ramp (W H : Nat) : ByteArray :=
+  ByteArray.mk ((Array.range (4 * W * H)).map fun i => UInt8.ofNat (if i % 4 == 3 then 255 else i % 251))
+
+-- **Tiles composite like the whole page** (task 16.12): on a 60 × 40 page box at zoom 3/2 in
+-- every rotation, the marks multiplied into each 16 × 16 tile (the last row and column
+-- clipped) equal the same crop of the whole image with the marks multiplied in — a highlight
+-- with a quad across tile edges, a thin one, and one partly outside the page.
+#guard
+  let pb : Box := ⟨0, 0, 60, 40⟩
+  let m : Mark := ⟨1, 0, .yellow, .highlight [⟨5, 7, 37, 21⟩, ⟨40, 30, 41, 31⟩, ⟨50, -5, 70, 12⟩]⟩
+  let m2 : Mark := ⟨2, 0, .pink, .highlight [⟨10, 10, 30, 35⟩]⟩
+  [Doc.Rotation.r0, .r90, .r180, .r270].all fun rot =>
+    let z : Rat := 3 / 2
+    let s := Raster.Geom.screenSize z rot pb
+    let W := s.1.ceil.toNat
+    let H := s.2.ceil.toNat
+    let whole := composite z rot pb W H (ramp W H) [m, m2]
+    (List.range ((W + 15) / 16)).all fun c => (List.range ((H + 15) / 16)).all fun r =>
+      let ox := 16 * c
+      let oy := 16 * r
+      let w := min 16 (W - ox)
+      let h := min 16 (H - oy)
+      compositeAt z rot pb ox oy w h (cropRgba (ramp W H) W ox oy w h) [m, m2] ==
+        cropRgba whole W ox oy w h
 
 end SafePdf.Shell.App.Marks

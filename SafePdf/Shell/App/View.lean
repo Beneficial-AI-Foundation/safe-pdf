@@ -48,6 +48,14 @@ LRU cache of rendered pages bounded by total bytes.
   disjoint (`tilesFor_nodup`, `tilesFor_disjoint`), number at most
   `(⌈bw/side⌉ + 1 + 2·ring) · (⌈bh/side⌉ + 1 + 2·ring)` (`tilesFor_length_le`), and fit the
   Tk photo pool (`tilesFor_fit_photos`, over `Budget.tiles_fit_photos`).
+* **The tiles of a view** (task 16.12, the Tk viewer). `viewTiles` takes the visible tiles of
+  every tiled page in view (the current page first), then their one-tile rings, and keeps the
+  longest prefix whose photos fit the view's budget (`takeFit`): the ring is budgeted **per
+  view**, not per page. Theorems: the kept tiles fit the budget (`viewTiles_fit`), the visible
+  tiles are kept whenever they fit (`viewTiles_visible`), every kept tile is one its page wants
+  (`viewTiles_mem`), and one page with a band of at most 4096 × 2048 keeps its whole ring
+  (`viewTiles_one_page`). Page images and tiles share one LRU render cache (`RenderCache`,
+  `Lru` keyed by `RenderKey`).
 -/
 
 namespace SafePdf.Shell.App.View
@@ -1477,5 +1485,315 @@ private def keysOf (ts : List Tile) : List (Nat × Nat) := ts.map fun t => (t.co
         (ts.filter fun t => decide (t.contains px py)).length == 1
       let count := ts.length ≤ (ceilDiv bw.toNat s + 1 + 2 * ring) * (ceilDiv bh.toNat s + 1 + 2 * ring)
       inside && nodup && cover && count
+
+/-! ## Deep zoom in the Tk viewer (task 16.12, issue #38)
+
+The tiles one view keeps, budgeted **per view** (not per page), and the render cache that holds
+page images and tiles under one byte budget. -/
+
+/-! ### The tiles of a view -/
+
+/-- The longest prefix of `xs` whose costs sum to at most `budget` (the tiles of a view that
+fit the photo pool, in priority order). -/
+def takeFit {α : Type} (cost : α → Nat) : Nat → List α → List α
+  | _, [] => []
+  | b, x :: xs => if cost x ≤ b then x :: takeFit cost (b - cost x) xs else []
+
+/-- `takeFit` stays within the budget. -/
+theorem takeFit_sum_le {α : Type} (cost : α → Nat) :
+    ∀ (b : Nat) (xs : List α), ((takeFit cost b xs).map cost).sum ≤ b
+  | _, [] => by simp [takeFit]
+  | b, x :: xs => by
+    by_cases hx : cost x ≤ b
+    · have := takeFit_sum_le cost (b - cost x) xs
+      simp only [takeFit, hx, ↓reduceIte, List.map_cons, List.sum_cons]
+      omega
+    · simp [takeFit, hx]
+
+/-- `takeFit` keeps a prefix: the order of priority is kept and nothing is added. -/
+theorem takeFit_prefix {α : Type} (cost : α → Nat) :
+    ∀ (b : Nat) (xs : List α), takeFit cost b xs <+: xs
+  | _, [] => by simp [takeFit]
+  | b, x :: xs => by
+    by_cases hx : cost x ≤ b
+    · simp only [takeFit, hx, ↓reduceIte]
+      exact List.cons_prefix_cons.mpr ⟨rfl, takeFit_prefix cost _ xs⟩
+    · simp only [takeFit, hx, ↓reduceIte]
+      exact List.nil_prefix
+
+/-- A first part `xs` that fits the budget is kept whole, whatever follows it. -/
+theorem takeFit_append {α : Type} (cost : α → Nat) :
+    ∀ (b : Nat) (xs ys : List α), (xs.map cost).sum ≤ b → xs <+: takeFit cost b (xs ++ ys)
+  | _, [], _, _ => List.nil_prefix
+  | b, x :: xs, ys, h => by
+    simp only [List.map_cons, List.sum_cons] at h
+    have hx : cost x ≤ b := by omega
+    simp only [List.cons_append, takeFit, hx, ↓reduceIte]
+    exact List.cons_prefix_cons.mpr ⟨rfl, takeFit_append cost (b - cost x) xs ys (by omega)⟩
+
+/-- A list that fits the budget is kept whole. -/
+theorem takeFit_all {α : Type} (cost : α → Nat) :
+    ∀ (b : Nat) (xs : List α), (xs.map cost).sum ≤ b → takeFit cost b xs = xs
+  | _, [], _ => rfl
+  | b, x :: xs, h => by
+    simp only [List.map_cons, List.sum_cons] at h
+    have hx : cost x ≤ b := by omega
+    simp only [takeFit, hx, ↓reduceIte, takeFit_all cost (b - cost x) xs (by omega)]
+
+/-- A tiled page in the view (task 16.12): its index, the size of its whole image (`W × H`,
+`pageImageSize`) and its band (`pageBand`). -/
+structure TiledPage where
+  /-- Page index. -/
+  page : Nat
+  /-- Page image width. -/
+  W : Nat
+  /-- Page image height. -/
+  H : Nat
+  /-- The view band over the page image (page-image pixels, `pageBand`). -/
+  band : Int × Int × Int × Int
+  deriving DecidableEq, Repr
+
+/-- The tiles a tiled page wants: `tilesFor` with the one-tile ring (visible tiles first). -/
+def TiledPage.tiles (tp : TiledPage) : List Tile := tilesFor tp.W tp.H tp.band tileSide 1
+
+/-- How many of `TiledPage.tiles` are visible: the tiles without the ring. -/
+def TiledPage.visibleCount (tp : TiledPage) : Nat := (tilesFor tp.W tp.H tp.band tileSide 0).length
+
+/-- The photo estimate of a tile (`Budget.photoBytes`, 4 MiB for a full 512² tile). -/
+def tileCost (t : Nat × Tile) : Nat := Budget.photoBytes t.2.w t.2.h
+
+/-- The visible tiles of the tiled pages of a view, page by page in the given order (the
+viewer puts the current page first), as `(page, tile)`. -/
+def viewVisible (pages : List TiledPage) : List (Nat × Tile) :=
+  pages.flatMap fun tp => (tp.tiles.take tp.visibleCount).map (tp.page, ·)
+
+/-- The ring tiles of the tiled pages of a view, page by page in the given order. -/
+def viewRing (pages : List TiledPage) : List (Nat × Tile) :=
+  pages.flatMap fun tp => (tp.tiles.drop tp.visibleCount).map (tp.page, ·)
+
+/-- **The tiles one view keeps** (task 16.12; Decisions 16.8 (b), (f)): the visible tiles of
+every tiled page in view (the current page first), then their rings, cut to the longest prefix
+whose photos fit `budget` (the viewer passes the page photos' room of the photo pool less what
+the thumbnails and the page photos in view hold). The ring is budgeted **per view**: a view
+across two tiled pages, or a canvas larger than `Budget.tiles_fit_photos` covers, loses ring
+tiles first, then visible tiles of the later pages; whatever is kept fits (`viewTiles_fit`). -/
+def viewTiles (pages : List TiledPage) (budget : Nat) : List (Nat × Tile) :=
+  takeFit tileCost budget (viewVisible pages ++ viewRing pages)
+
+/-- **The tiles of a view fit their budget**, however many tiled pages the view spans. -/
+theorem viewTiles_fit (pages : List TiledPage) (budget : Nat) :
+    ((viewTiles pages budget).map tileCost).sum ≤ budget :=
+  takeFit_sum_le _ _ _
+
+/-- The tiles of a view are a prefix of the visible tiles followed by the rings. -/
+theorem viewTiles_prefix (pages : List TiledPage) (budget : Nat) :
+    viewTiles pages budget <+: viewVisible pages ++ viewRing pages :=
+  takeFit_prefix _ _ _
+
+/-- **Visible tiles go first**: when the visible tiles fit the budget they are all kept. -/
+theorem viewTiles_visible {pages : List TiledPage} {budget : Nat}
+    (h : ((viewVisible pages).map tileCost).sum ≤ budget) :
+    viewVisible pages <+: viewTiles pages budget :=
+  takeFit_append _ _ _ _ h
+
+/-- Every tile of a view is a tile its page wants (`TiledPage.tiles`: inside the page,
+`View.tilesFor_inside`). -/
+theorem viewTiles_mem {pages : List TiledPage} {budget : Nat} {t : Nat × Tile}
+    (ht : t ∈ viewTiles pages budget) : ∃ tp ∈ pages, t.1 = tp.page ∧ t.2 ∈ tp.tiles := by
+  have hm := (viewTiles_prefix pages budget).subset ht
+  simp only [viewVisible, viewRing, List.mem_append, List.mem_flatMap, List.mem_map] at hm
+  rcases hm with ⟨tp, hp, u, hu, rfl⟩ | ⟨tp, hp, u, hu, rfl⟩
+  · exact ⟨tp, hp, rfl, List.mem_of_mem_take hu⟩
+  · exact ⟨tp, hp, rfl, List.mem_of_mem_drop hu⟩
+
+/-- **One tiled page keeps its whole ring** when the band is at most `4096 × 2048`
+(`tilesFor_fit_photos`): with the photo pool's room for page photos as the budget, the view
+keeps every tile of `TiledPage.tiles`. -/
+theorem viewTiles_one_page (tp : TiledPage) (hw : tp.band.2.2.1.toNat ≤ 4096)
+    (hh : tp.band.2.2.2.toNat ≤ 2048) :
+    viewTiles [tp] (Budget.ceilings.photoPoolBytes - Budget.ceilings.thumbReserve) =
+      tp.tiles.map (tp.page, ·) := by
+  have e : viewVisible [tp] ++ viewRing [tp] = tp.tiles.map (tp.page, ·) := by
+    simp only [viewVisible, viewRing, List.flatMap_cons, List.flatMap_nil, List.append_nil,
+      ← List.map_append, List.take_append_drop]
+  simp only [viewTiles, e]
+  apply takeFit_all
+  rw [List.map_map]
+  exact tilesFor_fit_photos tp.W tp.H tp.band hw hh
+
+/-- The tiles of the guards below: `(page, column, row)`. -/
+private def vkeys (ts : List (Nat × Tile)) : List (Nat × Nat × Nat) :=
+  ts.map fun (p, t) => (p, t.col, t.row)
+
+/-- The page photos' room of the photo pool (the guards' budget). -/
+private def roomBytes : Nat := Budget.ceilings.photoPoolBytes - Budget.ceilings.thumbReserve
+
+-- The visible tiles of `TiledPage.tiles` are exactly the ring-0 tiles, in the same order.
+#guard [(4992, 2992, 1600, 1000), (-100, -50, 1600, 1000), (9000, 12000, 1600, 1000),
+    (0, 0, 512, 512), (5000, 3000, 3840, 2160)].all fun (b : Int × Int × Int × Int) =>
+  let tp : TiledPage := ⟨0, 9792, 12672, b⟩
+  tp.tiles.take tp.visibleCount == tilesFor 9792 12672 b tileSide 0
+-- A 1600 × 1000 view at 800 % on a 2× screen (Letter, 9792 × 12672): 12 visible + 18 ring
+-- tiles, all kept (120 MiB), the visible ones first.
+#guard let tp : TiledPage := ⟨3, 9792, 12672, (4992, 2992, 1600, 1000)⟩
+  let v := viewTiles [tp] roomBytes
+  v.length == 30 && vkeys (v.take 12) == (tilesFor 9792 12672 tp.band tileSide 0).map
+    (fun t => (3, t.col, t.row))
+-- A 4K canvas (3840 × 2160) does not fit with the ring: every visible tile is kept and the
+-- ring is cut to what fits.
+#guard let tp : TiledPage := ⟨0, 9792, 12672, (5000, 3000, 3840, 2160)⟩
+  let v := viewTiles [tp] roomBytes
+  tp.visibleCount < v.length && v.length < tp.tiles.length &&
+  vkeys (v.take tp.visibleCount) == vkeys (viewVisible [tp]) &&
+  (v.map tileCost).sum ≤ roomBytes
+-- A view across two tiled pages (the bottom of page 0, the top of page 1): the visible tiles
+-- of both first (page 0 first), then the rings; within the room.
+#guard let a : TiledPage := ⟨0, 9792, 12672, (4000, 12172, 1600, 1000)⟩
+  let b : TiledPage := ⟨1, 9792, 12672, (4000, -510, 1600, 1000)⟩
+  let v := viewTiles [a, b] roomBytes
+  0 < a.visibleCount && 0 < b.visibleCount &&
+  vkeys (v.take (a.visibleCount + b.visibleCount)) == vkeys (viewVisible [a, b]) &&
+  (v.take a.visibleCount).all (·.1 == 0) &&
+  (v.map tileCost).sum ≤ roomBytes
+-- A small budget keeps a prefix: here three full tiles (12 MiB) of the visible ones.
+#guard let tp : TiledPage := ⟨0, 9792, 12672, (4992, 2992, 1600, 1000)⟩
+  vkeys (viewTiles [tp] (12 * 1048576)) == vkeys ((viewVisible [tp]).take 3)
+
+/-! ### The render cache of pages and tiles -/
+
+/-- A render cache key (task 16.12): a whole page image (`Key`), or one tile of a tiled page
+(its page's key and the tile's grid column and row, Decisions 16.8 (b); the layers state is
+covered by the document generation, which the viewer bumps on every layers change). -/
+inductive RenderKey where
+  /-- A whole page image. -/
+  | page (k : Key)
+  /-- Tile `(col, row)` of the page image of `k`. -/
+  | tile (k : Key) (col row : Nat)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The page key of a render key. -/
+def RenderKey.base : RenderKey → Key
+  | .page k => k
+  | .tile k _ _ => k
+
+/-- An entry of an `Lru` cache. -/
+structure LruEntry (κ : Type) where
+  /-- Its key. -/
+  key : κ
+  /-- The rendered image, or the error. -/
+  result : Except Error Raster.Clip.Image
+  /-- Bytes held (`0` for an error). -/
+  bytes : Nat
+  /-- Tick of the last use (LRU order). -/
+  used : Nat
+
+/-- Most entries of the viewer's render cache of pages and tiles: 256 (a view at 800 % keeps
+up to 77 tiles; cached errors hold no bytes). -/
+def renderCacheEntries : Nat := 256
+
+/-- **LRU cache of render results** keyed by `κ` (task 16.12: `Cache` for any key; the viewer
+keys it by `RenderKey`, so page images and tiles share one byte budget), bounded by total
+bytes and entry count. -/
+structure Lru (κ : Type) where
+  /-- The entries, in no particular order. -/
+  entries : Array (LruEntry κ) := #[]
+  /-- Sum of the entries' `bytes`. -/
+  bytes : Nat := 0
+  /-- Use counter. -/
+  tick : Nat := 0
+  /-- Byte budget. -/
+  budget : Nat := cacheBytes
+  /-- Entry budget. -/
+  maxEntries : Nat := renderCacheEntries
+
+/-- The viewer's render cache: page images and tiles (task 16.12). -/
+abbrev RenderCache := Lru RenderKey
+
+section Lru
+variable {κ : Type} [DecidableEq κ]
+
+/-- Looks `k` up and, on a hit, marks the entry as most recently used (`Cache.find?`). -/
+def Lru.find? (c : Lru κ) (k : κ) : Option (Except Error Raster.Clip.Image) × Lru κ :=
+  match c.entries.findIdx? (·.key == k) with
+  | some i =>
+    match c.entries[i]? with
+    | some e =>
+      (some e.result, { c with entries := c.entries.modify i ({ · with used := c.tick + 1 }),
+                               tick := c.tick + 1 })
+    | none => (none, c)
+  | none => (none, c)
+
+/-- `true` when `k` is cached (no LRU update). -/
+def Lru.contains (c : Lru κ) (k : κ) : Bool :=
+  c.entries.any (·.key == k)
+
+/-- Removes the least recently used entry. -/
+def Lru.evictOne (c : Lru κ) : Lru κ :=
+  match c.entries[0]? with
+  | none => c
+  | some e0 =>
+    let (_, best) := c.entries.foldl (fun (acc : Nat × Nat) e =>
+      let (i, b) := acc
+      (i + 1, if e.used < (c.entries[b]?.map (·.used)).getD 0 then i else b)) (0, 0)
+    let victim := (c.entries[best]?).getD e0
+    { c with entries := c.entries.eraseIdxIfInBounds best, bytes := c.bytes - victim.bytes }
+
+/-- Evicts LRU entries (at most `fuel`) while over either budget. -/
+def Lru.trim (c : Lru κ) : Nat → Lru κ
+  | 0 => c
+  | fuel + 1 =>
+    if c.bytes > c.budget || c.entries.size > c.maxEntries then (c.evictOne).trim fuel else c
+
+/-- Inserts (or replaces) `k ↦ r` as the most recently used entry, then evicts LRU entries
+until both budgets hold. A result larger than half the byte budget is not cached
+(`Cache.insert`). -/
+def Lru.insert (c : Lru κ) (k : κ) (r : Except Error Raster.Clip.Image) : Lru κ :=
+  let b := resultBytes r
+  if 2 * b > c.budget then c
+  else
+    let old := c.entries.filter (·.key == k)
+    let c := { c with entries := c.entries.filter (·.key != k),
+                      bytes := c.bytes - (old.foldl (fun n (e : LruEntry κ) => n + e.bytes) 0) }
+    let c := { c with entries := c.entries.push ⟨k, r, b, c.tick + 1⟩, bytes := c.bytes + b,
+                      tick := c.tick + 1 }
+    c.trim c.entries.size
+
+end Lru
+
+/-- A test image of `n × 1` pixels. -/
+private def rimg (n : Nat) : Except Error Raster.Clip.Image :=
+  .ok ⟨n, 1, Raster.Clip.filledBuf (4 * n) 1 255⟩
+
+/-- A test page key. -/
+private def pkey (p : Nat) : RenderKey := .page ⟨0, p, 1, .r0⟩
+
+/-- A test tile key (page 0). -/
+private def tkey (c r : Nat) : RenderKey := .tile ⟨0, 0, 1, .r0⟩ c r
+
+-- The `Cache` guards, on the render cache: LRU eviction, replacement, the entry budget.
+#guard
+  let c : RenderCache := { budget := 100 }
+  let c := (c.insert (pkey 0) (rimg 10)).insert (pkey 1) (rimg 10)
+  let (_, c) := c.find? (pkey 0)
+  let c := c.insert (pkey 2) (rimg 10)
+  c.contains (pkey 0) && !c.contains (pkey 1) && c.contains (pkey 2) && c.bytes == 80
+#guard
+  let c : RenderCache := { budget := 100 }
+  let c := (c.insert (pkey 0) (rimg 10)).insert (pkey 0) (rimg 5)
+  let c := c.insert (pkey 1) (rimg 20)
+  c.entries.size == 1 && c.bytes == 20
+#guard
+  let c : RenderCache := { maxEntries := 2 }
+  let c := [0, 1, 2, 3].foldl (fun c p => c.insert (pkey p) (.error (.malformed 0 "x"))) c
+  c.entries.size == 2 && c.contains (pkey 3) && c.contains (pkey 2)
+-- Tiles and the whole page of the same key are different entries sharing the byte budget: a
+-- page and two tiles in 100 bytes; a third tile evicts the least recently used (the page).
+#guard
+  let c : RenderCache := { budget := 100 }
+  let c := ((c.insert (pkey 0) (rimg 10)).insert (tkey 0 0) (rimg 5)).insert (tkey 1 0) (rimg 5)
+  let c1 := c.insert (tkey 0 1) (rimg 6)
+  c.entries.size == 3 && c.bytes == 80 && c.contains (tkey 0 0) && !c.contains (tkey 0 1) &&
+  !c1.contains (pkey 0) && c1.contains (tkey 0 0) && c1.contains (tkey 1 0) && c1.bytes == 64
+#guard (tkey 3 4).base == ⟨0, 0, 1, .r0⟩ && (pkey 2).base.page == 2
 
 end SafePdf.Shell.App.View

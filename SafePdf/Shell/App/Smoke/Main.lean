@@ -1,4 +1,4 @@
-import SafePdf.Shell.App.Smoke.Panels
+import SafePdf.Shell.App.Smoke.DeepZoom
 import SafePdf.Shell.Run.Tk
 
 /-!
@@ -139,6 +139,12 @@ def smoke (st : IO.Ref State) : IO Unit := do
     try smokeInterleave st dir
     catch e =>
       IO.FS.writeFile ((dir : System.FilePath) / "interleave.txt") s!"error: {e}\n"
+      discard <| run ["destroy", "."]
+    return
+  if s.smokeMode == "deepzoom" then
+    try smokeDeepZoom st dir
+    catch e =>
+      IO.FS.writeFile ((dir : System.FilePath) / "deepzoom.txt") s!"error: {e}\n"
       discard <| run ["destroy", "."]
     return
   if s.smokeMode == "attach" then

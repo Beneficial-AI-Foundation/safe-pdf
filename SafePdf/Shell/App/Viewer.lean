@@ -19,6 +19,7 @@ import SafePdf.Shell.Inspect
 import SafePdf.Shell.Views.Pages
 import SafePdf.Shell.Fonts
 import SafePdf.Shell.Worker.ClientApp
+import SafePdf.Core.Raster.Region
 
 /-!
 # Native viewer (tasks 8.2a–8.2d, 9.1–9.4, 9.5c, 9.7, 9.8; Plan.md §6 Phases 8–9, §8 native app, §10 `SafePdf/Shell/`)
@@ -44,12 +45,17 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   fresh decoded-bytes budget per page (as the inspector's `raster` view), at the zoom of the
   current `View.Mode` (fit page, fit width, or a percentage of actual size: 100 % = 72 dpi ×
   `tk scaling`) and the user rotation (added to the page's `/Rotate` by the renderer through
-  `rotAdd`). Zoom is capped at `Budget.Ceilings.pagePixels` (task 12.3b) pixels per page image (status line says
-  so); a side above `Limits.maxPageSide` is cropped by the renderer (status line says so).
+  `rotAdd`). A page whose whole image at the zoom would exceed `Budget.Ceilings.pagePixels`
+  (10 Mpx) is **tiled** (task 16.12, issue #38; Decisions 16.8): laid out at the real zoom and
+  drawn as 512-pixel tile photos (`View.tilesFor`, rendered by the document worker's region
+  requests, `Worker.ClientApp.Session.submitRegion`) for the visible band plus a one-tile
+  ring, budgeted per view (`View.viewTiles`), over its white frame while they arrive
+  (`tileView`); until 16.12 the zoom was lowered instead ("zoom limited"). An untiled page
+  whose side exceeds `Limits.maxPageSide` is cropped by the renderer (status line says so).
   Non-embedded fonts are painted with the substitute programs `Shell.Fonts.loadSubstFonts`
   finds at start-up (task 7.7, `docs/raster.md`; `State.subst`).
-* **Page cache** (`View.Cache`): render results keyed by (document generation, page, zoom,
-  rotation), LRU, at most `Budget.Ceilings.cacheBytes` (96 MiB) of images. After a page is shown the
+* **Page cache** (`View.RenderCache`): render results keyed by (document generation, page, zoom,
+  rotation) and, for tiles, the tile's column and row (task 16.12), LRU, at most `Budget.Ceilings.cacheBytes` (96 MiB) of images. After a page is shown the
   next page is prefetched 100 ms later (on a worker, below) when it is at most
   `prefetchPixels` pixels.
 * **Rendering on worker threads** (task 8.8). Every render runs on a dedicated thread
@@ -310,7 +316,7 @@ inductive ScrollTo where
   | within (page : Nat) (f : Rat)
 
 /-- How page `p` is displayed: zoom, total rotation (`/Rotate` + user rotation), page box,
-whether the zoom was capped and whether the image is cropped. -/
+whether it is tiled and whether the image is cropped. -/
 structure ViewParams where
   /-- Zoom in pixels per page unit. -/
   zoom : Rat
@@ -318,9 +324,10 @@ structure ViewParams where
   rot : SafePdf.Core.Doc.Rotation
   /-- CropBox. -/
   box : Box
-  /-- The zoom was lowered to `Budget.Ceilings.pagePixels`. -/
-  capped : Bool
-  /-- The image is cropped to `Limits.maxPageSide`. -/
+  /-- Task 16.12: the page's whole image at `zoom` exceeds `Budget.Ceilings.pagePixels`
+  (`View.tiled`): it is drawn as tiles (`tileView`), never as one photo. -/
+  tiled : Bool
+  /-- The (untiled) image is cropped to `Limits.maxPageSide`. -/
   cropped : Bool
 
 /-- A page laid out in the scroll region (task 9.3): its place (`View.layoutRows`) and how it
@@ -387,6 +394,51 @@ structure SideJob where
   request is dropped (`sweepSide`, `dropSideJob`). -/
   ticket : Option Budget.Ticket := none
 
+/-- A tile of a tiled page (task 16.12; Decisions 16.8 (b)): the page's render key (document
+generation, page, zoom, user rotation; the layers state is covered by the generation) and the
+tile's grid column and row. -/
+structure TileKey where
+  /-- The page's key. -/
+  key : View.Key
+  /-- Grid column. -/
+  col : Nat
+  /-- Grid row. -/
+  row : Nat
+  deriving DecidableEq
+
+/-- The render cache key of a tile. -/
+def TileKey.render (k : TileKey) : View.RenderKey := .tile k.key k.col k.row
+
+/-- A tile render queued for the document worker (`Worker.ClientApp.Session.submitRegion`) or
+running on a thread in this process (task 16.12): as `Job`, with the tile. -/
+structure TileJob where
+  /-- The tile rendered. -/
+  key : TileKey
+  /-- Its rectangle in page-image pixels. -/
+  tile : View.Tile
+  /-- Submission time (ns). -/
+  start : Nat
+  /-- The render. -/
+  task : Task RenderOut
+  /-- The worker request; `none` for an in-process render. -/
+  id : Option Nat := none
+  /-- Its reservation in `State.pool`, released when the job leaves `State.tileJobs`. -/
+  ticket : Option Budget.Ticket := none
+
+/-- A tile on the canvas (task 16.12): its key and rectangle, the render result before the
+highlights are multiplied in (`Marks.compositeAt`), or why it is not shown, and whether it is
+in the visible band (else in the ring). An `ok` tile holds a photo (`tilePhoto`) with a
+reservation in `State.photoPool`. -/
+structure TileShown where
+  /-- The tile. -/
+  key : TileKey
+  /-- Its rectangle in page-image pixels. -/
+  tile : View.Tile
+  /-- The image, or the error text. -/
+  res : Except String Clip.Image
+  /-- In the visible band (not the ring). -/
+  visible : Bool
+
 /-- The free-text editor open on the canvas (task 9.9). -/
 structure FtEdit where
   /-- The mark it edits (`none`: a new one). -/
@@ -427,8 +479,9 @@ structure State where
   rot : SafePdf.Core.Doc.Rotation := .r0
   /-- Screen scale: pixels per point (`tk scaling`). -/
   scaling : Rat := 4 / 3
-  /-- Rendered pages (task 12.3b: at most `Budget.ceilings.cacheBytes`). -/
-  cache : View.Cache := { budget := Budget.ceilings.cacheBytes }
+  /-- Rendered pages and tiles (task 12.3b: at most `Budget.ceilings.cacheBytes`; task 16.12:
+  tiles share the budget). -/
+  cache : View.RenderCache := { budget := Budget.ceilings.cacheBytes }
   /-- Substitute programs for non-embedded fonts (task 7.7, `Shell.Fonts`), found at start-up
   and parsed on first use. -/
   subst : SafePdf.Core.Raster.Subst.SubstFonts := {}
@@ -701,6 +754,25 @@ structure State where
   workerTexts : Nat := 0
   /-- See `workerTexts`. -/
   workerLinks : Nat := 0
+  /-- Task 16.12: the tiles on the canvas (photos `tilePhoto`, items `tile pN tN_C_R`). -/
+  tiles : Array TileShown := #[]
+  /-- Tile renders in flight (at most `maxTileJobs`). -/
+  tileJobs : Array TileJob := #[]
+  /-- The tiles the view keeps (`View.viewTiles` at the last `tileView`), in priority order,
+  with whether each is in the visible band. -/
+  tileWant : List (TileKey × View.Tile × Bool) := []
+  /-- When the current page's missing visible tiles were asked for (`App.monoNanosNow`; the
+  status line's "tiles in N ms"); `none` when none is missing. -/
+  tileT0 : Option Nat := none
+  /-- Tile photos put on the canvas, tile renders finished and their time (ns), tile renders
+  cancelled because the view left them (smoke measurements). -/
+  tilesPut : Nat := 0
+  /-- See `tilesPut`. -/
+  tileRenders : Nat := 0
+  /-- See `tilesPut`. -/
+  tileNs : Nat := 0
+  /-- See `tilesPut`. -/
+  tilesCancelled : Nat := 0
 
 /-- The limits the viewer parses and renders with. -/
 def limits : Limits := Limits.default
@@ -729,14 +801,23 @@ def State.pageCount (s : State) : Nat :=
   | some d => d.pages.size
   | none => 0
 
-/-- View parameters of page `p` of `doc` at the layout zoom `z0` (capped per page at
-`Budget.Ceilings.pagePixels`, task 12.3b). -/
+/-- View parameters of page `p` of `doc` at the layout zoom `z0`. Task 16.12 (Decisions 16.8
+(a)): the page is laid out at `z0` itself — no longer lowered to `Budget.Ceilings.pagePixels`
+(`View.capZoom`, task 12.3b) — and is **tiled** when its whole image would exceed that cap
+(`View.tiled`); only an untiled page can be cropped at `Limits.maxPageSide`. -/
 def viewParamsAt (s : State) (doc : Doc) (p : Nat) (z0 : Rat) : Option ViewParams :=
   doc.pages[p]?.map fun page =>
     let r := rotAdd page.rotate s.rot
     let bx := Box.ofRect page.cropBox
-    let (z, capped) := View.capZoom Budget.ceilings.pagePixels z0 r bx
-    ⟨z, r, bx, capped, View.cropped limits.maxPageSide z r bx⟩
+    let tiled := View.tiled Budget.ceilings.pagePixels z0 r bx
+    ⟨z0, r, bx, tiled, !tiled && View.cropped limits.maxPageSide z0 r bx⟩
+
+/-- The pixel size of a page's image in the layout: the renderer's (`Clip.pageSize`, cropped
+at `Limits.maxPageSide`) for an untiled page, the whole uncropped image (`View.pageImageSize`,
+the space of its tiles) for a tiled one. -/
+def ViewParams.size (vp : ViewParams) : Nat × Nat :=
+  if vp.tiled then View.pageImageSize vp.zoom vp.rot vp.box
+  else SafePdf.Core.Raster.Clip.pageSize limits.maxPageSide vp.zoom vp.rot vp.box
 
 /-- The zoom of a layout, chosen (`Toolbar.ZoomChoice.zoomWith`) for page `basis`: its size,
 or twice its width in the facing modes (`View.fitBox`, PDF.js), in the canvas less the gap
@@ -760,8 +841,9 @@ def layoutRowsOf (s : State) (n : Nat) : List (List Nat) :=
   | .vertical => View.spreads s.spread n
 
 /-- Lays out the pages of `doc` (task 9.3): zoom from the current page (`baseZoom`), page
-images of `Clip.pageSize` pixels placed by `View.layoutRows` (centred vertically in the page
-scroll mode). Returns the slots in page order and the scroll region's size. -/
+images of `ViewParams.size` pixels (`Clip.pageSize`; a tiled page its whole uncropped image,
+task 16.12) placed by `View.layoutRows` (centred vertically in the page scroll mode). Returns
+the slots in page order and the scroll region's size. -/
 def computeLayout (s : State) (doc : Doc) : Array Slot × Nat × Nat :=
   let n := doc.pages.size
   let rows := layoutRowsOf s n
@@ -769,7 +851,7 @@ def computeLayout (s : State) (doc : Doc) : Array Slot × Nat × Nat :=
   let vps : Array (Option ViewParams) := (Array.range n).map fun p =>
     if s.scroll == .vertical || rows.any (·.contains p) then viewParamsAt s doc p z0 else none
   let sizes := vps.map fun o => match o with
-    | some vp => SafePdf.Core.Raster.Clip.pageSize limits.maxPageSide vp.zoom vp.rot vp.box
+    | some vp => vp.size
     | none => (0, 0)
   let (ps, rw, rh) := View.layoutRows sizes rows s.canvasW s.canvasH (s.scroll == .page)
   -- Task 9.r8, `/Direction /R2L`: spreads mirrored, the first page of each on the right (rows
@@ -806,6 +888,14 @@ def Slot.toPage (sl : Slot) (cx cy : Rat) : Pt :=
 /-- Whether page `p` has a photo (or a render error) on the canvas. -/
 def State.hasPhoto (s : State) (p : Nat) : Bool :=
   s.photos.any (·.1 == p)
+
+/-- Whether page `p` is laid out tiled (task 16.12). -/
+def State.isTiled (s : State) (p : Nat) : Bool :=
+  (slotOf s p).any (·.vp.tiled)
+
+/-- Whether page `p` has tiles on the canvas (task 16.12). -/
+def State.hasTiles (s : State) (p : Nat) : Bool :=
+  s.tiles.any (·.key.key.page == p)
 
 /-- What the status line adds for the view mode (nothing in the default view, vertical
 scrolling without spreads, task 9.r1). -/
@@ -2953,9 +3043,11 @@ def Tint.over (a f p : Nat) : Nat := (f * a + p * (255 - a) + 127) / 255
 #guard (Tint.over 90 0x38 255, Tint.over 90 0x74 255, Tint.over 90 0xf2 255) == (185, 206, 250)
 #guard Tint.over 90 0xf2 0 < 90
 
-/-- The slots that get overlays: the pages with a photo and the current page (task 9.3). -/
+/-- The slots that get overlays: the pages with a photo or tiles (task 16.12) and the current
+page (task 9.3). -/
 def overlaySlots (s : State) : List Slot :=
-  s.slots.toList.filter fun sl => sl.place.page == s.page || s.hasPhoto sl.place.page
+  s.slots.toList.filter fun sl =>
+    sl.place.page == s.page || s.hasPhoto sl.place.page || s.hasTiles sl.place.page
 
 /-- Redraws the overlays of the pages on screen (`overlaySlots`): the marks' canvas items
 (`drawMarks`), all search hits (tag `hit`, the current one in orange), the selection (tag
@@ -3030,11 +3122,16 @@ def renderPage (doc : Doc) (p : Nat) (zoom : Rat) (rot : SafePdf.Core.Doc.Rotati
 def keyOf (s : State) (sl : Slot) : View.Key :=
   ⟨s.gen, sl.place.page, sl.vp.zoom, s.rot⟩
 
-/-- The cached render result for `key` (and marks it used). -/
-def cached (st : IO.Ref State) (key : View.Key) : App (Option (Except Error Clip.Image)) := do
+/-- The cached render result for the render key `key` (a page or a tile; marks it used). -/
+def cachedR (st : IO.Ref State) (key : View.RenderKey) :
+    App (Option (Except Error Clip.Image)) := do
   let (hit, cache) := (← App.getRef st).cache.find? key
   App.modifyRef st ({ · with cache })
   return hit
+
+/-- The cached render result for page `key` (and marks it used). -/
+def cached (st : IO.Ref State) (key : View.Key) : App (Option (Except Error Clip.Image)) :=
+  cachedR st (.page key)
 
 
 /-- Starts rendering `key`: queued for the document worker with priority `prio` when it can
@@ -3075,7 +3172,7 @@ def submit (st : IO.Ref State) (doc : Doc) (key : View.Key) (prio : Nat := 1) : 
       App.modifyRef st ({ · with budgetWait := true })
       return
     | .refuse =>
-      App.modifyRef st fun s => { s with cache := s.cache.insert key (.error (.limitExceeded .imagePixels)) }
+      App.modifyRef st fun s => { s with cache := s.cache.insert (.page key) (.error (.limitExceeded .imagePixels)) }
       return
   let start ← App.monoNanosNow
   let (task, id) ← renderTask st doc key prio
@@ -3118,24 +3215,28 @@ def finish (st : IO.Ref State) (j : Job) : App RenderOut := do
   | some (r, ns) =>
     if j.key.gen == (← App.getRef st).gen then
       let w := if j.id.isSome then 1 else 0
-      App.modifyRef st fun s => { s with cache := s.cache.insert j.key r, renderNs := s.renderNs + ns,
+      App.modifyRef st fun s => { s with cache := s.cache.insert (.page j.key) r, renderNs := s.renderNs + ns,
                                          renders := s.renders + 1, workerRenders := s.workerRenders + w,
                                          workerNs := s.workerNs + w * ns }
     return some (r, ns)
 
 /-- Cancels the worker renders whose result would be dropped (task 12.2c): pages of another
-document generation or now laid out at another zoom or rotation, thumbnails of another
-generation or rotation. Queued ones are dropped; a running one is killed after
-`Worker.ClientApp.SessionConfig.preemptMs`. -/
+document generation or now laid out at another zoom or rotation (or tiled, task 16.12), tiles
+of another layout, thumbnails of another generation or rotation. Queued ones are dropped; a
+running one is killed after `Worker.ClientApp.SessionConfig.preemptMs`. Tiles the view no
+longer keeps are cancelled by `tileView`. -/
 def cancelStale (st : IO.Ref State) : App Unit := do
   let s ← App.getRef st
   let some ses := s.worker | return
+  let staleKey (k : View.Key) : Bool := k.gen != s.gen || (match slotOf s k.page with
+    | some sl => keyOf s sl != k
+    | none => false)
   for j in s.jobs do
     if let some id := j.id then
-      let stale := j.key.gen != s.gen || (match slotOf s j.key.page with
-        | some sl => keyOf s sl != j.key
-        | none => false)
-      if stale then ses.cancel id
+      if staleKey j.key || s.isTiled j.key.page then ses.cancel id
+  for j in s.tileJobs do
+    if let some id := j.id then
+      if staleKey j.key.key || !s.isTiled j.key.key.page then ses.cancel id
   for j in s.thJobs do
     if let some id := j.id then
       if j.key.gen != s.gen || j.key.rot != s.rot then ses.cancel id
@@ -3205,12 +3306,58 @@ def dropPhoto (st : IO.Ref State) (p : Nat) : App Unit := do
           | .ok _ => false) then
         dropPhotoOnly st q
 
-/-- Removes every page photo and page item from the canvas (task 9.3) and releases their
+/-! ### Tiles on the canvas (task 16.12) -/
+
+/-- Name of the Tk photo of tile `k` (`::safepdf::tP_C_R`; one layout has one zoom per page,
+and a new layout deletes every tile, `clearTiles`). -/
+def tilePhoto (k : TileKey) : String := s!"::safepdf::t{k.key.page}_{k.col}_{k.row}"
+
+/-- The canvas tag of tile `k`'s item (`tP_C_R`); its items also carry `tile` and `pP`. -/
+def tileTag (k : TileKey) : String := s!"t{k.key.page}_{k.col}_{k.row}"
+
+/-- Removes tile `k` from the canvas — its items, its photo and its entry — without releasing
+its reservation (already released when it was evicted, `photoAdmit`). -/
+def dropTileOnly (st : IO.Ref State) (k : TileKey) : App Unit := do
+  let s ← App.getRef st
+  if let some ts := s.tiles.find? (·.key == k) then
+    discard <| run [".c", "delete", tileTag k]
+    if let .ok _ := ts.res then
+      try discard <| run ["image", "delete", tilePhoto k] catch _ => pure ()
+    App.modifyRef st fun s => { s with tiles := s.tiles.filter (·.key != k) }
+
+/-- Removes tile `k` from the canvas and releases its photo reservation (a tile the view no
+longer keeps). -/
+def dropTile (st : IO.Ref State) (k : TileKey) : App Unit := do
+  dropTileOnly st k
+  discard <| photoUnreserve st (tilePhoto k)
+
+/-- Cancels the tile render `j` while it is still queued for the document worker. A tile the
+worker already runs is left to finish (its result goes to the cache): a tile takes
+milliseconds once its page is prepared, and cancelling a running request kills the worker
+after `preemptMs` — with the prepared page the next tiles of the view need. Renders of another
+zoom, rotation or document are cancelled outright by `cancelStale`. -/
+def cancelQueuedTile (ses : Worker.ClientApp.Session) (j : TileJob) : App Unit := do
+  let some id := j.id | return
+  if (← App.getRef ses.state).queue.any (·.id == id) then ses.cancel id
+
+/-- Removes every tile from the canvas and releases their reservations; the queued renders are
+cancelled (`cancelQueuedTile`; a new layout, Close). Results still go to the cache when they
+are for the open document (`finishTile`). -/
+def clearTiles (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
+  for ts in s.tiles do dropTile st ts.key
+  discard <| run [".c", "delete", "tile"]
+  if let some ses := s.worker then
+    for j in s.tileJobs do cancelQueuedTile ses j
+  App.modifyRef st ({ · with tiles := #[], tileWant := [], tileT0 := none })
+
+/-- Removes every page photo, tile and page item from the canvas (task 9.3) and releases their
 reservations. -/
 def clearPages (st : IO.Ref State) : App Unit := do
   for (p, _) in (← App.getRef st).photos do
     try discard <| run ["image", "delete", photoOf p] catch _ => pure ()
     discard <| photoUnreserve st (photoOf p)
+  clearTiles st
   discard <| run [".c", "delete", "pageframe", "pimg", "perr", "pwait"]
   App.modifyRef st ({ · with photos := #[], photoDeferred := [] })
 
@@ -3247,7 +3394,10 @@ def showPhoto (st : IO.Ref State) (sl : Slot) (res : Except Error Clip.Image) : 
       ((s.photos.toList.map (·.1)).filter fun q => q != p && q != s.page && !vis.contains q)
         |>.mergeSort fun a b => dist a ≥ dist b
     let bytes := Budget.photoBytes img.w img.h
-    match ← photoAdmit st (photoOf p) bytes false (cands.map photoOf) with
+    -- Task 16.12: a page in view may also evict ring tiles (tiles outside the visible band).
+    let ring : List TileKey := if !visible then [] else
+      (s.tiles.toList.filter fun t => !t.visible && t.res.toBool).map (·.key)
+    match ← photoAdmit st (photoOf p) bytes false (cands.map photoOf ++ ring.map tilePhoto) with
     | none =>
       App.modifyRef st fun s => { s with photoRefused := s.photoRefused + 1,
                                          photoDeferred := p :: s.photoDeferred.filter (· != p) }
@@ -3269,6 +3419,8 @@ def showPhoto (st : IO.Ref State) (sl : Slot) (res : Except Error Clip.Image) : 
     | some evicted =>
       for q in cands do
         if evicted.contains (photoOf q) then dropPhotoOnly st q
+      for k in ring do
+        if evicted.contains (tilePhoto k) then dropTileOnly st k
     let s ← App.getRef st
     if !s.hasPhoto p then
       discard <| run ["image", "create", "photo", photoOf p]
@@ -3311,8 +3463,10 @@ def setMirror (st : IO.Ref State) (sl : Slot) : App Unit :=
              shownRot := sl.vp.rot }
 
 /-- The status line for the current page: file, page, zoom, rotation, image size, `how` it
-was obtained (render time, "from cache", "rendering…"), notes (zoom limited, cropped), the
-view mode (task 9.3); or the page's render error. -/
+was obtained (render time, "from cache", "rendering…"; for a tiled page what its tiles are
+doing, task 16.12), the crop note, the view mode (task 9.3); or the page's render error.
+Task 16.12 (Decisions 16.8 (g)): the zoom shown is the real one — the "zoom limited" note is
+gone. -/
 def showStatus (st : IO.Ref State) (how : String) : App Unit := do
   let s ← App.getRef st
   let some path := s.path | return
@@ -3326,13 +3480,11 @@ def showStatus (st : IO.Ref State) (how : String) : App Unit := do
     let (w, h) := match r with
       | some (.ok img) => (img.w, img.h)
       | _ => (sl.place.w, sl.place.h)
-    let how := if r.isSome then how else "rendering..."
+    let how := if r.isSome || vp.tiled then how else "rendering..."
     let pct := match s.zoomSel.mode with
-      | some (.scale p) => if vp.capped then View.zoomPct vp.zoom s.scaling else p
+      | some (.scale p) => p
       | _ => View.zoomPct vp.zoom s.scaling
-    let notes := (if vp.capped then
-        s!"; zoom limited to {Budget.ceilings.pagePixels / 1048576} Mpx per page" else "") ++
-      (if vp.cropped then s!"; cropped to {limits.maxPageSide} px per side" else "")
+    let notes := if vp.cropped then s!"; cropped to {limits.maxPageSide} px per side" else ""
     setStatus s!"{path}: {page}, {pct}% ({modeName s.zoomSel}), \
       rotation {View.rotDeg s.rot}, {w}x{h} px, {how}{notes}{modeNote s}{s.openNote}"
 
@@ -3362,6 +3514,304 @@ def viewBand (s : State) : App (Option (Nat × Nat × Nat × Nat)) := do
   let px (f : Rat) (r : Nat) : Nat := (f * (r : Rat) + 1 / 2).floor.toNat
   return some (px a s.regionH, px b s.regionH, px xa s.regionW, px xb s.regionW)
 
+/-! ## Deep zoom: the tiles of the view (task 16.12, issue #38; Decisions 16.8)
+
+A tiled page (`ViewParams.tiled`: its whole image would exceed `Budget.Ceilings.pagePixels`)
+is laid out at the real zoom and never rendered whole. Its white frame (`buildCanvas`) shows
+while its tiles arrive (Decisions 16.8 (c): a Tk photo cannot be scaled without a full-size
+copy, so there is no backdrop). `tileView` decides, after every view change, which tiles the
+view keeps (`View.viewTiles`: the visible band of every tiled page in view, the current page
+first, then the one-tile rings, within the photo budget of the **whole view**), drops the
+others and starts their renders through the document worker's region requests; `pollTiles`
+shows the results. Tiles live in the render cache (`View.RenderKey.tile`) and in the photo
+pool (`photoAdmit`); their highlights are multiplied in per tile (`Marks.compositeAt`), and
+everything drawn from page coordinates (selection, hits, notes, links) follows the real zoom
+unchanged. -/
+
+/-- Schedules a `poll` event while renders (pages, thumbnails, tiles) are running (task 8.8). -/
+def ensurePoll (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
+  if (!s.jobs.isEmpty || !s.thJobs.isEmpty || !s.tileJobs.isEmpty || s.budgetWait) &&
+      !s.pollQueued then
+    App.modifyRef st ({ · with pollQueued := true })
+    discard <| run ["after", toString pollMs, "::safepdf::emit poll"]
+
+/-- Most tile renders in flight at once (task 16.12): the document worker answers one request
+at a time, so a few queued keep it busy while the view can still move away from them; without
+a worker each runs on its own thread here, so fewer. -/
+def maxTileJobs (worker : Bool) : Nat := if worker then 8 else 2
+
+/-- The tiled pages in the view band `(top, bottom, left, right)` (scroll-region pixels, as
+`viewBand`), the current page first: each with its image size and its band
+(`View.pageBand`), when the band meets it. -/
+def tiledInView (s : State) (band : Nat × Nat × Nat × Nat) : List View.TiledPage :=
+  let (top, bot, left, right) := band
+  let tps := s.slots.toList.filterMap fun sl =>
+    if !sl.vp.tiled then none
+    else
+      let pl := sl.place
+      let tp : View.TiledPage :=
+        ⟨pl.page, pl.w, pl.h, View.pageBand pl left top (right - left) (bot - top)⟩
+      if tp.visibleCount > 0 then some tp else none
+  tps.filter (·.page == s.page) ++ tps.filter (·.page != s.page)
+
+/-- **The photo budget of the view's tiles** (`View.viewTiles`' budget): the page photos' room
+of the photo pool (`photoPoolBytes` less `thumbReserve`) less the reservations that stay — the
+thumbnails' and the photos of the pages in view `vis` (and the current page). Tiles and photos
+of pages out of view may be evicted for tiles, so they do not count. -/
+def tileBudget (s : State) (vis : List Nat) : Nat :=
+  let limit := s.photoPool.ceiling - Budget.ceilings.thumbReserve
+  let evictable (n : String) : Bool :=
+    s.tiles.any (tilePhoto ·.key == n) ||
+      s.photos.any fun (p, _) => photoOf p == n && !vis.contains p && p != s.page
+  limit - s.photoTix.foldl (fun a (n, t) => if evictable n then a else a + t.bytes) 0
+
+/-- The key of tile `t` of the page in slot `sl`. -/
+def tileKeyOf (s : State) (sl : Slot) (t : View.Tile) : TileKey := ⟨keyOf s sl, t.col, t.row⟩
+
+/-- The tiles the view keeps (`State.tileWant`) that are not on the canvas yet: only those in
+the visible band when `visibleOnly`, only page `page`'s when given. -/
+def State.tilesMissing (s : State) (visibleOnly : Bool) (page : Option Nat := none) :
+    List TileKey :=
+  (s.tileWant.filter fun (k, _, v) => (v || !visibleOnly) && page.all (· == k.key.page) &&
+    !s.tiles.any (·.key == k)).map (·.1)
+
+/-- Starts rendering tile `k` (its rectangle `t`, priority `prio`): a region request to the
+document worker (`Worker.ClientApp.Session.submitRegion`; a window the protocol refuses gives
+an error at once), else the core's `Region.renderDocPageRegion` on a dedicated thread here,
+with the substitute fonts and the layers state of the pages (`renderTask`). -/
+def tileTask (st : IO.Ref State) (doc : Doc) (k : TileKey) (t : View.Tile) (prio : Nat) :
+    App (Task RenderOut × Option Nat) := do
+  let s ← App.getRef st
+  if let some (ses, src) ← workerFor st doc then
+    match ← ses.submitRegion src k.key.page k.key.zoom (Worker.rotationToNat k.key.rot) s.oc
+        t.x t.y t.w t.h prio with
+    | some (id, task) => return (task.map (sync := true) (outOfReply ses.cfg.deadlineMs), some id)
+    | none =>
+      return (Task.pure (some (.error (workerErr "the tile's window was refused"), 0)), none)
+  let d := s.view.getD doc
+  let subst := s.subst
+  let oc := s.oc
+  let task ← App.asTask (dedicated := true) do
+    let t0 ← App.monoNanosNow
+    let r ← match d.pages[k.key.page]? with
+      | some page => App.lazy fun _ =>
+          (SafePdf.Core.Raster.Region.renderDocPageRegion limits d page k.key.zoom k.key.rot
+            (SafePdf.Core.Filter.Budget.init limits) t.x t.y t.w t.h (subst := subst)
+            (oc := oc)).1
+      | none => pure (.error (.malformed 0 "page index out of range"))
+    let t1 ← App.monoNanosNow
+    return (r, t1 - t0)
+  let out : Except IO.Error (Except Error Clip.Image × Nat) → RenderOut
+    | .ok v => some v
+    | .error e => some (.error (.malformed 0 s!"render failed: {e}"), 0)
+  return (task.map (sync := true) out, none)
+
+/-- Starts rendering tile `k` unless it is running (`tileTask`), after reserving its work in
+the pool (`Worker.ClientApp.regionOp`: never refused, `region_fits_pool`); without room it
+waits (`budgetWait`: `poll` asks again after a release). Whether it started. -/
+def submitTile (st : IO.Ref State) (doc : Doc) (k : TileKey) (t : View.Tile) (prio : Nat) :
+    App Bool := do
+  let s ← App.getRef st
+  if s.tileJobs.any (·.key == k) then return false
+  let ticket ← match ← admit st (Worker.ClientApp.regionOp t.w t.h) with
+    | .reserved tk _ _ => pure tk
+    | .wait =>
+      App.modifyRef st ({ · with budgetWait := true })
+      return false
+    | .refuse =>
+      App.modifyRef st fun s =>
+        { s with cache := s.cache.insert k.render (.error (.limitExceeded .imagePixels)) }
+      return false
+  let start ← App.monoNanosNow
+  let (task, id) ← tileTask st doc k t prio
+  App.modifyRef st fun s => { s with tileJobs := s.tileJobs.push ⟨k, t, start, task, id, some ticket⟩ }
+  return true
+
+/-- Takes the finished tile job `j` out of `tileJobs` (releasing its work reservation) and
+returns its result; the result goes into the render cache when it is for the open document. A
+cancelled worker request gives `none`. -/
+def finishTile (st : IO.Ref State) (j : TileJob) : App RenderOut := do
+  releaseTicket st j.ticket
+  App.modifyRef st fun s => { s with tileJobs := s.tileJobs.filter (·.key != j.key) }
+  match j.task.get with
+  | none =>
+    App.modifyRef st fun s => { s with tilesCancelled := s.tilesCancelled + 1 }
+    return none
+  | some (r, ns) =>
+    if j.key.key.gen == (← App.getRef st).gen then
+      App.modifyRef st fun s => { s with cache := s.cache.insert j.key.render r,
+                                         tileRenders := s.tileRenders + 1, tileNs := s.tileNs + ns }
+    return some (r, ns)
+
+/-- **Shows tile `k`** (rectangle `t`, in the visible band when `visible`) of the page in slot
+`sl`: the image, with the page's highlights multiplied in at the tile's offset
+(`Marks.compositeAt`: the same pixels as on the whole page), in photo `tilePhoto k` on canvas
+item `tile pP tP_C_R` at the tile's place, just above the page frame and below the overlays.
+The photo is reserved first (`photoAdmit`), evicting tiles the view no longer keeps and the
+photos of pages out of view (`vis`: the pages in view); a tile that still does not fit is
+recorded without a photo (counted in `photoRefused`). An error is written into the tile's
+rectangle. -/
+def showTile (st : IO.Ref State) (sl : Slot) (k : TileKey) (t : View.Tile) (visible : Bool)
+    (res : Except Error Clip.Image) (vis : List Nat) : App Unit := do
+  let p := sl.place.page
+  let s ← App.getRef st
+  if s.tiles.any (·.key == k) then return
+  let x := sl.place.x + t.x
+  let y := sl.place.y + t.y
+  match res with
+  | .ok img =>
+    let cands := (s.photos.toList.map (·.1)).filter fun q => q != s.page && !vis.contains q
+    let stale := (s.tiles.toList.filter fun u => !s.tileWant.any (·.1 == u.key)).map (·.key)
+    match ← photoAdmit st (tilePhoto k) (Budget.photoBytes img.w img.h) false
+        (stale.map tilePhoto ++ cands.map photoOf) with
+    | none =>
+      App.modifyRef st fun s => { s with photoRefused := s.photoRefused + 1,
+                                         tiles := s.tiles.push ⟨k, t, .error photoRefusal, visible⟩ }
+    | some evicted =>
+      for u in stale do
+        if evicted.contains (tilePhoto u) then dropTileOnly st u
+      for q in cands do
+        if evicted.contains (photoOf q) then dropPhotoOnly st q
+      discard <| run ["image", "create", "photo", tilePhoto k]
+      discard <| run [".c", "create", "image", toString x, toString y, "-anchor", "nw",
+        "-image", tilePhoto k, "-tags", s!"tile p{p} {tileTag k}"]
+      discard <| run [".c", "lower", tileTag k]
+      discard <| run [".c", "lower", "pageframe"]
+      let s ← App.getRef st
+      photoPut (tilePhoto k) img.w.toUInt32 img.h.toUInt32
+        (Marks.compositeAt sl.vp.zoom sl.vp.rot sl.vp.box t.x t.y img.w img.h img.data
+          (drawnMarks s p))
+      App.modifyRef st fun s => { s with tiles := s.tiles.push ⟨k, t, .ok img, visible⟩,
+                                         tilesPut := s.tilesPut + 1 }
+  | .error e =>
+    discard <| run [".c", "create", "text", toString (x + t.w / 2), toString (y + t.h / 2),
+      "-text", s!"page {p + 1}: cannot render: {pageErr e}", "-width",
+      toString (max 40 (t.w - 20)), "-fill", "#5b5b66", "-justify", "center",
+      "-tags", s!"perr tile p{p} {tileTag k}"]
+    discard <| run [".c", "lower", tileTag k]
+    discard <| run [".c", "lower", "pageframe"]
+    App.modifyRef st fun s => { s with tiles := s.tiles.push ⟨k, t, .error (pageErr e), visible⟩ }
+
+/-- The pages with tiles on the canvas. -/
+def tilePages (s : State) : List Nat :=
+  (s.tiles.toList.map (·.key.key.page)).eraseDups
+
+/-- **The tiles of the view** (task 16.12; Decisions 16.8 (b), (f)). For the tiled pages in
+the view band (`tiledInView`, the current page first) the tiles `View.viewTiles` keeps within
+the photo budget of the whole view (`tileBudget`): the visible tiles first, then the one-tile
+rings, as far as they fit — the ring is budgeted per view, not per page, so a large canvas or a
+view across two tiled pages loses ring tiles first. Tiles the view no longer keeps are removed
+(their photos released, their images kept in the render cache) and their queued worker
+requests cancelled (`cancelQueuedTile`); kept tiles without a photo come from the render cache
+at once, else are rendered (`submitTile`, in the order of `View.viewTiles`: the current page's
+visible tiles first; visible tiles with priority 1, the rings 2 — never 0, because the worker
+preempts a running priority-0 request for a newer one, which would kill the worker with the
+prepared page every tile of the view shares; at most `maxTileJobs` in flight). `pollTiles`
+shows the renders as they finish. -/
+def tileView (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
+  let some doc := s.doc | return
+  if s.shown.isNone then return
+  let some band ← viewBand s | return
+  let tps := tiledInView s band
+  if tps.isEmpty && s.tiles.isEmpty && s.tileJobs.isEmpty && s.tileWant.isEmpty then return
+  let vis ← inView s
+  let sel := View.viewTiles tps (tileBudget s vis)
+  let visKeys := (View.viewVisible tps).map fun (p, t) => (p, t.col, t.row)
+  let want : List (TileKey × View.Tile × Bool) := sel.filterMap fun (p, t) =>
+    (slotOf s p).map fun sl => (tileKeyOf s sl t, t, visKeys.contains (p, t.col, t.row))
+  let before := tilePages s
+  App.modifyRef st ({ · with tileWant := want })
+  for ts in s.tiles do
+    if !want.any (·.1 == ts.key) then dropTile st ts.key
+  let mark (ts : TileShown) : TileShown :=
+    { ts with visible := (want.find? (·.1 == ts.key)).elim ts.visible (·.2.2) }
+  App.modifyRef st fun s => { s with tiles := s.tiles.map mark }
+  if let some ses := s.worker then
+    for j in s.tileJobs do
+      if !want.any (·.1 == j.key) then cancelQueuedTile ses j
+  for (k, t, v) in want do
+    let s ← App.getRef st
+    if s.tiles.any (·.key == k) then continue
+    let some sl := slotOf s k.key.page | continue
+    match ← cachedR st k.render with
+    | some r => showTile st sl k t v r vis
+    | none =>
+      let prio := if v then 1 else 2
+      match s.tileJobs.find? (·.key == k), s.worker with
+      | some j, some ses => if let some id := j.id then ses.raise id prio
+      | some _, none => pure ()
+      | none, _ =>
+        if s.tileJobs.size < maxTileJobs s.worker.isSome then
+          if k.key.page == s.page && v && s.tileT0.isNone then
+            let now ← App.monoNanosNow
+            App.modifyRef st ({ · with tileT0 := some now })
+          discard <| submitTile st doc k t prio
+  let s ← App.getRef st
+  if (tilePages s).any (!before.contains ·) then drawOverlay st
+  ensurePoll st
+
+/-- When the current page's visible tiles have all arrived after some were rendered
+(`tileT0`), the status line says how long that took. -/
+def tileStatus (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
+  let some t0 := s.tileT0 | return
+  if !s.isTiled s.page || !(s.tilesMissing true (some s.page)).isEmpty then return
+  let now ← App.monoNanosNow
+  App.modifyRef st ({ · with tileT0 := none })
+  let n := (s.tiles.filter fun t => t.key.key.page == s.page && t.visible).size
+  showStatus st s!"{n} tiles rendered in {formatMs (now - t0)} ms"
+
+/-- Takes the finished tile renders (`finishTile`, into the render cache) and shows those the
+view still keeps (`showTile`); the status line follows (`tileStatus`). Whether a tile was
+shown. -/
+def pollTiles (st : IO.Ref State) : App Bool := do
+  let done ← App.filterM (← App.getRef st).tileJobs (App.hasFinished ·.task)
+  if done.isEmpty then return false
+  let s0 ← App.getRef st
+  let vis ← inView s0
+  let before := tilePages s0
+  let mut shown := false
+  for j in done do
+    if let some (r, _) ← finishTile st j then
+      let s ← App.getRef st
+      if let some (_, t, v) := s.tileWant.find? (·.1 == j.key) then
+        if let some sl := slotOf s j.key.key.page then
+          if tileKeyOf s sl t == j.key && !s.tiles.any (·.key == j.key) then
+            showTile st sl j.key t v r vis
+            shown := true
+  if shown then
+    let s ← App.getRef st
+    if (tilePages s).any (!before.contains ·) then drawOverlay st
+    tileStatus st
+  return shown
+
+/-- Waits for the tiles the view keeps (task 16.12; `refresh`, `settle`): shows finished
+renders (`pollTiles`) and starts more (`tileView`) until none is missing — only the visible
+ones unless `all` — or `wait` ms have passed (`none`: until done; also when nothing is left to
+wait for, e.g. the work pool is held by page renders). -/
+def waitTiles (st : IO.Ref State) (wait : Option Nat) (all : Bool) : App Unit := do
+  let t0 ← App.monoNanosNow
+  for _ in [0:100000] do
+    discard <| pollTiles st
+    if ((← App.getRef st).tilesMissing (!all)).isEmpty then break
+    tileView st
+    let s ← App.getRef st
+    if (s.tilesMissing (!all)).isEmpty then break
+    let some j := s.tileJobs[0]? | break
+    match wait with
+    | none => discard <| App.wait j.task
+    | some ms =>
+      if (← App.monoNanosNow) - t0 ≥ ms * 1000000 then break
+      App.sleep 1
+
+/-- The status text of a tiled current page: how many of its visible tiles are shown. -/
+def tileHow (s : State) : String :=
+  let n := (s.tiles.filter fun t => t.key.key.page == s.page && t.visible).size
+  let m := (s.tilesMissing true (some s.page)).length
+  if m == 0 then s!"{n} tiles" else s!"rendering tiles ({n} of {n + m})"
+
 /-- The pages to show for the view (`View.wantedPages`: visible, and one more each side) that
 have no photo yet, nearest to the current page first; neighbours deferred for lack of photo
 room (task 12.3b) are left out until a photo is released. -/
@@ -3372,7 +3822,8 @@ def missingPages (st : IO.Ref State) : App (List Nat) := do
   -- Task 12.3b: neighbours whose photo did not fit wait for a release (`photoDeferred`).
   let vis := View.visiblePages s.places top bot
   let miss := (View.wantedPages s.places top bot).filter fun p =>
-    !s.hasPhoto p && (!s.photoDeferred.contains p || vis.contains p || p == s.page)
+    !s.hasPhoto p && !s.isTiled p &&
+      (!s.photoDeferred.contains p || vis.contains p || p == s.page)
   let d (p : Nat) : Nat := if p ≥ s.page then p - s.page else s.page - p
   return miss.mergeSort fun a b => d a ≤ d b
 
@@ -3394,7 +3845,7 @@ def place (st : IO.Ref State) (want : List Nat) (j : Job) (r : Except Error Clip
     (ns : Nat) : App Bool := do
   let s ← App.getRef st
   let p := j.key.page
-  let stale := j.key.gen != s.gen || (match slotOf s p with
+  let stale := j.key.gen != s.gen || s.isTiled p || (match slotOf s p with
     | some sl => keyOf s sl != j.key
     | none => false)
   if stale then
@@ -3407,13 +3858,6 @@ def place (st : IO.Ref State) (want : List Nat) (j : Job) (r : Except Error Clip
   discard <| run ["set", s!"::safepdf::ttd({p})", formatMs (t - j.start)]
   if p == s.page then showStatus st s!"rendered in {formatMs ns} ms"
   return true
-
-/-- Schedules a `poll` event while renders are running (task 8.8). -/
-def ensurePoll (st : IO.Ref State) : App Unit := do
-  let s ← App.getRef st
-  if (!s.jobs.isEmpty || !s.thJobs.isEmpty || s.budgetWait) && !s.pollQueued then
-    App.modifyRef st ({ · with pollQueued := true })
-    discard <| run ["after", toString pollMs, "::safepdf::emit poll"]
 
 /-- Shows pages that must be on screen now (task 8.8: the current page, in the page scroll
 mode its spread; the smoke tests' `settle`): from the cache at once, else rendered by
@@ -3430,7 +3874,7 @@ def showNow (st : IO.Ref State) (pages : List Nat) (wait : Option Nat) : App Uni
     for p in pages do
       let s ← App.getRef st
       let some sl := slotOf s p | continue
-      if s.hasPhoto p then continue
+      if s.hasPhoto p || s.isTiled p then continue
       let key := keyOf s sl
       match ← cached st key with
       | some r =>
@@ -3461,14 +3905,15 @@ def showNow (st : IO.Ref State) (pages : List Nat) (wait : Option Nat) : App Uni
   let s ← App.getRef st
   for p in pages do
     if let some sl := slotOf s p then
-      if !s.hasPhoto p then showWaiting sl
+      if !s.hasPhoto p && !sl.vp.tiled then showWaiting sl
   ensurePoll st
 
 /-- After the view moved (task 9.3): in the vertical modes the current page becomes the page
 under the window centre (`View.pageAt`), unless the view is still where the viewer put it
 (`ownTop`); photos of pages no longer wanted (`View.wantedPages`) are deleted, which bounds the
 memory Tk holds; missing pages are rendered one per event-loop turn (`renderMore`), so the
-window stays responsive and shows the white page frames meanwhile. -/
+window stays responsive and shows the white page frames meanwhile. Task 16.12: the tiles of the
+view follow (`tileView`: new ones asked for, those that left band and ring dropped). -/
 def viewChanged (st : IO.Ref State) : App Unit := do
   let s ← App.getRef st
   if s.doc.isNone || s.shown.isNone || s.slots.isEmpty then return
@@ -3486,9 +3931,10 @@ def viewChanged (st : IO.Ref State) : App Unit := do
       dropped := true
   if dropped then drawOverlay st
   let s ← App.getRef st
-  if !s.renderQueued && want.any (!s.hasPhoto ·) then
+  if !s.renderQueued && want.any (fun p => !s.hasPhoto p && !s.isTiled p) then
     App.modifyRef st ({ · with renderQueued := true })
     discard <| run ["after", "1", "::safepdf::emit renderMore"]
+  tileView st
 
 /-- Shows the missing pages in view and their neighbours (`missingPages`, nearest to the
 current page first; task 9.3): cached ones at once, the others get a placeholder and a
@@ -3710,13 +4156,15 @@ def syncThumbs (st : IO.Ref State) : App Unit := do
   else if s.thMarked != some s.page then markThumb st
 
 /-- Handles `poll` (task 8.8, every `pollMs` while renders run): takes the finished renders
-(`finish`, into the cache), shows those still wanted (`place`), starts more (`renderMore`). -/
+(`finish`, into the cache), shows those still wanted (`place`), starts more (`renderMore`);
+task 16.12: likewise the tiles (`pollTiles`, then `tileView` for the next ones). -/
 def poll (st : IO.Ref State) : App Unit := do
   App.modifyRef st ({ · with pollQueued := false })
   cancelStale st
   sweepSide st
-  -- Task 12.3: a page that waited for the pool is asked for again.
-  if (← App.getRef st).budgetWait then
+  -- Task 12.3: a page (or tile) that waited for the pool is asked for again.
+  let waited := (← App.getRef st).budgetWait
+  if waited then
     App.modifyRef st ({ · with budgetWait := false })
     if (← App.getRef st).doc.isSome then renderMore st
   let done ← App.filterM (← App.getRef st).jobs (App.hasFinished ·.task)
@@ -3728,13 +4176,17 @@ def poll (st : IO.Ref State) : App Unit := do
         if ← place st want j r ns then shown := true
     if shown then drawOverlay st
     if (← App.getRef st).doc.isSome then renderMore st
+  -- Task 16.12: finished tiles shown, the next ones started.
+  let tilesDone := (← App.filterM (← App.getRef st).tileJobs (App.hasFinished ·.task)).size
+  discard <| pollTiles st
+  if tilesDone > 0 || waited then tileView st
   -- Thumbnails (task 9.r9): finished ones shown, more started while page renders leave room.
   thumbPoll st
   thumbView st
   ensurePoll st
 
 /-- Renders every missing page now and waits for every running render (smoke tests and
-benchmarks). -/
+benchmarks); task 16.12: also every tile the view keeps (`waitTiles`). -/
 def settle (st : IO.Ref State) : App Unit := do
   cancelStale st
   viewChanged st
@@ -3746,6 +4198,8 @@ def settle (st : IO.Ref State) : App Unit := do
     match ← missingPages st with
     | [] => break
     | miss => showNow st miss none
+  tileView st
+  waitTiles st none true
   drawOverlay st
 
 /-- Applies the pending scroll (`State.pending`) to the current layout. In the page scroll mode
@@ -3842,9 +4296,18 @@ def refresh (st : IO.Ref State) : App Unit := do
     showNow st now s.syncWaitMs
     applyScroll st
     viewChanged st
+    -- Task 16.12: a tiled current page waits for its visible tiles at most `syncWaitMs` (smoke
+    -- mode: for every tile the view keeps, after the scroll), as a page waits for its render.
+    let tileRenders0 := (← App.getRef st).tileRenders
+    if sl.vp.tiled then waitTiles st s.syncWaitMs s.syncWaitMs.isNone
     drawOverlay st
     let s ← App.getRef st
-    if had || (s.hasPhoto s.page && s.renders == renders0) then showStatus st "from cache"
+    if s.isTiled s.page then
+      -- `tileStatus` already said how long rendered tiles took.
+      if s.tileT0.isSome || s.tileRenders == tileRenders0 then
+        showStatus st (if s.tileRenders == tileRenders0 && (s.tilesMissing true (some s.page)).isEmpty
+          then s!"{tileHow s} from cache" else tileHow s)
+    else if had || (s.hasPhoto s.page && s.renders == renders0) then showStatus st "from cache"
     else if !s.hasPhoto s.page then showStatus st "rendering..."
     let s ← App.getRef st
     if s.scroll == .page && View.nextPage s.spread s.pageCount s.page != s.page then
@@ -3860,13 +4323,19 @@ def refresh (st : IO.Ref State) : App Unit := do
     clearPages st
 
 /-- Shows the page images again with the marks of each page multiplied in, and redraws the
-overlays (after a mark was added, removed or recoloured; task 9.4). -/
+overlays (after a mark was added, removed or recoloured; task 9.4); task 16.12: the tiles too,
+each with the marks at its offset (`Marks.compositeAt`). -/
 def repaint (st : IO.Ref State) : App Unit := do
   let s ← App.getRef st
   for (p, r) in s.photos do
     if let (.ok img, some sl) := (r, slotOf s p) then
       photoPut (photoOf p) img.w.toUInt32 img.h.toUInt32
         (Marks.composite sl.vp.zoom sl.vp.rot sl.vp.box img.w img.h img.data (drawnMarks s p))
+  for ts in s.tiles do
+    if let (.ok img, some sl) := (ts.res, slotOf s ts.key.key.page) then
+      photoPut (tilePhoto ts.key) img.w.toUInt32 img.h.toUInt32
+        (Marks.compositeAt sl.vp.zoom sl.vp.rot sl.vp.box ts.tile.x ts.tile.y img.w img.h img.data
+          (drawnMarks s ts.key.key.page))
   drawOverlay st
 
 /-- Renders the pages of the next spread (page scroll mode; the next page in the single-page
@@ -3882,7 +4351,7 @@ def prefetch (st : IO.Ref State) : App Unit := do
   for sl in slots do
     let key : View.Key := ⟨s.gen, sl.place.page, sl.vp.zoom, s.rot⟩
     let s ← App.getRef st
-    if !s.cache.contains key && !s.running key && sl.place.w * sl.place.h ≤ prefetchPixels &&
+    if !s.cache.contains (.page key) && !s.running key && sl.place.w * sl.place.h ≤ prefetchPixels &&
         s.jobs.size + 1 < maxJobs then
       submit st doc key
   ensurePoll st
@@ -4112,7 +4581,7 @@ render cache, running renders and the thumbnails are stale: `syncThumbs` lays th
 when the panel shows), the text indexes dropped (hidden text is neither selectable nor
 found), the selection and the search hit cleared. -/
 def applyLayers (st : IO.Ref State) : App Unit := do
-  App.modifyRef st fun s => { s with gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), shown := none,
+  App.modifyRef st fun s => { s with gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.RenderCache), shown := none,
                                      texts := Array.replicate s.texts.size none, sel := none,
                                      hit := none, pressPt := none }
   for (p, _) in (← App.getRef st).photos do dropPhoto st p
@@ -4419,7 +4888,7 @@ def openWith (st : IO.Ref State) (path : String) (load : App (Except String Doc)
   App.modifyRef st ({ · with thRendered := 0, thFirstNs := none, thOpenNs := t0 })
   App.modifyRef st fun s => { s with path := some path, grant := none, doc := none, view := none, page := 0,
                                      shown := none }
-  App.modifyRef st fun s => { s with gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := some .top,
+  App.modifyRef st fun s => { s with gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.RenderCache), pending := some .top,
                                      texts := #[], sel := none, pressPt := none, hit := none,
                                      labels := #[], outline := #[], links := #[], hover := none,
                                      history := {}, marks := {}, markSel := none, markHist := {},
@@ -4685,7 +5154,7 @@ def updatePreview (st : IO.Ref State) : App Bool := do
     | .error e =>
       setStatus s!"cannot show the change of a saved mark: {e}"
       return false
-  App.modifyRef st fun s => { s with view := v, gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache),
+  App.modifyRef st fun s => { s with view := v, gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.RenderCache),
                                      shown := none, srcSerial := s.srcSerial + 1 }
   for (p, _) in (← App.getRef st).photos do dropPhoto st p
   refresh st
@@ -5114,7 +5583,7 @@ def openDialog (st : IO.Ref State) : App Unit := do
 without a file. -/
 def closeFile (st : IO.Ref State) : App Unit := do
   App.modifyRef st fun s => { s with path := none, grant := none, doc := none, view := none, page := 0, shown := none,
-                                     gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := none,
+                                     gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.RenderCache), pending := none,
                                      texts := #[], sel := none, pressPt := none, query := #[],
                                      hit := none, labels := #[], outline := #[], links := #[],
                                      hover := none, history := {}, toggleShown := none,

@@ -199,12 +199,14 @@ def smokeThumbPerf (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run ["destroy", "."]
 
 /-- Task 12.3b: the live photos without a reservation plus the reservations without a live
-photo (expected 0): page photos with an image and kept thumbnails against `photoTix`, and
-each reservation against its Tk image's present size (`Budget.photoBytes`). -/
+photo (expected 0): page photos with an image, tile photos (task 16.12) and kept thumbnails
+against `photoTix`, and each reservation against its Tk image's present size
+(`Budget.photoBytes`). -/
 def photoMismatch (st : IO.Ref State) : IO Nat := do
   let s ← st.get
   let live := (s.photos.toList.filterMap fun (p, r) => match r with
-    | .ok _ => some (photoOf p) | .error _ => none) ++ s.thHave.map thumbPhoto
+    | .ok _ => some (photoOf p) | .error _ => none) ++ s.thHave.map thumbPhoto ++
+    (s.tiles.toList.filter (·.res.toBool)).map (tilePhoto ·.key)
   let mut bad := (live.filter fun n => !s.photoTix.any (·.1 == n)).length
   for (n, t) in s.photoTix do
     if !live.contains n then bad := bad + 1; continue
@@ -222,7 +224,7 @@ one work allowance), the thumbnails panel scrolled on, two page changes and zoom
 — each
 step followed by 250 ms of the event loop, so renders, thumbnails and text requests overlap.
 Task 12.3b adds the deep zoom phase: 600 % and then 800 %, each scrolled through the whole
-document in 12 steps of 400 ms (the zoom is limited to `Budget.Ceilings.pagePixels` per page;
+document in 12 steps of 400 ms (task 16.12: the pages are tiled there, no longer zoom-limited;
 the resident memory after each step is logged). Then waits for everything in flight and writes
 `interleave.txt`: the pool's peak and what it holds at the end (must be nothing: no
 reservation leaks), waits, lowered thumbnails, refusals, unreserved text requests, stopped
@@ -274,6 +276,10 @@ def smokeInterleave (st : IO.Ref State) (dir : String) (rounds : Nat := 8) (zoom
     log := log.push s!"round {r}: page {s.page + 1} pool-used {s.pool.used} held {s.pool.held.length} jobs {s.jobs.size} thumbs {s.thJobs.size} rss-kib {← rssNow} photo-pool {s.photoPool.used} cache {s.cache.bytes} status {← run [".status", "cget", "-text"]}"
   -- Task 12.3b: the deep zoom phase — 600 % and 800 %, scrolled through the document.
   let mut rssPeak := 0
+  -- Task 16.12: the pages are tiled there (no zoom limit): steps whose current page is tiled
+  -- and shows tiles, the most tiles at once.
+  let mut tiledSteps := 0
+  let mut tilesMax := 0
   for pct in ["600", "800"] do
     zoomChoose st pct
     pump 600
@@ -285,9 +291,17 @@ def smokeInterleave (st : IO.Ref State) (dir : String) (rounds : Nat := 8) (zoom
       let rss ← rssNow
       deepSteps := deepSteps + 1
       rssPeak := max rssPeak rss
+      if s.isTiled s.page && s.hasTiles s.page then tiledSteps := tiledSteps + 1
+      tilesMax := max tilesMax s.tiles.size
       let px := s.photos.foldl (fun n (_, r) => match r with | .ok i => n + i.w * i.h | _ => n) 0
-      log := log.push s!"zoom {pct} step {k}: page {s.page + 1} photos {s.photos.size} photo-px {px} photo-pool {s.photoPool.used} cache {s.cache.bytes} pool-used {s.pool.used} jobs {s.jobs.size} rss-kib {rss}"
+      let tpx := s.tiles.foldl (fun n t => match t.res with | .ok i => n + i.w * i.h | _ => n) 0
+      log := log.push s!"zoom {pct} step {k}: page {s.page + 1} photos {s.photos.size} photo-px {px} tiles {s.tiles.size} tile-px {tpx} tile-jobs {s.tileJobs.size} photo-pool {s.photoPool.used} cache {s.cache.bytes} pool-used {s.pool.used} jobs {s.jobs.size} rss-kib {rss}"
   log := log.push s!"zoom-status: {← run [".status", "cget", "-text"]}"
+  log := log.push s!"deep-tiled-steps: {tiledSteps}"
+  log := log.push s!"deep-tiles-max: {tilesMax}"
+  log := log.push s!"tiles-put: {(← st.get).tilesPut}"
+  log := log.push s!"tile-renders: {(← st.get).tileRenders}"
+  log := log.push s!"tiles-cancelled: {(← st.get).tilesCancelled}"
   zoomChoose st "auto"
   pump 500
   log := log.push s!"zoom-rss-peak-kib: {rssPeak}"

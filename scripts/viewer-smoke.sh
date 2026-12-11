@@ -128,7 +128,12 @@
 #      process, no event blocked while a (test-hook) slow render runs, a stalled render killed
 #      after the deadline with the status saying so, a fresh worker for the same document and
 #      for the next file, render times in-process vs through the worker; (12.2d) the page text
-#      index and links read by the worker equal the in-process ones.
+#      index and links read by the worker equal the in-process ones;
+#   16.12. deep zoom (SAFEPDF_VIEWER_SMOKE_MODE=deepzoom) on the two-page PDF and the corpus
+#      paper: at 800 % (and 600 %) the page is tiled, the visible tiles are at full resolution
+#      (each equal to the core's region render, the highlight composited per tile), scrolling
+#      brings new tiles, two tiled pages in one view stay within the photo pool, 100 % leaves
+#      no tile behind (issue #38).
 # Uses $DISPLAY when an X server answers there, else `xvfb-run -a`; on macOS the viewer runs
 # natively on Tk Aqua (task 10.11, docs/viewer.md "Smoke test on macOS"). Ends with a summary of
 # the cases passed / skipped / failed. Exit 0 on success.
@@ -3082,6 +3087,93 @@ for k in ["measure-a", "measure-b"]: print("worker: %s: %s" % (k, v.get(k)))
 for e in errs: print("FAIL: worker: " + e, file=sys.stderr)
 sys.exit(1 if errs else 0)
 ' "$work/out-worker/worker.txt" || fail=1
+fi
+
+case_begin "16.12 deepzoom"
+# 16.12. Deep zoom with tiles (issue #38; SAFEPDF_VIEWER_SMOKE_MODE=deepzoom,
+#     `Viewer.Smoke.smokeDeepZoom`, Vertical Scrolling) on the two-page PDF and on the corpus
+#     paper of SAFEPDF_SMOKE_DEEPZOOM_PAPER (default corpus/files/arxiv-1706.03762.pdf, skipped
+#     when missing): a highlight on page 1, then 800 %: the page is tiled (its whole image above
+#     the 10 Mpx cap, no photo of it, no "zoom limited" note, the status says 800 %), every
+#     visible tile is shown (as many as `View.viewVisible` expects) at full resolution (photo
+#     size = tile size, item at the tile's place), each checked tile's image equals the core's
+#     region render of its window byte for byte, each tile photo equals that image with the
+#     highlight multiplied in at the tile's offset (`Marks.compositeAt`; some tiles show it);
+#     a scroll brings new tiles and drops those that left; a burst of scrolls cancels renders
+#     and leaves no tile render or work reservation behind; a view across pages 1 and 2 keeps
+#     both pages' tiles within the photo pool's room; page 2 (/Rotate 90 on the fixture) and
+#     600 % likewise; back at 100 % no tile, tile item or tile photo is left and the page photo
+#     is back. Every photo holds its reservation (`photoMismatch` 0), nothing is refused.
+#     Time to sharp at 800 % and the peak memory are printed.
+dzpaper="${SAFEPDF_SMOKE_DEEPZOOM_PAPER-corpus/files/arxiv-1706.03762.pdf}"
+dz_check() {
+  python3 -I -c '
+import re, sys
+name = sys.argv[2]
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: deepzoom %s: no deepzoom.txt" % name, file=sys.stderr); sys.exit(1)
+v = dict(l.split(": ", 1) for l in lines if ": " in l)
+errs = []
+def need(c, m):
+    if not c: errs.append(m)
+def n(k):
+    try: return int(v.get(k, "-1"))
+    except ValueError: return -1
+if "error" in v: errs.append("smoke step failed: %s" % v["error"])
+need("done" in lines, "the run did not finish")
+def tiled(tag, pct, marked=False, check=True):
+    need(v.get(tag + "-tiled") == "true", "%s: page not tiled" % tag)
+    need(abs(n(tag + "-zoom-pct") - pct) <= 1, "%s: zoom %s" % (tag, v.get(tag + "-zoom-pct")))
+    need("%d%%" % pct in v.get(tag + "-status", ""), "%s: status %r" % (tag, v.get(tag + "-status")))
+    need("zoom limited" not in v.get(tag + "-status", ""), "%s: zoom limited note" % tag)
+    need(n(tag + "-image-px") > n(tag + "-page-pixels") > 0, "%s: image not above the cap" % tag)
+    need(v.get(tag + "-has-photo") == "false", "%s: a whole-page photo of a tiled page" % tag)
+    need(n(tag + "-tiles") > 0 and n(tag + "-tiles-err") == 0, "%s: tiles %s, errors %s" % (tag, v.get(tag + "-tiles"), v.get(tag + "-tiles-err")))
+    need(n(tag + "-visible") == n(tag + "-visible-expected") > 0, "%s: visible tiles %s of %s" % (tag, v.get(tag + "-visible"), v.get(tag + "-visible-expected")))
+    need(n(tag + "-missing") == 0, "%s: %s tiles missing" % (tag, v.get(tag + "-missing")))
+    need(n(tag + "-items") == n(tag + "-tiles") == n(tag + "-photos"), "%s: items %s photos %s tiles %s" % (tag, v.get(tag + "-items"), v.get(tag + "-photos"), v.get(tag + "-tiles")))
+    need(n(tag + "-fullres-bad") == 0, "%s: %s tiles not at full resolution" % (tag, v.get(tag + "-fullres-bad")))
+    if check:
+        need(n(tag + "-checked") > 0, "%s: no tile checked" % tag)
+        need(n(tag + "-region-bad") == 0, "%s: %s tiles differ from the region render" % (tag, v.get(tag + "-region-bad")))
+        need(n(tag + "-photo-bad") == 0, "%s: %s tile photos differ from the composited tile" % (tag, v.get(tag + "-photo-bad")))
+    if marked: need(n(tag + "-marked") > 0, "%s: the highlight is in no tile" % tag)
+    need(0 <= n(tag + "-tile-bytes") <= n(tag + "-room"), "%s: tiles hold %s of %s" % (tag, v.get(tag + "-tile-bytes"), v.get(tag + "-room")))
+    need(0 < n(tag + "-photo-used") <= n(tag + "-photo-ceiling"), "%s: photo pool %s" % (tag, v.get(tag + "-photo-used")))
+    need(n(tag + "-mismatch") == 0, "%s: photo reservations mismatch %s" % (tag, v.get(tag + "-mismatch")))
+tiled("z800", 800, marked=True)
+tiled("scroll", 800)
+need(n("scroll-new") > 0 and n("scroll-gone") > 0, "scrolling: new %s gone %s" % (v.get("scroll-new"), v.get("scroll-gone")))
+tiled("burst", 800)
+need(n("burst-tile-jobs-end") == 0 and n("burst-pool-used-end") == 0, "burst: tile jobs %s, work pool %s left" % (v.get("burst-tile-jobs-end"), v.get("burst-pool-used-end")))
+tiled("two", 800)
+need(len([p for p in v.get("two-tile-pages", "").split(",") if p]) == 2, "two pages: tiles of pages %r" % v.get("two-tile-pages"))
+if n("pages") > 1: tiled("rot", 800)
+tiled("z600", 600)
+need(v.get("z100-tiled") == "false" and n("z100-tiles") == 0 and n("z100-items") == 0 and n("z100-photos") == 0,
+     "100 %%: tiles left: tiled %s tiles %s items %s photos %s" % (v.get("z100-tiled"), v.get("z100-tiles"), v.get("z100-items"), v.get("z100-photos")))
+need(v.get("z100-has-photo") == "true" and "tiles" not in v.get("z100-status", ""), "100 %%: page photo %s, status %r" % (v.get("z100-has-photo"), v.get("z100-status")))
+need(n("z100-mismatch") == 0, "100 %: photo reservations mismatch")
+need(0 < n("photo-peak") <= n("z800-photo-ceiling"), "photo peak %s" % v.get("photo-peak"))
+need(n("photo-refused") == 0, "photos refused: %s" % v.get("photo-refused"))
+print("deepzoom %s: time to sharp at 800 %%: %s ms; %s tiles put, %s rendered (%s ms), %s cancelled; visible at 800 %%: %s; photo peak %.1f MiB; VmHWM %.1f MiB; worker %s"
+      % (name, v.get("time-to-sharp-ms"), v.get("tiles-put"), v.get("tile-renders"), v.get("tile-render-ms"), v.get("tiles-cancelled"),
+         v.get("z800-visible"), n("photo-peak") / 1048576, n("hwm-kib") / 1024, v.get("worker")))
+for e in errs: print("FAIL: deepzoom %s: %s" % (name, e), file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$1" "$2"
+}
+mkdir -p "$work/out-deepzoom"
+SAFEPDF_VIEWER_VIEW= SAFEPDF_VIEWER_SMOKE_MODE=deepzoom run_viewer "$work/out-deepzoom" "$work/two.pdf" \
+  || { echo "FAIL: deepzoom: run failed" >&2; fail=1; }
+dz_check "$work/out-deepzoom/deepzoom.txt" two.pdf || fail=1
+if [ -n "$dzpaper" ] && [ -f "$dzpaper" ]; then
+  mkdir -p "$work/out-deepzoom-paper"
+  SAFEPDF_VIEWER_VIEW= SAFEPDF_VIEWER_SMOKE_MODE=deepzoom run_viewer "$work/out-deepzoom-paper" "$dzpaper" \
+    || { echo "FAIL: deepzoom: paper run failed" >&2; fail=1; }
+  dz_check "$work/out-deepzoom-paper/deepzoom.txt" "$(basename "$dzpaper")" || fail=1
+else
+  echo "viewer-smoke: deepzoom: no corpus paper ($dzpaper); the fixture only"
 fi
 
 case_begin "17.4a shipped viewer"
