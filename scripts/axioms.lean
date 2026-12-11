@@ -1536,3 +1536,7 @@ import SafePdf.Shell.Worker.ClientApp
 #print axioms SafePdf.Core.Raster.Tiling.fillRect_eq
 #print axioms SafePdf.Core.Raster.Tiling.strokeRect_eq
 #print axioms SafePdf.Core.Raster.Tiling.clipRectIn_eq
+-- Phase 16, task 16.9c: the last painter paths
+#print axioms SafePdf.Core.Raster.Tiling.layerBox_none
+#print axioms SafePdf.Core.Raster.Tiling.layerBox_self
+#print axioms SafePdf.Core.Raster.Glyph.runMasks_page_none
