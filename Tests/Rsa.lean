@@ -20,9 +20,10 @@ Runs `Core.Crypt.Rsa` against three vector files under `Tests/fixtures-rsa/`:
   bad padding byte, block type 2, PSS trailer `0xbb`); PSS with a wrong salt length, wrong
   hash, wrong MGF1 hash, a salt too long for the modulus.
 
-Plus key checks (`keyTooLarge`, `badKey`) and timings: one 4096-bit verification with the
-usual `e = 65537`, the worst case at 4096 bits (a full-size exponent), and the worst case
-the key bound allows (16384-bit modulus and exponent).
+Plus key checks (`keyTooLarge`, `badKey`, `exponentTooLarge`) and timings: one 4096-bit
+verification with the usual `e = 65537`, the worst case at 4096 bits, and the worst case the
+key bounds allow — a 16384-bit modulus with a 64-bit exponent (task 14.17: a full-size
+exponent, 0.74 s per check before, is now refused as `exponentTooLarge` without computing).
 
 The vector files include SHA-1 (restored by task 14.2; `filter.py` no longer drops it, 90
 entries per file).
@@ -93,6 +94,7 @@ def hashOf : String → Option HashAlg
 def failName : Failure → String
   | .keyTooLarge => "keyTooLarge"
   | .badKey => "badKey"
+  | .exponentTooLarge => "exponentTooLarge"
   | .badSignatureLength => "badSignatureLength"
   | .signatureOutOfRange => "signatureOutOfRange"
   | .badDigestLength => "badDigestLength"
@@ -204,17 +206,28 @@ def run : IO Nat := do
   -- Timings.
   let (t1, ok1) ← timeMs 21 fun _ => pure ((verifyPkcs1v15 k4 .sha512 msg sig) matches .ok ())
   f := f + (← check "timing run: 4096-bit verification passes" ok1)
+  let eMax := 2 ^ maxExponentBits - 1
   let (t2, ok2) ← timeMs 5 fun _ =>
-    pure ((verifyPkcs1v15 ⟨k4.n, k4.n - 2⟩ .sha512 msg sig) matches .error .invalid)
-  f := f + (← check "timing run: 4096-bit full-size exponent rejected" ok2)
+    pure ((verifyPkcs1v15 ⟨k4.n, eMax⟩ .sha512 msg sig) matches .error .invalid)
+  f := f + (← check "timing run: 4096-bit, 64-bit exponent rejected" ok2)
   let nMax := 2 ^ maxModulusBits - 1
-  let (t3, ok3) ← timeMs 3 fun _ =>
-    pure ((verifyPkcs1v15 ⟨nMax, nMax - 2⟩ .sha512 msg ⟨Array.replicate 2048 1⟩) matches
+  let (t3, ok3) ← timeMs 5 fun _ =>
+    pure ((verifyPkcs1v15 ⟨nMax, eMax⟩ .sha512 msg ⟨Array.replicate 2048 1⟩) matches
       .error .invalid)
   f := f + (← check "timing run: 16384-bit worst case rejected" ok3)
-  IO.println s!"  rsa: 4096-bit verification (e = 65537) {t1} ms; 4096-bit full-size e {t2} ms; \
-    16384-bit worst case {t3} ms (median)"
-  f := f + (← check s!"16384-bit worst case under 10 s ({t3} ms)" (t3 < 10000.0))
+  -- task 14.17: full-size exponents are refused before any exponentiation
+  f := f + (← check "4096-bit full-size exponent: exponentTooLarge"
+    (outcomeStr (verifyPkcs1v15 ⟨k4.n, k4.n - 2⟩ .sha512 msg sig) == "F exponentTooLarge"))
+  let (t4, ok4) ← timeMs 5 fun _ =>
+    pure ((verifyPkcs1v15 ⟨nMax, nMax - 2⟩ .sha512 msg ⟨Array.replicate 2048 1⟩) matches
+      .error .exponentTooLarge)
+  f := f + (← check "16384-bit full-size exponent: exponentTooLarge" ok4)
+  f := f + (← check "65-bit exponent: exponentTooLarge"
+    (outcomeStr (verifyPkcs1v15 ⟨k4.n, 2 ^ maxExponentBits + 1⟩ .sha512 msg sig) ==
+      "F exponentTooLarge"))
+  IO.println s!"  rsa: 4096-bit verification (e = 65537) {t1} ms; 4096-bit, 64-bit e {t2} ms; \
+    16384-bit worst case (64-bit e) {t3} ms; full-size e refused in {t4} ms (median)"
+  f := f + (← check s!"16384-bit worst case under 100 ms ({t3} ms)" (t3 < 100.0))
   return f
 
 end SafePdf.Tests.Rsa

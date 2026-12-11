@@ -2250,3 +2250,6 @@ import SafePdf.Core.Sig.Cms
 #print axioms SafePdf.Core.Sig.Verify.verdictOf_chain
 #print axioms SafePdf.Core.Sig.Verify.verifySignatures_valid
 #print axioms SafePdf.Api.verifySignatures_valid
+#print axioms SafePdf.Core.Crypt.Rsa.checkKey_exponent
+#print axioms SafePdf.Core.Sig.X509.verifyLinkDigest_eq
+#print axioms SafePdf.Core.Sig.X509.firstVerifyingD_some

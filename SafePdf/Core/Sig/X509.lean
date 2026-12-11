@@ -49,6 +49,17 @@ from them):
   At most `Limits.maxCertChain` certificates (signer and anchor included) are on a path, and
   each step verifies at most one signature per candidate, so a chain costs at most
   `maxCertChain · (|anchors| + |bag|)` signature checks.
+* **Cost bounds** (task 14.17): a bag of more than `Limits.maxCertBag` certificates is not
+  searched at all (`unsupported`, `Reason.tooManyCertificates`), so a chain costs at most
+  `maxCertChain · (|anchors| + maxCertBag)` signature checks; each RSA check is cheap
+  because `Rsa.checkKey` caps the public exponent at 64 bits (`Rsa.maxExponentBits`), and
+  the TBSCertificate's digest is computed once per candidate list, not once per candidate
+  (`linkDigest`). Numbers are built from DER only after a length check (`intIn`, `oidOf`):
+  RSA moduli up to `Rsa.maxModulusBits`, exponents up to `Rsa.maxExponentBits` (longer ones
+  make the key `PublicKey.other`, unsupported), serial numbers up to `maxSerialBytes`,
+  OIDs up to `maxOidBytes`, small fields (version, pathLen, salt length, trailer field) up to
+  their natural size — `Core.Der.Node.natVal` is quadratic in the length, and a 4 MiB
+  INTEGER would take minutes.
 * **Each link's signature** is verified with the issuer's key (`verifyLink`): RSA PKCS#1 v1.5
   and RSASSA-PSS through `Core.Crypt.Rsa` (task 14.3), hashes through `Rsa.HashAlg.fn?`
   (SHA-1 from task 14.2 included), ECDSA over P-256/P-384 through `Core.Crypt.Ecdsa`
@@ -72,7 +83,9 @@ from them):
 
 A `ChainStatus` (`trusted | untrusted | expired | incomplete | unsupported`) with one
 `Reason` (certificate indexes are path positions, 0 = signer) and the path, as plain data for
-the verdict (task 14.8). When several problems hold, the reported one is the first of:
+the verdict (task 14.8). A bag of more than `Limits.maxCertBag` certificates is reported before
+anything else (`unsupported`, `tooManyCertificates`; the path is the signer alone). When several
+problems hold, the reported one is the first of:
 unknown critical extension (`unsupported`); bad link signature (`untrusted`), unsupported
 algorithm or key and chain too long (`unsupported`); a CA/pathLen/keyUsage/EKU violation
 (`untrusted`); no issuer found (`incomplete`) or a self-signed certificate that is not an
@@ -200,7 +213,9 @@ inductive PublicKey where
   /-- EC (id-ecPublicKey) on a named curve: the affine point, decoded from its SEC 1
   encoding (uncompressed or compressed) and checked to be on the curve. -/
   | ec (curve : Curve) (q : Ecdsa.Point)
-  /-- Any other algorithm, curve or point encoding (its algorithm OID); cannot verify. -/
+  /-- Any other algorithm, curve or point encoding (its algorithm OID), or an RSA key whose
+  modulus or exponent is longer than this implementation's bounds (rsaEncryption's OID,
+  task 14.17); cannot verify. -/
   | other (oid : List Nat)
   deriving Repr, DecidableEq, Inhabited
 
@@ -304,9 +319,27 @@ def need (b : Bool) (e : CertError) : Except CertError Unit := if b then .ok () 
 def kidsOf (id : UInt8) (n : Node) (what : String) : Except CertError (List Node) :=
   if n.id == id then .ok n.kids else .error (.malformed what)
 
-/-- An OID node's arcs, or `malformed what`. -/
+/-- The longest OBJECT IDENTIFIER whose arcs are built, in content bytes (task 14.17): 586,
+the bound OpenSSL applies when translating OIDs since its fix for CVE-2023-2650 (the same
+quadratic cost). Real OIDs have fewer than 32 bytes. A longer OID makes the certificate
+`malformed`. -/
+def maxOidBytes : Nat := 586
+
+/-- The longest serial number read, in content bytes (task 14.17). RFC 5280 §4.1.2.2 bounds
+serials at 20 octets and asks users to tolerate non-conforming ones; 64 leaves a wide margin
+(a 20-octet serial with its high bit set takes a 21st, sign, byte in DER, which some CAs
+emit). A longer serial makes the certificate `malformed "serialNumber"`. -/
+def maxSerialBytes : Nat := 64
+
+/-- An OID node's arcs, or `malformed what`; also `malformed` when longer than
+`maxOidBytes`. -/
 def oidOf (bytes : ByteArray) (n : Node) (what : String) : Except CertError (List Nat) :=
-  if n.id == 0x06 then .ok (n.oidArcs bytes) else .error (.malformed what)
+  if n.id == 0x06 && n.len ≤ maxOidBytes then .ok (n.oidArcs bytes) else .error (.malformed what)
+
+/-- An INTEGER's value when its content has at most `maxLen` bytes (the length is checked
+before the number is built, task 14.17); `none` when it is longer or not an INTEGER. -/
+def intIn (bytes : ByteArray) (n : Node) (maxLen : Nat) : Option Int :=
+  if n.id == 0x02 && n.len ≤ maxLen then some (n.intVal bytes) else none
 
 /-- `rsaEncryption`. -/
 def oidRsa : List Nat := [1, 2, 840, 113549, 1, 1, 1]
@@ -371,12 +404,12 @@ def parsePssParams (bytes : ByteArray) (ks : List Node) : Except CertError SigAl
         mgf ← parseHashAlg bytes hp
       | _ => throw (.malformed "maskGenAlgorithm")
     else if p.id == 0xA2 then
-      need (x.id == 0x02) (.malformed "saltLength")
-      let v := x.intVal bytes
+      -- at most four bytes: any longer salt exceeds every modulus this module accepts
+      let some v := intIn bytes x 4 | throw (.malformed "saltLength")
       need (0 ≤ v) (.malformed "saltLength")
       salt := v.toNat
     else if p.id == 0xA3 then
-      need (x.id == 0x02 && x.intVal bytes == 1) (.malformed "trailerField")
+      need (intIn bytes x 1 == some 1) (.malformed "trailerField")
     else throw (.malformed "RSASSA-PSS-params field")
   return .rsaPss h mgf salt
 
@@ -430,10 +463,13 @@ def parseSpki (lim : Limits) (bytes : ByteArray) (n : Node) : Except CertError P
     match inner.id == 0x30, inner.kids with
     | true, [nn, ee] =>
       need (nn.id == 0x02 && ee.id == 0x02) (.malformed "RSAPublicKey")
-      let nv := nn.intVal bytes
-      let ev := ee.intVal bytes
-      need (0 < nv && 0 < ev) (.malformed "RSAPublicKey")
-      return .rsa nv.toNat ev.toNat
+      -- beyond the RSA bounds (sign byte included): unsupported, without building the number
+      match intIn bytes nn (Rsa.maxModulusBits / 8 + 1),
+          intIn bytes ee (Rsa.maxExponentBits / 8 + 1) with
+      | some nv, some ev =>
+        need (0 < nv && 0 < ev) (.malformed "RSAPublicKey")
+        return .rsa nv.toNat ev.toNat
+      | _, _ => return .other oid
     | _, _ => throw (.malformed "RSAPublicKey")
   else if oid == oidEcKey then
     let curveOid ← match aks with
@@ -604,8 +640,12 @@ def parseBasic (bytes : ByteArray) (n : Node) : Except CertError BasicConstraint
   match rest with
   | [] => return ⟨ca, none⟩
   | [p] =>
-    need (p.id == 0x02 && 0 ≤ p.intVal bytes) (.malformed "pathLenConstraint")
-    return ⟨ca, some (p.intVal bytes).toNat⟩
+    -- at most eight bytes (a value below 2⁶³, far beyond any `maxCertChain`)
+    match intIn bytes p 8 with
+    | some v =>
+      need (0 ≤ v) (.malformed "pathLenConstraint")
+      return ⟨ca, some v.toNat⟩
+    | none => throw (.malformed "pathLenConstraint")
   | _ => throw (.malformed "basicConstraints")
 
 /-- `KeyUsage ::= BIT STRING` as a mask: named bit `i` (the `i`-th bit from the start) is bit
@@ -673,7 +713,8 @@ def parseCert (lim : Limits) (bytes : ByteArray) : Except CertError Cert := do
       if v.id == 0xA0 then do
         let x ← explicit1 v "version"
         need (x.id == 0x02) (.malformed "version")
-        let n := x.intVal bytes
+        -- a minimal INTEGER longer than one byte is outside 0..2
+        let n := (intIn bytes x 1).getD 3
         need (0 ≤ n && n ≤ 2) .badVersion
         pure (n.toNat, r)
       else pure (0, tks)
@@ -681,7 +722,7 @@ def parseCert (lim : Limits) (bytes : ByteArray) : Except CertError Cert := do
   let (serialN, sigAlgN, issN, valN, subjN, spkiN, rest) ← match tks with
     | s :: a :: i :: v :: sj :: k :: r => pure (s, a, i, v, sj, k, r)
     | _ => throw (.malformed "TBSCertificate")
-  need (serialN.id == 0x02) (.malformed "serialNumber")
+  let some serial := intIn bytes serialN maxSerialBytes | throw (.malformed "serialNumber")
   need (bytesEq (sigAlgN.raw bytes) (algN.raw bytes)) .algMismatch
   let sigAlg ← parseSigAlg bytes algN
   let issuer ← parseName bytes issN
@@ -707,7 +748,7 @@ def parseCert (lim : Limits) (bytes : ByteArray) : Except CertError Cert := do
       else throw (.malformed "TBSCertificate")
     | _ => throw (.malformed "TBSCertificate")
   need (sigN.id == 0x03 && sigN.bitUnused bytes == 0) (.malformed "signatureValue")
-  return { der := bytes, tbs := tbsN.raw bytes, version, serial := serialN.intVal bytes,
+  return { der := bytes, tbs := tbsN.raw bytes, version, serial,
            sigAlg, issuer, subject, notBefore := nb, notAfter := na, key, exts,
            sigValue := sigN.bitBytes bytes }
 
@@ -732,31 +773,44 @@ inductive LinkResult where
 `invalid`. -/
 def ofRsa : Except Rsa.Failure Unit → LinkResult
   | .ok () => .ok
-  | .error .keyTooLarge | .error .unsupportedHash => .unsupported
+  | .error .keyTooLarge | .error .exponentTooLarge | .error .unsupportedHash => .unsupported
   | .error _ => .invalid
 
-/-- **Verifies a signature** over `msg` (a TBSCertificate) made with algorithm `alg` by the
-holder of `key`. -/
-def verifyLink (key : PublicKey) (alg : SigAlg) (msg sig : ByteArray) : LinkResult :=
+/-- The digest of `msg` under the hash of a signature algorithm (`none` when the algorithm is
+unknown or its hash has no implementation). -/
+def linkDigest (alg : SigAlg) (msg : ByteArray) : Option ByteArray :=
+  match alg with
+  | .rsaPkcs1 h | .rsaPss h _ _ | .ecdsa h => h.fn?.map (·.hash msg)
+  | .other _ => none
+
+/-- **Verifies a signature** given the message digest `d = linkDigest alg msg` (computed once
+per certificate and shared by all candidate issuers, task 14.17). -/
+def verifyLinkDigest (key : PublicKey) (alg : SigAlg) (d : Option ByteArray) (sig : ByteArray) :
+    LinkResult :=
   match alg, key with
   | .rsaPkcs1 h, .rsa n e =>
-    match h.fn? with
+    match d with
     | none => .unsupported
-    | some f => ofRsa (Rsa.verifyPkcs1v15Digest ⟨n, e⟩ h (f.hash msg) sig)
+    | some dg => ofRsa (Rsa.verifyPkcs1v15Digest ⟨n, e⟩ h dg sig)
   | .rsaPss h m salt, .rsa n e =>
-    match h.fn?, m.fn? with
-    | some f, some g => ofRsa (Rsa.verifyPssWith ⟨n, e⟩ f g salt (f.hash msg) sig)
-    | _, _ => .unsupported
-  | .ecdsa h, .ec c q =>
-    match h.fn? with
-    | some f =>
+    match h.fn?, m.fn?, d with
+    | some f, some g, some dg => ofRsa (Rsa.verifyPssWith ⟨n, e⟩ f g salt dg sig)
+    | _, _, _ => .unsupported
+  | .ecdsa _, .ec c q =>
+    match d with
+    | some dg =>
       match Ecdsa.decodeDer sig with
-      | some (r, s) => if (Ecdsa.verifyDigest c q (f.hash msg) r s).isOk then .ok else .invalid
+      | some (r, s) => if (Ecdsa.verifyDigest c q dg r s).isOk then .ok else .invalid
       | none => .invalid
     | none => .unsupported
   | .other _, _ => .unsupported
   | _, .other _ => .unsupported
   | _, _ => .invalid
+
+/-- **Verifies a signature** over `msg` (a TBSCertificate) made with algorithm `alg` by the
+holder of `key`. -/
+def verifyLink (key : PublicKey) (alg : SigAlg) (msg sig : ByteArray) : LinkResult :=
+  verifyLinkDigest key alg (linkDigest alg msg) sig
 
 /-- Verifies `c`'s signature with the key of `issuer`. -/
 def verifiedBy (c issuer : Cert) : LinkResult :=
@@ -777,7 +831,8 @@ inductive ChainStatus where
   /-- No issuer was found for some certificate (a missing intermediate or unknown CA). -/
   | incomplete
   /-- The path could not be judged: unknown critical extension, unsupported algorithm or key,
-  unparseable certificate, or a chain longer than `Limits.maxCertChain`. -/
+  unparseable certificate, a chain longer than `Limits.maxCertChain`, or a bag of more than
+  `Limits.maxCertBag` certificates. -/
   | unsupported
   deriving Repr, DecidableEq, Inhabited
 
@@ -793,6 +848,9 @@ inductive Reason where
   | unsupportedAlgorithm (i : Nat)
   /-- The path would exceed `Limits.maxCertChain` certificates (the limit). -/
   | chainTooLong (limit : Nat)
+  /-- The certificate bag holds `count` certificates, more than `Limits.maxCertBag` (`limit`):
+  it is not searched (task 14.17). -/
+  | tooManyCertificates (count limit : Nat)
   /-- Certificate `i` names an issuer that is present, but no such issuer's key verifies its
   signature. -/
   | badSignature (i : Nat)
@@ -879,15 +937,20 @@ inductive Search where
   candidate's check was unsupported. -/
   | none (matched unsup : Bool)
 
-/-- Tries candidates in order; the first that verifies `c` wins. -/
-def firstVerifying (c : Cert) :
+/-- `firstVerifying` with `c`'s digest `d` computed once (task 14.17). -/
+def firstVerifyingD (c : Cert) (d : Option ByteArray) :
     List Cert → Bool → Option Cert × Bool
   | [], unsup => (none, unsup)
   | k :: ks, unsup =>
-    match verifiedBy c k with
+    match verifyLinkDigest k.key c.sigAlg d c.sigValue with
     | .ok => (some k, unsup)
-    | .unsupported => firstVerifying c ks true
-    | .invalid => firstVerifying c ks unsup
+    | .unsupported => firstVerifyingD c d ks true
+    | .invalid => firstVerifyingD c d ks unsup
+
+/-- Tries candidates in order; the first that verifies `c` wins. The TBSCertificate is
+hashed once for the whole list. -/
+def firstVerifying (c : Cert) (ks : List Cert) (unsup : Bool) : Option Cert × Bool :=
+  firstVerifyingD c (linkDigest c.sigAlg c.tbs) ks unsup
 
 /-- **Finds the issuer** of `c`: anchors first, then good bag certificates, then the other bag
 certificates; candidates have a subject byte-equal to `c`'s issuer and are not on `path`. -/
@@ -1007,10 +1070,18 @@ def judge (lim : Limits) (now : Time) (p : List Cert) (e : End) : ChainStatus ×
     if p.all (·.validAt now) then (.trusted, .ok)
     else (.expired, (validityProblem now p).getD .ok)
 
+/-- The result for a bag of `count` certificates, over `Limits.maxCertBag`: `unsupported`,
+the path is the signer alone. -/
+def tooManyResult (lim : Limits) (count : Nat) (signer : Cert) : ChainResult :=
+  ⟨.unsupported, .tooManyCertificates count lim.maxCertBag, [signer]⟩
+
 /-- **Builds and judges the chain** of `signer` through `bag` to `anchors` at time `now`. The
-path holds at most `max 1 lim.maxCertChain` certificates. -/
+path holds at most `max 1 lim.maxCertChain` certificates. A bag of more than
+`lim.maxCertBag` certificates is refused before any signature check (`tooManyResult`). -/
 def buildChain (lim : Limits) (anchors bag : List Cert) (now : Time)
     (signer : Cert) : ChainResult :=
+  if lim.maxCertBag < bag.length then tooManyResult lim bag.length signer
+  else
   let (rev, e) := walk anchors bag now (lim.maxCertChain - 1) [signer]
   let p := rev.reverse
   let (st, r) := judge lim now p e
@@ -1022,30 +1093,46 @@ def parseAll (lim : Limits) (ders : List ByteArray) : List Cert :=
   ders.filterMap fun d => (parseCert lim d).toOption
 
 /-- **Chain building from encodings**: the signer certificate, the bag and the anchors as
-DER; a signer that does not parse is `unsupported` with `badCertificate`. -/
+DER; a signer that does not parse is `unsupported` with `badCertificate`; a bag of more than
+`lim.maxCertBag` encodings is refused before any of them is parsed. -/
 def verifyChainDer (lim : Limits) (anchors bag : List ByteArray) (now : Time)
     (signer : ByteArray) : ChainResult :=
   match parseCert lim signer with
   | .error e => ⟨.unsupported, .badCertificate e, []⟩
-  | .ok s => buildChain lim (parseAll lim anchors) (parseAll lim bag) now s
+  | .ok s =>
+    if lim.maxCertBag < bag.length then tooManyResult lim bag.length s
+    else buildChain lim (parseAll lim anchors) (parseAll lim bag) now s
 
 /-! ## Theorems -/
 
-/-- The candidate `firstVerifying` returns is one of the candidates and verifies `c`. -/
-theorem firstVerifying_some {c k : Cert} : ∀ {ks : List Cert} {u u' : Bool},
-    firstVerifying c ks u = (some k, u') → k ∈ ks ∧ verifiedBy c k = .ok
-  | [], _, _, h => by simp [firstVerifying] at h
+/-- With `c`'s own digest, the digest-level check is `verifiedBy`. -/
+theorem verifyLinkDigest_eq (c k : Cert) :
+    verifyLinkDigest k.key c.sigAlg (linkDigest c.sigAlg c.tbs) c.sigValue = verifiedBy c k :=
+  rfl
+
+/-- The candidate `firstVerifyingD` returns (with `c`'s digest) is one of the candidates and
+verifies `c`. -/
+theorem firstVerifyingD_some {c k : Cert} : ∀ {ks : List Cert} {u u' : Bool},
+    firstVerifyingD c (linkDigest c.sigAlg c.tbs) ks u = (some k, u') →
+      k ∈ ks ∧ verifiedBy c k = .ok
+  | [], _, _, h => by simp [firstVerifyingD] at h
   | k' :: ks, u, u', h => by
-    unfold firstVerifying at h
+    unfold firstVerifyingD at h
+    rw [verifyLinkDigest_eq] at h
     split at h
     · next heq =>
       simp only [Prod.mk.injEq, Option.some.injEq] at h
       obtain ⟨rfl, -⟩ := h
       exact ⟨List.mem_cons_self .., heq⟩
-    · have := firstVerifying_some h
+    · have := firstVerifyingD_some h
       exact ⟨List.mem_cons_of_mem _ this.1, this.2⟩
-    · have := firstVerifying_some h
+    · have := firstVerifyingD_some h
       exact ⟨List.mem_cons_of_mem _ this.1, this.2⟩
+
+/-- The candidate `firstVerifying` returns is one of the candidates and verifies `c`. -/
+theorem firstVerifying_some {c k : Cert} {ks : List Cert} {u u' : Bool}
+    (h : firstVerifying c ks u = (some k, u')) : k ∈ ks ∧ verifiedBy c k = .ok :=
+  firstVerifyingD_some h
 
 /-- An issuer found among the anchors is an anchor whose key verifies `c`. -/
 theorem findIssuer_anchor {anchors bag path : List Cert} {now : Time} {c a : Cert}
@@ -1156,6 +1243,8 @@ theorem buildChain_length (lim : Limits) (anchors bag : List Cert) (now : Time)
     (signer : Cert) :
     (buildChain lim anchors bag now signer).path.length ≤ max 1 lim.maxCertChain := by
   unfold buildChain
+  split
+  · simp only [tooManyResult, List.length_singleton]; omega
   obtain ⟨-, hlen, -, -⟩ :=
     walk_spec anchors bag now (lim.maxCertChain - 1) [signer] (by simp) trivial
   generalize walk anchors bag now (lim.maxCertChain - 1) [signer] = w at *
@@ -1177,6 +1266,9 @@ theorem buildChain_trusted {lim : Limits} {anchors bag : List Cert} {now : Time}
       (∀ c ∈ p, c.validAt now = true ∧ c.exts.unknownCritical = []) ∧
       issuersProblem p true = none ∧ signerProblem p = none := by
   unfold buildChain at h ⊢
+  by_cases hb : lim.maxCertBag < bag.length
+  · simp [hb, tooManyResult] at h
+  simp only [hb, ↓reduceIte] at h ⊢
   obtain ⟨⟨ext, he⟩, -, hl, ha⟩ :=
     walk_spec anchors bag now (lim.maxCertChain - 1) [signer] (by simp) trivial
   generalize walk anchors bag now (lim.maxCertChain - 1) [signer] = w at *

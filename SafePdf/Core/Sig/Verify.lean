@@ -269,6 +269,8 @@ def reasonText : X509.Reason → String
     s!"certificate {i} has an unsupported critical extension {".".intercalate (oid.map toString)}"
   | .unsupportedAlgorithm i => s!"certificate {i}'s signature algorithm or key is not supported"
   | .chainTooLong n => s!"the chain is longer than {n} certificates"
+  | .tooManyCertificates count limit =>
+    s!"the signature carries {count} certificates, more than the limit of {limit}"
   | .badSignature i => s!"certificate {i}'s signature does not verify"
   | .notCA i => s!"certificate {i} issues certificates but is not a CA"
   | .pathLenExceeded i p => s!"certificate {i}'s path length constraint {p} is exceeded"
