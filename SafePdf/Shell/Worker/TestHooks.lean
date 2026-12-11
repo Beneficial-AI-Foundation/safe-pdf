@@ -18,11 +18,12 @@ their only operations are `Op.sleep` and `Op.monoNanos` (capability `clock`), co
   (`scripts/viewer-smoke.sh`, case 12.2c) can check that the GUI keeps handling events while a
   render runs and that a request past the deadline kills the worker. Since tasks 13.14a/13.15
   the flag `--test-stall-on=NAMES` (comma-separated request names: `render`, `openDoc`,
-  `docFacts`, `saveBuild`, `strictCheck`, `preview`; the client's test environment entry
+  `docFacts`, `saveBuild`, `strictCheck`, `preview`, and since task 14.10a `verifySigs`; the client's test environment entry
   `SAFEPDF_WORKER_TEST_STALL_ON`) moves the stall to exactly the named requests (smoke case
   `13.14a open`: `openDoc,docFacts`; smoke case `13.14b save`: `saveBuild`, then
   `strictCheck` in the fresh worker of a save's check, then `openDoc,docFacts`; the macOS stall
-  tests); without it, `render` only. The
+  tests; smoke case `14.10a signatures`: `verifySigs`, a stalled signature verification); without
+  it, `render` only. The
   worker's startup (`Startup.program`) takes the flag off its arguments before
   `Protocol.StartConfig.ofArgs` and keeps the names in the serve state (`Serve.State.stallOn`). A flag, not an environment
   variable: the worker refuses a non-empty environment (task 12.2b). The flag can only slow the
@@ -69,6 +70,7 @@ def spin (ms : Nat) : App Unit :=
 def reqName : Protocol.Request → String
   | .openDoc .. => "openDoc" | .docFacts => "docFacts" | .saveBuild .. => "saveBuild"
   | .strictCheck .. => "strictCheck" | .preview .. => "preview" | .render .. => "render"
+  | .verifySigs .. => "verifySigs"
   | _ => "other"
 
 /-- The names of `--test-stall-on=NAMES` in `args` (the first such flag; empty names dropped). -/
@@ -92,6 +94,8 @@ def stalls (on : List String) (req : Protocol.Request) : Bool :=
 #guard stalls ["openDoc", "docFacts"] .docFacts && stalls ["openDoc"] (.openDoc .empty true) &&
   !stalls ["openDoc"] (.render 0 1 0 none) && stalls [] (.render 0 1 0 none) && !stalls [] .docFacts &&
   !stalls ["other"] .outline
+#guard stalls ["verifySigs"] (.verifySigs [] 0) && !stalls ["verifySigs"] .docFacts &&
+  !stalls [] (.verifySigs [] 0)
 
 /-- **Before answering `req`**: sleep `stallMs` ms when the stall applies to it (`stalls` under
 `stallOn`, the names of `--test-stall-on=`, kept in `Serve.State.stallOn`: the named requests,

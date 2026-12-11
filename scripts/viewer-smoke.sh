@@ -129,6 +129,11 @@
 #      after the deadline with "cannot open: the document took too long" while the window
 #      stays responsive, the next file opens, the wide-dictionary and long-path files open;
 #      the fallback switch (SAFEPDF_VIEWER_SMOKE_MODE=fallback): release `viewer` vs `viewer-dev`.
+#   14.10a. the signature bar and details panel (SAFEPDF_VIEWER_SMOKE_MODE=sigs) on the signature
+#      fixtures, verdicts from the document worker: valid, objects changed after signing,
+#      invalid, two signatures, a file that does not open strictly ("not verified" with the
+#      reason), an unsigned file (no bar), a stalled `verifySigs` ("not verified" after the
+#      deadline, no bar meanwhile, the window responsive); without anchors: signer not trusted.
 #   13.14b. Save and the preview through the worker (SAFEPDF_VIEWER_SMOKE_MODE=savewk): a save
 #      stalled in `saveBuild` and one stalled in the fresh worker's `strictCheck` end after the
 #      deadline with a message while the window stays responsive and the file stays untouched;
@@ -289,8 +294,9 @@ else
   trap 'save_txt; rm -rf "$work"' EXIT
 fi
 
-# run_viewer DIR FILE: smoke-mode run with a 60 s timeout (`viewer_timeout=S` before the call: S s;
-# both times the time scale). Files open in vertical scrolling
+# run_viewer DIR FILE [OPTION...]: smoke-mode run with a 60 s timeout (`viewer_timeout=S` before
+# the call: S s; both times the time scale); the options (task 14.10a: `--anchor=CERT`) go before
+# FILE. Files open in vertical scrolling
 # since 9.r1; the cases written for the single-page view keep it through SAFEPDF_VIEWER_VIEW
 # (set it empty for the real default, as case 1o does).
 run_viewer() {
@@ -298,7 +304,7 @@ run_viewer() {
   local o e rc=0
   o="$(mktemp)"; e="$(mktemp)"
   SAFEPDF_VIEWER_VIEW="${SAFEPDF_VIEWER_VIEW-single}" SAFEPDF_VIEWER_SMOKE="$1" \
-    timeout "$(ts "${viewer_timeout:-60}")" "${wrap[@]}" "$viewer" "$2" >"$o" 2>"$e" || rc=$?
+    timeout "$(ts "${viewer_timeout:-60}")" "${wrap[@]}" "$viewer" "${@:3}" "$2" >"$o" 2>"$e" || rc=$?
   cat "$o"; cat "$e" >&2
   grep -h 'Tcl error' "$o" "$e" >> "$tcl_log" || true
   rm -f "$o" "$e"
@@ -3122,6 +3128,95 @@ sys.exit(1 if errs else 0)
 ' "$work/out-open/open.txt" || fail=1
 fi
 
+case_begin "14.10a signatures"
+# 14.10a. The signature bar and its details panel (SAFEPDF_VIEWER_SMOKE_MODE=sigs,
+#     `Viewer.Smoke.smokeSigs`, deadline SAFEPDF_WORKER_DEADLINE_MS=4000, the fixtures' time
+#     SAFEPDF_VIEWER_TEST_NOW=1796472000): the release viewer asks the document worker
+#     (`verifySigs`) after each open and shows the projected verdict's headline in a bar under
+#     the toolbar; "Signature details…" opens a panel per signature (field, signer, claimed
+#     times marked unverified, coverage, each check, the chain path, revocation not checked).
+#     Run A (`--anchor=` both test roots): valid (covers the whole document), changed (2 objects
+#     changed after signing), invalid (digest mismatch), two signatures (the weaker one counted),
+#     a file that does not open strictly (`sig-isa-no-xref.pdf`: "not verified (… data after
+#     %%EOF)"), an unsigned file (no bar), a stalled `verifySigs` (no bar while it runs, then
+#     "not verified (the document took too long …)" after the deadline, heartbeat gap < 250 ms).
+#     Run B (no anchors): "signer not trusted".
+sgA="$work/out-sigs-a"; sgB="$work/out-sigs-b"
+mkdir -p "$sgA" "$sgB"
+sgF="$repo/Tests/fixtures-sig-verify"
+cp "$sgF/rsa.pdf" "$sgA/valid.pdf"; cp "$sgF/annotated.pdf" "$sgA/changed.pdf"
+cp "$sgF/tampered.pdf" "$sgA/invalid.pdf"; cp "$repo/Tests/golden/sig/two-sigs.pdf" "$sgA/twosigs.pdf"
+cp "$repo/Tests/adversarial/sig-isa-no-xref.pdf" "$sgA/notverified.pdf"
+cp "$work/two.pdf" "$sgA/unsigned.pdf"; cp "$sgF/rsa.pdf" "$sgA/stall.pdf"
+printf 'valid\nchanged\ninvalid\ntwosigs\nnotverified\nunsigned\nstall\n' > "$sgA/order.txt"
+cp "$sgF/rsa.pdf" "$sgB/untrusted.pdf"; printf 'untrusted\n' > "$sgB/order.txt"
+if [ ! -x "$repo/.lake/build/bin/worker" ]; then
+  echo "FAIL: sigs: no worker executable" >&2; fail=1
+else
+  SAFEPDF_VIEWER_SMOKE_MODE=sigs SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" \
+    SAFEPDF_VIEWER_TEST_NOW=1796472000 viewer_timeout=120 \
+    run_viewer "$sgA" "$sgA/valid.pdf" "--anchor=$sgF/root.der" \
+      "--anchor=$repo/Tests/golden/sig/root.der" || { echo "FAIL: sigs run A failed" >&2; fail=1; }
+  SAFEPDF_VIEWER_SMOKE_MODE=sigs SAFEPDF_VIEWER_TEST_NOW=1796472000 \
+    run_viewer "$sgB" "$sgB/untrusted.pdf" || { echo "FAIL: sigs run B failed" >&2; fail=1; }
+  cat "$sgA/sigs.txt" "$sgB/sigs.txt" 2>/dev/null | grep -v -- '-text: ' || true
+  python3 -I -c '
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
+v, errs = {}, []
+for f in sys.argv[1:]:
+    try: lines = open(f, encoding="utf-8").read().splitlines()
+    except OSError: errs.append("no %s" % f); continue
+    if "done" not in lines: errs.append("%s: the run did not finish" % f)
+    for l in lines:
+        k, _, x = l.partition(": ")
+        if k == "error": errs.append("smoke step failed: %s" % x)
+        v[k] = x
+def need(cond, msg):
+    if not cond: errs.append(msg)
+def num(k):
+    m = re.match(r"(\d+)", v.get(k, ""))
+    return int(m.group(1)) if m else -1
+RNC = "; revocation not checked"
+def badge(n, kind, text):
+    need(v.get(n, "").startswith("packed true kind %s " % kind), "%s: %r" % (n, v.get(n)))
+    need(v.get(n + "-badge", "") == text, "%s badge: %r" % (n, v.get(n + "-badge")))
+    need(v.get(n + "-panel") == "normal", "%s: details panel not shown: %r" % (n, v.get(n + "-panel")))
+badge("valid", "valid", "valid, covers the whole document" + RNC)
+badge("changed", "changed", "valid, 2 objects changed after signing" + RNC)
+need(v.get("invalid-badge", "").startswith("invalid: digest mismatch") and v.get("invalid-badge", "").endswith(RNC), "invalid badge: %r" % v.get("invalid-badge"))
+need(v.get("invalid", "").startswith("packed true kind invalid "), "invalid: %r" % v.get("invalid"))
+need(re.match(r"1 of 2 signatures: valid, \d+ objects? changed after signing" + RNC + "$", v.get("twosigs-badge", "")), "two signatures badge: %r" % v.get("twosigs-badge"))
+need(v.get("twosigs", "").startswith("packed true kind changed sigs verdicts 2"), "twosigs: %r" % v.get("twosigs"))
+need(v.get("notverified", "").startswith("packed true kind notVerified sigs notVerified doc true"), "notverified: %r" % v.get("notverified"))
+need(re.match(r"not verified \(.*data after %%EOF\)$", v.get("notverified-badge", "")), "notverified badge: %r" % v.get("notverified-badge"))
+need(v.get("unsigned", "").startswith("packed false kind none sigs verdicts 0 doc true"), "unsigned: %r" % v.get("unsigned"))
+need(v.get("unsigned-panel") == "none", "unsigned panel: %r" % v.get("unsigned-panel"))
+need(v.get("stall-pending") == "packed false sigs pending", "stall: a badge while verifying: %r" % v.get("stall-pending"))
+need(v.get("stall", "").startswith("packed true kind notVerified sigs notVerified doc true"), "stall: %r" % v.get("stall"))
+need(v.get("stall-badge", "").startswith("not verified (the document took too long"), "stall badge: %r" % v.get("stall-badge"))
+need(4000 * S <= num("stall-elapsed-ms") < 60000 * S, "stall elapsed: %r" % v.get("stall-elapsed-ms"))
+need(num("stall-timeouts") >= 1, "stall: no timeout counted: %r" % v.get("stall-timeouts"))
+need(0 <= num("stall-max-gap-ms") < 250, "stall: the heartbeat stalled: %r" % v.get("stall-max-gap-ms"))
+need(v.get("untrusted", "").startswith("packed true kind notTrusted "), "untrusted: %r" % v.get("untrusted"))
+need(v.get("untrusted-badge", "").startswith("signer not trusted: ") and v.get("untrusted-badge", "").endswith(RNC), "untrusted badge: %r" % v.get("untrusted-badge"))
+# The details panel: per check, the claimed time unverified, the path, revocation, the anchors.
+t = v.get("valid-text", "")
+for w in ["field Sig1, page 1", "Trust anchors: 2 certificates", "Time for certificate validity: 2026-12-05 12:00:00Z",
+          "(claimed by the signer, not verified)", "coverage:      revisions 1 of 1; changed after signing: none",
+          "digest:        ok", "signature:     ok", "chain:         trusted", "path (signer first):",
+          "CN=safe-pdf verify test root", "revocation:    not checked"]:
+    need(w in t, "valid details lack %r" % w)
+need("changed after signing: 3 changed, 8 added" in v.get("changed-text", ""), "changed details: %r" % v.get("changed-text"))
+need("digest:        mismatch" in v.get("invalid-text", ""), "invalid details: %r" % v.get("invalid-text"))
+need("Signature 2 of 2" in v.get("twosigs-text", ""), "two signatures details: %r" % v.get("twosigs-text"))
+need("Not verified: " in v.get("notverified-text", "") and "Nothing about this document" in v.get("notverified-text", ""), "notverified details: %r" % v.get("notverified-text"))
+need("Trust anchors: 0 certificates" in v.get("untrusted-text", "") and re.search(r"chain: +(untrusted|incomplete) ", v.get("untrusted-text", "")) and "chain:         trusted" not in v.get("untrusted-text", ""), "untrusted details: %r" % v.get("untrusted-text"))
+for e in errs: print("FAIL: sigs: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$sgA/sigs.txt" "$sgB/sigs.txt" || fail=1
+fi
+
 case_begin "13.14b save"
 # 13.14b. Save and the preview through the document worker (SAFEPDF_VIEWER_SMOKE_MODE=savewk,
 #     `Viewer.smokeSaveWk`, deadline SAFEPDF_WORKER_DEADLINE_MS=4000) on a copy of the two-page
@@ -3278,7 +3373,7 @@ case_begin "17.4a shipped viewer"
 for v in SAFEPDF_VIEWER_SMOKE SAFEPDF_VIEWER_DRIVE SAFEPDF_VIEWER_SHOT SAFEPDF_VIEWER_PLATFORM \
     SAFEPDF_WORKER_DEADLINE_MS SAFEPDF_SMOKE_FOREGROUND SAFEPDF_SMOKE_TRACE_ACTIVATION \
     SAFEPDF_VIEWER_WORKER_EXE SAFEPDF_WORKER_ABORT_FIRST_MS SAFEPDF_VIEWER_TEST_FALLBACK \
-    SAFEPDF_TIME_SCALE; do
+    SAFEPDF_TIME_SCALE SAFEPDF_VIEWER_TEST_NOW; do
   n="$(LC_ALL=C grep -a -c "$v" "$shipped" || true)"
   echo "shipped viewer: $v: $n"
   [ "$n" = 0 ] || { echo "FAIL: the shipped viewer contains $v" >&2; fail=1; }
