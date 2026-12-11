@@ -1,7 +1,5 @@
 import SafePdf.Shell.Views.Common
-import SafePdf.Shell.Read
 import SafePdf.Shell.Views.Summary
-import Std.Time.DateTime.Timestamp
 
 /-!
 # `signatures` view (task 14.12)
@@ -12,16 +10,17 @@ verdict files `Tests/golden/sig/*.expected`) or as JSON lines (consumed by
 `scripts/corpus/signed.py`, the differential against `pdfsig` and `openssl cms -verify`).
 
 The verdict is pure and takes the trust anchors and the time as data (`docs/signatures.md`
-§Trust model, S4). The inspector reads them from two environment variables:
+§Trust model, S4). The inspector takes them from the command line and the environment:
 
-* `SAFEPDF_ANCHORS=FILE[:FILE…]` — certificate files, each DER or PEM (a PEM file may hold
-  several `CERTIFICATE` blocks). Unset or empty: no anchors (every chain is "signer not
-  trusted"). A file that cannot be read (or is larger than `Limits.maxDerBytes`) is reported on
+* `--anchor=FILE` (repeatable; task 14.12b, was `SAFEPDF_ANCHORS`) — certificate files, each
+  DER or PEM (a PEM file may hold several `CERTIFICATE` blocks). None given: no anchors
+  (every chain is "signer not trusted"). A file that cannot be read (or is larger than `Limits.maxDerBytes`) is reported on
   stderr and skipped; certificates that do not parse are dropped by the verdict itself
   (`X509.parseAll`).
 * `SAFEPDF_NOW=SECONDS` — the time to judge certificate validity at, in seconds since the Unix
-  epoch (may be negative). Unset: the wall clock (`Std.Time.Timestamp.now`). Golden files and
-  the differential always set it.
+  epoch (may be negative). **Required** (task 14.12b): unset or not an integer, the view prints
+  a message on stderr and nothing else. The effect layer has no wall-clock operation (only the
+  monotonic `Op.monoNanos`), and the golden files and the differential always set it.
 
 **Text form** (stable: no timings, no paths other than the input's): `file`, `open`, `now`,
 `anchors` (the count of certificates passed), `signatures` (the count), then per signature an
@@ -39,10 +38,12 @@ the strict path, which `verifySignatures` requires). Per signature: `index` (1-b
 (every check below trust passed), `summary` (`validWhole`, `validChanged`, `invalid`,
 `notTrusted`, `unsupported`) and `summaryText`.
 
-Effects on this branch: `IO.getEnv`, the capped `Shell.Read.readFile` of each anchor file and the
-wall clock (only when `SAFEPDF_NOW` is unset). Under the effect layer of Phase 17 (on `main`)
-the anchor files need read grants minted from the variable's value, like the output variables
-there, and the wall-clock default needs a clock operation (or `SAFEPDF_NOW` becomes required).
+**Effects** (task 14.12b, Phase 17's effect layer, Decisions 17.1): the view is an
+`Effect.App` program. Each anchor file is a command-line argument (`--anchor=FILE`), so its
+read grant is `Op.cliGrant FILE false`, allowed by the monitor exactly as for the input files
+(`Effect.cliGrant_named`: an argument ends in `=FILE`), and it is read once by the capped
+`Op.readFile` (`Limits.maxDerBytes`). `SAFEPDF_NOW` is read with `Op.getEnv` (`EnvKey.now`, a
+number, never a path). Output goes to stdout/stderr only.
 -/
 
 namespace SafePdf.Shell.Views.Signatures
@@ -107,33 +108,45 @@ def certsOfFile (bytes : ByteArray) : List ByteArray :=
     else [bytes]
   | none => [bytes]
 
-/-- Read the anchors named by `SAFEPDF_ANCHORS` (colon-separated files). -/
-def readAnchors (lim : Limits) : IO (List ByteArray) := do
-  let some spec ← IO.getEnv "SAFEPDF_ANCHORS" | return []
+open SafePdf.Shell.Effect (App) in
+/-- Read one anchor file: its read grant (`Op.cliGrant f false`, allowed because `f` came from a
+`--anchor=f` argument), then the capped read (`Limits.maxDerBytes`). An I/O error is the outer
+`.error`, a limit or read error the inner one. -/
+def readAnchorFile (lim : Limits) (f : String) :
+    App (Except IO.Error (Except Error ByteArray)) :=
+  App.tryCatch
+    (do
+      let g ← App.perform (.cliGrant f false)
+      let r ← App.perform (.readFile g lim.maxDerBytes .inputBytes)
+      pure (.ok r))
+    fun e => pure (.error e)
+
+open SafePdf.Shell.Effect (App) in
+/-- Read the anchor files given with `--anchor=FILE` (`Config.anchors`, in order); a file that
+cannot be read is reported on stderr and skipped. -/
+def readAnchors (cfg : Config) : App (List ByteArray) := do
   let mut out : List ByteArray := []
-  for f in spec.splitOn ":" do
-    if f.isEmpty then continue
-    try
-      match ← Read.readFile f lim.maxDerBytes .inputBytes with
-      | .ok b => out := out ++ certsOfFile b
-      | .error e => IO.eprintln s!"inspect: anchor {f}: {renderError e}"
-    catch e =>
-      IO.eprintln s!"inspect: anchor {f}: {e}"
+  for f in cfg.anchors do
+    match ← readAnchorFile cfg.limits f with
+    | .ok (.ok b) => out := out ++ certsOfFile b
+    | .ok (.error e) => Cli.eprintln s!"inspect: anchor {f}: {renderError e}"
+    | .error e => Cli.eprintln s!"inspect: anchor {f}: {e}"
   return out
 
-/-- The time from `SAFEPDF_NOW`, else the wall clock; `none` (with a message) when the value
-is not an integer. -/
-def readNow : IO (Option Time) := do
-  match ← IO.getEnv "SAFEPDF_NOW" with
+open SafePdf.Shell.Effect (App) in
+/-- The time from `SAFEPDF_NOW`; `none` (with a message) when it is unset or not an integer.
+-/
+def readNow : App (Option Time) := do
+  match ← Cli.env .now with
   | some s =>
     match s.trimAscii.toString.toInt? with
     | some n => return some (Time.ofUnix n)
     | none =>
-      IO.eprintln s!"inspect: SAFEPDF_NOW='{s}' is not a number of seconds"
+      Cli.eprintln s!"inspect: SAFEPDF_NOW='{s}' is not a number of seconds"
       return none
   | none =>
-    let t ← Std.Time.Timestamp.now
-    return some (Time.ofUnix t.toSecondsSinceUnixEpoch.val)
+    Cli.eprintln "inspect: SAFEPDF_NOW is not set (the signatures view needs the time, in seconds since the Unix epoch)"
+    return none
 
 /-! ## Rendering the verdict parts -/
 
@@ -299,24 +312,24 @@ def verdictJson (path : String) (k : Nat) (v : SigVerdict) : String :=
 /-- The `signatures` view. -/
 def view : View where
   name := "signatures"
-  description := "signature verdicts per field (SAFEPDF_ANCHORS=cert[:cert…] DER/PEM trust anchors, SAFEPDF_NOW=unix seconds, default the clock)"
+  description := "signature verdicts per field (--anchor=cert DER/PEM trust anchor, repeatable; SAFEPDF_NOW=unix seconds, required)"
   run cfg i := do
     let some now ← readNow | return
-    let anchors ← readAnchors cfg.limits
+    let anchors ← readAnchors cfg
     let opened := Summary.openMode i.result
     match Core.Sig.Verify.verifySignatures cfg.limits i.bytes anchors now with
     | .error e =>
       if cfg.json then
-        IO.println (jsonObject [ ("path", jsonString i.path), ("open", jsonString opened),
+        Cli.println (jsonObject [ ("path", jsonString i.path), ("open", jsonString opened),
           ("error", jsonString (renderError e)) ])
       else
-        IO.println s!"file:       {i.path}\nopen:       {opened}\nerror:      {renderError e}"
+        Cli.println s!"file:       {i.path}\nopen:       {opened}\nerror:      {renderError e}"
     | .ok vs =>
       let idx := (List.range vs.length).map (· + 1)
       if cfg.json then
         for (k, v) in idx.zip vs do
-          IO.println (verdictJson i.path k v)
-        IO.println (jsonObject [ ("path", jsonString i.path), ("open", jsonString opened),
+          Cli.println (verdictJson i.path k v)
+        Cli.println (jsonObject [ ("path", jsonString i.path), ("open", jsonString opened),
           ("now", toString now.unix), ("anchors", toString anchors.length),
           ("signatures", toString vs.length) ])
       else
@@ -324,6 +337,6 @@ def view : View where
           s!"now:        {now.render}", s!"anchors:    {anchors.length}",
           s!"signatures: {vs.length}" ]
         let body := (idx.zip vs).flatMap fun (k, v) => verdictLines k v
-        IO.println ("\n".intercalate (head ++ body))
+        Cli.println ("\n".intercalate (head ++ body))
 
 end SafePdf.Shell.Views.Signatures

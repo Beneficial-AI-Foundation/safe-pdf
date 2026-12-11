@@ -476,9 +476,15 @@ def pdfsig_run(tmp, path, anchors):
     return out
 
 
+def anchor_args(anchor_files):
+    """The inspector's `--anchor=FILE` options (task 14.12b; was SAFEPDF_ANCHORS)."""
+    return [f"--anchor={x}" for x in anchor_files if x]
+
+
 def ours_run(path, anchor_files, now, inspector):
-    env = dict(os.environ, SAFEPDF_ANCHORS=":".join(anchor_files), SAFEPDF_NOW=str(now))
-    r = runp([inspector, "--json", "--view", "signatures", path], env=env)
+    env = dict(os.environ, SAFEPDF_NOW=str(now))
+    r = runp([inspector, "--json", *anchor_args(anchor_files), "--view", "signatures", path],
+             env=env)
     lines = [json.loads(l) for l in r.stdout.decode().splitlines() if l.strip()]
     sigs = [l for l in lines if "index" in l]
     tail = [l for l in lines if "index" not in l]
@@ -733,13 +739,14 @@ def golden(a):
     d = a.dir
     anchors = a.anchors or os.path.join(d, "root.der")
     now = a.now if a.now is not None else GOLDEN_NOW
-    env = dict(os.environ, SAFEPDF_ANCHORS=":".join(os.path.relpath(x, ROOT) for x in anchors.split(",")),
-               SAFEPDF_NOW=str(now))
+    env = dict(os.environ, SAFEPDF_NOW=str(now))
+    anchor_opts = anchor_args(os.path.relpath(x, ROOT) for x in anchors.split(",") if x)
     bad = 0
     files = sorted(glob.glob(os.path.join(d, "*.pdf")))
     for f in files:
         rel = os.path.relpath(f, ROOT)
-        r = subprocess.run([inspector, "--view", "signatures", rel], capture_output=True, env=env,
+        r = subprocess.run([inspector, *anchor_opts, "--view", "signatures", rel],
+                           capture_output=True, env=env,
                            cwd=ROOT, timeout=TIMEOUT)
         got = r.stdout.decode()
         exp_path = f + ".expected"

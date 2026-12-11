@@ -184,6 +184,9 @@ inductive EnvKey where
   | viewerView
   /-- `SAFEPDF_VIEWER_WORKER`. -/
   | viewerWorker
+  /-- `SAFEPDF_NOW` (the inspector's `signatures` view: the time, in seconds since the Unix
+  epoch; a number, never a path). -/
+  | now
   deriving DecidableEq, Repr
 
 /-- The variable's name. -/
@@ -203,6 +206,7 @@ def EnvKey.name : EnvKey → String
   | .viewerGeometry => "SAFEPDF_VIEWER_GEOMETRY"
   | .viewerView => "SAFEPDF_VIEWER_VIEW"
   | .viewerWorker => "SAFEPDF_VIEWER_WORKER"
+  | .now => "SAFEPDF_NOW"
 
 /-- Whether the variable names an inspector output path (its value may become a writable
 command-line grant, `Op.cliGrant`). -/

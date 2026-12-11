@@ -34,6 +34,9 @@ structure Config where
   /-- Substitute fonts for non-embedded fonts, read once at startup for the views that ask
   (`View.fonts`; `Fonts.substFontsApp`). -/
   subst : SafePdf.Core.Raster.Subst.SubstFonts := {}
+  /-- Trust-anchor files for the `signatures` view (`--anchor=FILE`, repeatable, in order;
+  each read through its command-line grant, task 14.12b). -/
+  anchors : List String := []
 
 /-- Everything the inspector knows about one input file when it runs a view. -/
 structure Input where
