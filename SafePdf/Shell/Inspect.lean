@@ -9,6 +9,7 @@ import SafePdf.Shell.Views.Pages
 import SafePdf.Shell.Views.Svg
 import SafePdf.Shell.Views.Text
 import SafePdf.Shell.Views.Raster
+import SafePdf.Shell.Views.Signatures
 
 /-!
 # Inspector (unverified shell, Plan.md §6 MVP / visibility track)
@@ -42,7 +43,8 @@ open SafePdf.Shell
 def views : List View :=
   [ Views.Summary.view, Views.Objects.view, Views.Resolve.view, Views.Xref.xrefView,
     Views.Xref.revisionsView, Views.Xref.repairView, Views.Streams.view, Views.Pages.view,
-    Views.Pages.outlineView, Views.Svg.opsView, Views.Svg.svgView, Views.Text.view, Views.Raster.view ]
+    Views.Pages.outlineView, Views.Svg.opsView, Views.Svg.svgView, Views.Text.view, Views.Raster.view,
+    Views.Signatures.view ]
 
 /-- The view used when none is named. -/
 def defaultView : String := "summary"

@@ -589,6 +589,21 @@ jobs:
             --json differential-pixels.json \
             2>&1 | tee differential-pixels.log
 
+      # Task 14.12 / M14 (1): signature verdicts (inspect --view signatures) per signature vs
+      # pdfsig (poppler-utils, installed above), OpenSSL (`openssl cms -verify` on the
+      # /Contents at the ByteRange gap) and NSS (`vfychain -pp`, from libnss3-tools, which
+      # also provides certutil for pdfsig's anchor database): golden verdicts, the signed
+      # fixture matrix, 14.8's and 14.7's fixtures, and the corpus survey. Fails on an
+      # unexplained disagreement or a golden mismatch (scripts/corpus/signed.py, docs/corpus.md).
+      - name: Signature differential (pdfsig, OpenSSL, NSS)
+        if: always()
+        run: |
+          set -o pipefail
+          sudo apt-get install -y --no-install-recommends libnss3-tools
+          openssl version
+          pdfsig -v 2>&1 | head -n1
+          scripts/differential-signatures.sh 2>&1 | tee differential-signatures.log
+
       # actions/upload-artifact v4.6.2
       - name: Upload comparison results
         if: always()
@@ -608,6 +623,7 @@ jobs:
             differential-positions.log
             differential-pixels.json
             differential-pixels.log
+            differential-signatures.log
           if-no-files-found: warn
           retention-days: 30
 

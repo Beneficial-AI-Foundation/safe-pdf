@@ -1,0 +1,26 @@
+file:       Tests/golden/sig/annotated.pdf
+open:       strict
+now:        2026-12-05 12:00:00Z
+anchors:    1
+signatures: 1
+signature 1:
+  field:        Sig1
+  page:         1
+  subfilter:    adbe.pkcs7.detached
+  byterange:    ok [0 542 3668 429]
+  coverage:     revisions 1 of 2; changed after signing: 3 changed, 8 added
+  container:    ok
+  digest:       ok
+  signature:    ok
+  ess:          absent
+  key:          same
+  chain:        trusted (ok)
+    path:       O=safe-pdf tests, CN=safe-pdf matrix rsa2048
+    path:       O=safe-pdf tests, CN=safe-pdf matrix root
+  signer:       O=safe-pdf tests, CN=safe-pdf matrix rsa2048
+  signing time: 261211203523Z (claimed, unverified)
+  /M:           D:20261205000000Z (claimed, unverified)
+  revocation:   not checked
+  warnings:     none
+  summary:      valid, 2 objects changed after signing
+  headline:     valid, 2 objects changed after signing; revocation not checked
