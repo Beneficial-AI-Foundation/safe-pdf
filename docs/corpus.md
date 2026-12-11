@@ -214,7 +214,7 @@ SHA-256/384/512 × `ETSI.CAdES.detached`/`adbe.pkcs7.detached`/`adbe.pkcs7.sha1`
 `annotated.pdf` (signed, then an annotation added), `two-sigs.pdf` (the second signature added
 by an incremental update) and `two-sigs-annotated.pdf`; about 100 KB in all. The golden
 verdicts are `*.pdf.expected` (the inspector's text `signatures` view at
-`SAFEPDF_NOW=1796472000` with `SAFEPDF_ANCHORS=Tests/golden/sig/root.der`;
+`SAFEPDF_NOW=1796472000` with `--anchor=Tests/golden/sig/root.der`;
 `signed.py golden Tests/golden/sig [--update]`). Regenerating the fixtures changes keys and
 signing times, so regenerate the goldens with them.
 
@@ -226,7 +226,7 @@ per signature, matched by ByteRange, our verdict against
 | OpenSSL | integrity: `openssl cms -verify -noverify -binary -inform DER -content <covered bytes>` on the `/Contents` DER at the ByteRange gap (`adbe.pkcs7.sha1`: the encapsulated content must be SHA-1 of the covered bytes; `adbe.x509.rsa_sha1`: `pkeyutl -verifyrecover` and the DigestInfo); trust: the same with anchors | `-CAfile <anchors> -no-CApath -no-CAstore -attime NOW -purpose any` |
 | NSS | trust: `vfychain -pp -u 4` (PKIX, email signer) on the signer and the bag | `-t <anchor>` for each anchor (explicit anchors only, no database), `-b NOW` |
 | pdfsig | integrity, "Total document signed" vs our coverage (whole document iff it covers every revision), trust | a fresh NSS database holding exactly the anchors (`certutil -A -t C,C,C`, `-nssdir`), `-no-ocsp`; pdfsig judges at the wall clock, so its trust is compared only when NOW is within 30 days of it |
-| ours | `inspect --json --view signatures` | `SAFEPDF_ANCHORS=<files>`, `SAFEPDF_NOW=NOW` |
+| ours | `inspect --json --view signatures` | `--anchor=<file>` (repeatable), `SAFEPDF_NOW=NOW` |
 
 Rules: integrity (digest + signature value) must agree with every tool that gives a definite
 answer; trust (trusted or not) and its reason class (expired / no path to an anchor / other)

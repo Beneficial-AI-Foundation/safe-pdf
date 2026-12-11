@@ -62,14 +62,30 @@ The first that applies: **invalid** (`ByteRange` flaw; the signed bytes are not 
 revision; a malformed signature container or profile violation; digest mismatch; signature
 does not verify; ESS signing-certificate mismatch; different key) — **unsupported** (unknown
 SubFilter, algorithm, key or encoding; several signers) — **signer not trusted** (any chain
-status but `trusted`, with the chain's reason) — **valid, covers the whole document** (the
-signature covers all n revisions and nothing changed after signing) — **valid, N objects
-changed after signing**. Theorems: `summary_valid` (valid ⇒ ByteRange ok, coverage ok,
+status but `trusted`, with the chain's reason) — then, for a trusted valid signature
+(`validSummary`): **valid, trailer /Root changed after signing** (task 14.19: a `/Root`,
+`/Encrypt` or `/Info` change, `Coverage.trailerChanges`, with the count of changed objects) —
+**valid, covers the whole document** (the signature covers all n revisions, nothing changed
+after signing, and only whitespace follows the covered prefix) — **valid, but N bytes after the
+signed revision are not displayed** (task 14.20: all n revisions covered and nothing changed,
+but N bytes that no displayed revision accounts for follow the covered prefix,
+`Coverage.trailingBytes`) — **valid, N objects changed after signing** (N may be 0: "later
+revisions change no objects"). Theorems: `summary_valid` (valid ⇒ ByteRange ok, coverage ok,
 container ok, digest ok, signature ok, ESS ok, same key, chain trusted), `summary_whole`
-(whole ⇒ covered = n sections, i = n − 1, no changes), `summary_changed`;
+(whole ⇒ covered = n sections, i = n − 1, no changes), `summary_whole_exact` (also no trailer
+change and no trailing bytes), `summary_changed`, `summary_changed_trailer` ("N objects
+changed" never hides a trailer change), `summary_trailer`, `summary_unshown`;
 `verifySignatures_valid` ties a valid verdict of a file to `Coverage.verifyCoverage`'s report
 and to a trusted `X509.buildChain` result, where `Spec.SigCoverage.verifyCoverage_sound` and
-`X509.buildChain_trusted` apply.
+`X509.buildChain_trusted` apply; `verifySignatures_whole` unfolds "covers the whole document"
+to the file: the covered prefix opens as the same chain, root, trailer entries, reachable
+objects and fetches as the displayed document, and the file ends at the prefix up to
+whitespace.
+
+**Files without a verdict.** `verifySignatures` returns an `Error` when the file does not
+open on the strict path (e.g. data after the final `%%EOF`, `sig-isa-no-xref.pdf`,
+`sig-br-trailing-junk.pdf`): no signature of such a file is checked, and the viewers show it
+as "not verified" (`docs/signatures.md`; task 14.10).
 
 Bounds: everything is bounded by `Limits` — the field walk (`maxSigNodes`,
 `maxSigFieldDepth`), DER sizes and depth (`maxDerBytes`, `maxDerDepth`, in `Cms`/`X509`),
@@ -83,7 +99,7 @@ namespace SafePdf.Core.Sig.Verify
 open SafePdf SafePdf.Core
 open SafePdf.Core.Open (OpenDoc)
 open SafePdf.Core.Sig.Coverage (Flaw ChangeKind SigField SigReport checkField harvest
-  checkRange locateContents nameByteRange nameV verifyCoverage)
+  checkRange locateContents nameByteRange nameV verifyCoverage TrailerChange TrailerKey)
 open SafePdf.Core.Sig.X509 (Time ChainStatus ChainResult Cert)
 open SafePdf.Core.Sig.Cms (CmsResult CmsError SubFilter DigestCheck SigCheck EssCheck
   SigningTime)
@@ -229,6 +245,12 @@ structure SigVerdict where
   signer : Option String
   /-- Weak-algorithm notes. -/
   warnings : List Warning
+  /-- The trailer entries (`/Root`, `/Encrypt`, `/Info`) changed after signing
+  (`Coverage.trailerChanges`; empty when the coverage is not established; task 14.19). -/
+  trailerChanges : List TrailerChange
+  /-- Bytes after the covered prefix, `0` when only whitespace follows it
+  (`Coverage.trailingBytes`; `0` when the coverage is not established; task 14.20). -/
+  trailing : Nat
 
 /-! ## The summary -/
 
@@ -237,8 +259,18 @@ inductive Summary where
   /-- "valid, covers the whole document". -/
   | validWhole
   /-- "valid, N objects changed after signing" (the signature covers revisions 0..i of n,
-  i < n − 1, or later revisions changed `n` objects). -/
+  i < n − 1, or later revisions changed `n` objects; no trailer change). -/
   | validChanged (n : Nat)
+  /-- "valid, trailer /Root changed after signing" (task 14.19): later revisions changed the
+  trailer entries `keys` (which document is displayed or how it is read), and `objects`
+  objects. -/
+  | validTrailer (keys : List TrailerKey) (objects : Nat)
+  /-- "valid, but N bytes after the signed revision are not displayed" (task 14.20): the
+  signature covers every displayed revision and nothing changed, but `bytes` bytes that are not
+  all whitespace follow the covered prefix (an update this reader does not display, e.g. one
+  whose final `startxref` points back at the signed revision; object-scanning readers may show
+  it). -/
+  | validUnshown (bytes : Nat)
   /-- "invalid: reason". -/
   | invalid (reason : String)
   /-- "signer not trusted": the cryptography holds, the chain status is not `trusted`
@@ -250,8 +282,11 @@ inductive Summary where
 
 /-- Whether a summary is one of the two valid ones. -/
 def Summary.isValid : Summary → Bool
-  | .validWhole | .validChanged _ => true
+  | .validWhole | .validChanged _ | .validTrailer _ _ | .validUnshown _ => true
   | _ => false
+
+/-- The trailer keys of a summary, `/Root, /Info`. -/
+def keysText (ks : List TrailerKey) : String := ", ".intercalate (ks.map TrailerKey.text)
 
 /-- The summary as one English line. -/
 def Summary.text : Summary → String
@@ -259,6 +294,11 @@ def Summary.text : Summary → String
   | .validChanged 0 => "valid, later revisions change no objects"
   | .validChanged 1 => "valid, 1 object changed after signing"
   | .validChanged n => s!"valid, {n} objects changed after signing"
+  | .validTrailer ks 0 => s!"valid, trailer {keysText ks} changed after signing"
+  | .validTrailer ks 1 => s!"valid, trailer {keysText ks} and 1 object changed after signing"
+  | .validTrailer ks n => s!"valid, trailer {keysText ks} and {n} objects changed after signing"
+  | .validUnshown 1 => "valid, but 1 byte after the signed revision is not displayed"
+  | .validUnshown n => s!"valid, but {n} bytes after the signed revision are not displayed"
   | .invalid w => s!"invalid: {w}"
   | .notTrusted _ w => s!"signer not trusted: {w}"
   | .unsupported w => s!"unsupported: {w}"
@@ -319,6 +359,19 @@ def SigVerdict.checksOk (v : SigVerdict) : Bool :=
   v.byteRange.isOk && v.coverage.isOk && v.cms == .ok && v.digest.isOk &&
     v.signature == .ok && essOk v.ess && v.keyMatch == .same
 
+/-- **The valid summary of an established coverage** (tasks 14.8, 14.19, 14.20): a trailer
+change first (`validTrailer`), then "covers the whole document" only when every section is
+covered, nothing changed and nothing but whitespace follows the covered prefix
+(`validUnshown` when something does), else `validChanged`. -/
+def validSummary (k n : Nat) (ch : List (Nat × ChangeKind)) (tr : List TrailerChange)
+    (tl : Nat) : Summary :=
+  match tr with
+  | [] =>
+    if k = n ∧ ch = [] then
+      if tl = 0 then .validWhole else .validUnshown tl
+    else .validChanged ch.length
+  | t :: ts => .validTrailer ((t :: ts).map (·.key)) ch.length
+
 /-- **The overall status** (see the module doc for the order). -/
 def SigVerdict.summary (v : SigVerdict) : Summary :=
   match v.invalidReason? with
@@ -333,7 +386,7 @@ def SigVerdict.summary (v : SigVerdict) : Summary :=
         | some c =>
           if c.status = .trusted then
             match v.coverage with
-            | .ok k n ch => if k = n ∧ ch = [] then .validWhole else .validChanged ch.length
+            | .ok k n ch => validSummary k n ch v.trailerChanges v.trailing
             | _ => .unsupported "coverage not established"
           else .notTrusted (some c.status) (reasonText c.reason)
       else .unsupported "the signature could not be checked completely"
@@ -720,6 +773,9 @@ def verdictOf (cx : Ctx) (r : SigReport) : SigVerdict :=
     | .ok cov => (.ok cov.range, .ok cov.covered cov.sections cov.changes)
     | .error fl =>
       if isRangeFlaw fl then (.error fl, .notChecked) else (rangeOf cx.d cx.lim r.field, .bad fl)
+  let ext : List TrailerChange × Nat := match r.result with
+    | .ok cov => (cov.trailer, cov.trailing)
+    | .error _ => ([], 0)
   let cr := cryptoOf cx sd rc.1
   { fieldName := r.field.name, page := pageOf cx.pages r.field.value, subFilter := cr.subFilter,
     byteRange := match rc.1 with
@@ -731,7 +787,7 @@ def verdictOf (cx : Ctx) (r : SigReport) : SigVerdict :=
     dictTime := sd.bind fun sd => match Dict.get? sd nameM with
       | some (.string s) => some s
       | _ => none,
-    signer := cr.signer, warnings := cr.warnings }
+    signer := cr.signer, warnings := cr.warnings, trailerChanges := ext.1, trailing := ext.2 }
 
 /-! ## Entry point -/
 
@@ -778,55 +834,156 @@ theorem summary_valid (v : SigVerdict) (h : v.summary.isValid = true) :
           · simp [Summary.isValid] at h
       · simp [Summary.isValid] at h
 
+/-- **A valid summary is `validSummary` of an established coverage**: the coverage is
+`ok k n ch`, and the summary is decided by `validSummary` from it, the trailer changes and the
+bytes after the covered prefix. -/
+theorem summary_valid_form (v : SigVerdict) (h : v.summary.isValid = true) :
+    ∃ k n ch, v.coverage = .ok k n ch ∧
+      v.summary = validSummary k n ch v.trailerChanges v.trailing := by
+  have h' := h
+  unfold SigVerdict.summary at h'
+  split at h'
+  · simp [Summary.isValid] at h'
+  · rename_i hi
+    split at h'
+    · simp [Summary.isValid] at h'
+    · rename_i hu
+      split at h'
+      · rename_i hc
+        split at h'
+        · simp [Summary.isValid] at h'
+        · rename_i c hch
+          split at h'
+          · rename_i ht
+            split at h'
+            · rename_i k n ch hcov
+              refine ⟨k, n, ch, hcov, ?_⟩
+              unfold SigVerdict.summary
+              simp [hi, hu, hc, hch, ht, hcov]
+            · simp [Summary.isValid] at h'
+          · simp [Summary.isValid] at h'
+      · simp [Summary.isValid] at h'
+
+/-- `validSummary` says "covers the whole document" only for every section covered, no
+object change, no trailer change and nothing after the covered prefix. -/
+theorem validSummary_whole {k n : Nat} {ch : List (Nat × ChangeKind)} {tr : List TrailerChange}
+    {tl : Nat} (h : validSummary k n ch tr tl = .validWhole) :
+    k = n ∧ ch = [] ∧ tr = [] ∧ tl = 0 := by
+  unfold validSummary at h
+  split at h
+  · split at h
+    · rename_i hkn
+      split at h
+      · exact ⟨hkn.1, hkn.2, rfl, by assumption⟩
+      · cases h
+    · cases h
+  · cases h
+
+/-- `validSummary` says "N objects changed" only with no trailer change, and not for a whole
+coverage with no object change. -/
+theorem validSummary_changed {k n m : Nat} {ch : List (Nat × ChangeKind)}
+    {tr : List TrailerChange} {tl : Nat} (h : validSummary k n ch tr tl = .validChanged m) :
+    tr = [] ∧ ch.length = m ∧ ¬ (k = n ∧ ch = []) := by
+  unfold validSummary at h
+  split at h
+  · split at h
+    · split at h <;> cases h
+    · rename_i hkn
+      simp only [Summary.validChanged.injEq] at h
+      exact ⟨rfl, h, hkn⟩
+  · cases h
+
+/-- `validSummary` names the trailer keys exactly when there is a trailer change. -/
+theorem validSummary_trailer {k n m : Nat} {ch : List (Nat × ChangeKind)}
+    {tr : List TrailerChange} {tl : Nat} {ks : List TrailerKey}
+    (h : validSummary k n ch tr tl = .validTrailer ks m) :
+    tr ≠ [] ∧ ks = tr.map (·.key) ∧ ch.length = m := by
+  unfold validSummary at h
+  split at h
+  · split at h
+    · split at h <;> cases h
+    · cases h
+  · simp only [Summary.validTrailer.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨List.cons_ne_nil _ _, rfl, rfl⟩
+
+/-- `validSummary` reports unshown bytes only for a whole coverage with no change and a
+nonzero count of bytes after the covered prefix. -/
+theorem validSummary_unshown {k n m : Nat} {ch : List (Nat × ChangeKind)}
+    {tr : List TrailerChange} {tl : Nat} (h : validSummary k n ch tr tl = .validUnshown m) :
+    k = n ∧ ch = [] ∧ tr = [] ∧ tl = m ∧ m ≠ 0 := by
+  unfold validSummary at h
+  split at h
+  · split at h
+    · rename_i hkn
+      split at h
+      · cases h
+      · rename_i htl
+        simp only [Summary.validUnshown.injEq] at h
+        subst h
+        exact ⟨hkn.1, hkn.2, rfl, rfl, htl⟩
+    · cases h
+  · cases h
+
 /-- **"Covers the whole document"** implies the coverage is revisions 0..n−1 of n (`i = n − 1`
 with `covered = i + 1`) and nothing changed after signing (plus everything `summary_valid`
 gives). -/
 theorem summary_whole (v : SigVerdict) (h : v.summary = .validWhole) :
     ∃ n, v.coverage = .ok n n [] := by
-  unfold SigVerdict.summary at h
-  split at h
-  · cases h
-  · split at h
-    · cases h
-    · split at h
-      · split at h
-        · cases h
-        · split at h
-          · split at h
-            · rename_i k n ch hcov
-              split at h
-              · rename_i hkn
-                obtain ⟨rfl, rfl⟩ := hkn
-                exact ⟨k, hcov⟩
-              · cases h
-            · cases h
-          · cases h
-      · cases h
+  obtain ⟨k, n, ch, hcov, hs⟩ := summary_valid_form v (by rw [h]; rfl)
+  rw [h] at hs
+  obtain ⟨rfl, rfl, -, -⟩ := validSummary_whole hs.symm
+  exact ⟨k, hcov⟩
+
+/-- **"Covers the whole document", exactly** (tasks 14.19, 14.20): every section is covered,
+no object changed, **no trailer entry changed** (`/Root`, `/Encrypt`, `/Info`) and **nothing
+but whitespace follows the covered prefix** (`trailing = 0`). -/
+theorem summary_whole_exact (v : SigVerdict) (h : v.summary = .validWhole) :
+    ∃ n, v.coverage = .ok n n [] ∧ v.trailerChanges = [] ∧ v.trailing = 0 := by
+  obtain ⟨k, n, ch, hcov, hs⟩ := summary_valid_form v (by rw [h]; rfl)
+  rw [h] at hs
+  obtain ⟨rfl, rfl, htr, htl⟩ := validSummary_whole hs.symm
+  exact ⟨k, hcov, htr, htl⟩
 
 /-- **"Valid, N objects changed after signing"**: the coverage is established, `N` is the
 length of the change list, and the signature does not cover the whole document with no
 changes. -/
 theorem summary_changed (v : SigVerdict) {m : Nat} (h : v.summary = .validChanged m) :
     ∃ k n ch, v.coverage = .ok k n ch ∧ ch.length = m ∧ ¬ (k = n ∧ ch = []) := by
-  unfold SigVerdict.summary at h
-  split at h
-  · cases h
-  · split at h
-    · cases h
-    · split at h
-      · split at h
-        · cases h
-        · split at h
-          · split at h
-            · rename_i k n ch hcov
-              split at h
-              · cases h
-              · rename_i hkn
-                simp only [Summary.validChanged.injEq] at h
-                exact ⟨k, n, ch, hcov, h, hkn⟩
-            · cases h
-          · cases h
-      · cases h
+  obtain ⟨k, n, ch, hcov, hs⟩ := summary_valid_form v (by rw [h]; rfl)
+  rw [h] at hs
+  obtain ⟨-, hm, hkn⟩ := validSummary_changed hs.symm
+  exact ⟨k, n, ch, hcov, hm, hkn⟩
+
+/-- **"Valid, N objects changed" (and "later revisions change no objects") never hides a
+trailer change** (task 14.19): those summaries imply no `/Root`, `/Encrypt` or `/Info`
+change. -/
+theorem summary_changed_trailer (v : SigVerdict) {m : Nat} (h : v.summary = .validChanged m) :
+    v.trailerChanges = [] := by
+  obtain ⟨k, n, ch, -, hs⟩ := summary_valid_form v (by rw [h]; rfl)
+  rw [h] at hs
+  exact (validSummary_changed hs.symm).1
+
+/-- **"Valid, trailer … changed after signing"** (task 14.19): the coverage is established,
+the trailer change list is nonempty and the summary names its keys, and `m` objects changed. -/
+theorem summary_trailer (v : SigVerdict) {ks : List TrailerKey} {m : Nat}
+    (h : v.summary = .validTrailer ks m) :
+    ∃ k n ch, v.coverage = .ok k n ch ∧ v.trailerChanges ≠ [] ∧
+      ks = v.trailerChanges.map (·.key) ∧ ch.length = m := by
+  obtain ⟨k, n, ch, hcov, hs⟩ := summary_valid_form v (by rw [h]; rfl)
+  rw [h] at hs
+  obtain ⟨hne, hks, hm⟩ := validSummary_trailer hs.symm
+  exact ⟨k, n, ch, hcov, hne, hks, hm⟩
+
+/-- **"Valid, but N bytes after the signed revision are not displayed"** (task 14.20): every
+section is covered, nothing changed, and `N ≠ 0` bytes that are not all whitespace follow the
+covered prefix. -/
+theorem summary_unshown (v : SigVerdict) {m : Nat} (h : v.summary = .validUnshown m) :
+    ∃ n, v.coverage = .ok n n [] ∧ v.trailerChanges = [] ∧ v.trailing = m ∧ m ≠ 0 := by
+  obtain ⟨k, n, ch, hcov, hs⟩ := summary_valid_form v (by rw [h]; rfl)
+  rw [h] at hs
+  obtain ⟨rfl, rfl, htr, htl, hm⟩ := validSummary_unshown hs.symm
+  exact ⟨k, hcov, htr, htl, hm⟩
 
 /-- `verifySignatures` runs `Coverage.verifyCoverage`'s checks: on success, its verdicts are
 the verdicts of `verifyCoverage`'s reports, with the caller's limits, time and parsed
@@ -935,6 +1092,53 @@ theorem verifySignatures_valid {lim : Limits} {bytes : ByteArray} {anchors : Lis
     rw [hlim, hnow, hanc] at hc ht
     exact ⟨bag, signer, hc, ht⟩
 
+/-- The trailer changes and the bytes after the covered prefix of a verdict are its report's. -/
+theorem verdictOf_extras {cx : Ctx} {r : SigReport} {cov : Coverage.Coverage}
+    (h : r.result = .ok cov) :
+    (verdictOf cx r).trailerChanges = cov.trailer ∧ (verdictOf cx r).trailing = cov.trailing := by
+  unfold verdictOf
+  simp only [h, and_self]
+
+/-- The ByteRange of a verdict with an established coverage is the report's range. -/
+theorem verdictOf_range {cx : Ctx} {r : SigReport} {cov : Coverage.Coverage}
+    (h : r.result = .ok cov) :
+    (verdictOf cx r).byteRange = .ok cov.range.1 cov.range.2.1 cov.range.2.2 := by
+  unfold verdictOf
+  simp only [h]
+
+/-- **"Covers the whole document", end to end** (tasks 14.19, 14.20). A verdict of a file
+whose summary is `validWhole` has a ByteRange `[0 a b c]` such that: the file loads as the chain
+`revs` and opens strictly as the displayed document `d`; the covered prefix `bytes[0, b + c)`
+loads as **the same chain** `revs` and opens strictly as the signed document `dP` with the same
+cross-reference section; `d` and `dP` have the same `/Root` (the same catalog), `/Encrypt` and
+`/Info`, the same objects reachable from the catalog, and every fetch of every object agrees;
+and **every byte from `b + c` to the end of the file is whitespace** — the file ends at the
+covered prefix. -/
+theorem verifySignatures_whole {lim : Limits} {bytes : ByteArray} {anchors : List ByteArray}
+    {now : Time} {vs : List SigVerdict} {v : SigVerdict}
+    (h : verifySignatures lim bytes anchors now = .ok vs) (hv : v ∈ vs)
+    (hw : v.summary = .validWhole) :
+    ∃ revs d dP a b c, Xref.Chain.loadChain lim bytes = .ok revs ∧
+      Open.strictOpen lim bytes = .ok d ∧ v.byteRange = .ok a b c ∧ b + c ≤ bytes.size ∧
+      Xref.Chain.loadChain lim (bytes.extract 0 (b + c)) = .ok revs ∧
+      Open.strictOpen lim (bytes.extract 0 (b + c)) = .ok dP ∧ d.xref = dP.xref ∧
+      d.trailer.root? = dP.trailer.root? ∧
+      (∀ k, Coverage.trailerValue d.trailer k = Coverage.trailerValue dP.trailer k) ∧
+      (∀ n g, Spec.SigCoverage.Reach d lim n g ↔ Spec.SigCoverage.Reach dP lim n g) ∧
+      (∀ n g, (d.getObject lim n g).toOption = (dP.getObject lim n g).toOption) ∧
+      ∀ j (hj : j < bytes.size), b + c ≤ j → Lex.isWhite bytes[j] = true := by
+  obtain ⟨n, hcov, htr, htl⟩ := summary_whole_exact v hw
+  obtain ⟨reps, cx, hrep, rfl, -, -, -, -⟩ := verifySignatures_reports h
+  obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hv
+  obtain ⟨cov, hres, hk, hn, hch⟩ := verdictOf_coverage hcov
+  obtain ⟨htr', htl'⟩ := verdictOf_extras (cx := cx) hres
+  rw [htr'] at htr
+  rw [htl'] at htl
+  obtain ⟨revs, d, dP, a, b, c, hl, hd, hrange, hle, hlP, hdP, hx, hroot, hval, hreach, hget,
+    hws⟩ := Spec.SigCoverage.verifyCoverage_whole hrep hr hres (by rw [hk, hn]) hch htr htl
+  refine ⟨revs, d, dP, a, b, c, hl, hd, ?_, hle, hlP, hdP, hx, hroot, hval, hreach, hget, hws⟩
+  rw [verdictOf_range hres, hrange]
+
 /-! ## Checks -/
 
 #guard coveredBytes "0123456789".toUTF8 3 6 4 == Coverage.covered "0123456789".toUTF8 3 6 4
@@ -954,7 +1158,7 @@ private def okVerdict : SigVerdict :=
     byteRange := .ok 10 20 30, coverage := .ok 1 1 [], cms := .ok, digest := .ok,
     signature := .ok, ess := .absent, keyMatch := .same,
     chain := some ⟨.trusted, .ok, []⟩, revocation := .notChecked, signingTime := none,
-    dictTime := none, signer := none, warnings := [] }
+    dictTime := none, signer := none, warnings := [], trailerChanges := [], trailing := 0 }
 
 #guard okVerdict.summary.text == "valid, covers the whole document"
 #guard { okVerdict with coverage := .ok 1 2 [(3, .changed), (8, .added)] }.summary.text ==
@@ -972,5 +1176,28 @@ private def okVerdict : SigVerdict :=
 #guard { okVerdict with signature := .unsupported "x", digest := .mismatch }.summary.isValid == false
 #guard { okVerdict with warnings := [.sha1Digest, .weakRsaKey 0 1024] }.summary.isValid
 #guard { okVerdict with chain := none }.summary.text == "signer not trusted: no signer certificate"
+/-- A `/Root` swap, for the checks below. -/
+private def rootSwap : TrailerChange :=
+  { key := .root, signed := some (.ref 1 0), now := some (.ref 11 0) }
+
+/-- A verdict with another coverage, for the checks below. -/
+private def SigVerdict.withCoverage (v : SigVerdict) (c : CoverageStatus) : SigVerdict :=
+  { v with coverage := c }
+
+/-- A new `/Info`, for the checks below. -/
+private def newInfo : TrailerChange := { key := .info, signed := none, now := some (.ref 7 0) }
+
+-- task 14.19: a trailer change is never "no objects changed"
+#guard { okVerdict with coverage := .ok 1 2 [], trailerChanges := [rootSwap] }.summary.text ==
+  "valid, trailer /Root changed after signing"
+#guard ({ okVerdict with trailerChanges := [rootSwap, newInfo] } |>.withCoverage
+    (.ok 1 2 [(3, .changed)])).summary.text ==
+  "valid, trailer /Root, /Info and 1 object changed after signing"
+-- task 14.20: bytes after the covered prefix are never "covers the whole document"
+#guard { okVerdict with trailing := 215 }.summary.text ==
+  "valid, but 215 bytes after the signed revision are not displayed"
+#guard { okVerdict with trailing := 215 }.summary.isValid
+#guard { okVerdict with coverage := .ok 1 2 [(3, .changed)], trailing := 215 }.summary.text ==
+  "valid, 1 object changed after signing"
 
 end SafePdf.Core.Sig.Verify

@@ -2325,3 +2325,33 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Shell.App.Menu.panelRows_length
 #print axioms SafePdf.Shell.App.Menu.panelRows_getElem
 #print axioms SafePdf.Shell.App.Menu.panel_eq_fsOps
+
+-- Tasks 14.19, 14.20: trailer changes, the displayed object graph, bytes after the covered prefix
+#print axioms SafePdf.Spec.SigCoverage.prefixOf_eq
+#print axioms SafePdf.Spec.SigCoverage.coverageDoc_sound
+#print axioms SafePdf.Spec.SigCoverage.coverageDoc_complete
+#print axioms SafePdf.Spec.SigCoverage.coverageOf_eq_ok
+#print axioms SafePdf.Spec.SigCoverage.mem_trailerKeys
+#print axioms SafePdf.Spec.SigCoverage.mem_trailerChanges
+#print axioms SafePdf.Spec.SigCoverage.trailerChanges_eq_nil_iff
+#print axioms SafePdf.Spec.SigCoverage.root_eq_of_trailerChanges
+#print axioms SafePdf.Spec.SigCoverage.catalog_unchanged
+#print axioms SafePdf.Spec.SigCoverage.ok_of_toOption
+#print axioms SafePdf.Spec.SigCoverage.reach_iff
+#print axioms SafePdf.Spec.SigCoverage.same_view
+#print axioms SafePdf.Spec.SigCoverage.allWhiteFrom_iff
+#print axioms SafePdf.Spec.SigCoverage.trailingBytes_eq_zero_iff
+#print axioms SafePdf.Spec.SigCoverage.checkField_coverage
+#print axioms SafePdf.Spec.SigCoverage.verifyCoverage_whole
+#print axioms SafePdf.Core.Sig.Verify.summary_valid_form
+#print axioms SafePdf.Core.Sig.Verify.validSummary_whole
+#print axioms SafePdf.Core.Sig.Verify.validSummary_changed
+#print axioms SafePdf.Core.Sig.Verify.validSummary_trailer
+#print axioms SafePdf.Core.Sig.Verify.validSummary_unshown
+#print axioms SafePdf.Core.Sig.Verify.summary_whole_exact
+#print axioms SafePdf.Core.Sig.Verify.summary_changed_trailer
+#print axioms SafePdf.Core.Sig.Verify.summary_trailer
+#print axioms SafePdf.Core.Sig.Verify.summary_unshown
+#print axioms SafePdf.Core.Sig.Verify.verdictOf_extras
+#print axioms SafePdf.Core.Sig.Verify.verdictOf_range
+#print axioms SafePdf.Core.Sig.Verify.verifySignatures_whole

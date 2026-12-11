@@ -25,7 +25,8 @@ The verdict is pure and takes the trust anchors and the time as data (`docs/sign
 **Text form** (stable: no timings, no paths other than the input's): `file`, `open`, `now`,
 `anchors` (the count of certificates passed), `signatures` (the count), then per signature an
 indented block — field name, page (1-based), SubFilter, ByteRange `[0 a b c]` or its flaw,
-coverage (`revisions k of n` and the changed objects), container, digest, signature, ESS, key
+coverage (`revisions k of n`, the changed objects, then any trailer changes and bytes after
+the covered end), container, digest, signature, ESS, key
 match, chain (status, reason, path subjects signer first), signer, the claimed signing times,
 revocation, warnings, summary, headline.
 
@@ -33,10 +34,10 @@ revocation, warnings, summary, headline.
 "anchors", "signatures"}` line (or `{"path", "open", "error"}` when the file does not open on
 the strict path, which `verifySignatures` requires). Per signature: `index` (1-based),
 `field`, `page`, `subFilter`, `byteRange` (`[0, a, b, c]` or `null`), `byteRangeFlaw`,
-`coverage` (`{"covered", "sections", "changes"}` or `{"flaw"}`/`null`), `cms`, `digest`,
+`coverage` (`{"covered", "sections", "changes", "trailer", "trailing"}` or `{"flaw"}`/`null`), `cms`, `digest`,
 `signature`, `ess`, `keyMatch`, `chain`, `chainReason`, `signer`, `warnings`, `checksOk`
-(every check below trust passed), `summary` (`validWhole`, `validChanged`, `invalid`,
-`notTrusted`, `unsupported`) and `summaryText`.
+(every check below trust passed), `summary` (`validWhole`, `validChanged`, `validTrailer`,
+`validUnshown`, `invalid`, `notTrusted`, `unsupported`) and `summaryText`.
 
 **Effects** (task 14.12b, Phase 17's effect layer, Decisions 17.1): the view is an
 `Effect.App` program. Each anchor file is a command-line argument (`--anchor=FILE`), so its
@@ -171,6 +172,17 @@ def coverageText : CoverageStatus → String
   | .bad f => s!"bad ({f.tag})"
   | .notChecked => "not checked"
 
+/-- The trailer changes and the bytes after the covered prefix that no displayed revision
+accounts for (tasks 14.19, 14.20; the bytes only when every section is covered — otherwise
+later revisions follow the prefix), appended to the coverage line when there are any:
+`; trailer /Root: 1 0 R → 11 0 R`, `; 215 bytes after the covered end not displayed`. -/
+def extrasText (v : SigVerdict) : String :=
+  let unshown := match v.coverage with
+    | .ok k n _ => k == n && v.trailing != 0
+    | _ => false
+  String.join (v.trailerChanges.map fun c => s!"; {c.text}") ++
+    (if unshown then s!"; {v.trailing} bytes after the covered end not displayed" else "")
+
 /-- The container line. -/
 def cmsText : CmsStatus → String
   | .ok => "ok"
@@ -218,6 +230,8 @@ def chainStatusText : ChainStatus → String
 def summaryKind : Summary → String
   | .validWhole => "validWhole"
   | .validChanged _ => "validChanged"
+  | .validTrailer _ _ => "validTrailer"
+  | .validUnshown _ => "validUnshown"
   | .invalid _ => "invalid"
   | .notTrusted _ _ => "notTrusted"
   | .unsupported _ => "unsupported"
@@ -256,7 +270,7 @@ def verdictLines (k : Nat) (v : SigVerdict) : List String :=
   , s!"  page:         {page}"
   , s!"  subfilter:    {optText v.subFilter}"
   , s!"  byterange:    {rangeText v.byteRange}"
-  , s!"  coverage:     {coverageText v.coverage}"
+  , s!"  coverage:     {coverageText v.coverage}{extrasText v}"
   , s!"  container:    {cmsText v.cms}"
   , s!"  digest:       {digestText v.digest}"
   , s!"  signature:    {signatureText v.signature}"
@@ -288,7 +302,9 @@ def verdictJson (path : String) (k : Nat) (v : SigVerdict) : String :=
     | .ok .. => "null"
   let cov := match v.coverage with
     | .ok k n ch => jsonObject [("covered", toString k), ("sections", toString n),
-        ("changes", toString ch.length)]
+        ("changes", toString ch.length),
+        ("trailer", "[" ++ ", ".intercalate (v.trailerChanges.map (jsonString ·.text)) ++ "]"),
+        ("trailing", toString v.trailing)]
     | .bad f => jsonObject [("flaw", jsonString f.tag)]
     | .notChecked => "null"
   let (chain, reason) := match v.chain with
