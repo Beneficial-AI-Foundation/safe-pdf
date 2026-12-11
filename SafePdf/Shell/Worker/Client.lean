@@ -23,6 +23,10 @@ start the `worker` executable (`SafePdf.Shell.Worker.Main`), exchange frames wit
 * **Save** (task 13.14b, `Session.saveBuild`, `Session.strictCheck`, `Session.saveBytes`):
   `saveBuild` in the document's worker answers the update, the caller appends it to the bytes
   it read, and a fresh worker (`askFresh`, no document) runs `strictCheck` on the result.
+* **Signatures** (task 14.9, `Session.verifySigs`): `verifySigs anchors now` in the document's
+  worker, the anchors and the time supplied by the shell; the outcome (`SigOutcome`) is the
+  projected verdicts, "not verified" (no strict open) or a failure. Anchors beyond the limits
+  (`Protocol.anchorsOk`) are refused without sending.
 
 Since task 17.4b (Plan.md §6 "Phase 17 — Capability theorems") the Tk viewer uses the same
 client as an `App` program (`SafePdf.Shell.Worker.ClientApp`, over `Op.worker*`); this `IO`
@@ -341,8 +345,10 @@ def describeRequest : Protocol.Request → String
   | .saveBuild st _ _ => s!"saveBuild ({st.marks.size} marks)"
   | .strictCheck b _ w g => s!"strictCheck ({b.size} bytes, {w.length} written, {g.length} gone)"
   | .preview st _ => s!"preview ({st.marks.size} marks)"
+  | .verifySigs as now => s!"verifySigs ({as.length} anchors, time {now})"
 
 #guard describeRequest (.render 2 (3 / 2) 1 none) == "render page 2 zoom 3/2 rotation 1"
+#guard describeRequest (.verifySigs [.empty] 5) == "verifySigs (1 anchors, time 5)"
 
 /-- Sends signal `sig` (a name, e.g. `ABRT`) to the worker through the system's `kill` command
 (task 13.c7: Lean's `Child.kill` sends only `SIGKILL`), unless it has exited (a reaped
@@ -786,5 +792,49 @@ def Session.saveBytes (s : Session) (doc : Nat) (bytes : ByteArray) (store : App
     match ← s.strictCheck out store u.written u.gone with
     | .error e => return .error e
     | .ok got => return .ok (out, got, u.written.length + u.gone.length)
+
+/-! ## Signature verification through the worker (task 14.9)
+
+The shells verify the signatures of the open document in its worker (`verifySigs`): the anchors
+(the user's anchor directory or Keychain export, read by the shell) and the time (the shell's
+clock) go with the request, and the answer is the projected verdicts (`Protocol.WireVerdict`) or
+"not verified". The release GUIs never call `Api.verifySignatures` themselves (the reach guard:
+it opens the document). -/
+
+/-- **What a signature verification gave the shell** (task 14.9). -/
+inductive SigOutcome where
+  /-- The verdict of each signature field (empty: the document has none). -/
+  | verdicts (vs : List Protocol.WireVerdict)
+  /-- **No verdict**: the document does not open strictly; the shells show "not verified"
+  (`why`: the error's text). -/
+  | notVerified (why : String)
+  /-- The request failed (anchors beyond the limits, the worker stopped, a timeout, another
+  answer): the shells show the text, and no verdict. -/
+  | failed (why : String)
+  deriving Inhabited
+
+/-- The outcome of a `verifySigs` reply (deadline `deadlineMs` for the failure's text). -/
+def SigOutcome.ofReply (deadlineMs : Nat) : Reply → SigOutcome
+  | .response (.sigVerdicts vs) _ => .verdicts vs
+  | .response (.sigNotVerified w) _ => .notVerified w
+  | r => .failed (r.text deadlineMs)
+
+#guard match SigOutcome.ofReply 1000 (.response (.sigNotVerified "x") 0) with
+  | .notVerified "x" => true
+  | _ => false
+#guard match SigOutcome.ofReply 1000 (.response (.error .pageFailed "too many") 0) with
+  | .failed "too many" => true
+  | _ => false
+
+/-- **Verify the signatures** of document `doc` in the session's worker (task 14.9) with the
+trust anchors `anchors` (DER) at `now` (seconds since the Unix epoch), priority `prio`, its reply
+waited for with `await`. Anchors beyond the session's limits (`Protocol.anchorsOk`) are refused
+here, without sending. -/
+def Session.verifySigs (s : Session) (doc : Nat) (anchors : List ByteArray) (now : Int)
+    (prio : Nat := 1) (await : Task Reply → IO Reply := fun t => IO.wait t) : IO SigOutcome := do
+  if !Protocol.anchorsOk s.cfg.limits anchors then
+    return .failed (Protocol.anchorsRefusal s.cfg.limits anchors)
+  let (_, t) ← s.submit doc (.verifySigs anchors now) prio
+  return SigOutcome.ofReply s.cfg.deadlineMs (← await t)
 
 end SafePdf.Shell.Worker

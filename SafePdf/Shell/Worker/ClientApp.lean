@@ -28,7 +28,7 @@ namespace SafePdf.Shell.Worker.ClientApp
 
 open SafePdf SafePdf.Shell.Effect
 open SafePdf.Shell.Worker (ClientError Reply Queued SessionState bestIndex Abort presizeMax
-  describeRequest SaveUpdate)
+  describeRequest SaveUpdate SigOutcome)
 
 /-- A running worker: the interpreter's handle and the limits that set the frame caps. -/
 structure Client where
@@ -459,5 +459,20 @@ def Session.strictCheck (s : Session) (out : ByteArray) (store : App.Marks.Store
   match ← await t with
   | .response (.checked got) _ => return .ok got
   | r => return .error (r.text s.cfg.deadlineMs)
+
+/-! ## Signature verification through the worker (task 14.9) -/
+
+/-- **Verify the signatures** of document `doc` in the session's worker (task 14.9; the
+`Worker.Session.verifySigs` of the `IO` client): the trust anchors `anchors` (DER, read by the
+shell through its grants) and the time `now` (seconds since the Unix epoch, the shell's clock)
+travel with the request; priority `prio`, the reply waited for with `await`. Anchors beyond the
+session's limits (`Protocol.anchorsOk`) are refused without sending. -/
+def Session.verifySigs (s : Session) (doc : Nat) (anchors : List ByteArray) (now : Int)
+    (prio : Nat := 1) (await : Task Reply → Effect.App Reply := fun t => App.wait t) :
+    Effect.App SigOutcome := do
+  if !Protocol.anchorsOk s.cfg.limits anchors then
+    return .failed (Protocol.anchorsRefusal s.cfg.limits anchors)
+  let (_, t) ← s.submit doc (.verifySigs anchors now) prio
+  return SigOutcome.ofReply s.cfg.deadlineMs (← await t)
 
 end SafePdf.Shell.Worker.ClientApp

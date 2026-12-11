@@ -7,6 +7,7 @@ import SafePdf.Core.Doc.OpenSettings
 import SafePdf.Core.Doc.Attachments
 import SafePdf.Core.Crypt
 import SafePdf.Shell.App.Marks
+import SafePdf.Api
 
 /-!
 # Document worker protocol (task 12.2a; Plan.md §6 Phase 12 "Restricted, stoppable document worker")
@@ -90,6 +91,20 @@ structurally bounded by the frame: malformed input gives a `DecodeError`, never 
   huge scale aborted the decoding process in the `rect` decoder's `Doc.numLe` (`10 ^ scale`,
   "Nat.pow exponent is too big") — a worker answer could stop the GUI; `decimal` now refuses a
   scale above `maxDecimalScale` (`guarded`, whose round trip covers every valid value).
+* task 14.9: the request `verifySigs anchors now` (tag 16: trust anchors as DER byte strings and
+  the time in Unix seconds, both chosen by the GUI — the worker reads no store, environment or
+  clock), answered by `sigVerdicts` (tag 16: one `WireVerdict` per signature field, the pure
+  projection `WireVerdict.ofVerdict` of `Api.verifySignatures`'s `SigVerdict`; the chain path as
+  display subjects, never certificates) or `sigNotVerified why` (tag 17: the file does not open
+  strictly, no verdict; the shells show "not verified"). Anchors are bounded by count and total
+  size (`Limits.maxSigAnchors`, `maxSigAnchorBytes`, `anchorsOk`; the `Limits` codec has 41
+  fields). Round trips `verifySigs_request_roundtrip`, `sigVerdicts_roundtrip`,
+  `sigNotVerified_roundtrip`, their `_frame_roundtrip`s and `_prefix`es, `sig_request_stream`,
+  `sig_stream`; size caps `verifySigs_request_fits` (anchors within the limits make a request
+  within `requestCap`; `default_verifySigs_room`) and `sigNotVerified_fits`; "not verified" never
+  decodes as a verdict list (`sigNotVerified_ne`); the wire texts are the core's
+  (`WireVerdict.ofVerdict_headline`, `ofVerdict_notes`, …) and a valid wire verdict shows every
+  check passed (`WireVerdict.ofVerdict_valid`).
 
 The proofs track one invariant, `At bs p e` (the bytes `e` occur in `bs` at `p`); every
 combinator (`pair`, `iso`, `sigma`, `list`, …) carries its round trip, so a message type's
@@ -1118,16 +1133,19 @@ def Limits.toList (l : Limits) : List Nat :=
    l.coordLimit, l.maxDashSteps, l.arcSegCap, l.maxPageSide, l.clipCacheSize, l.maxMarkedDepth,
    l.maxFormCacheEntries, l.maxFormCacheBytes, l.maxOCGroups, l.maxOCDepth, l.renderStepFactor,
    l.renderStepFloor, l.maxCachedObjStmBytes, l.maxDerDepth, l.maxDerBytes,
-   l.maxCertChain, l.maxSigNodes, l.maxSigFieldDepth, l.maxCertBag]
+   l.maxCertChain, l.maxSigNodes, l.maxSigFieldDepth, l.maxCertBag, l.maxSigAnchors,
+   l.maxSigAnchorBytes]
 
-/-- `Limits` from its fields (`none` unless there are exactly 39). -/
+/-- `Limits` from its fields (`none` unless there are exactly 41; task 14.9 appended
+`maxSigAnchors` and `maxSigAnchorBytes`). -/
 def Limits.ofList? : List Nat → Option Limits
   | a1 :: a2 :: a3 :: a4 :: a5 :: a6 :: a7 :: a8 :: a9 :: a10 :: a11 :: a12 :: a13 :: a14 ::
     a15 :: a16 :: a17 :: a18 :: a19 :: a20 :: a21 :: a22 :: a23 :: a24 :: a25 :: a26 :: a27 ::
-    a28 :: a29 :: a30 :: a31 :: a32 :: a33 :: a34 :: a35 :: a36 :: a37 :: a38 :: a39 :: [] =>
+    a28 :: a29 :: a30 :: a31 :: a32 :: a33 :: a34 :: a35 :: a36 :: a37 :: a38 :: a39 :: a40 ::
+    a41 :: [] =>
     some ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19,
       a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37,
-      a38, a39⟩
+      a38, a39, a40, a41⟩
   | _ => none
 
 /-- **`Limits`** (task 12.2d: the viewer's limits, passed to the worker at startup). -/
@@ -2063,6 +2081,493 @@ def store : Codec App.Marks.Store :=
 /-- A list of mark ids. -/
 def ids : Codec (List Nat) := list nat nat_ne
 
+/-! ### Task 14.9: signature verdicts
+
+The worker answers `verifySigs` with the verdicts of `Api.verifySignatures` in a **wire form**,
+`WireVerdict`, made by the pure projection `WireVerdict.ofVerdict` (the in-process verdict and the
+worker's answer are compared on it, field for field: `Serve.answer_verifySigs` and the `worker`
+suite). Every status the core reports with plain data (container, digest, signature, ESS, key
+match, revocation, weak-algorithm warnings, the claimed signing time, the summary) travels as it
+is; what holds parsed structures is projected to what the shells show:
+
+* a `/ByteRange` or coverage flaw: its tag (`Coverage.Flaw.tag`) and, for a prefix that does not
+  open strictly, the core error's message (`Api.pdfMessage`);
+* the chain (`X509.ChainResult`): its status, the reason's English text (`Verify.reasonText`) and
+  the **display subjects** of the path, signer first (`X509.Name.render`) — never certificates;
+* a trailer change (task 14.19): the key and the signed and displayed values as text
+  (`Coverage.valueText`, as `TrailerChange.text` writes them);
+* the signer's display name: the common name of the path's first certificate, beside the whole
+  rendered subject (`signer`).
+
+The bytes after the covered prefix (task 14.20, `trailing`) and the change list travel as they
+are. The texts the shells show are pure functions of the wire form that agree with the core's:
+`ofVerdict_summary`, `ofVerdict_headline`, `ofVerdict_notes`, `ofVerdict_fieldText`,
+`WireTrailerChange.ofChange_text`; and a wire verdict whose summary is valid shows every check
+passed and a trusted chain (`ofVerdict_valid`, from `Verify.summary_valid`). -/
+
+deriving instance DecidableEq for Sig.Verify.Summary
+
+/-- `ChangeKind` (added, changed, freed after signing). -/
+def changeKind : Codec Sig.Coverage.ChangeKind :=
+  enum (fun | .added => 0 | .changed => 1 | .freed => 2)
+    (fun | 0 => some .added | 1 => some .changed | 2 => some .freed | _ => none)
+    (fun k => by cases k <;> rfl)
+
+/-- A changed object: its number and how it changed. -/
+def change : Codec (Nat × Sig.Coverage.ChangeKind) := pair nat changeKind
+
+/-- Changes encode non-empty. -/
+theorem change_ne (c : Nat × Sig.Coverage.ChangeKind) : 0 < (change.enc c).size :=
+  pair_ne_left _ _ nat_ne c
+
+/-- A compared trailer key (`/Root`, `/Encrypt`, `/Info`). -/
+def trailerKey : Codec Sig.Coverage.TrailerKey :=
+  enum (fun | .root => 0 | .encrypt => 1 | .info => 2)
+    (fun | 0 => some .root | 1 => some .encrypt | 2 => some .info | _ => none)
+    (fun k => by cases k <;> rfl)
+
+/-- Trailer keys encode non-empty. -/
+theorem trailerKey_ne (k : Sig.Coverage.TrailerKey) : 0 < (trailerKey.enc k).size :=
+  enum_ne _ _ _ k
+
+/-- A chain status. -/
+def chainStatus : Codec Sig.X509.ChainStatus :=
+  enum (fun | .trusted => 0 | .untrusted => 1 | .expired => 2 | .incomplete => 3
+            | .unsupported => 4)
+    (fun | 0 => some .trusted | 1 => some .untrusted | 2 => some .expired | 3 => some .incomplete
+         | 4 => some .unsupported | _ => none)
+    (fun k => by cases k <;> rfl)
+
+/-- The revocation status (always `notChecked`). -/
+def revocation : Codec Sig.Verify.Revocation :=
+  enum (fun | .notChecked => 0) (fun | 0 => some .notChecked | _ => none)
+    (fun k => by cases k <;> rfl)
+
+/-- The payload of each tag of a status whose constructors carry nothing or one reason: tag `t`
+carries a `String` when the `t`-th flag of the list is `true`, else nothing (`Unit`); tags past
+the list are invalid. -/
+def TxtP : List Bool → Nat → Type
+  | [], _ => Empty
+  | b :: _, 0 => cond b String Unit
+  | _ :: bs, t + 1 => TxtP bs t
+
+/-- The payload codec of `TxtP` (`k`: the tags before the list's first, so that an unknown tag
+is reported as received). -/
+def txtCs : (k : Nat) → (bs : List Bool) → (t : Nat) → Codec (TxtP bs t)
+  | k, [], t => reject (k + t)
+  | _, true :: _, 0 => string
+  | _, false :: _, 0 => unit
+  | k, _ :: bs, t + 1 => txtCs (k + 1) bs t
+
+/-- The container status. -/
+def cmsStatus : Codec Sig.Verify.CmsStatus :=
+  iso (sigma (txtCs 0 [false, true, true, false]))
+    (fun | .ok => ⟨0, ()⟩ | .invalid w => ⟨1, w⟩ | .unsupported w => ⟨2, w⟩
+         | .notChecked => ⟨3, ()⟩)
+    (fun | ⟨0, _⟩ => .ok | ⟨1, w⟩ => .invalid w | ⟨2, w⟩ => .unsupported w
+         | ⟨3, _⟩ => .notChecked | ⟨_ + 4, e⟩ => e.elim)
+    (fun x => by cases x <;> rfl)
+
+/-- The digest status. -/
+def digestStatus : Codec Sig.Verify.DigestStatus :=
+  iso (sigma (txtCs 0 [false, false, false, true, false]))
+    (fun | .ok => ⟨0, ()⟩ | .inSignature => ⟨1, ()⟩ | .mismatch => ⟨2, ()⟩
+         | .unsupported w => ⟨3, w⟩ | .notChecked => ⟨4, ()⟩)
+    (fun | ⟨0, _⟩ => .ok | ⟨1, _⟩ => .inSignature | ⟨2, _⟩ => .mismatch
+         | ⟨3, w⟩ => .unsupported w | ⟨4, _⟩ => .notChecked | ⟨_ + 5, e⟩ => e.elim)
+    (fun x => by cases x <;> rfl)
+
+/-- The signature status. -/
+def signatureStatus : Codec Sig.Verify.SignatureStatus :=
+  iso (sigma (txtCs 0 [false, true, true, false]))
+    (fun | .ok => ⟨0, ()⟩ | .invalid w => ⟨1, w⟩ | .unsupported w => ⟨2, w⟩
+         | .notChecked => ⟨3, ()⟩)
+    (fun | ⟨0, _⟩ => .ok | ⟨1, w⟩ => .invalid w | ⟨2, w⟩ => .unsupported w
+         | ⟨3, _⟩ => .notChecked | ⟨_ + 4, e⟩ => e.elim)
+    (fun x => by cases x <;> rfl)
+
+/-- The ESS signing-certificate check. -/
+def essCheck : Codec Sig.Cms.EssCheck :=
+  iso (sigma (txtCs 0 [false, false, true, true]))
+    (fun | .absent => ⟨0, ()⟩ | .ok => ⟨1, ()⟩ | .mismatch w => ⟨2, w⟩
+         | .unsupported w => ⟨3, w⟩)
+    (fun | ⟨0, _⟩ => .absent | ⟨1, _⟩ => .ok | ⟨2, w⟩ => .mismatch w
+         | ⟨3, w⟩ => .unsupported w | ⟨_ + 4, e⟩ => e.elim)
+    (fun x => by cases x <;> rfl)
+
+/-- The key match. -/
+def keyMatch : Codec Sig.Verify.KeyMatch :=
+  iso (sigma (txtCs 0 [false, false, true]))
+    (fun | .same => ⟨0, ()⟩ | .different => ⟨1, ()⟩ | .unknown w => ⟨2, w⟩)
+    (fun | ⟨0, _⟩ => .same | ⟨1, _⟩ => .different | ⟨2, w⟩ => .unknown w
+         | ⟨_ + 3, e⟩ => e.elim)
+    (fun x => by cases x <;> rfl)
+
+/-- The payload of each weak-algorithm warning tag. -/
+def WarningP : Nat → Type
+  | 0 => Unit
+  | 1 => Nat
+  | 2 => Nat × Nat
+  | _ => Empty
+
+/-- The payload codec of each warning tag. -/
+def warningCs : (t : Nat) → Codec (WarningP t)
+  | 0 => unit
+  | 1 => nat
+  | 2 => pair nat nat
+  | t + 3 => reject (t + 3)
+
+/-- A weak-algorithm warning. -/
+def warning : Codec Sig.Verify.Warning :=
+  iso (sigma warningCs)
+    (fun | .sha1Digest => ⟨0, ()⟩ | .sha1Certificate i => ⟨1, i⟩ | .weakRsaKey i b => ⟨2, (i, b)⟩)
+    (fun | ⟨0, _⟩ => .sha1Digest | ⟨1, i⟩ => .sha1Certificate i | ⟨2, (i, b)⟩ => .weakRsaKey i b
+         | ⟨_ + 3, e⟩ => e.elim)
+    (fun x => by cases x <;> rfl)
+
+/-- Warnings encode non-empty. -/
+theorem warning_ne (w : Sig.Verify.Warning) : 0 < (warning.enc w).size :=
+  iso_ne _ _ _ _ (sigma_ne _) w
+
+/-- The claimed signing time (`SigningTime`: GeneralizedTime or UTCTime, the text). -/
+def signingTime : Codec Sig.Cms.SigningTime :=
+  iso (pair bool string) (fun t => (t.generalized, t.text)) (fun x => ⟨x.1, x.2⟩) (fun _ => rfl)
+
+/-- The payload of each summary tag. -/
+def SummaryP : Nat → Type
+  | 0 => Unit
+  | 1 => Nat
+  | 2 => List Sig.Coverage.TrailerKey × Nat
+  | 3 => Nat
+  | 4 => String
+  | 5 => Option Sig.X509.ChainStatus × String
+  | 6 => String
+  | _ => Empty
+
+/-- The payload codec of each summary tag. -/
+def summaryCs : (t : Nat) → Codec (SummaryP t)
+  | 0 => unit
+  | 1 => nat
+  | 2 => pair (list trailerKey trailerKey_ne) nat
+  | 3 => nat
+  | 4 => string
+  | 5 => pair (option chainStatus) string
+  | 6 => string
+  | t + 7 => reject (t + 7)
+
+/-- **The summary** (`Verify.Summary`, as it is: its kind and data; the shells show
+`Summary.text`). -/
+def summary : Codec Sig.Verify.Summary :=
+  iso (sigma summaryCs)
+    (fun | .validWhole => ⟨0, ()⟩ | .validChanged n => ⟨1, n⟩ | .validTrailer ks n => ⟨2, (ks, n)⟩
+         | .validUnshown n => ⟨3, n⟩ | .invalid w => ⟨4, w⟩ | .notTrusted s w => ⟨5, (s, w)⟩
+         | .unsupported w => ⟨6, w⟩)
+    (fun | ⟨0, _⟩ => .validWhole | ⟨1, n⟩ => .validChanged n | ⟨2, (ks, n)⟩ => .validTrailer ks n
+         | ⟨3, n⟩ => .validUnshown n | ⟨4, w⟩ => .invalid w | ⟨5, (s, w)⟩ => .notTrusted s w
+         | ⟨6, w⟩ => .unsupported w | ⟨_ + 7, e⟩ => e.elim)
+    (fun x => by cases x <;> rfl)
+
+/-- **The `/ByteRange` check on the wire** (`Verify.RangeStatus` with the flaw as text). -/
+inductive WireRange where
+  /-- Well formed: `[0 a b c]`. -/
+  | ok (a b c : Nat)
+  /-- Not well formed: the flaw's tag (`Coverage.Flaw.tag`) and detail (the core error of a
+  prefix that does not open strictly; empty otherwise). -/
+  | bad (tag detail : String)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Whether the ByteRange is well formed. -/
+def WireRange.isOk : WireRange → Bool
+  | .ok .. => true
+  | .bad .. => false
+
+/-- The payload of each range tag. -/
+def RangeP : Nat → Type
+  | 0 => Nat × Nat × Nat
+  | 1 => String × String
+  | _ => Empty
+
+/-- The payload codec of each range tag. -/
+def rangeCs : (t : Nat) → Codec (RangeP t)
+  | 0 => pair nat (pair nat nat)
+  | 1 => pair string string
+  | t + 2 => reject (t + 2)
+
+/-- `WireRange`. -/
+def wireRange : Codec WireRange :=
+  iso (sigma rangeCs)
+    (fun | .ok a b c => ⟨0, (a, b, c)⟩ | .bad t d => ⟨1, (t, d)⟩)
+    (fun | ⟨0, (a, b, c)⟩ => .ok a b c | ⟨1, (t, d)⟩ => .bad t d | ⟨_ + 2, e⟩ => e.elim)
+    (fun x => by cases x <;> rfl)
+
+/-- **The coverage on the wire** (`Verify.CoverageStatus` with the flaw as text). -/
+inductive WireCoverage where
+  /-- Revisions `0..covered-1` of `sections`, and the objects changed after signing. -/
+  | ok (covered sections : Nat) (changes : List (Nat × Sig.Coverage.ChangeKind))
+  /-- The prefix is not a complete revision: the flaw's tag and detail. -/
+  | bad (tag detail : String)
+  /-- Not checked (the ByteRange is not well formed). -/
+  | notChecked
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Whether the coverage was established. -/
+def WireCoverage.isOk : WireCoverage → Bool
+  | .ok .. => true
+  | _ => false
+
+/-- The payload of each coverage tag. -/
+def CoverageP : Nat → Type
+  | 0 => Nat × Nat × List (Nat × Sig.Coverage.ChangeKind)
+  | 1 => String × String
+  | 2 => Unit
+  | _ => Empty
+
+/-- The payload codec of each coverage tag. -/
+def coverageCs : (t : Nat) → Codec (CoverageP t)
+  | 0 => pair nat (pair nat (list change change_ne))
+  | 1 => pair string string
+  | 2 => unit
+  | t + 3 => reject (t + 3)
+
+/-- `WireCoverage`. -/
+def wireCoverage : Codec WireCoverage :=
+  iso (sigma coverageCs)
+    (fun | .ok k n ch => ⟨0, (k, n, ch)⟩ | .bad t d => ⟨1, (t, d)⟩ | .notChecked => ⟨2, ()⟩)
+    (fun | ⟨0, (k, n, ch)⟩ => .ok k n ch | ⟨1, (t, d)⟩ => .bad t d | ⟨2, _⟩ => .notChecked
+         | ⟨_ + 3, e⟩ => e.elim)
+    (fun x => by cases x <;> rfl)
+
+/-- **The chain on the wire** (`X509.ChainResult` without certificates). -/
+structure WireChain where
+  /-- The status. -/
+  status : Sig.X509.ChainStatus
+  /-- The reason, in English (`Verify.reasonText`). -/
+  reason : String
+  /-- The display subjects of the path, signer first (`X509.Name.render`); it ends with the
+  anchor when one was reached. -/
+  path : List String
+  deriving DecidableEq, Repr, Inhabited
+
+/-- `WireChain`. -/
+def wireChain : Codec WireChain :=
+  iso (pair chainStatus (pair string (list string string_ne)))
+    (fun c => (c.status, c.reason, c.path)) (fun x => ⟨x.1, x.2.1, x.2.2⟩) (fun _ => rfl)
+
+/-- **A trailer change on the wire** (task 14.19; `Coverage.TrailerChange` with the values as
+text). -/
+structure WireTrailerChange where
+  /-- The entry (`/Root`, `/Encrypt`, `/Info`). -/
+  key : Sig.Coverage.TrailerKey
+  /-- Its value when signed (`Coverage.valueText`: `absent`, or the object as PDF syntax). -/
+  signed : String
+  /-- Its value in the displayed document. -/
+  now : String
+  deriving DecidableEq, Repr
+
+/-- `WireTrailerChange`. -/
+def wireTrailerChange : Codec WireTrailerChange :=
+  iso (pair trailerKey (pair string string)) (fun c => (c.key, c.signed, c.now))
+    (fun x => ⟨x.1, x.2.1, x.2.2⟩) (fun _ => rfl)
+
+/-- Trailer changes encode non-empty. -/
+theorem wireTrailerChange_ne (c : WireTrailerChange) : 0 < (wireTrailerChange.enc c).size :=
+  iso_ne _ _ _ _ (pair_ne_left _ _ trailerKey_ne) c
+
+/-- **The verdict for one signature field on the wire** (task 14.9): what the shells show (the
+badge and the details panel, task 14.10). Made from a `Verify.SigVerdict` by
+`WireVerdict.ofVerdict`. -/
+structure WireVerdict where
+  /-- The field's partial name `/T` (raw PDF text string bytes; `fieldText` decodes it). -/
+  fieldName : Option ByteArray
+  /-- The page (0-based) of the field's widget. -/
+  page : Option Nat
+  /-- The `/SubFilter` name. -/
+  subFilter : Option String
+  /-- The overall status (`SigVerdict.summary`; `summaryText` is its English line). -/
+  summary : Sig.Verify.Summary
+  /-- The ByteRange check. -/
+  byteRange : WireRange
+  /-- Coverage: revisions 0..i of n (`covered`, `sections`) and the changes after signing. -/
+  coverage : WireCoverage
+  /-- The container check. -/
+  cms : Sig.Verify.CmsStatus
+  /-- The digest check. -/
+  digest : Sig.Verify.DigestStatus
+  /-- The signature check. -/
+  signature : Sig.Verify.SignatureStatus
+  /-- The ESS signing-certificate check. -/
+  ess : Sig.Cms.EssCheck
+  /-- Whether the key used is the signer certificate's. -/
+  keyMatch : Sig.Verify.KeyMatch
+  /-- The chain: status, reason, display subjects (none: no signer certificate). -/
+  chain : Option WireChain
+  /-- Revocation: always `notChecked`. -/
+  revocation : Sig.Verify.Revocation
+  /-- The signing time **the signer claims** in the signed attributes (**unverified**). -/
+  signingTime : Option Sig.Cms.SigningTime
+  /-- The signature dictionary's `/M` (raw bytes; the signer's claim, **unverified**). -/
+  dictTime : Option ByteArray
+  /-- The signer certificate's subject, rendered. -/
+  signer : Option String
+  /-- The signer's display name: the common name (CN) of the chain path's first certificate. -/
+  signerName : Option String
+  /-- Weak-algorithm notes. -/
+  warnings : List Sig.Verify.Warning
+  /-- The trailer entries changed after signing (task 14.19). -/
+  trailerChanges : List WireTrailerChange
+  /-- Bytes after the covered prefix that no displayed revision accounts for, `0` when only
+  whitespace follows it (task 14.20). -/
+  trailing : Nat
+  deriving DecidableEq, Inhabited
+
+/-- `WireVerdict`: its twenty fields one after the other. -/
+def wireVerdict : Codec WireVerdict :=
+  iso (pair (option bytes) (pair (option nat) (pair (option string) (pair summary
+      (pair wireRange (pair wireCoverage (pair cmsStatus (pair digestStatus
+      (pair signatureStatus (pair essCheck (pair keyMatch (pair (option wireChain)
+      (pair revocation (pair (option signingTime) (pair (option bytes) (pair (option string)
+      (pair (option string) (pair (list warning warning_ne)
+      (pair (list wireTrailerChange wireTrailerChange_ne) nat)))))))))))))))))))
+    (fun v => (v.fieldName, v.page, v.subFilter, v.summary, v.byteRange, v.coverage, v.cms,
+      v.digest, v.signature, v.ess, v.keyMatch, v.chain, v.revocation, v.signingTime, v.dictTime,
+      v.signer, v.signerName, v.warnings, v.trailerChanges, v.trailing))
+    (fun x => ⟨x.1, x.2.1, x.2.2.1, x.2.2.2.1, x.2.2.2.2.1, x.2.2.2.2.2.1, x.2.2.2.2.2.2.1,
+      x.2.2.2.2.2.2.2.1, x.2.2.2.2.2.2.2.2.1, x.2.2.2.2.2.2.2.2.2.1, x.2.2.2.2.2.2.2.2.2.2.1,
+      x.2.2.2.2.2.2.2.2.2.2.2.1, x.2.2.2.2.2.2.2.2.2.2.2.2.1, x.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      x.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, x.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      x.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, x.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      x.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, x.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩)
+    (fun _ => rfl)
+
+/-- Verdicts encode non-empty. -/
+theorem wireVerdict_ne (v : WireVerdict) : 0 < (wireVerdict.enc v).size :=
+  iso_ne _ _ _ _ (pair_ne_left _ _ (option_ne _)) v
+
+/-! #### The projection -/
+
+/-- The detail of a flaw: the core error's message for a prefix that does not open strictly,
+empty for the others (whose tag says everything). -/
+def flawDetail : Sig.Coverage.Flaw → String
+  | .prefixNotStrict e => Api.pdfMessage e
+  | _ => ""
+
+/-- The wire form of a ByteRange check. -/
+def WireRange.ofStatus : Sig.Verify.RangeStatus → WireRange
+  | .ok a b c => .ok a b c
+  | .bad f => .bad f.tag (flawDetail f)
+
+/-- The wire form of a coverage status. -/
+def WireCoverage.ofStatus : Sig.Verify.CoverageStatus → WireCoverage
+  | .ok k n ch => .ok k n ch
+  | .bad f => .bad f.tag (flawDetail f)
+  | .notChecked => .notChecked
+
+/-- The wire form of a chain: status, reason text, display subjects. -/
+def WireChain.ofResult (c : Sig.X509.ChainResult) : WireChain :=
+  ⟨c.status, Sig.Verify.reasonText c.reason, c.path.map (·.subject.render)⟩
+
+/-- The wire form of a trailer change. -/
+def WireTrailerChange.ofChange (c : Sig.Coverage.TrailerChange) : WireTrailerChange :=
+  ⟨c.key, Sig.Coverage.valueText c.signed, Sig.Coverage.valueText c.now⟩
+
+/-- `trailer /Root: 1 0 R → 11 0 R`. -/
+def WireTrailerChange.text (c : WireTrailerChange) : String :=
+  s!"trailer {c.key.text}: {c.signed} → {c.now}"
+
+/-- The wire form shows the core's text of a trailer change. -/
+theorem WireTrailerChange.ofChange_text (c : Sig.Coverage.TrailerChange) :
+    (ofChange c).text = c.text := rfl
+
+/-- **The projection** `SigVerdict → WireVerdict` (pure): what the worker sends for a verdict.
+The data the core reports as plain values is copied; flaws, the chain and trailer changes are
+projected (see the section doc). -/
+def WireVerdict.ofVerdict (v : Sig.Verify.SigVerdict) : WireVerdict :=
+  { fieldName := v.fieldName, page := v.page, subFilter := v.subFilter, summary := v.summary,
+    byteRange := .ofStatus v.byteRange, coverage := .ofStatus v.coverage, cms := v.cms,
+    digest := v.digest, signature := v.signature, ess := v.ess, keyMatch := v.keyMatch,
+    chain := v.chain.map WireChain.ofResult, revocation := v.revocation,
+    signingTime := v.signingTime, dictTime := v.dictTime, signer := v.signer,
+    signerName := (v.chain.bind (·.path.head?)).bind (·.subject.commonName?),
+    warnings := v.warnings, trailerChanges := v.trailerChanges.map WireTrailerChange.ofChange,
+    trailing := v.trailing }
+
+/-- The summary as one English line. -/
+def WireVerdict.summaryText (v : WireVerdict) : String := v.summary.text
+
+/-- The headline the viewers show: the summary, then "revocation not checked"
+(`SigVerdict.headline`). -/
+def WireVerdict.headline (v : WireVerdict) : String :=
+  v.summary.text ++ "; revocation not checked"
+
+/-- The notes every verdict carries (`SigVerdict.notes`): revocation not checked, the claimed
+signing time is unverified, what chain building never checks, the warnings. -/
+def WireVerdict.notes (v : WireVerdict) : List String :=
+  ["revocation not checked"] ++
+  (if v.signingTime.isSome || v.dictTime.isSome then
+    ["the signing time is the signer's claim (not verified)"] else []) ++
+  ["not checked: " ++ ", ".intercalate Sig.X509.uncheckedAspects] ++
+  v.warnings.map Sig.Verify.Warning.text
+
+/-- The field name decoded as a PDF text string (`Api.SigVerdict.fieldText`). -/
+def WireVerdict.fieldText (v : WireVerdict) : Option String := v.fieldName.map Api.textStringOf
+
+/-- The dictionary's `/M` as text (bytes as Latin-1; the signer's claim, unverified). -/
+def WireVerdict.dictTimeText (v : WireVerdict) : Option String :=
+  v.dictTime.map fun b => String.ofList (b.toList.map fun x => Char.ofNat x.toNat)
+
+/-- The projection keeps the summary. -/
+theorem WireVerdict.ofVerdict_summary (v : Sig.Verify.SigVerdict) :
+    (ofVerdict v).summary = v.summary := rfl
+
+/-- The wire form's headline is the core's. -/
+theorem WireVerdict.ofVerdict_headline (v : Sig.Verify.SigVerdict) :
+    (ofVerdict v).headline = v.headline := rfl
+
+/-- The wire form's notes are the core's (revocation not checked, the signing time unverified,
+the unchecked aspects, the warnings). -/
+theorem WireVerdict.ofVerdict_notes (v : Sig.Verify.SigVerdict) :
+    (ofVerdict v).notes = v.notes := rfl
+
+/-- The wire form's field name is the API's. -/
+theorem WireVerdict.ofVerdict_fieldText (v : Sig.Verify.SigVerdict) :
+    (ofVerdict v).fieldText = Api.SigVerdict.fieldText v := rfl
+
+/-- **A valid wire verdict shows every check passed** (from `Verify.summary_valid`): when the
+summary the shells show is valid, the wire form's ByteRange and coverage are established, the
+container, digest, signature, ESS and key checks passed, and the chain is trusted. -/
+theorem WireVerdict.ofVerdict_valid (v : Sig.Verify.SigVerdict)
+    (h : (ofVerdict v).summary.isValid = true) :
+    (ofVerdict v).byteRange.isOk = true ∧ (ofVerdict v).coverage.isOk = true ∧
+      (ofVerdict v).cms = .ok ∧ (ofVerdict v).digest.isOk = true ∧ (ofVerdict v).signature = .ok ∧
+      Sig.Verify.essOk (ofVerdict v).ess = true ∧ (ofVerdict v).keyMatch = .same ∧
+      ∃ c, (ofVerdict v).chain = some c ∧ c.status = .trusted := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, c, hc, hs⟩ := Sig.Verify.summary_valid v h
+  refine ⟨?_, ?_, h3, h4, h5, h6, h7, WireChain.ofResult c, ?_, hs⟩
+  · simp only [ofVerdict]
+    cases hb : v.byteRange <;> simp_all [Sig.Verify.RangeStatus.isOk, WireRange.ofStatus,
+      WireRange.isOk]
+  · simp only [ofVerdict]
+    cases hb : v.coverage <;> simp_all [Sig.Verify.CoverageStatus.isOk, WireCoverage.ofStatus,
+      WireCoverage.isOk]
+  · simp [ofVerdict, hc]
+
+/-! #### The request's anchors -/
+
+/-- The total size of a list of anchors (the sum of their DER sizes). -/
+def anchorBytes (as : List ByteArray) : Nat := (as.map ByteArray.size).sum
+
+/-- **The anchors of a `verifySigs` request are within the limits** (task 14.9): at most
+`Limits.maxSigAnchors` certificates of at most `Limits.maxSigAnchorBytes` bytes in all. The
+client sends no request beyond them (`Client.Session.verifySigs`), the worker refuses one
+(`Serve.sigAnswerOf`). -/
+def anchorsOk (l : Limits) (as : List ByteArray) : Bool :=
+  decide (as.length ≤ l.maxSigAnchors) && decide (anchorBytes as ≤ l.maxSigAnchorBytes)
+
+/-- The refusal of anchors beyond the limits. -/
+def anchorsRefusal (l : Limits) (as : List ByteArray) : String :=
+  s!"{as.length} trust anchors of {anchorBytes as} bytes exceed the limits \
+    ({l.maxSigAnchors} anchors, {l.maxSigAnchorBytes} bytes)"
+
 /-! ## Requests and responses -/
 
 /-- **A request** from the client (the GUI) to the worker. The worker holds at most one open
@@ -2119,9 +2624,17 @@ inductive Request where
   (`App.Save.preview`, dated `date`). Answered by `preview` (the update only, or none when no
   saved mark changed) or `error .pageFailed`. -/
   | preview (store : App.Marks.Store) (date : String)
+  /-- Task 14.9: **verify the signatures** of the open document (`Api.verifySignatures` on its
+  bytes) with the trust anchors `anchors` (DER certificates, chosen by the GUI: the user's anchor
+  directory or Keychain export; at most `Limits.maxSigAnchors` of at most
+  `Limits.maxSigAnchorBytes` bytes in all, `anchorsOk`) at the time `now` (seconds since the Unix
+  epoch, the GUI's clock): the worker reads no store, environment or clock. Answered by
+  `sigVerdicts` (the projected verdicts, `WireVerdict.ofVerdict`), `sigNotVerified` (the file
+  does not open strictly: no verdict) or `error .pageFailed` (anchors beyond the limits). -/
+  | verifySigs (anchors : List ByteArray) (now : Int)
   deriving DecidableEq, Inhabited
 
-/-- The payload of each request tag (tag 0 and tags above 15 are invalid). -/
+/-- The payload of each request tag (tag 0 and tags above 16 are invalid). -/
 def RequestP : Nat → Type
   | 1 => ByteArray × Bool
   | 2 => Unit
@@ -2138,6 +2651,7 @@ def RequestP : Nat → Type
   | 13 => App.Marks.Store × String × ByteArray
   | 14 => ByteArray × App.Marks.Store × List Nat × List Nat
   | 15 => App.Marks.Store × String
+  | 16 => List ByteArray × Int
   | _ => Empty
 
 /-- The payload codec of each request tag. -/
@@ -2158,7 +2672,8 @@ def requestCs : (t : Nat) → Codec (RequestP t)
   | 13 => pair store (pair string bytes)
   | 14 => pair bytes (pair store (pair ids ids))
   | 15 => pair store string
-  | t + 16 => reject (t + 16)
+  | 16 => pair (list bytes bytes_ne) int
+  | t + 17 => reject (t + 17)
 
 /-- `Request` as a tagged payload. -/
 def Request.toSig : Request → (t : Nat) × RequestP t
@@ -2177,6 +2692,7 @@ def Request.toSig : Request → (t : Nat) × RequestP t
   | .saveBuild s d v => ⟨13, (s, d, v)⟩
   | .strictCheck b s w g => ⟨14, (b, s, w, g)⟩
   | .preview s d => ⟨15, (s, d)⟩
+  | .verifySigs as t => ⟨16, (as, t)⟩
 
 /-- The inverse of `Request.toSig`. -/
 def Request.ofSig : (t : Nat) × RequestP t → Request
@@ -2196,7 +2712,8 @@ def Request.ofSig : (t : Nat) × RequestP t → Request
   | ⟨13, (s, d, v)⟩ => .saveBuild s d v
   | ⟨14, (b, s, w, g)⟩ => .strictCheck b s w g
   | ⟨15, (s, d)⟩ => .preview s d
-  | ⟨_ + 16, e⟩ => e.elim
+  | ⟨16, (as, t)⟩ => .verifySigs as t
+  | ⟨_ + 17, e⟩ => e.elim
 
 /-- **The request codec**: one tag byte, then the fields. -/
 def request : Codec Request :=
@@ -2275,9 +2792,16 @@ inductive Response where
   /-- Task 13.13b: the preview's update (the preview document is `bytes ++ update`); `none`:
   no saved mark is changed or deleted (`App.Save.preview`'s `none`). -/
   | preview (update : Option ByteArray)
+  /-- Task 14.9: the verdict of each signature field of the open document, in harvest order
+  (`WireVerdict.ofVerdict` of `Api.verifySignatures`; empty: no signature field). -/
+  | sigVerdicts (verdicts : List WireVerdict)
+  /-- Task 14.9: **no verdict** — the document does not open on the strict path, so
+  `Api.verifySignatures` checks none of its signatures; `why` is its error. The shells show the
+  document as "not verified" (`docs/signatures.md`), never as unsigned or invalid. -/
+  | sigNotVerified (why : String)
   deriving DecidableEq, Inhabited
 
-/-- The payload of each response tag (tag 0 and tags above 15 are invalid). -/
+/-- The payload of each response tag (tag 0 and tags above 17 are invalid). -/
 def ResponseP : Nat → Type
   | 1 => Nat × Bool × Bool
   | 2 => String × Rat × Rat × Nat
@@ -2294,6 +2818,8 @@ def ResponseP : Nat → Type
   | 13 => ByteArray × List Nat × List Nat
   | 14 => List App.Marks.Mark
   | 15 => Option ByteArray
+  | 16 => List WireVerdict
+  | 17 => String
   | _ => Empty
 
 /-- The payload codec of each response tag. -/
@@ -2314,7 +2840,9 @@ def responseCs : (t : Nat) → Codec (ResponseP t)
   | 13 => pair bytes (pair ids ids)
   | 14 => list mark mark_ne
   | 15 => option bytes
-  | t + 16 => reject (t + 16)
+  | 16 => list wireVerdict wireVerdict_ne
+  | 17 => string
+  | t + 18 => reject (t + 18)
 
 /-- `Response` as a tagged payload. -/
 def Response.toSig : Response → (t : Nat) × ResponseP t
@@ -2333,6 +2861,8 @@ def Response.toSig : Response → (t : Nat) × ResponseP t
   | .saveUpdate u w g => ⟨13, (u, w, g)⟩
   | .checked ms => ⟨14, ms⟩
   | .preview u => ⟨15, u⟩
+  | .sigVerdicts vs => ⟨16, vs⟩
+  | .sigNotVerified w => ⟨17, w⟩
 
 /-- The inverse of `Response.toSig`. -/
 def Response.ofSig : (t : Nat) × ResponseP t → Response
@@ -2352,7 +2882,9 @@ def Response.ofSig : (t : Nat) × ResponseP t → Response
   | ⟨13, (u, w, g)⟩ => .saveUpdate u w g
   | ⟨14, ms⟩ => .checked ms
   | ⟨15, u⟩ => .preview u
-  | ⟨_ + 16, e⟩ => e.elim
+  | ⟨16, vs⟩ => .sigVerdicts vs
+  | ⟨17, w⟩ => .sigNotVerified w
+  | ⟨_ + 18, e⟩ => e.elim
 
 /-- **The response codec**: one tag byte, then the fields. -/
 def response : Codec Response :=
@@ -2878,6 +3410,211 @@ theorem preview_fits (l : Limits) (u : Option ByteArray)
         optionCs, bytes, ByteArray.size_append, size_single]
       omega
 
+/-! ### Task 14.9: signature verification -/
+
+/-- A number below `2^32` (anything within a frame) is valid. -/
+theorem nat_valid_of_lt32 (n : Nat) (h : n < 2 ^ 32) : nat.valid n = true := by
+  show decide (n < 2 ^ (7 * maxNatBytes)) = true
+  exact decide_eq_true (Nat.lt_of_lt_of_le h
+    (Nat.pow_le_pow_right (by decide) (by decide : 32 ≤ 7 * maxNatBytes)))
+
+/-- Each anchor is at most the anchors' total size. -/
+theorem size_le_anchorBytes : ∀ {as : List ByteArray} {b : ByteArray}, b ∈ as →
+    b.size ≤ anchorBytes as
+  | x :: xs, b, h => by
+    simp only [anchorBytes, List.map_cons, List.sum_cons] at h ⊢
+    rcases List.mem_cons.mp h with rfl | h
+    · omega
+    · have := size_le_anchorBytes (as := xs) h
+      simp only [anchorBytes] at this
+      omega
+
+/-- The items of valid byte strings take at most 20 bytes each beyond their bytes. -/
+theorem encItems_bytes_size_le : ∀ as : List ByteArray, as.all bytes.valid = true →
+    (encItems bytes as).size ≤ 20 * as.length + anchorBytes as
+  | [], _ => by simp [encItems, anchorBytes]
+  | b :: bs, hv => by
+    simp only [List.all_cons, Bool.and_eq_true] at hv
+    have h1 : (nat.enc b.size).size ≤ 20 := nat_size_le b.size hv.1
+    have h2 := encItems_bytes_size_le bs hv.2
+    simp only [nat] at h1
+    simp only [encItems, bytes, ByteArray.size_append, List.length_cons, anchorBytes,
+      List.map_cons, List.sum_cons] at h2 ⊢
+    omega
+
+/-- **`verifySigs` requests fit** (task 14.9): anchors within the limits (`anchorsOk`) and a
+time within the codec's range make a valid request within `requestCap`, whenever the cap leaves
+41 bytes plus 20 per anchor beyond the anchors' bytes (`default_verifySigs_room`). -/
+theorem verifySigs_request_fits (l : Limits) (as : List ByteArray) (t : Int)
+    (ha : anchorsOk l as = true) (ht : int.valid t = true)
+    (hl : l.maxSigAnchorBytes + 20 * l.maxSigAnchors + 41 ≤ requestCap l) :
+    request.valid (.verifySigs as t) = true ∧
+      (request.enc (.verifySigs as t)).size ≤ requestCap l := by
+  have h32 := requestCap_lt l
+  simp only [anchorsOk, Bool.and_eq_true, decide_eq_true_eq] at ha
+  have hall : as.all bytes.valid = true := by
+    rw [List.all_eq_true]
+    intro b hb
+    have := size_le_anchorBytes hb
+    exact nat_valid_of_lt32 _ (by omega)
+  have hlen : nat.valid as.length = true := nat_valid_of_lt32 _ (by omega)
+  have hi := encItems_bytes_size_le as hall
+  have hn := nat_size_le _ hlen
+  simp only [nat] at hn
+  have hts : (int.enc t).size ≤ 20 := nat_size_le (zigzag t) ht
+  refine ⟨?_, ?_⟩
+  · simp only [request, iso, partialIso, sigma, Request.toSig, requestCs, pair, list,
+      Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨by decide, ⟨hlen, hall⟩, ht⟩
+  · simp only [request, iso, partialIso, sigma, Request.toSig, requestCs, pair, list,
+      ByteArray.size_append, size_single]
+    rw [foldl_encItems, ByteArray.size_append]
+    have : 20 * as.length ≤ 20 * l.maxSigAnchors := Nat.mul_le_mul_left 20 ha.1
+    omega
+
+/-- The default limits leave room for the most anchors of the most bytes in one request. -/
+theorem default_verifySigs_room :
+    Limits.default.maxSigAnchorBytes + 20 * Limits.default.maxSigAnchors + 41 ≤
+      requestCap Limits.default := by
+  decide
+
+/-- **Round trip of a `verifySigs` request** (task 14.9): the anchors and the time come back as
+sent. -/
+theorem verifySigs_request_roundtrip (as : List ByteArray) (t : Int)
+    (hv : request.valid (.verifySigs as t) = true) :
+    decodeBody request (request.enc (.verifySigs as t)) = .ok (.verifySigs as t) :=
+  request_roundtrip _ hv
+
+/-- **Framed round trip of a `verifySigs` request** (task 14.9): anchors within the limits need
+no premise on the encoding beyond `verifySigs_request_fits`'s. -/
+theorem verifySigs_request_frame_roundtrip (l : Limits) (as : List ByteArray) (t : Int)
+    (ha : anchorsOk l as = true) (ht : int.valid t = true)
+    (hl : l.maxSigAnchorBytes + 20 * l.maxSigAnchors + 41 ≤ requestCap l) :
+    decodeFrame request (requestCap l) (encodeFrame request (.verifySigs as t)) 0 =
+      .ok (.verifySigs as t) (encodeFrame request (.verifySigs as t)).size :=
+  have h := verifySigs_request_fits l as t ha ht hl
+  request_frame_roundtrip l _ h.1 h.2
+
+/-- **No early `verifySigs`** (task 14.9): a strict prefix of its frame is incomplete. -/
+theorem verifySigs_request_prefix (l : Limits) (as : List ByteArray) (t : Int)
+    (ha : anchorsOk l as = true) (ht : int.valid t = true)
+    (hl : l.maxSigAnchorBytes + 20 * l.maxSigAnchors + 41 ≤ requestCap l) {k : Nat}
+    (hk : k < (encodeFrame request (.verifySigs as t)).size) :
+    decodeFrame request (requestCap l) ((encodeFrame request (.verifySigs as t)).extract 0 k) 0 =
+      .incomplete :=
+  request_prefix l _ (verifySigs_request_fits l as t ha ht hl).2 hk
+
+/-- **Framing of the signature requests** (task 14.9): `verifySigs` between other requests
+decodes back to the list. -/
+theorem sig_request_stream (l : Limits) (as : List ByteArray) (t : Int)
+    (ha : anchorsOk l as = true) (ht : int.valid t = true)
+    (hl : l.maxSigAnchorBytes + 20 * l.maxSigAnchors + 41 ≤ requestCap l) :
+    decodeStream request (requestCap l)
+      (encodeFrames request [.docFacts, .verifySigs as t, .info]) =
+      .ok [.docFacts, .verifySigs as t, .info] := by
+  have h64 := requestCap_ge l
+  have hf := verifySigs_request_fits l as t ha ht hl
+  apply request_stream
+  intro m hm
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+  rcases hm with rfl | rfl | rfl
+  · exact ⟨docFacts_request_valid.1, by rw [docFacts_request_valid.2]; omega⟩
+  · exact hf
+  · exact ⟨rfl, by have : (request.enc .info).size = 1 := rfl; omega⟩
+
+/-- **Round trip of the verdicts** (task 14.9): a valid answer decodes to exactly the verdicts
+sent, every field of every verdict. -/
+theorem sigVerdicts_roundtrip (vs : List WireVerdict)
+    (hv : response.valid (.sigVerdicts vs) = true) :
+    decodeBody response (response.enc (.sigVerdicts vs)) = .ok (.sigVerdicts vs) :=
+  response_roundtrip _ hv
+
+/-- **Framed round trip of the verdicts** (task 14.9), within the response cap (an answer above
+it is sent as a `responseTooLarge` error, `frameResponse`). -/
+theorem sigVerdicts_frame_roundtrip (l : Limits) (vs : List WireVerdict)
+    (hv : response.valid (.sigVerdicts vs) = true)
+    (hs : (response.enc (.sigVerdicts vs)).size ≤ responseCap l) :
+    decodeFrame response (responseCap l) (encodeFrame response (.sigVerdicts vs)) 0 =
+      .ok (.sigVerdicts vs) (encodeFrame response (.sigVerdicts vs)).size :=
+  response_frame_roundtrip l _ hv hs
+
+/-- **No early verdicts** (task 14.9): a strict prefix of a `sigVerdicts` frame is incomplete,
+so the GUI never shows a cut verdict list. -/
+theorem sigVerdicts_prefix (l : Limits) (vs : List WireVerdict)
+    (hs : (response.enc (.sigVerdicts vs)).size ≤ responseCap l) {k : Nat}
+    (hk : k < (encodeFrame response (.sigVerdicts vs)).size) :
+    decodeFrame response (responseCap l) ((encodeFrame response (.sigVerdicts vs)).extract 0 k)
+      0 = .incomplete :=
+  response_prefix l _ hs hk
+
+/-- The size of a `sigNotVerified` answer: the tag, the length, the text's bytes. -/
+theorem sigNotVerified_size (w : String) :
+    (response.enc (.sigNotVerified w)).size = 1 + (encNat w.toUTF8.size).size + w.toUTF8.size := by
+  simp only [response, iso, partialIso, sigma, Response.toSig, responseCs, string, bytes,
+    ByteArray.size_append, size_single]
+  omega
+
+/-- **"Not verified" fits** (task 14.9): the answer of a file without a verdict, with a reason
+of at most the cap less 21 bytes, is valid and within `responseCap`. -/
+theorem sigNotVerified_fits (l : Limits) (w : String) (hw : w.toUTF8.size + 21 ≤ responseCap l) :
+    response.valid (.sigNotVerified w) = true ∧
+      (response.enc (.sigNotVerified w)).size ≤ responseCap l := by
+  have h32 := responseCap_lt l
+  have hv : nat.valid w.toUTF8.size = true := nat_valid_of_lt32 _ (by omega)
+  have hs := nat_size_le _ hv
+  simp only [nat] at hs
+  refine ⟨?_, ?_⟩
+  · simp only [response, iso, partialIso, sigma, Response.toSig, responseCs, string, bytes,
+      Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨by decide, hv⟩
+  · rw [sigNotVerified_size]; omega
+
+/-- **Round trip of "not verified"** (task 14.9): the answer comes back as sent, a message of
+its own — never an empty verdict list (`sigNotVerified_ne`). -/
+theorem sigNotVerified_roundtrip (w : String) (hv : response.valid (.sigNotVerified w) = true) :
+    decodeBody response (response.enc (.sigNotVerified w)) = .ok (.sigNotVerified w) :=
+  response_roundtrip _ hv
+
+/-- **"Not verified" is not a verdict list** (task 14.9): a valid `sigNotVerified` answer never
+decodes as `sigVerdicts` (empty or not), so the shells cannot show such a file as unsigned. -/
+theorem sigNotVerified_ne (w : String) (vs : List WireVerdict)
+    (hv : response.valid (.sigNotVerified w) = true) :
+    decodeBody response (response.enc (.sigNotVerified w)) ≠ .ok (.sigVerdicts vs) := by
+  rw [sigNotVerified_roundtrip w hv]
+  intro h
+  cases h
+
+/-- **Framed round trip of "not verified"** (task 14.9), for a reason within `sigNotVerified_fits`. -/
+theorem sigNotVerified_frame_roundtrip (l : Limits) (w : String)
+    (hw : w.toUTF8.size + 21 ≤ responseCap l) :
+    decodeFrame response (responseCap l) (encodeFrame response (.sigNotVerified w)) 0 =
+      .ok (.sigNotVerified w) (encodeFrame response (.sigNotVerified w)).size :=
+  have h := sigNotVerified_fits l w hw
+  response_frame_roundtrip l _ h.1 h.2
+
+/-- **No early "not verified"** (task 14.9): a strict prefix of its frame is incomplete. -/
+theorem sigNotVerified_prefix (l : Limits) (w : String) (hw : w.toUTF8.size + 21 ≤ responseCap l)
+    {k : Nat} (hk : k < (encodeFrame response (.sigNotVerified w)).size) :
+    decodeFrame response (responseCap l) ((encodeFrame response (.sigNotVerified w)).extract 0 k)
+      0 = .incomplete :=
+  response_prefix l _ (sigNotVerified_fits l w hw).2 hk
+
+/-- **Framing of the signature answers** (task 14.9): verdicts and a "not verified" one after
+the other decode back to the list. -/
+theorem sig_stream (l : Limits) (vs : List WireVerdict) (w : String)
+    (hv : response.valid (.sigVerdicts vs) = true)
+    (hs : (response.enc (.sigVerdicts vs)).size ≤ responseCap l)
+    (hw : w.toUTF8.size + 21 ≤ responseCap l) :
+    decodeStream response (responseCap l)
+      (encodeFrames response [.sigVerdicts vs, .sigNotVerified w]) =
+      .ok [.sigVerdicts vs, .sigNotVerified w] := by
+  apply response_stream
+  intro m hm
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+  rcases hm with rfl | rfl
+  · exact ⟨hv, hs⟩
+  · exact sigNotVerified_fits l w hw
+
 /-! ## Checks -/
 
 /-- The error of a decode result, if any. -/
@@ -2941,7 +3678,7 @@ private def sampleRequests : List Request :=
 -- Malformed payloads are errors: tag 0, unknown tag 9, truncated field, trailing byte, bad UTF-8,
 -- zero denominator, an over-long number, a list count above the bytes left.
 #guard errOf (decodeBody request ⟨#[0]⟩) == some (.badTag 1 0)
-#guard errOf (decodeBody request ⟨#[16]⟩) == some (.badTag 1 16)
+#guard errOf (decodeBody request ⟨#[17]⟩) == some (.badTag 1 17)
 #guard errOf (decodeBody request ⟨#[3]⟩) == some (.truncated 1)
 #guard errOf (decodeBody request ⟨#[2, 0]⟩) == some (.trailing 1)
 #guard errOf (decodeBody request ⟨#[1, 5, 1, 2]⟩) == some (.truncated 2)
@@ -3017,7 +3754,7 @@ private def sampleFacts : DocFacts :=
 -- A rectangle with its corners out of order is refused; a tag beyond the last is refused.
 #guard errOf (decodeBody rect ((pair decimal (pair decimal (pair decimal decimal))).enc
   (⟨2, 0⟩, ⟨0, 0⟩, ⟨1, 0⟩, ⟨1, 0⟩))) == some (.badValue 0)
-#guard errOf (decodeBody response ⟨#[16]⟩) == some (.badTag 1 16)
+#guard errOf (decodeBody response ⟨#[18]⟩) == some (.badTag 1 18)
 #guard errOf (decodeBody request ⟨#[12]⟩) == some (.truncated 1)
 #guard errOf (decodeBody request ⟨#[11, 0]⟩) == some (.trailing 1)
 -- Every strict prefix of a facts frame is incomplete; the facts stream decodes back.
@@ -3099,5 +3836,96 @@ private def sampleStart : StartConfig :=
 -- Out-of-range numbers are not valid (so the worker never sends them).
 #guard !request.valid (.pageInfo (2 ^ 140)) && request.valid (.pageInfo (2 ^ 140 - 1))
 #guard (frameRequest {} (.pageInfo (2 ^ 140))).isNone
+-- Task 14.9: signature verification.
+private def sampleVerdict : WireVerdict :=
+  { fieldName := some ⟨#[0xFE, 0xFF, 0, 83]⟩, page := some 0, subFilter := some "adbe.pkcs7.detached",
+    summary := .validTrailer [.root, .info] 2, byteRange := .ok 100 300 4000,
+    coverage := .ok 1 2 [(3, .changed), (8, .added), (9, .freed)], cms := .ok, digest := .ok,
+    signature := .ok, ess := .absent, keyMatch := .same,
+    chain := some ⟨.trusted, "ok", ["C=DE, CN=Signer ü", "CN=Root"]⟩, revocation := .notChecked,
+    signingTime := some ⟨false, "261205120000Z"⟩, dictTime := some "D:20261205".toUTF8,
+    signer := some "C=DE, CN=Signer ü", signerName := some "Signer ü",
+    warnings := [.sha1Digest, .sha1Certificate 1, .weakRsaKey 0 1024],
+    trailerChanges := [⟨.root, "1 0 R", "11 0 R"⟩, ⟨.info, "absent", "<< >>"⟩], trailing := 0 }
+
+private def sigVariants : List WireVerdict :=
+  [{ sampleVerdict with
+      summary := .notTrusted (some .expired) "certificate 0 has expired",
+      chain := some ⟨.expired, "certificate 0 has expired", []⟩, signerName := none },
+   { sampleVerdict with
+      summary := .invalid "ByteRange: overlap", byteRange := .bad "overlap" "",
+      coverage := .notChecked, cms := .notChecked, digest := .notChecked,
+      signature := .notChecked, ess := .absent, keyMatch := .unknown "not checked", chain := none,
+      signingTime := none, dictTime := none, signer := none, warnings := [], trailerChanges := [] },
+   { sampleVerdict with
+      summary := .unsupported "SubFilter x is not supported",
+      coverage := .bad "prefix-not-strict" "malformed input at byte 7: x",
+      cms := .unsupported "SubFilter x is not supported", digest := .unsupported "md5",
+      signature := .invalid "bad", ess := .mismatch "m", keyMatch := .different },
+   { sampleVerdict with summary := .validWhole, digest := .inSignature, ess := .unsupported "u" },
+   { sampleVerdict with summary := .validChanged 3, digest := .mismatch, ess := .ok },
+   { sampleVerdict with
+      summary := .validUnshown 215, trailing := 215, chain := some ⟨.unsupported, "x", []⟩,
+      cms := .invalid "c", signature := .unsupported "s" },
+   { sampleVerdict with
+      summary := .notTrusted none "no signer certificate", chain := none, fieldName := none,
+      page := none, subFilter := none }]
+
+private def sampleSigAnswers : List Response :=
+  [.sigVerdicts [sampleVerdict], .sigVerdicts [], .sigVerdicts sigVariants,
+   .sigNotVerified "malformed input at byte 0: no %%EOF", .sigNotVerified ""]
+
+private def sampleSigRequests : List Request :=
+  [.verifySigs [] 0, .verifySigs [⟨#[0x30, 0x82, 1, 2]⟩, .empty] 1796731200,
+   .verifySigs [⟨#[1]⟩] (-62135596800)]
+
+#guard sampleSigRequests.all fun m => roundTrip request (requestCap {}) m == some m
+#guard sampleSigAnswers.all fun m => roundTrip response (responseCap {}) m == some m
+#guard streamIs (decodeStream response (responseCap {}) (encodeFrames response sampleSigAnswers))
+  sampleSigAnswers
+#guard streamIs (decodeStream request (requestCap {}) (encodeFrames request sampleSigRequests))
+  sampleSigRequests
+-- "Not verified" is another message than an empty verdict list.
+#guard roundTrip response (responseCap {}) (.sigNotVerified "") != some (.sigVerdicts [])
+-- Every strict prefix of a verdict frame and of a verifySigs frame is incomplete.
+#guard let f := encodeFrame response (sampleSigAnswers[0]?.getD .bye)
+  (List.range f.size).all fun k => match decodeFrame response (responseCap {}) (f.extract 0 k) 0 with
+    | .incomplete => true
+    | _ => false
+#guard let f := encodeFrame request (sampleSigRequests[1]?.getD .quit)
+  (List.range f.size).all fun k => match decodeFrame request (requestCap {}) (f.extract 0 k) 0 with
+    | .incomplete => true
+    | _ => false
+-- Malformed: a verifySigs without its fields, an anchor count above the bytes left, a trailing
+-- byte; a verdict list cut short; a summary tag 7; a container status tag 4; bad UTF-8 in the
+-- reason of "not verified"; an unknown chain status.
+#guard errOf (decodeBody request ⟨#[16]⟩) == some (.truncated 1)
+#guard errOf (decodeBody request ⟨#[16, 100]⟩) == some (.badValue 1)
+#guard errOf (decodeBody request ((request.enc (.verifySigs [] 5)).push 0)) == some (.trailing 3)
+#guard let b := response.enc (.sigVerdicts [sampleVerdict])
+  (decodeBody response (b.extract 0 (b.size - 1))).toOption.isNone
+#guard errOf (decodeBody summary ⟨#[7]⟩) == some (.badTag 1 7)
+#guard errOf (decodeBody cmsStatus ⟨#[4]⟩) == some (.badTag 1 4)
+#guard errOf (decodeBody response ⟨#[17, 2, 0xC3, 0x28]⟩) == some (.badValue 1)
+#guard errOf (decodeBody chainStatus ⟨#[5]⟩) == some (.badValue 0)
+-- The wire texts: the summary, headline, notes, field name, /M and a trailer change.
+#guard sampleVerdict.summaryText == "valid, trailer /Root, /Info and 2 objects changed after signing"
+#guard sampleVerdict.headline ==
+  "valid, trailer /Root, /Info and 2 objects changed after signing; revocation not checked"
+#guard sampleVerdict.notes.take 2 ==
+  ["revocation not checked", "the signing time is the signer's claim (not verified)"]
+#guard sampleVerdict.notes.length == 6
+#guard sampleVerdict.fieldText == some "S" && sampleVerdict.dictTimeText == some "D:20261205"
+#guard (sampleVerdict.trailerChanges.map WireTrailerChange.text) ==
+  ["trailer /Root: 1 0 R → 11 0 R", "trailer /Info: absent → << >>"]
+-- Anchors within the limits; a request with more is refused by `anchorsOk`.
+#guard anchorsOk {} [] && anchorsOk {} (List.replicate 1024 ⟨#[1, 2]⟩) &&
+  !anchorsOk {} (List.replicate 1025 .empty) &&
+  !anchorsOk { maxSigAnchorBytes := 3 } [⟨#[1, 2]⟩, ⟨#[3, 4]⟩] &&
+  anchorsOk { maxSigAnchorBytes := 4 } [⟨#[1, 2]⟩, ⟨#[3, 4]⟩]
+#guard (frameRequest {} (.verifySigs (List.replicate 3 ⟨#[1, 2, 3]⟩) (2 ^ 62))).isSome
+-- The new limits travel through `--limits=`.
+#guard (limitsOfHex? (limitsHex { maxSigAnchors := 7, maxSigAnchorBytes := 9 })).map
+  (fun l => (l.maxSigAnchors, l.maxSigAnchorBytes, l.maxCertBag)) == some (7, 9, 32)
 
 end SafePdf.Shell.Worker.Protocol

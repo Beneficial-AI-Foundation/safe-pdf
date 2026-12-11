@@ -213,6 +213,19 @@ structure Limits where
   signature checks. A larger bag is not searched: the chain is reported `unsupported`
   (`Reason.tooManyCertificates`), not an `Error`. -/
   maxCertBag : Nat := 32
+  /-- **Maximum trust anchors in one `verifySigs` request** (task 14.9,
+  `Shell.Worker.Protocol.anchorsOk`): the shells pass the certificates of the user's anchor
+  directory (or the Keychain export) to the document worker as request data; a request with more
+  is refused by the client before it is sent and by the worker before any is parsed. Chain
+  building costs at most `maxCertChain · (anchors + maxCertBag)` signature checks, so this also
+  bounds the verdict's work. A real anchor set holds a few to a few hundred certificates; the
+  operating systems' whole root stores hold about 150. Not a parse limit: no `LimitKind`. -/
+  maxSigAnchors : Nat := 1024
+  /-- **Maximum total bytes of the trust anchors in one `verifySigs` request** (task 14.9,
+  `Shell.Worker.Protocol.anchorsOk`; the sum of the DER sizes). Default 8 MiB: 1,024 anchors of
+  8 KiB, several times a typical root certificate (1–2 KiB). With `maxSigAnchors` it keeps the
+  request far below `requestCap` (`Protocol.default_verifySigs_room`). No `LimitKind`. -/
+  maxSigAnchorBytes : Nat := 8 <<< 20
   deriving Repr, Inhabited
 
 namespace Limits
