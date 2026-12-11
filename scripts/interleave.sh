@@ -2,7 +2,9 @@
 # The interleave scenario (task 12.3, milestone M12: "an interleaved zoom/search/thumbnail CI
 # scenario stays within published memory ceilings"; docs/viewer.md "Budgets and ceilings").
 # Task 12.3b adds the deep zoom phase: 600 % and then 800 %, each scrolled through the whole
-# document in 12 steps (the zoom is limited to Budget.ceilings.pagePixels per page), and
+# document in 12 steps (since task 16.12 the pages are tiled there: laid out at the real zoom, the
+# visible band drawn as 512-pixel tile photos; before, the zoom was limited to
+# Budget.ceilings.pagePixels per page), and
 # checks the live-photo pool (pages and thumbnails) too.
 # Run from the repo root.
 #   scripts/interleave.sh [--no-build] [--file PDF]
@@ -18,7 +20,7 @@
 #   * the viewer's own report: done, no reservation held at the end (no leak), the pool's peak
 #     under its ceiling, nothing refused, no text request without a reservation, renders made;
 #     the photo pool's peak under its ceiling, every live photo reserved at its size, the deep
-#     zoom phase run and its zoom limited;
+#     zoom phase run with its pages tiled at the real zoom (task 16.12);
 #   * a process above three times its ceiling is killed at once and the run fails.
 # Headless: on macOS the viewer runs in the smoke tests' background mode (never activated,
 # windows hidden; SAFEPDF_SMOKE_BG=1) and the sampler watches the front application: should
@@ -200,18 +202,25 @@ else:
     if n("unreserved") != 0: errs.append("text requests without a reservation: %s" % v.get("unreserved"))
     if n("renders") <= 0: errs.append("no render")
     # Task 12.3b: the live Tk photos (pages, thumbnails) under their pool, every photo with a
-    # reservation of its present size; the deep zoom phase (600 % and 800 %) ran, zoom capped.
+    # reservation of its present size; the deep zoom phase (600 % and 800 %) ran; since 16.12 tiled, not capped.
     if not (0 < n("photo-peak") <= n("photo-ceiling")): errs.append("photo pool peak %s vs ceiling %s" % (v.get("photo-peak"), v.get("photo-ceiling")))
     if n("photo-mismatch") != 0: errs.append("photos and their reservations differ: %s" % v.get("photo-mismatch"))
     if n("deep-zoom-steps") != 24: errs.append("deep zoom steps: %s (expected 24)" % v.get("deep-zoom-steps"))
     if n("zoom-rss-peak-kib") > vmib * 1024: errs.append("viewer RSS in the deep zoom phase (its own reading) %.1f MiB above %d MiB" % (n("zoom-rss-peak-kib") / 1024, vmib))
-    if "zoom limited to" not in v.get("zoom-status", ""): errs.append("the 600-800 %% zoom was not limited: %r" % v.get("zoom-status"))
+    # Task 16.12 (issue #38): the pages are tiled at 600/800 % instead of zoom-limited: every
+    # deep zoom step showed tiles of its tiled current page, at the real zoom.
+    zs = v.get("zoom-status", "")
+    if "zoom limited" in zs or "800%" not in zs: errs.append("the 800 %% status is not the real zoom: %r" % zs)
+    if n("deep-tiled-steps") != 24: errs.append("deep zoom steps with tiles: %s (expected 24)" % v.get("deep-tiled-steps"))
+    if n("tiles-put") <= 0: errs.append("no tile shown")
     print("interleave: pool peak %.1f MiB of %.0f MiB; waits %s, lowered thumbnails %s, search stops %s, renders %s, thumbnails %s, spawns %s, timeouts %s"
           % (n("pool-peak") / 1048576, n("pool-ceiling") / 1048576, v.get("waits"), v.get("degraded"),
              v.get("search-stops"), v.get("renders"), v.get("thumbs-rendered"), v.get("spawns"), v.get("timeouts")))
     print("interleave: photo pool peak %.1f MiB of %.0f MiB; evicted %s, refused %s; deep zoom (600 %%, 800 %%): %s steps, viewer RSS peak there %.1f MiB; %s"
           % (n("photo-peak") / 1048576, n("photo-ceiling") / 1048576, v.get("photo-evicted"), v.get("photo-refused"),
              v.get("deep-zoom-steps"), n("zoom-rss-peak-kib") / 1024, v.get("zoom-status", "").split("; ", 1)[-1]))
+    print("interleave: tiles (16.12): %s deep zoom steps with tiles, at most %s tiles at once, %s put, %s rendered, %s cancelled"
+          % (v.get("deep-tiled-steps"), v.get("deep-tiles-max"), v.get("tiles-put"), v.get("tile-renders"), v.get("tiles-cancelled")))
 for e in errs: print("FAIL: interleave: " + e, file=sys.stderr)
 print("interleave: " + ("FAILED" if errs else "OK"))
 sys.exit(1 if errs else 0)
