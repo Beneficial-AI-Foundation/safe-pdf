@@ -26,7 +26,8 @@ modelled on PDF.js:
   1/64 px/pt, `View.stepInZ`/`stepOutZ`, zoom anchored at the pointer or window centre —
   C2's `View.reanchor`), the view modes (single / continuous / facing / continuous-facing,
   odd/even spreads), page-at-a-time wheel rules, rotation, back/forward history, document
-  open settings (9.r8: every open starts afresh), the 10 Mpx per-page cap (12.3b/c), the
+  open settings (9.r8: every open starts afresh), deep zoom by tiles (16.13: pages above the
+  10 Mpx per-page cap are tiled at the real zoom), the
   budgets and ceilings (12.3), page labels, external-link confirmation.
 * **Selection and marks**: whole-text selection bands (`Select.selBands`), the selection
   bubble, the Highlight pop-over and its five colours, notes with `Marks.noteAnchor`'s
@@ -61,7 +62,7 @@ simply looks pre-glass there.
 | Sidebar (Tk frame, 9.r9 panels) | `NSSplitViewController` with a sidebar item — glass/vibrancy material automatic; a segmented control (SF Symbols) switches thumbnails / outline / attachments / layers; `NSCollectionView` thumbnails, `NSOutlineView` outline; ⌃⌘S and the toolbar toggle animate it |
 | Canvas + scroll bars, Tcl-emulated momentum | `NSScrollView`: native momentum, rubber-banding, responsive scrolling, overlay scrollers; **live magnification** during pinch (bitmap scales in the gesture, sharp re-render at gesture end); the content scrolls edge-to-edge under the toolbar with the 26 **scroll-edge effect** |
 | Blurry-then-sharp swap after zoom | the sharp image **cross-fades** over the scaled one (short `CALayer` transition) — the swap stops being visible |
-| Status line (bottom strip) | no status bar (modern apps have none): page/zoom live in the subtitle; render notes, open-settings notes, "zoom limited to 10 Mpx", errors appear as a **transient glass pill** overlay (bottom centre, fades out); persistent flags (`repaired`, encryption) as a small titlebar accessory; the full-screen identity line stays as its own overlay (12.5 requires it) |
+| Status line (bottom strip) | no status bar (modern apps have none): page/zoom live in the subtitle; render notes, open-settings notes, errors appear (the "zoom limited to 10 Mpx" note is gone since 16.13: deep zoom is tiled) as a **transient glass pill** overlay (bottom centre, fades out); persistent flags (`repaired`, encryption) as a small titlebar accessory; the full-screen identity line stays as its own overlay (12.5 requires it) |
 | Selection fill `#3874f2` at 35 % | the user's **accent colour** at 35 % over the same `Select.selBands` geometry (falls back to the Tk blue for the default accent); I-beam/hand/crosshair via `NSCursor` from `Toolbar.cursorFor` |
 | Selection bubble (Tk window) | a floating glass bar (`NSGlassEffectView`, `NSVisualEffectView` before 26) with SF Symbol buttons; same contents and rules |
 | Highlight pop-over, note popup | `NSPopover` anchored to the button / the mark; the note editor's modes as Tk since Phase 16 (read-only first, Return saves, ⌘Return newline, Escape / ⌘. discard or close; below) |

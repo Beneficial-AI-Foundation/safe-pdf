@@ -287,6 +287,14 @@ def smokeInterleave (st : IO.Ref State) (dir : String) (rounds : Nat := 8) (zoom
       discard <| run [".c", "yview", "moveto", fmtFracFine ((k : Rat) / 12)]
       viewChanged st
       pump 400
+      -- A slow runner (CI) may need longer than the 400 ms for the first tile of a step to
+      -- land: wait for it in 100 ms slices, at most 10 s (the check still needs tiles shown).
+      let mut waited := 0
+      while waited < 100 do
+        let s ← st.get
+        if !(s.isTiled s.page) || s.hasTiles s.page then break
+        pump 100
+        waited := waited + 1
       let s ← st.get
       let rss ← rssNow
       deepSteps := deepSteps + 1

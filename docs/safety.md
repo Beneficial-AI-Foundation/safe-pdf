@@ -324,9 +324,12 @@ security review; those items protect the user even if every current theorem is c
     (`docs/viewer.md`, "Budgets and ceilings").
     *Status (task 12.3b):* the live Tk photos (page photos, thumbnails) are reserved in a
     second pool (352 MiB; a page in view evicts photos of pages not in view, proven to fit
-    afterwards, else is refused with a message; neighbours wait); a page image is capped at
-    10 Mpx, so the interleave scenario's 600–800 % phase stays under the viewer's 1024 MiB
-    (measured 816–931 MiB on macOS; 2.6 GiB before); Save and XFDF export reserve their expected
+    afterwards, else is refused with a message; neighbours wait); a whole-page image is capped at
+    10 Mpx, and since 16.12 a page above it is drawn as 512-pixel tiles of the visible band
+    (each tile ≤ 2²⁰ px, the tiles of one view cut to the photo room: `View.viewTiles_fit`), so
+    the interleave scenario's 600–800 % phase stays under the viewer's 1024 MiB at full
+    resolution (Linux 2026-12-11: 308 MiB with tiles; macOS 816–931 MiB with the old capped zoom;
+    2.6 GiB before 12.3b); Save and XFDF export reserve their expected
     output (original bytes plus the update) in the work pool and are refused cleanly when it
     does not fit; each worker request makes one `Filter.Budget` and threads it through
     everything it decodes (no request spans pages; the budget is deliberately not carried

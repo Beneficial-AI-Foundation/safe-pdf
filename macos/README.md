@@ -187,6 +187,7 @@ a line says otherwise.
 | `safepdf_doc_open_settings` / `safepdf_free_open_settings` | The open settings (`Core.Doc.OpenSettings.read`, `View.modesOf`, `Links.jumpOf`, `Toolbar.zoomChoiceOf`): `/PageLayout` as view modes, `/Direction /R2L`, `/PageMode`, `/NonFullScreenPageMode`, the open destination and its zoom, the viewer preferences, the window title (`/DisplayDocTitle`), and the notes of what was not honoured; 0 / -1 |
 | `safepdf_doc_bytes` | A copy of the bytes the document was opened from (the marks store is created from them); free with `safepdf_free_bytes` |
 | `safepdf_doc_render` | Render a page at `zoom_num/zoom_den` px/pt with an extra clockwise rotation (quarter turns) under a layers state (NULL: default). Worker |
+| `safepdf_doc_render_region` | Render the window (x, y, w, h) of a page's image at that zoom and rotation (task 16.11; a window inside the uncropped page, at most 2²⁰ px), byte-equal to the same crop of `safepdf_doc_render`; the worker keeps the last prepared page, so the tiles of one view prepare once. Same callback, priorities, cancel and deadline. Worker |
 | `safepdf_doc_page_index` | The selection and search index of a page under a layers state. Worker |
 | `safepdf_doc_links` | The links of a page. Worker |
 | `safepdf_doc_outline` | The outline. Worker |
@@ -231,7 +232,9 @@ and `has_stream`. The list also carries `icons` (`safepdf_attachment_icon`: page
 | `safepdf_view_pct_zoom` / `safepdf_view_zoom_pct` | Percentage → quantised zoom at a screen scale, and back (rounded) |
 | `safepdf_view_step_in` / `safepdf_view_step_out` | Zoom In / Out on the effective zoom: 1 with the step, 0 at the end of the range (theorems `stepInZ_gt`, `stepOutZ_lt`) |
 | `safepdf_view_fit_zoom` | The zoom fitting a box into a canvas less the margin (width only optional), quantised, in [1/16, 8] |
-| `safepdf_view_cap_zoom` | A zoom lowered so the page image has at most N pixels (`View.capZoom`), with whether it was lowered |
+| `safepdf_view_cap_zoom` | A zoom lowered so the page image has at most N pixels (`View.capZoom`), with whether it was lowered; since 16.13 the layout no longer lowers the zoom (deep zoom is tiled) |
+| `safepdf_view_tiling` | Whether a page at a zoom is tiled (its whole image above N pixels, `View.tiled`), its uncropped image size, the backdrop zoom (`View.backdropZoom`) and the tile side (task 16.10) |
+| `safepdf_view_tiles` | The 512-pixel grid tiles of a page image that meet a band (viewport minus the page's place) plus a ring, visible first, clipped to the page (`View.tilesFor`: inside, covering, disjoint, bounded count); returns the total, writes at most `max` (task 16.10) |
 | `safepdf_view_pixel_size` | Screen and rendered pixel sizes of a box at a zoom, and whether the renderer crops it |
 | `safepdf_view_rotation` | Quarter-turn steps and the displayed size of a box at a rotation |
 | `safepdf_view_reanchor` | Where the page point shown at `q` lies after a zoom / rotation change (C2; theorem `reanchor_self`) |

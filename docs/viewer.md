@@ -51,10 +51,13 @@ never compile the shim or link Tk (the shim is a custom `target` attached only t
   (Ctrl+wheel) or at the window centre (keys, toolbar) is computed with `Geom.toPage` before
   the change and put back under the same window position with `Geom.toScreen` after it
   (C2; `View.reanchor`). Window resizes re-render in the fit modes (debounced 100 ms).
-* **Huge zooms are bounded**: a page image above `Budget.Ceilings.pagePixels` (10 Mpx = 40 MiB
-  RGBA since task 12.3b; `View.maxViewPixels`, 2²⁶ px, before) gets a smaller zoom ("zoom
-  limited to 10 Mpx per page" in the status line; "Budgets and ceilings"); a side above `Limits.maxPageSide`
-  (16384) is cropped by the renderer ("cropped" in the status line).
+* **Deep zoom is tiled** (task 16.12, issue #38): a page whose whole image would exceed
+  `Budget.Ceilings.pagePixels` (10 Mpx = 40 MiB RGBA) is laid out at the real zoom and drawn as
+  512-pixel tile photos of the visible band plus a one-tile ring (`View.tilesFor`,
+  `View.viewTiles`), each rendered by the worker's region request from one prepared page and
+  byte-equal to the same crop of the whole render (suite `region-render`). Until 16.12 such a
+  zoom was lowered ("zoom limited to 10 Mpx per page", 12.3b). An untiled page whose side is above
+  `Limits.maxPageSide` (16384) is cropped by the renderer ("cropped" in the status line).
 * **Rotation**: view rotation in 90° steps, combined with each page's `/Rotate`; the window
   centre's page point stays at the centre.
 * **Scrolling** in the single-page view (and the facing view; not the default since 9.r1) is page-at-a-time: the canvas
@@ -584,8 +587,8 @@ starts).
   Zoom, Page Fit, Page Width) use the page's size in the single and continuous modes and twice
   its width (and the window less the 10 px gap) in the facing modes, as PDF.js does
   (`View.fitBox`, `#pageWidthScaleFactor` 2), so every spread of a paper shows at the same zoom;
-  Automatic Zoom still asks whether the page itself is portrait. Each page is capped at
-  `Budget.Ceilings.pagePixels` separately. A new layout is computed when the document, mode, zoom,
+  Automatic Zoom still asks whether the page itself is portrait. Each page above
+  `Budget.Ceilings.pagePixels` is tiled separately (16.12). A new layout is computed when the document, mode, zoom,
   rotation, window size or (page scroll mode) the spread shown changes — never by scrolling in
   the continuous modes; there it keeps the view's place in the current page.
 * **Current page**: in the continuous modes the page under the window centre
@@ -755,7 +758,8 @@ process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confin
 | Estimate of one image in flight | `8·w·h` bytes (`workBytes`: the reply frame and the decoded image; `4·w·h` in 12.3; the largest page is 80 MiB and always fits: `page_fits_pool`) | `Pool.admit` |
 | Estimate of one text or links request | **2 MiB** (`textBytes`) | `Pool.admit` |
 | Estimate of one Save / XFDF export | the original bytes plus a bound on the update (`Save.outputEstimate`) / twice a bound on the XFDF text (`Xfdf.exportEstimate`, `#guard`ed against `toXfdf`) | `Pool.admit` (`Op.output`; room: the whole pool) |
-| One page image in the view | **10 Mpx** (`pagePixels`; 2²⁶ px before 12.3b): a larger zoom is lowered with a status note | `Viewer.viewParamsAt` (`View.capZoom`) |
+| One whole-page image in the view | **10 Mpx** (`pagePixels`; 2²⁶ px before 12.3b): a page above it is tiled (16.12; until then the zoom was lowered with a status note) | `View.tiled`, `Viewer.viewParamsAt` |
+| Tiles of one view | 512 × 512 px each (`View.tileSide`; a region request is at most 2²⁰ px, `Region.maxRegionPixels`); the visible tiles plus a one-tile ring, the ring cut to the photo room left (`View.viewTiles`; a band ≤ 4096 × 2048 with its ring fits the page photos' 320 MiB: `tiles_fit_photos`) | `View.viewTiles_fit`, the photo pool |
 | Live Tk photos (page photos on the canvas, thumbnails) | **352 MiB** (`photoPoolBytes`), of which page photos leave **32 MiB** to thumbnails (`thumbReserve`); a photo is estimated at `16·w·h` (`photoBytes`) | a second `Budget.Pool` (`Pool.admitPhoto`, `makeRoom_fits`, `two_pages_fit_photos`, `thumbs_fit_reserve`) |
 | Render cache | **96 MiB** (`cacheBytes`; 256 MiB until 12.3b) / 64 entries | `View.Cache` |
 | The viewer's plan | base 160 MiB (`baseBytes`) + work pool + photo pool + cache = 800 MiB ≤ 1024 MiB | `plan_fits` (`decide`) |
@@ -812,6 +816,16 @@ process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confin
   limited to 10 Mpx per page` (a deliberate trade: PDF.js renders larger zooms at a lower
   resolution and stretches the canvas; Tk photos cannot be stretched without a copy of the
   full size).
+* **Tiles instead of the cap (16.8–16.12, issue #38, 2026-12-10).** The cap now decides only
+  whether a page is drawn whole or in tiles. A tiled page is laid out at the real zoom; the Tk
+  viewer shows its white frame and puts 512-pixel tile photos over it as they arrive (the macOS
+  app draws the capped whole-page image scaled up under them). Tiles come from the worker's
+  `renderRegion` request: the worker keeps the last prepared page (`answer_cache_transparent`:
+  the cache never changes a reply), and an item whose pixel bound misses the window is skipped,
+  so a 512² tile at 800 % costs ~2 ms after a ~70 ms preparation. Tiles are requested at
+  worker priority 1 (visible) and 2 (ring), never 0 (a newer priority-0 request preempts the
+  running one, losing the prepared page), and cancelled only while queued. Measured on Linux
+  (Xvfb, arXiv 1706.03762 at 800 %): 9 visible tiles sharp in 115–260 ms.
 * **Reply frames (12.3b).** The client reads a reply of up to `Client.presizeMax` (a page at
   the pixel cap plus 1 MiB) into one buffer of its announced size (`readFrameSized`), instead
   of growing it by appending (which briefly held up to three times the frame); a longer frame
@@ -872,7 +886,11 @@ process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confin
   pool peak 156 MiB of 192, 920 waits (a page at the cap takes most of the pool, so the
   neighbours' renders wait), photo pool peak 315 MiB of 352, nothing evicted or refused; zoom
   shown at 344 % ("zoom limited to 10 Mpx per page"). Before 12.3b the same phase peaked at
-  2.6 GiB (viewer) and 1.2 GiB (a worker).
+  2.6 GiB (viewer) and 1.2 GiB (a worker). With tiles (16.12; Linux, Xvfb, 2026-12-11, the
+  Transformer paper): viewer peak 308 MiB (246 MiB in the deep phase), 18 workers, worker peak
+  120 MiB, work pool peak 60 MiB of 192, photo pool peak 173 MiB of 352, nothing evicted or
+  refused; 24 deep-zoom steps at the real 600/800 % with tiles, at most 25 tiles at once, 503
+  tiles rendered.
 
 ## Highlights and notes (9.4)
 
