@@ -38,11 +38,11 @@ no panics, no `sorry` — and the properties are machine-checked theorems, not g
 | Property | Status today | Key evidence |
 |---|---|---|
 | S1 memory safety | holds | Lean type system; CI hygiene guard; axiom audit (`propext`/`Classical.choice`/`Quot.sound` only) |
-| S2 totality on **any** input | **proven** | `loadChain_terminates` (no fuel); xref `/Prev` cycles, cyclic `/Length`, self-containing object streams, `/Kids` cycles all rejected with `Error.cycle` in < 0.01 ms (M2) |
+| S2 totality on **any** input | **proven** | `loadChain_terminates` (no fuel); xref `/Prev` cycles, cyclic `/Length`, self-containing object streams, `/Kids` cycles all rejected with `Error.cycle` in < 0.01 ms (M2). Termination is Lean's acceptance of each definition (`loadChain_terminates` is a marker of it). The cycle-rejection theorems (`loadChain_cycle_rejected`, `openDoc_cycle_error`, `walk_shared_error`) are stated for the readers without the decode budget; the viewer runs their budgeted twins (`loadChainB`, `ofSession`), where rejection is by the same checks in the code and by tests, not by theorem (§5, proof gap 5) |
 | S3 resource bounds | **proven**, per operation | decode output + work bounds (`decodeStream_size_le`, `flateDecodeW_steps_le`), a decode budget threaded through the open, ops/page bounds; 74 decompression-bomb cases rejected with `limitExceeded` (M3). Each per-page API call starts a **fresh** budget, so repeated calls (concurrent renders, thumbnails) multiply it; since 12.3 the viewer's work in flight is reserved in one pool and a search shares one allowance, and the worker has OS memory/CPU fences; since 12.3b the live Tk photos have their own pool, Save and XFDF export reserve their output, a page image is capped at 10 Mpx and each worker request has one decode budget (§5 item 0c) |
 | S4 no ambient authority | holds | the core's type contains no `IO` — compiler-checked |
 | S5 unverified-code isolation | holds (vacuously strong) | no FFI decoders at all: even JPEG is pure Lean in `Quarantine/`, held to core hygiene rules — a source-code boundary, not a process one: everything runs in the viewer process (§5) |
-| S6 unambiguity | **proven** | one winner per object id across incremental updates, newest-revision-wins (`Spec.Unambiguous`) — the *ambiguity* half of shadow attacks: it settles which revision we display; signatures and other viewers' precedence rules are out of scope |
+| S6 unambiguity | **proven** | one winner per object id across incremental updates, newest-revision-wins (`Spec.Unambiguous`) — the *ambiguity* half of shadow attacks: it settles which revision we display; signatures and other viewers' precedence rules are out of scope. Proven for the reference lookup over the chain reader without the decode budget, not for the budgeted reader the viewer runs (§5, proof gap 5) |
 | S7 local, visible failure | holds | structured `Error` values; page-local failure; `repaired` flag |
 | S8 never modify in place | holds | explicit save emits `bytes ++ update` to a new file (or atomic temp+rename after the user confirms); the original bytes are a prefix |
 | C2/C3/C6 text & geometry | **proven**, scoped | coordinate round-trips, glyph provenance; C6 (`pageText_glyphs`, stated for page content with annotations off) ties extracted glyphs to the same interpreter pass that renders — a *provenance* theorem: invisible text (`Tr 3`, OCR layers) is kept by default (`includeInvisible`), so search and copy can surface text not visible on the page |
@@ -351,6 +351,17 @@ security review; those items protect the user even if every current theorem is c
    implementation as differential oracle in CI.
 4. **Reading-order heuristic**: keep tested (there is no spec for "reading order"), but pin
    it with property tests (monotonicity lemmas partly exist via C3).
+5. **The budgeted readers at the default limits** — the cycle-rejection and
+   newest-revision-wins theorems (`loadChain_cycle_rejected`, `openDoc_cycle_error`,
+   `walk_shared_error`, `resolveEntry_eq_some_iff`) are stated for the readers without the
+   decode budget. The viewer runs the budgeted twins (`loadChainB`, `ofSession`), which make
+   the same checks in the same order. The bridges between the two do not apply at the default
+   limits: `loadChainB_eq` needs `maxRevisions · decodeAllowance` of budget (about 9 TiB)
+   and `ofSession_eq` needs one `decodeAllowance` (about 2.25 GiB) left at the end, against a
+   total of 1 GiB. So on the viewer's path these properties rest on the code and on the
+   adversarial fixtures. Closing the gap needs a one-way bridge (a budgeted success is the
+   unbudgeted result), which in turn needs, for each byte filter, that lowering the output
+   cap never changes a successful result.
 
 ### Shrink the trusted computing base
 5. **External proof checking in CI**: re-check the whole development with an independent

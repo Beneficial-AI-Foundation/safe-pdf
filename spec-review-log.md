@@ -34,5 +34,53 @@ documents.
 * `README.md` capabilities bullet: same change. Not named in the review; found by searching
   for the claim.
 
-**Not changed:** the Lean theorems, `scripts/axioms.lean`, `Plan.md`, `progress.md`. No build
-needed (documents only); `specs.csv` still parses with four columns in every row.
+**Not changed:** the Lean theorems, `scripts/axioms.lean`, `Plan.md`, `progress.md`.
+`specs.csv` still parses with four columns in every row. Gate passed; commit `5a9650a`.
+
+## Group 2: chain and page-tree theorems (2026-12-11)
+
+`loadChain_cycle_rejected`, `openDoc_cycle_error`, `walk_shared_error`,
+`resolveEntry_eq_some_iff`, `loadChain_terminates`, and the gap "budgeted readers are unproved
+at the default limits".
+
+**Review verdict:** CHANGE LEAN SPEC, all five. The theorems are about the readers without the
+decode budget (`loadChain`, `walk`, `openDoc`); the viewer runs the budgeted twins
+(`loadChainB`, `walkB`, `ofSession`), and the bridges between them need more budget than the
+defaults give. `loadChain_terminates` is `∃ r, f x = r`, true of any function.
+`resolveEntry` is a spec-side definition. The `walk_shared_error` docstring claims a case its
+hypothesis excludes.
+
+**Assessment:** main finding accepted. Checked: `Api` opens through `ofSession` and
+`loadChainB`; `loadChainB_eq` needs `maxRevisions · decodeAllowance`, at least
+4096 · 9 · 256 MiB (about 9 TiB); `ofSession_eq` needs one `decodeAllowance`, at least
+2.25 GiB, left at the end; the default total is 1 GiB. The review's "about 2.25 GiB" is the
+page-tree figure; the chain bridge needs 4096 times more. Practical risk judged low: `stepB`
+has the same visited-offset check as `step`, and the cycle fixtures are rejected in tests.
+For `loadChain_terminates` the csv already called the theorem a marker; a real bound exists
+(`loadChainCounted_calls_le`). One correction to the review: the unbudgeted `loadChain` is
+not unused by shipped code; the save path's re-open check (`Write/Incremental.lean`) and the
+inspector's xref view call it.
+
+**Decision (human):** wording only. No proof task for the one-way bridge.
+
+**Fixes:**
+
+* `specs.csv`, the five rows: each now says the statement is about the reader without the
+  decoded-bytes budget, that the viewer runs a budgeted twin with the same checks, and that
+  the proved link does not apply at the default limits. The `loadChain_terminates` row also
+  mentions the separate proved work bound.
+* `docs/safety.md`: rows S2 and S6 carry the caveat; new item 5 under "Close the stated proof
+  gaps" states the gap, the numbers and what closing it would need.
+* `docs/comparison.md` (rows S2, S6) and `docs/safedocs-comparison.md` (termination row):
+  same caveat, pointing to safety.md.
+* Docstrings: `walk_shared_error` (`Spec/Doc.lean`) no longer claims the
+  one-parent-lists-it-twice case; `loadChainB_eq` (`Core/Xref/Chain.lean`) and `ofSession_eq`
+  (`Core/Doc.lean`) say their hypotheses hold for no input at `Limits.default`.
+
+**Left open (by decision):** no theorem on the viewer's path for cycle rejection or
+newest-revision-wins. The review's `sorry` statements (`loadChainB_cycle_rejected`,
+`ofSession_cycle_error`, `walkB_shared_error`) and its proved `openBytes_lookup_newest` were
+not added. Closing the gap needs, for each byte filter, that lowering the output cap never
+changes a successful result; no such lemma exists.
+
+**Not changed:** theorem statements, `scripts/axioms.lean`, `Plan.md`, `progress.md`.
