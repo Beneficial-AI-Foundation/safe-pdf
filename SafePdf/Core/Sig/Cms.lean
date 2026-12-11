@@ -83,7 +83,10 @@ DER layer); INTEGERs read as numbers are bounded in length first (`maxIntBytes`,
 modulus bound; salt length two bytes), so no huge number is ever built (`Der.Node.natVal`
 is quadratic in the length); OIDs are compared in place and rendered only up to
 `maxOidTextBytes`; every list walked is part of the bounded DER tree; the hashes are linear
-in the ByteRange size. One signature is checked, and `Rsa.checkKey` caps the public exponent
+in the ByteRange size. The entry points come in two forms: `verify` over the ByteRange
+bytes, and `verifyDigests` over their digests (`ContentDigests`, task 14.18), so the verdict
+can hash the two ranges in place; `verify` is `verifyDigests` with `coveredDigests`
+(`verify_eq`). One signature is checked, and `Rsa.checkKey` caps the public exponent
 at 64 bits (task 14.17), so a hostile key costs milliseconds. The bag is located but no
 signature in it is checked here, so its size costs only its (bounded) bytes; chain building
 over it is capped by `Limits.maxCertBag` (`X509.buildChain`, task 14.17).
@@ -739,12 +742,27 @@ def malformed {α : Type} : Except String α → Except CmsError α
   | .ok a => .ok a
   | .error w => .error (.malformed w)
 
-/-- **Verifies a CMS signature** (`adbe.pkcs7.detached`, `ETSI.CAdES.detached`,
-`adbe.pkcs7.sha1`): `contents` is the decoded `/Contents` string, `covered` the ByteRange
-bytes. Structural refusals are `CmsError`s; otherwise the result records the digest,
-signature and ESS outcomes with the signer certificate and the bag. -/
-def verifyCms (lim : Limits) (sf : SubFilter) (contents covered : ByteArray) :
-    Except CmsError CmsResult := do
+/-- **The digests of the signed content** (task 14.18): `dig h` is the digest under hash `h`
+of the ByteRange bytes. The verifiers below take this function instead of the bytes, so a
+caller can hash the two ranges in place (`Verify.rangeDigests`); `coveredDigests` computes it
+from a copy. Each verification asks for at most the digests it needs (one for CMS, two for
+`adbe.pkcs7.sha1`, up to four for `adbe.x509.rsa_sha1`). -/
+abbrev ContentDigests := HashAlg → ByteArray
+
+/-- The digests of the bytes `covered` (the registry's functions; SHA-224, which has no
+registry entry, never asked for, is empty). -/
+def coveredDigests (covered : ByteArray) : ContentDigests := fun h =>
+  match digestOfHash h with
+  | some d => d.hash covered
+  | none => ByteArray.empty
+
+/-- **Verifies a CMS signature from the content's digests** (`adbe.pkcs7.detached`,
+`ETSI.CAdES.detached`, `adbe.pkcs7.sha1`): `contents` is the decoded `/Contents` string, `dig`
+the digests of the ByteRange bytes (`ContentDigests`). Structural refusals are `CmsError`s;
+otherwise the result records the digest, signature and ESS outcomes with the signer
+certificate and the bag. -/
+def verifyCmsDigests (lim : Limits) (sf : SubFilter) (contents : ByteArray)
+    (dig : ContentDigests) : Except CmsError CmsResult := do
   let b := contents
   if sf == .x509RsaSha1 then
     throw (.profile "adbe.x509.rsa_sha1 is not CMS (use verifyX509RsaSha1)")
@@ -828,11 +846,15 @@ def verifyCms (lim : Limits) (sf : SubFilter) (contents covered : ByteArray) :
       throw (.profile "ETSI.CAdES.detached without ESS signing-certificate(-v2)")
   let ess := essBoth (match attrs.ess1 with | some v => essOne b false v signer | none => .absent)
     (match attrs.ess2 with | some v => essOne b true v signer | none => .absent)
-  -- The content and its digests
-  let content := match eContent with
-    | some e => if sf == .pkcs7Sha1 then e.content b else covered
-    | none => covered
-  let contentOk := sf != .pkcs7Sha1 || bytesEq content (Crypt.Sha1.sha1 covered)
+  -- The content and its digests: the ByteRange bytes (digests `dig`), except for
+  -- `adbe.pkcs7.sha1`, whose content is the encapsulated one, which must be the SHA-1 of the
+  -- ByteRange bytes.
+  let encap : Option ByteArray := match eContent with
+    | some e => if sf == .pkcs7Sha1 then some (e.content b) else none
+    | none => none
+  let contentOk := sf != .pkcs7Sha1 || (match encap with
+    | some c => bytesEq c (dig .sha1)
+    | none => false)
   let base : CmsResult := {
     subFilter := sf, version, digestAlg := none, digestWeak := sf == .pkcs7Sha1,
     digest := .unsupported "", signature := .unsupported "", ess,
@@ -845,7 +867,9 @@ def verifyCms (lim : Limits) (sf : SubFilter) (contents covered : ByteArray) :
     let some dh := hashOfDigest d
       | let w := s!"unsupported digest algorithm {d.name}"
         return { base with digest := .unsupported w, signature := .unsupported w }
-    let contentDigest := d.hash content
+    let contentDigest := match encap with
+      | some c => d.hash c
+      | none => dig dh
     let (digest, msgDigest) ← match attrsN, attrs.messageDigest with
       | some a, some md =>
         let some input := retagSet b a | throw (.malformed "signed attributes not constructed")
@@ -860,25 +884,25 @@ def verifyCms (lim : Limits) (sf : SubFilter) (contents covered : ByteArray) :
 
 /-- `adbe.x509.rsa_sha1`: tries the registered digests in order (SHA-1 first) by strict
 PKCS#1 v1.5 re-encoding; the first that matches wins; a key or length failure ends the
-search with that failure. -/
-def x509Try (k : PublicKey) (covered sig : ByteArray) :
+search with that failure. `dig` gives the digests of the signed bytes. -/
+def x509Try (k : PublicKey) (dig : ContentDigests) (sig : ByteArray) :
     List DigestAlg → Option DigestAlg × SigCheck
   | [] => (none, .invalid "the PKCS#1 signature matches no supported digest of the signed bytes")
   | d :: ds =>
     match hashOfDigest d with
-    | none => x509Try k covered sig ds
+    | none => x509Try k dig sig ds
     | some h =>
-      match Crypt.Rsa.verifyPkcs1v15Digest k h (d.hash covered) sig with
+      match Crypt.Rsa.verifyPkcs1v15Digest k h (dig h) sig with
       | .ok () => (some d, .ok)
-      | .error .invalid => x509Try k covered sig ds
+      | .error .invalid => x509Try k dig sig ds
       | .error f => (some d, ofRsa (.error f))
 
-/-- **Verifies an `adbe.x509.rsa_sha1` signature** (ISO 32000-1 §12.8.3.2): `contents` is the
-decoded `/Contents` (a DER OCTET STRING holding the PKCS#1 v1.5 signature, zero padding
-allowed), `certs` the `/Cert` strings (the first is the signer's), `covered` the ByteRange
-bytes. -/
-def verifyX509RsaSha1 (lim : Limits) (contents : ByteArray) (certs : List ByteArray)
-    (covered : ByteArray) : Except CmsError CmsResult := do
+/-- **Verifies an `adbe.x509.rsa_sha1` signature from the content's digests** (ISO 32000-1
+§12.8.3.2): `contents` is the decoded `/Contents` (a DER OCTET STRING holding the PKCS#1 v1.5
+signature, zero padding allowed), `certs` the `/Cert` strings (the first is the signer's),
+`dig` the digests of the ByteRange bytes. -/
+def verifyX509RsaSha1Digests (lim : Limits) (contents : ByteArray) (certs : List ByteArray)
+    (dig : ContentDigests) : Except CmsError CmsResult := do
   let root ← parseContents lim contents
   if root.id != 0x04 then throw (.malformed "adbe.x509.rsa_sha1: /Contents is not an OCTET STRING")
   let sig := root.content contents
@@ -887,7 +911,7 @@ def verifyX509RsaSha1 (lim : Limits) (contents : ByteArray) (certs : List ByteAr
   let some c := certRef lim cb cn | throw (.malformed "/Cert is not a certificate")
   let (d, signature) : Option DigestAlg × SigCheck := match parseSpki lim cb c.spki with
     | .error w => (none, .unsupported w)
-    | .ok (.rsa k false) => x509Try k covered sig Crypt.digestRegistry
+    | .ok (.rsa k false) => x509Try k dig sig Crypt.digestRegistry
     | .ok _ => (none, .unsupported "adbe.x509.rsa_sha1 with a key that is not rsaEncryption")
   return {
     subFilter := .x509RsaSha1, version := 0, digestAlg := d.map DigestAlg.name,
@@ -896,13 +920,50 @@ def verifyX509RsaSha1 (lim : Limits) (contents : ByteArray) (certs : List ByteAr
     signerKey := c.spki.raw cb, certs,
     crls := false }
 
+/-- **Verifies a CMS signature** (`adbe.pkcs7.detached`, `ETSI.CAdES.detached`,
+`adbe.pkcs7.sha1`): `contents` is the decoded `/Contents` string, `covered` the ByteRange
+bytes (`verifyCmsDigests` with their digests). -/
+def verifyCms (lim : Limits) (sf : SubFilter) (contents covered : ByteArray) :
+    Except CmsError CmsResult :=
+  verifyCmsDigests lim sf contents (coveredDigests covered)
+
+/-- **Verifies an `adbe.x509.rsa_sha1` signature** (ISO 32000-1 §12.8.3.2): `covered` is the
+ByteRange bytes (`verifyX509RsaSha1Digests` with their digests). -/
+def verifyX509RsaSha1 (lim : Limits) (contents : ByteArray) (certs : List ByteArray)
+    (covered : ByteArray) : Except CmsError CmsResult :=
+  verifyX509RsaSha1Digests lim contents certs (coveredDigests covered)
+
+/-- **Verifies one PDF signature from the content's digests** (task 14.18) by SubFilter:
+`verifyX509RsaSha1Digests` for `adbe.x509.rsa_sha1` (with the `/Cert` strings),
+`verifyCmsDigests` for the others (`certs` unused). `dig` gives the digests of the ByteRange
+bytes; a caller can compute them without copying the bytes (`Verify.rangeDigests`). -/
+def verifyDigests (lim : Limits) (sf : SubFilter) (contents : ByteArray)
+    (certs : List ByteArray) (dig : ContentDigests) : Except CmsError CmsResult :=
+  match sf with
+  | .x509RsaSha1 => verifyX509RsaSha1Digests lim contents certs dig
+  | _ => verifyCmsDigests lim sf contents dig
+
 /-- **Verifies one PDF signature** by SubFilter: `verifyX509RsaSha1` for `adbe.x509.rsa_sha1`
-(with the `/Cert` strings), `verifyCms` for the others (`certs` unused). -/
+(with the `/Cert` strings), `verifyCms` for the others (`certs` unused); `covered` is the
+ByteRange bytes. This is `verifyDigests` with their digests (`verify_eq`). -/
 def verify (lim : Limits) (sf : SubFilter) (contents : ByteArray) (certs : List ByteArray)
     (covered : ByteArray) : Except CmsError CmsResult :=
-  match sf with
-  | .x509RsaSha1 => verifyX509RsaSha1 lim contents certs covered
-  | _ => verifyCms lim sf contents covered
+  verifyDigests lim sf contents certs (coveredDigests covered)
+
+/-- `verify` is `verifyDigests` over the digests of the covered bytes. -/
+theorem verify_eq (lim : Limits) (sf : SubFilter) (contents : ByteArray)
+    (certs : List ByteArray) (covered : ByteArray) :
+    verify lim sf contents certs covered =
+      verifyDigests lim sf contents certs (coveredDigests covered) := rfl
+
+/-- `verify` by SubFilter, as before task 14.18: `verifyX509RsaSha1` for
+`adbe.x509.rsa_sha1`, `verifyCms` for the others. -/
+theorem verify_bySubFilter (lim : Limits) (sf : SubFilter) (contents : ByteArray)
+    (certs : List ByteArray) (covered : ByteArray) :
+    verify lim sf contents certs covered = match sf with
+      | .x509RsaSha1 => verifyX509RsaSha1 lim contents certs covered
+      | _ => verifyCms lim sf contents covered := by
+  cases sf <;> rfl
 
 /-! ## Theorems -/
 
