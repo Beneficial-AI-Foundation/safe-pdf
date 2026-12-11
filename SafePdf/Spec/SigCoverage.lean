@@ -3,7 +3,7 @@ import SafePdf.Spec.WritePrefix
 import SafePdf.Spec.PrefixStableRev
 
 /-!
-# The signature coverage theorem (tasks 14.7, 14.15)
+# The signature coverage theorem (tasks 14.7, 14.15, 14.19, 14.20)
 
 Plan.md §6 Phase 14 ("ByteRange + the coverage theorem (the payoff)": the signature covers
 revisions 0..i, and the object-level differences between revision i and the displayed
@@ -47,6 +47,25 @@ interpretation across incremental updates); ISO 32000-2 §12.8.1, §7.5.6. The c
   the whole file's restricted to the prefix (`PrefixStableRev.loadChain_prefix_iff`, from the
   read-window lemmas: every lexer, object, table and xref-stream parse depends only on the
   bytes below its frontier).
+
+* **Theorem (3), the displayed document is the signed one** (task 14.19; `mem_trailerChanges`,
+  `trailerChanges_eq_nil_iff`, `root_eq_of_trailerChanges`, `catalog_unchanged`, `reach_iff`,
+  `same_view`): the trailer change list is exactly the compared entries (`/Root`, `/Encrypt`,
+  `/Info`) whose value differs. With none, the displayed `/Root` is the signed one; if moreover
+  no object reachable from the displayed catalog (`Reach`: the `/Root`, then every reference in
+  a reachable object's fetched body) is listed in `sigCoverage`, the same objects are reachable
+  in both documents and each fetches identically — the root swap of `sig-shadow-root-swap.pdf`
+  (a second document already in the signed revision, selected only by a new `/Root`) is always
+  reported.
+* **Theorem (4), the file ends at the covered prefix** (task 14.20; `allWhiteFrom_iff`,
+  `trailingBytes_eq_zero_iff`, `checkField_coverage`, `verifyCoverage_whole`): `trailingBytes`
+  is `0` iff every byte from the covered end on is whitespace. A report covering every section
+  with no object change, no trailer change and no trailing bytes has a prefix that loads as the
+  file's whole chain and opens as a document with the same section, root, trailer entries,
+  reachable objects and fetches as the displayed one, and the file ends at the prefix up to
+  whitespace (`Verify.verifySignatures_whole` lifts this to the verdict "covers the whole
+  document"). The prefix is `prefixOf` (the input itself when it is the whole file, no copy;
+  `prefixOf_eq`); `coverageOf` is `coverageDoc` followed by `sigCoverage` (`coverageOf_eq_ok`).
 
 **What is not derived, recorded.** The row asks that the covered prefix parse strictly as
 revisions 0..i *whenever* the whole file parses strictly and the ByteRange ends at a revision
@@ -324,6 +343,67 @@ theorem extract_of_extends {P bytes : ByteArray} (h : PrefixStable.Extends P byt
       ByteArray.getElem_extract]
     simpa using this
 
+/-- The covered prefix `prefixOf bytes e` (the input itself when `e` is its size) is
+`bytes.extract 0 e`. -/
+theorem prefixOf_eq (bytes : ByteArray) (e : Nat) : prefixOf bytes e = bytes.extract 0 e := by
+  unfold prefixOf
+  split
+  · rename_i h
+    subst h
+    exact ByteArray.extract_zero_size.symm
+  · rfl
+
+/-- **The signed document of a prefix** (`coverageDoc`): the prefix is a byte prefix of the
+file ending at a revision end, it loads as a chain `revsP` and opens strictly as `dP` built
+from it, the file's chain is `newer ++ revsP`, and `k = revsP.length`. -/
+theorem coverageDoc_sound {limits : Limits} {bytes : ByteArray} {revs : List Revision}
+    {e k : Nat} {dP : OpenDoc} (h : coverageDoc limits bytes revs e = .ok (k, dP)) :
+    e ≤ bytes.size ∧ PrefixStable.Extends (bytes.extract 0 e) bytes ∧
+      (bytes.extract 0 e).size = e ∧ endsAtEof (bytes.extract 0 e) = true ∧
+      ∃ revsP newer, loadChain limits (bytes.extract 0 e) = .ok revsP ∧
+        Open.strictOpen limits (bytes.extract 0 e) = .ok dP ∧ dP.xref = mergeChain revsP ∧
+        revsP ≠ [] ∧ revs = newer ++ revsP ∧ k = revsP.length := by
+  unfold coverageDoc at h
+  simp only [prefixOf_eq] at h
+  split at h
+  · cases h
+  · rename_i hle
+    have hle : e ≤ bytes.size := by omega
+    split at h
+    · cases h
+    · rename_i hend
+      split at h
+      · cases h
+      · rename_i revsP hl
+        split at h
+        · cases h
+        · rename_i dP' hd
+          split at h
+          · rename_i ht
+            simp only [Except.ok.injEq, Prod.mk.injEq] at h
+            obtain ⟨rfl, rfl⟩ := h
+            obtain ⟨hne, newer, hrevs⟩ := isTail_iff.mp ht
+            refine ⟨hle, extends_extract hle, by simp; omega, by simpa using hend, revsP,
+              newer, hl, hd, (strictOpen_xref hd hl).1, hne, hrevs, rfl⟩
+          · cases h
+
+/-- `coverageOf` is `coverageDoc` followed by `sigCoverage`. -/
+theorem coverageOf_eq_ok {limits : Limits} {bytes : ByteArray} {revs : List Revision}
+    {d : OpenDoc} {e k : Nat} {ch : List (Nat × ChangeKind)} :
+    coverageOf limits bytes revs d e = .ok (k, ch) ↔
+      ∃ dP, coverageDoc limits bytes revs e = .ok (k, dP) ∧ ch = sigCoverage limits d dP := by
+  unfold coverageOf
+  constructor
+  · intro h
+    split at h
+    · cases h
+    · rename_i k' dP hd
+      simp only [Except.ok.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact ⟨dP, hd, rfl⟩
+  · rintro ⟨dP, hd, rfl⟩
+    rw [hd]
+
 /-- **Theorem (1), at the prefix.** If the coverage of the prefix `bytes[0, e)` is
 established against the file's chain `revs`, then the prefix is a byte prefix of the file
 ending at a revision end, it loads as a chain `revsP` and opens strictly as `dP` built from
@@ -338,29 +418,25 @@ theorem coverageOf_sound {limits : Limits} {bytes : ByteArray} {revs : List Revi
       ∃ revsP dP newer, loadChain limits (bytes.extract 0 e) = .ok revsP ∧
         Open.strictOpen limits (bytes.extract 0 e) = .ok dP ∧ dP.xref = mergeChain revsP ∧
         revsP ≠ [] ∧ revs = newer ++ revsP ∧ k = revsP.length ∧ ch = sigCoverage limits d dP := by
-  unfold coverageOf at h
-  split at h
-  · cases h
-  · rename_i hle
-    have hle : e ≤ bytes.size := by omega
-    simp only at h
-    split at h
-    · cases h
-    · rename_i hend
-      split at h
-      · cases h
-      · rename_i revsP hl
-        split at h
-        · cases h
-        · rename_i dP hd
-          split at h
-          · rename_i ht
-            simp only [Except.ok.injEq, Prod.mk.injEq] at h
-            obtain ⟨rfl, rfl⟩ := h
-            obtain ⟨hne, newer, hrevs⟩ := isTail_iff.mp ht
-            refine ⟨hle, extends_extract hle, by simp; omega, by simpa using hend, revsP, dP,
-              newer, hl, hd, (strictOpen_xref hd hl).1, hne, hrevs, rfl, rfl⟩
-          · cases h
+  obtain ⟨dP, hd, rfl⟩ := coverageOf_eq_ok.mp h
+  obtain ⟨hle, hext, hsz, hend, revsP, newer, hl, hdP, hx, hne, hrevs, hk⟩ := coverageDoc_sound hd
+  exact ⟨hle, hext, hsz, hend, revsP, dP, newer, hl, hdP, hx, hne, hrevs, hk, rfl⟩
+
+/-- **Completeness of `coverageDoc`**: a prefix `P` of the file that ends at `%%EOF` and opens
+strictly as `dP` with chain `revsP` gives `dP` and `revsP.length` sections whenever the file's
+chain is `newer ++ revsP`. -/
+theorem coverageDoc_complete {limits : Limits} {bytes P : ByteArray} {revsP : List Revision}
+    {dP : OpenDoc} (newer : List Revision) (hext : PrefixStable.Extends P bytes)
+    (hend : endsAtEof P = true) (hl : loadChain limits P = .ok revsP)
+    (hd : Open.strictOpen limits P = .ok dP) :
+    coverageDoc limits bytes (newer ++ revsP) P.size = .ok (revsP.length, dP) := by
+  have hne := (strictOpen_xref hd hl).2.2
+  have hx := extract_of_extends hext
+  unfold coverageDoc
+  have h1 : ¬ bytes.size < P.size := by have := hext.le; omega
+  simp only [h1, ↓reduceIte, prefixOf_eq, hx, hend, Bool.not_true, Bool.false_eq_true, hl, hd]
+  rw [show isTail (newer ++ revsP) revsP = true from isTail_iff.mpr ⟨hne, newer, rfl⟩]
+  rfl
 
 /-- **Completeness of the revision rule.** A prefix `P` of the file that ends at `%%EOF`
 (at most one end-of-line after it) and opens strictly with chain `revsP` is accepted whenever
@@ -371,14 +447,8 @@ theorem coverageOf_complete {limits : Limits} {bytes P : ByteArray} {revsP : Lis
     (hend : endsAtEof P = true) (hl : loadChain limits P = .ok revsP)
     (hd : Open.strictOpen limits P = .ok dP) :
     coverageOf limits bytes (newer ++ revsP) d P.size =
-      .ok (revsP.length, sigCoverage limits d dP) := by
-  have hne := (strictOpen_xref hd hl).2.2
-  have hx := extract_of_extends hext
-  unfold coverageOf
-  have h1 : ¬ bytes.size < P.size := by have := hext.le; omega
-  simp only [h1, ↓reduceIte, hx, hend, Bool.not_true, Bool.false_eq_true, hl, hd]
-  rw [show isTail (newer ++ revsP) revsP = true from isTail_iff.mpr ⟨hne, newer, rfl⟩]
-  rfl
+      .ok (revsP.length, sigCoverage limits d dP) :=
+  coverageOf_eq_ok.mpr ⟨dP, coverageDoc_complete newer hext hend hl hd, rfl⟩
 
 /-- **Completeness after an appended incremental update** (ISO 32000-2 §7.5.6): if the
 signed file `P` opens strictly and ends at `%%EOF`, and `bytes` is `P` with one appended
@@ -732,11 +802,11 @@ theorem checkField_sound {limits : Limits} {revs : List Revision} {d : OpenDoc} 
             obtain ⟨hbr', hlt, hle, hspan⟩ := checkRange_ok_iff.mp hcr
             split at h
             · cases h
-            · rename_i k ch hco
+            · rename_i k dP hco
               simp only [Except.ok.injEq] at h
               subst h
               exact ⟨n, g, sd, brRaw, a, b, c, hv, hsd, hbr, hbr' ▸ hres, hspan, hlt, hle, rfl, rfl,
-                hco⟩
+                coverageOf_eq_ok.mpr ⟨dP, hco, rfl⟩⟩
     · cases h
   · cases h
 
@@ -783,5 +853,267 @@ theorem verifyCoverage_sound {limits : Limits} {bytes : ByteArray} {reps : List 
         newer, hlP, hdP, hxP, hrevs, hk, hch, fun n => ?_⟩
       rw [hch]
       exact sigCoverage_spec
+
+/-! ## Trailer changes (task 14.19) -/
+
+/-- Every compared key is in `trailerKeys`. -/
+theorem mem_trailerKeys (k : TrailerKey) : k ∈ trailerKeys := by
+  cases k <;> simp [trailerKeys]
+
+/-- **The trailer change list is exact**: a change is listed iff its key's value differs
+between the displayed and the signed trailer, and it records both values. -/
+theorem mem_trailerChanges {d dP : OpenDoc} {c : TrailerChange} :
+    c ∈ trailerChanges d dP ↔
+      trailerValue d.trailer c.key ≠ trailerValue dP.trailer c.key ∧
+        c = ⟨c.key, trailerValue dP.trailer c.key, trailerValue d.trailer c.key⟩ := by
+  unfold trailerChanges
+  rw [List.mem_filterMap]
+  constructor
+  · rintro ⟨k, -, hk⟩
+    split at hk
+    · cases hk
+    · rename_i hne
+      cases hk
+      exact ⟨hne, rfl⟩
+  · rintro ⟨hne, hc⟩
+    refine ⟨c.key, mem_trailerKeys _, ?_⟩
+    simp only [hne, ↓reduceIte]
+    exact congrArg some hc.symm
+
+/-- **No trailer change iff the compared entries agree** (`/Root`, `/Encrypt`, `/Info`). -/
+theorem trailerChanges_eq_nil_iff {d dP : OpenDoc} :
+    trailerChanges d dP = [] ↔ ∀ k, trailerValue d.trailer k = trailerValue dP.trailer k := by
+  unfold trailerChanges
+  rw [List.filterMap_eq_nil_iff]
+  constructor
+  · intro h k
+    have hk := h k (mem_trailerKeys k)
+    apply Classical.byContradiction
+    intro hne
+    simp only [hne, ↓reduceIte, reduceCtorEq] at hk
+  · intro h k _
+    simp [h k]
+
+/-- **No trailer change: the same catalog reference.** The displayed document's `/Root` (the
+reference the strict open validated and every page, field and outline walk starts from) is the
+signed document's. -/
+theorem root_eq_of_trailerChanges {d dP : OpenDoc} (h : trailerChanges d dP = []) :
+    d.trailer.root? = dP.trailer.root? := by
+  have hr := trailerChanges_eq_nil_iff.mp h .root
+  simp only [trailerValue] at hr
+  cases h1 : d.trailer.root? <;> cases h2 : dP.trailer.root? <;> rw [h1, h2] at hr <;>
+    simp_all [Prod.ext_iff]
+
+/-- **The catalog is the signed one.** With no trailer change and the catalog's object number
+not listed in `sigCoverage`, the displayed `/Root` is the signed `/Root` and resolves to the same
+object in both documents (or fails in both). -/
+theorem catalog_unchanged {limits : Limits} {d dP : OpenDoc} (htr : trailerChanges d dP = [])
+    {n g : Nat} (hroot : d.trailer.root? = some (n, g))
+    (hn : ∀ k, (n, k) ∉ sigCoverage limits d dP) :
+    dP.trailer.root? = some (n, g) ∧
+      (Doc.resolve d limits (.ref n g)).toOption = (Doc.resolve dP limits (.ref n g)).toOption :=
+  ⟨(root_eq_of_trailerChanges htr) ▸ hroot, resolve_unchanged hn g⟩
+
+/-! ## The displayed object graph (task 14.19) -/
+
+/-- A reference `n g R` occurring in a value: the value itself, or inside an array element or
+a dictionary value, at any depth. -/
+inductive RefIn (n g : Nat) : PdfObject → Prop
+  /-- The reference itself. -/
+  | self : RefIn n g (.ref n g)
+  /-- Inside an array element. -/
+  | array {items : List PdfObject} {o : PdfObject} : o ∈ items → RefIn n g o →
+      RefIn n g (.array items)
+  /-- Inside a dictionary value. -/
+  | dict {entries : List (Name × PdfObject)} {k : Name} {o : PdfObject} : (k, o) ∈ entries →
+      RefIn n g o → RefIn n g (.dict entries)
+
+/-- A reference occurring in an indirect object's body (for a stream: in its dictionary). -/
+def BodyRef (n g : Nat) : IndirectBody → Prop
+  | .obj o => RefIn n g o
+  | .stream s => RefIn n g (.dict s.dict)
+
+/-- **Reachable from the catalog**: the trailer's `/Root`, and every reference occurring in the
+fetched body (`getObject`) of a reachable object — everything a viewer can show starts here
+(pages, annotations, form fields, outlines, the signature fields themselves). -/
+inductive Reach (d : OpenDoc) (limits : Limits) : Nat → Nat → Prop
+  /-- The catalog. -/
+  | root {n g : Nat} : d.trailer.root? = some (n, g) → Reach d limits n g
+  /-- A reference in a reachable object's body. -/
+  | step {n g m h : Nat} {b : IndirectBody} : Reach d limits n g →
+      d.getObject limits n g = .ok b → BodyRef m h b → Reach d limits m h
+
+/-- A fetch that agrees as an option with a successful one succeeds with the same body. -/
+theorem ok_of_toOption {e : Except Error IndirectBody} {b : IndirectBody}
+    (h : e.toOption = some b) : e = .ok b := by
+  cases e <;> simp_all [Except.toOption]
+
+/-- **The displayed object graph is the signed one** (task 14.19). If the displayed document
+`d` and the signed document `dP` have the same `/Root` (no trailer change,
+`root_eq_of_trailerChanges`), and no object reachable from the displayed catalog is listed in
+`sigCoverage`, then exactly the same objects are reachable in both documents, and every one of
+them fetches identically at every generation. So nothing reachable from what the viewer
+displays differs from what was signed. -/
+theorem reach_iff {limits : Limits} {d dP : OpenDoc}
+    (hroot : d.trailer.root? = dP.trailer.root?)
+    (hun : ∀ n g, Reach d limits n g → ∀ k, (n, k) ∉ sigCoverage limits d dP) (n g : Nat) :
+    (Reach d limits n g ↔ Reach dP limits n g) ∧
+      (Reach d limits n g → ∀ g', (d.getObject limits n g').toOption =
+        (dP.getObject limits n g').toOption) := by
+  refine ⟨⟨fun h => ?_, fun h => ?_⟩, fun h g' => getObject_unchanged (hun n g h) g'⟩
+  · induction h with
+    | root hr => exact .root (hroot ▸ hr)
+    | @step n' g' _ _ _ hx hget hb ih =>
+      have hu := getObject_unchanged (hun n' g' hx) g'
+      rw [hget] at hu
+      exact .step ih (ok_of_toOption hu.symm) hb
+  · induction h with
+    | root hr => exact .root (hroot.symm ▸ hr)
+    | @step n' g' _ _ _ hx hget hb ih =>
+      have hu := getObject_unchanged (hun n' g' ih) g'
+      rw [hget] at hu
+      exact .step ih (ok_of_toOption hu) hb
+
+/-- **No change at all: the same document** (task 14.19). With no listed object and no trailer
+change, the displayed and the signed document have the same `/Root`, `/Encrypt` and `/Info`
+entries, the same reachable objects, and every fetch of every object agrees. -/
+theorem same_view {limits : Limits} {d dP : OpenDoc} (hch : sigCoverage limits d dP = [])
+    (htr : trailerChanges d dP = []) :
+    d.trailer.root? = dP.trailer.root? ∧
+      (∀ k, trailerValue d.trailer k = trailerValue dP.trailer k) ∧
+      (∀ n g, Reach d limits n g ↔ Reach dP limits n g) ∧
+      ∀ n g, (d.getObject limits n g).toOption = (dP.getObject limits n g).toOption := by
+  have hun : ∀ n, ∀ k, (n, k) ∉ sigCoverage limits d dP := by
+    intro n k; rw [hch]; simp
+  have hroot := root_eq_of_trailerChanges htr
+  exact ⟨hroot, trailerChanges_eq_nil_iff.mp htr,
+    fun n g => (reach_iff hroot (fun n _ _ => hun n) n g).1,
+    fun n g => getObject_unchanged (hun n) g⟩
+
+/-! ## Bytes after the covered prefix (task 14.20) -/
+
+/-- `allWhiteFrom bytes i` holds iff every byte at position `i` or later is whitespace. -/
+theorem allWhiteFrom_iff (bytes : ByteArray) (i : Nat) :
+    allWhiteFrom bytes i = true ↔
+      ∀ j (hj : j < bytes.size), i ≤ j → Lex.isWhite bytes[j] = true := by
+  fun_induction allWhiteFrom bytes i with
+  | case1 i h hw ih =>
+    rw [ih]
+    constructor
+    · intro hall j hj hij
+      by_cases hji : j = i
+      · subst hji
+        exact hw
+      · exact hall j hj (by omega)
+    · intro hall j hj hij
+      exact hall j hj (by omega)
+  | case2 i h hw =>
+    simp only [Bool.false_eq_true, false_iff]
+    intro hall
+    exact hw (hall i h (Nat.le_refl _))
+  | case3 i h =>
+    simp only [true_iff]
+    intro j hj hij
+    omega
+
+/-- **`trailingBytes` is zero iff only whitespace follows the covered end.** -/
+theorem trailingBytes_eq_zero_iff {bytes : ByteArray} {e : Nat} :
+    trailingBytes bytes e = 0 ↔ ∀ j (hj : j < bytes.size), e ≤ j → Lex.isWhite bytes[j] = true := by
+  rw [← allWhiteFrom_iff]
+  unfold trailingBytes
+  cases h : allWhiteFrom bytes e
+  · simp only [Bool.false_eq_true, ↓reduceIte, iff_false]
+    intro h0
+    have hn : ¬ ∀ j (hj : j < bytes.size), e ≤ j → Lex.isWhite bytes[j] = true := by
+      rw [← allWhiteFrom_iff, h]
+      simp
+    apply hn
+    intro j hj hij
+    omega
+  · simp
+
+/-! ## Per signature and per file, with the trailer and the bytes after the prefix -/
+
+/-- **A checked signature field's whole coverage**: the range `[0 a b c]`, the signed document
+`dP` of the prefix `bytes[0, b + c)` (`coverageDoc`), and the three reports against it: the
+object changes (`sigCoverage`), the trailer changes (`trailerChanges`) and the bytes after the
+prefix (`trailingBytes`). -/
+theorem checkField_coverage {limits : Limits} {revs : List Revision} {d : OpenDoc}
+    {f : SigField} {cov : Coverage} (h : checkField limits revs d f = .ok cov) :
+    ∃ a b c dP, cov.range = (a, b, c) ∧
+      coverageDoc limits d.bytes revs (b + c) = .ok (cov.covered, dP) ∧
+      cov.changes = sigCoverage limits d dP ∧ cov.trailer = trailerChanges d dP ∧
+      cov.trailing = trailingBytes d.bytes (b + c) := by
+  unfold checkField at h
+  split at h
+  · rename_i n g hv
+    split at h
+    · rename_i sd hsd
+      split at h
+      · cases h
+      · rename_i brRaw hbr
+        simp only at h
+        split at h
+        · cases h
+        · rename_i a b c hcr
+          split at h
+          · cases h
+          · rename_i k dP hco
+            simp only [Except.ok.injEq] at h
+            subst h
+            exact ⟨a, b, c, dP, rfl, hco, rfl, rfl, rfl⟩
+    · cases h
+  · cases h
+
+/-- **"Covers the whole document", structurally** (tasks 14.19, 14.20). For a reported
+signature whose coverage is every section of the file (`covered = sections`) with no object
+change, no trailer change and nothing but whitespace after the covered prefix: the covered
+prefix `bytes[0, b + c)` loads as **the file's whole chain** and opens strictly as `dP` with
+the same cross-reference section as the displayed document `d`, the same `/Root`, `/Encrypt`
+and `/Info`, the same objects reachable from the catalog, every fetch agreeing, and every byte
+of the file from `b + c` on is whitespace — the file ends at the covered prefix. -/
+theorem verifyCoverage_whole {limits : Limits} {bytes : ByteArray} {reps : List SigReport}
+    {r : SigReport} {cov : Coverage} (h : verifyCoverage limits bytes = .ok reps) (hr : r ∈ reps)
+    (hc : r.result = .ok cov) (hk : cov.covered = cov.sections) (hch : cov.changes = [])
+    (htr : cov.trailer = []) (htl : cov.trailing = 0) :
+    ∃ revs d dP a b c, loadChain limits bytes = .ok revs ∧ Open.strictOpen limits bytes = .ok d ∧
+      cov.range = (a, b, c) ∧ b + c ≤ bytes.size ∧
+      loadChain limits (bytes.extract 0 (b + c)) = .ok revs ∧
+      Open.strictOpen limits (bytes.extract 0 (b + c)) = .ok dP ∧ d.xref = dP.xref ∧
+      d.trailer.root? = dP.trailer.root? ∧
+      (∀ k, trailerValue d.trailer k = trailerValue dP.trailer k) ∧
+      (∀ n g, Reach d limits n g ↔ Reach dP limits n g) ∧
+      (∀ n g, (d.getObject limits n g).toOption = (dP.getObject limits n g).toOption) ∧
+      ∀ j (hj : j < bytes.size), b + c ≤ j → Lex.isWhite bytes[j] = true := by
+  unfold verifyCoverage at h
+  split at h
+  · cases h
+  · rename_i revs hl
+    split at h
+    · cases h
+    · rename_i d hd
+      simp only [Except.ok.injEq] at h
+      subst h
+      obtain ⟨f, -, rfl⟩ := List.mem_map.mp hr
+      simp only at hc
+      obtain ⟨hx, hb, -⟩ := strictOpen_xref hd hl
+      obtain ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, hsec, -⟩ := checkField_sound hc
+      obtain ⟨a, b, c, dP, hrange, hdoc, hch', htr', htl'⟩ := checkField_coverage hc
+      rw [hb] at hdoc htl'
+      obtain ⟨hle, -, -, -, revsP, newer, hlP, hdP, hxP, -, hrevs, hkP⟩ := coverageDoc_sound hdoc
+      have hnew : newer = [] := by
+        have h1 := congrArg List.length hrevs
+        simp only [List.length_append] at h1
+        rw [← hsec, ← hk, hkP] at h1
+        exact List.eq_nil_of_length_eq_zero (by omega)
+      subst hnew
+      simp only [List.nil_append] at hrevs
+      subst hrevs
+      rw [hch] at hch'
+      rw [htr] at htr'
+      obtain ⟨hroot, hval, hreach, hget⟩ := same_view hch'.symm htr'.symm
+      refine ⟨revs, d, dP, a, b, c, hl, hd, hrange, hle, hlP, hdP, by rw [hx, hxP], hroot, hval,
+        hreach, hget, ?_⟩
+      exact trailingBytes_eq_zero_iff.mp (htl' ▸ htl)
 
 end SafePdf.Spec.SigCoverage

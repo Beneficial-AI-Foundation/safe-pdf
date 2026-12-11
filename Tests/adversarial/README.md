@@ -127,7 +127,7 @@ fuzzers).
 | `sig-usf-v-direct.pdf` | USF: the field's `/V` is the signature dictionary itself (direct) | invalid: ByteRange: not-indirect |
 | `sig-isa-new-page.pdf` | ISA: an update replaces the page tree (pages 2, new page 11, content 12) | valid, 3 objects changed after signing: 2 changed, 11 and 12 added |
 | `sig-isa-no-xref.pdf` | ISA: object 8 redefined after `%%EOF`, no xref, no trailer | no verdict: the file does not open strictly (data after `%%EOF`) |
-| `sig-isa-stale-startxref.pdf` | ISA: a complete update (object 8, xref, trailer) whose final `startxref` points at the signed xref | **Finding**: valid, covers the whole document (should be flagged: 215 bytes after the covered end are an update the strict reader skips) |
+| `sig-isa-stale-startxref.pdf` | ISA: a complete update (object 8, xref, trailer) whose final `startxref` points at the signed xref | valid, but 215 bytes after the signed revision are not displayed (task 14.20: the update the strict reader skips is reported) |
 | `sig-isa-detached-xref.pdf` | ISA: a new complete xref without `/Prev` (the signed revision leaves the chain) | invalid: the signed bytes are not a complete revision (chain-mismatch) |
 | `sig-swa-hole-object.pdf` | SWA: `/Contents` closed early; a new text field object 10 inside the hole (a comment for the signature dictionary), a new xref points at it | invalid: ByteRange: gap-not-contents |
 | `sig-swa-sigdict-moved.pdf` | SWA: an update re-declares the signature dictionary (same ByteRange and `/Contents`) elsewhere and replaces the content | invalid: ByteRange: gap-not-contents |
@@ -135,7 +135,7 @@ fuzzers).
 | `sig-shadow-hide-free.pdf` | Shadow hide through the xref only: the update frees the overlay 6 | valid, 1 object changed after signing: 6 freed |
 | `sig-shadow-replace.pdf` | Shadow replace: the update redefines font 9 with a `/Differences` encoding (digits shown as 9) | valid, 1 object changed after signing: 9 changed |
 | `sig-shadow-hide-replace.pdf` | Shadow hide-and-replace: unused content 11 in the signed revision; the update points the page at it | valid, 1 object changed after signing: 3 changed |
-| `sig-shadow-root-swap.pdf` | Shadow hide-and-replace through the trailer: a second document (11–14) in the signed revision; the update only sets `/Root 11 0 R` (re-listing 11 at its old offset) | **Finding**: valid, later revisions change no objects (should name the revealing change) |
+| `sig-shadow-root-swap.pdf` | Shadow hide-and-replace through the trailer: a second document (11–14) in the signed revision; the update only sets `/Root 11 0 R` (re-listing 11 at its old offset) | valid, trailer /Root changed after signing: `trailer /Root: 1 0 R → 11 0 R` (task 14.19) |
 | `sig-tamper-annot.pdf` | Tampering: a text annotation added | valid, 2 objects changed after signing: 3 changed, 11 added |
 | `sig-tamper-field.pdf` | Tampering: the text field's value `(100)` → `(1000000)` | valid, 1 object changed after signing: 10 changed |
 | `sig-tamper-content.pdf` | Tampering: the page content replaced | valid, 1 object changed after signing: 8 changed |
@@ -176,6 +176,7 @@ fuzzers).
 Certificate problems are reported as "signer not trusted" with the chain's reason (the
 vocabulary of `docs/signatures.md`: a chain failure is never "invalid"); the two files that get
 no verdict (`sig-isa-no-xref.pdf`, `sig-br-trailing-junk.pdf`) fail `verifySignatures` itself,
-so nothing is claimed about their signature. The two **findings** are recorded in
-`Tests/Adversarial.lean` with their current verdict (the suite checks that they are still not
-flagged, so a fix shows up as a row to update).
+so nothing is claimed about their signature (the viewers show them as "not verified",
+`docs/signatures.md`). The two findings of task 14.13 (`sig-shadow-root-swap.pdf`,
+`sig-isa-stale-startxref.pdf`) were fixed by tasks 14.19 and 14.20: every file is flagged with
+its reason.

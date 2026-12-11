@@ -241,18 +241,20 @@ no objects"; the two controls must not be flagged), and a budget of 300 ms per c
 `SAFEPDF_TIME_SCALE`; each call takes about 5–40 ms here).
 
 **Findings** (rows with a `gap`: the current verdict is recorded and must stay unflagged until
-fixed, then the row is updated):
-* `sig-shadow-root-swap.pdf`: "valid, later revisions change no objects". The update changes
-  only the trailer's `/Root` (to catalog 11 of a second document, objects 11–14, already in the
-  signed revision), so `Coverage.sigCoverage` (objects whose value differs) is empty while the
-  displayed document is entirely different. The trailer (`/Root`, `/Info`) is not part of the
-  change list.
-* `sig-isa-stale-startxref.pdf`: "valid, covers the whole document". After the signed
-  revision's `%%EOF` come an incremental update (object 8, an xref section, a trailer with
-  `/Prev`) and a final `startxref` pointing at the signed revision's xref: the strict reader
-  displays the signed revision (so the claim holds for this viewer), but 215 bytes after the
-  covered end are not reported, and a reader that scans for objects shows the update. (Bytes
-  after the final `%%EOF` are refused by the strict open, `sig-br-trailing-junk.pdf`.)
+fixed, then the row is updated). Both findings of 14.13 are fixed, every file is flagged with
+its reason:
+* `sig-shadow-root-swap.pdf` (fixed by 14.19): the update changes only the trailer's `/Root`
+  (to catalog 11 of a second document, objects 11–14, already in the signed revision), so no
+  object value differs; the trailer change list (`/Root`, `/Encrypt`, `/Info`) reports
+  `trailer /Root: 1 0 R → 11 0 R` and the verdict is "valid, trailer /Root changed after
+  signing".
+* `sig-isa-stale-startxref.pdf` (fixed by 14.20): after the signed revision's `%%EOF` come an
+  incremental update (object 8, an xref section, a trailer with `/Prev`) and a final
+  `startxref` pointing at the signed revision's xref: the strict reader displays the signed
+  revision, but a reader that scans for objects shows the update. The 215 bytes after the
+  covered end are now reported: "valid, but 215 bytes after the signed revision are not
+  displayed". (Bytes after the final `%%EOF` are refused by the strict open,
+  `sig-br-trailing-junk.pdf`: no verdict, shown as "not verified".)
 
 Paths are relative to the current directory: run `lake exe tests` from the repo root.
 -/
@@ -1160,6 +1162,14 @@ def sigCov (v : SigVerdict) : Option (Nat × Nat × List (Nat × ChangeKind)) :=
 def covIs (k n : Nat) (ch : List (Nat × ChangeKind)) : String × (SigVerdict → Bool) :=
   (s!"coverage {k} of {n}, changes {ch.map (·.1)}", fun v => sigCov v == some (k, n, ch))
 
+/-- Check: the trailer changes, as text (task 14.19). -/
+def trailerIs (ts : List String) : String × (SigVerdict → Bool) :=
+  (s!"trailer changes {ts}", fun v => v.trailerChanges.map (·.text) == ts)
+
+/-- Check: the bytes after the covered prefix (task 14.20). -/
+def trailingIs (n : Nat) : String × (SigVerdict → Bool) :=
+  (s!"{n} bytes after the covered end", fun v => v.trailing == n)
+
 /-- Check: the cryptography never ran (a structural refusal before it). -/
 def noCrypto : String × (SigVerdict → Bool) :=
   ("container not checked", fun v => v.cms == .notChecked && v.chain.isNone)
@@ -1177,8 +1187,9 @@ def chainIs (s : ChainStatus) : String × (SigVerdict → Bool) :=
 def trusted : String × (SigVerdict → Bool) := chainIs .trusted
 
 /-- **Flagged** (M14 part 2): invalid, unsupported, signer not trusted, or valid with at least
-one object changed after signing — anything but "covers the whole document" and "later
-revisions change no objects". -/
+one object changed after signing, a trailer change (task 14.19) or bytes after the signed
+revision that are not displayed (task 14.20) — anything but "covers the whole document" and
+"later revisions change no objects". -/
 def sigFlagged (v : SigVerdict) : Bool :=
   match v.summary with
   | .validWhole | .validChanged 0 => false
@@ -1192,11 +1203,13 @@ def sigFiles : List SigRow := [
   -- controls (the generator's signatures verify)
   { file := "sig-control.pdf", attack := "control",
     expect := .verdict "valid, covers the whole document",
-    checks := [covIs 1 1 [], cryptoOk, trusted, ("page 0", fun v => v.page == some 0),
+    checks := [covIs 1 1 [], cryptoOk, trusted, trailingIs 0, trailerIs [],
+      ("page 0", fun v => v.page == some 0),
       ("field Sig1", fun v => v.fieldText == some "Sig1")] },
   { file := "sig-control-cades.pdf", attack := "control",
     expect := .verdict "valid, covers the whole document",
-    checks := [covIs 1 1 [], cryptoOk, trusted, ("ess ok", fun v => v.ess == .ok),
+    checks := [covIs 1 1 [], cryptoOk, trusted, trailingIs 0, trailerIs [],
+      ("ess ok", fun v => v.ess == .ok),
       ("subfilter", fun v => v.subFilter == some "ETSI.CAdES.detached")] },
   -- USF: /Contents or /ByteRange missing, empty, null, of the wrong type
   { file := "sig-usf-contents-missing.pdf", attack := "USF",
@@ -1229,10 +1242,12 @@ def sigFiles : List SigRow := [
     checks := [covIs 1 2 [(2, .changed), (11, .added), (12, .added)], cryptoOk, trusted] },
   { file := "sig-isa-no-xref.pdf", attack := "ISA",
     expect := .error "data after %%EOF" },
+  -- 14.20: 215 bytes after the covered end hold an update (object 8, an xref section, a
+  -- trailer) that the strict reader skips because the last startxref points at the signed
+  -- revision; a reader that scans for objects shows it
   { file := "sig-isa-stale-startxref.pdf", attack := "ISA",
-    expect := .verdict "valid, covers the whole document",
-    checks := [covIs 1 1 [], cryptoOk, trusted],
-    gap := some "flagged: 215 bytes after the covered end hold an incremental update (object 8, an xref section, a trailer) that the strict reader skips because the last startxref points at the signed revision; a reader that scans for objects shows it" },
+    expect := .verdict "valid, but 215 bytes after the signed revision are not displayed",
+    checks := [covIs 1 1 [], cryptoOk, trusted, trailingIs 215, trailerIs []] },
   { file := "sig-isa-detached-xref.pdf", attack := "ISA",
     expect := .verdict "invalid: the signed bytes are not a complete revision (chain-mismatch)",
     checks := [cryptoOk] },
@@ -1254,10 +1269,12 @@ def sigFiles : List SigRow := [
   { file := "sig-shadow-hide-replace.pdf", attack := "shadow",
     expect := .verdict "valid, 1 object changed after signing",
     checks := [covIs 1 2 [(3, .changed)], cryptoOk, trusted] },
+  -- 14.19: the update only changes the trailer's /Root (1 -> 11, a second document already in
+  -- the signed revision), so every object keeps its value; the trailer change reveals it
   { file := "sig-shadow-root-swap.pdf", attack := "shadow",
-    expect := .verdict "valid, later revisions change no objects",
-    checks := [covIs 1 2 [], cryptoOk, trusted],
-    gap := some "flagged with the revealing change: the update only changes the trailer's /Root (1 -> 11, a second document already in the signed revision), so every object keeps its value and the change list is empty while the displayed document is objects 11-14" },
+    expect := .verdict "valid, trailer /Root changed after signing",
+    checks := [covIs 1 2 [], cryptoOk, trusted, trailingIs 110,
+      trailerIs ["trailer /Root: 1 0 R → 11 0 R"]] },
   -- incremental tampering after signing
   { file := "sig-tamper-annot.pdf", attack := "tamper",
     expect := .verdict "valid, 2 objects changed after signing",

@@ -45,9 +45,26 @@ def cases : List (String × Expect) :=
     ("extra-range.pdf", .flaw "byterange-shape"),
     ("start-nonzero.pdf", .flaw "byterange-start") ]
 
+/-- The trailer changes (as text) and the bytes after the covered prefix of the well-formed
+fixtures (tasks 14.19, 14.20): `appended.pdf`'s update drops `/Info`; a prefix followed by
+later revisions has their bytes after it. -/
+def extras : List (String × List String × Nat) :=
+  [ ("signed.pdf", [], 0),
+    ("appended.pdf", ["trailer /Info: 7 0 R → absent"], 465),
+    ("appended-full.pdf", [], 0),
+    ("sig-in-update.pdf", [], 198),
+    ("kids.pdf", [], 0) ]
+
+/-- Whether a coverage has the expected trailer changes and trailing bytes (`true` for a
+fixture without an `extras` row). -/
+def extrasOk (name : String) (c : Coverage) : Bool :=
+  match extras.find? (·.1 == name) with
+  | some (_, ts, n) => c.trailer.map (·.text) == ts && c.trailing == n
+  | none => true
+
 /-- Render an outcome. -/
 def showResult : Except Flaw Coverage → String
-  | .ok c => s!"cover {c.sections} {c.covered} {reprStr c.changes} range {reprStr c.range}"
+  | .ok c => s!"cover {c.sections} {c.covered} {reprStr c.changes} range {reprStr c.range} trailer {c.trailer.map (·.text)} trailing {c.trailing}"
   | .error f => s!"flaw {f.tag} ({reprStr f})"
 
 /-- Whether the covered bytes are the prefix `bytes[0, b + c)` minus exactly the hex-string
@@ -69,7 +86,7 @@ def runOne (name : String) (ex : Expect) : IO Nat := do
     let nameOk := r.field.name.map (·.toList) == some "Sig1".toUTF8.toList
     let ok := match ex, r.result with
       | .cover s k ch, .ok c =>
-        c.sections == s && c.covered == k && c.changes == ch &&
+        c.sections == s && c.covered == k && c.changes == ch && extrasOk name c &&
           coveredOk bytes c.range.1 c.range.2.1 c.range.2.2
       | .flaw t, .error f => f.tag == t
       | _, _ => false

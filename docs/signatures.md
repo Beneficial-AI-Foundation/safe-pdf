@@ -57,3 +57,44 @@ certificate holder as trusted. The shells therefore never use the TLS store as a
   and long-term validation are out of scope); the viewers show it as unverified.
 * Name constraints and certificate policies are not processed (recorded as out of scope when
   14.5 lands).
+
+## What "covers the whole document" means (tasks 14.19, 14.20)
+
+A valid signature covers revisions 0..i of the file; the verdict then compares the signed
+document (the covered prefix, opened on its own) with the displayed one (the whole file) and
+reports three kinds of difference:
+
+* **Objects** added, changed or freed after signing (task 14.7): every object whose fetched
+  value differs, after decryption.
+* **Trailer entries** (task 14.19): `/Root` (which catalog, so which document, is displayed —
+  an update can select a second document that was already inside the signed bytes without
+  changing any object), `/Encrypt` (whether and how the file is decrypted) and `/Info` (the
+  document properties), reported as `trailer /Root: 1 0 R → 11 0 R`. `/ID` is not reported: its
+  second element is meant to change with every update, and its one effect on reading (the key
+  of an encrypted file) already shows in the decrypted object values. `/Size`, `/Prev` and
+  `/XRefStm` are structure, checked by the strict open.
+* **Bytes after the signed revision** (task 14.20): the number of bytes from the end of the
+  covered range to the end of the file, unless they are all whitespace. When the signature
+  covers every revision this reader displays, such bytes belong to no displayed revision — for
+  instance a complete update whose final `startxref` points back at the signed revision: this
+  reader shows the signed document, but readers that scan the file for objects show the update.
+
+The summaries, in order: **"valid, trailer /Root changed after signing"** (with the count of
+changed objects, if any); **"valid, covers the whole document"** only when every revision is
+covered, nothing changed and nothing but whitespace follows the signed bytes; **"valid, but N
+bytes after the signed revision are not displayed"** when everything is covered and unchanged
+but bytes follow; otherwise **"valid, N objects changed after signing"** ("later revisions
+change no objects" when N = 0 — there are later revisions, but no object or trailer entry
+differs). Proved (`Sig.Verify.verifySignatures_whole`): "covers the whole document" implies
+that the signed prefix loads as the file's whole cross-reference chain, has the same catalog
+reference, `/Encrypt` and `/Info`, the same objects reachable from the catalog with the same
+values, and that the file ends at the signed bytes up to whitespace.
+(`Spec.SigCoverage.reach_iff`: with no trailer change and no listed object reachable from the
+catalog, the displayed object graph is the signed one.)
+
+**Files without a verdict.** `verifySignatures` returns an error, not verdicts, when the file
+does not open on the strict path (for instance data after the final `%%EOF`:
+`sig-isa-no-xref.pdf`, `sig-br-trailing-junk.pdf` in `Tests/adversarial/`). Nothing about such
+a file's signatures has been checked, and the viewers must show it as **"not verified"** —
+never as valid, invalid or unsigned — with the open error as the reason (task 14.10 builds the
+UI). A repaired file is never verified: its revision structure is not trustworthy.

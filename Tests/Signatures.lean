@@ -73,7 +73,9 @@ def cases : List Case :=
           ("signing time claimed", fun v => v.signingTime.isSome),
           ("signer subject", fun v =>
             ((v.signer.getD "").splitOn "CN=safe-pdf verify test rsa").length == 2),
-          ("subfilter", fun v => v.subFilter == some "adbe.pkcs7.detached") ] },
+          ("subfilter", fun v => v.subFilter == some "adbe.pkcs7.detached"),
+          ("no trailer change, nothing after the prefix", fun v =>
+            v.trailerChanges.isEmpty && v.trailing == 0) ] },
     { file := dir / "ecdsa.pdf", summary := "valid, covers the whole document",
       checks := validChecks ++ [("digest ok", fun v => v.digest == .ok)] },
     { file := dir / "cades.pdf", summary := "valid, covers the whole document",
@@ -84,7 +86,8 @@ def cases : List Case :=
         ("no signing time", fun v => v.signingTime.isNone)] },
     { file := dir / "annotated.pdf", summary := "valid, 2 objects changed after signing",
       checks := validChecks ++ [("coverage 1 of 2, page changed, annot added", fun v =>
-        coverageOf v == some (1, 2, [(3, .changed), (8, .added)]))] },
+        coverageOf v == some (1, 2, [(3, .changed), (8, .added)])),
+        ("no trailer change", fun v => v.trailerChanges.isEmpty)] },
     { file := dir / "tampered.pdf",
       summary := "invalid: digest mismatch: the signed bytes were changed after signing",
       checks := [("digest mismatch", fun v => v.digest == .mismatch),
@@ -162,12 +165,28 @@ def runFieldLimit : IO Nat := do
   | .ok [] => IO.println "ok   signatures field limit: no verdicts"; return 0
   | _ => IO.println "FAIL signatures field limit"; return 1
 
+/-- Trailing whitespace after the final `%%EOF` (task 14.20): still "covers the whole
+document" (the file ends at the covered prefix up to whitespace). -/
+def runTrailingWhitespace : IO Nat := do
+  let bytes ← IO.FS.readBinFile (dir / "rsa.pdf")
+  let anchor ← IO.FS.readBinFile (dir / "root.der")
+  match verifySignatures (bytes ++ " \r\n\n\t ".toUTF8) [anchor] now with
+  | .ok [v] =>
+    if v.summary.text == "valid, covers the whole document" && v.trailing == 0 then
+      IO.println s!"ok   signatures trailing whitespace: {v.summary.text}"; return 0
+    else
+      IO.println s!"FAIL signatures trailing whitespace: {v.summary.text}, trailing {v.trailing}"
+      return 1
+  | .ok vs => IO.println s!"FAIL signatures trailing whitespace: {vs.length} verdicts"; return 1
+  | .error e => IO.println s!"FAIL signatures trailing whitespace: {e}"; return 1
+
 /-- **Suite entry point**: the number of failures. -/
 def run : IO Nat := do
   let mut fails := 0
   for c in cases do
     fails := fails + (← runOne c)
   fails := fails + (← runFieldLimit)
+  fails := fails + (← runTrailingWhitespace)
   return fails
 
 end SafePdf.Tests.Signatures

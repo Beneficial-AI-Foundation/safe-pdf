@@ -1,4 +1,5 @@
 import SafePdf.Core.Doc
+import SafePdf.Core.Print
 
 /-!
 # Signature fields, `/ByteRange` well-formedness and signature coverage (task 14.7)
@@ -39,9 +40,35 @@ tasks 14.6/14.8; this module answers *which bytes and which revision* a signatur
   not xref entries, so an unchanged entry whose indirect `/Length` or object stream changed
   is reported too.
 
+* **Trailer changes** (task 14.19, `trailerChanges`): the trailer entries that select what
+  is displayed or how it is read, compared between the two documents' newest trailers and
+  reported as `trailer /Root: 1 0 R → 11 0 R`. **Reported:** `/Root` (the catalog: which
+  document is shown — a swap to a second document already present in the signed revision
+  changes no object value), `/Encrypt` (whether and how the file is decrypted) and `/Info`
+  (the document information shown as properties). **Not reported, by decision:** `/ID` (its
+  second element is meant to change with every update, ISO 32000-2 §14.4; its only effect on
+  reading, the file key of an encrypted file, already shows in the object values, which are
+  compared after decryption), `/Size`, `/Prev`, `/XRefStm` (structure, checked by the strict
+  open and the chain rule).
+* **Bytes after the covered prefix** (task 14.20, `trailingBytes`): the number of bytes from
+  the covered end to the end of the file, `0` when they are all PDF whitespace. When the
+  signature covers every displayed revision, such bytes belong to no displayed revision (an
+  update whose final `startxref` points back at the signed revision is skipped by this reader
+  but shown by object-scanning ones), and the verdict never says "covers the whole document".
+
 The theorems (`Spec/SigCoverage.lean`): the check is equivalent to its specification, the
 covered prefix parses strictly as revisions 0..i of the file's chain, and `sigCoverage`
-enumerates exactly the objects whose value differs (the anti-shadow-attack property).
+enumerates exactly the objects whose value differs (the anti-shadow-attack property); no
+trailer change means the same catalog, and with no listed object reachable from it, the same
+object graph (`Spec.SigCoverage.reach_iff`).
+
+**Memory** (task 14.20): the covered prefix is opened as its own `ByteArray`. When the
+signature covers the whole file (`e = size`, the usual single signature) that is the input
+itself, shared, not a copy (`prefixOf`); otherwise it is one copy of `e` bytes, alive while the
+signed document is compared. A window of the input instead of the copy would need an end bound
+threaded through the lexer, the object and cross-reference parsers and `OpenDoc` (every one
+reads to `bytes.size`), with the read-window lemmas of `Spec.PrefixStableRev` restated for it —
+a refactor of the parsing layer, not done here.
 
 Bounds: `Limits.maxSigNodes` field nodes, `Limits.maxSigFieldDepth` levels, the `/Contents`
 walk has the file size as fuel. Each checked signature strict-opens its prefix once and
@@ -385,14 +412,20 @@ def sigCoverage (limits : Limits) (d dP : OpenDoc) : List (Nat × ChangeKind) :=
   (domain d dP).filterMap fun n =>
     (classify (objValue d limits n) (objValue dP limits n)).map fun k => (n, k)
 
-/-- **The coverage of a prefix**: the covered prefix `bytes[0, e)` ends at a revision end
-(`endsAtEof`), opens strictly, and its chain is the oldest part of the file's chain `revs`.
-Returns the number of covered sections and `sigCoverage` against the displayed `d`. -/
-def coverageOf (limits : Limits) (bytes : ByteArray) (revs : List Revision) (d : OpenDoc)
-    (e : Nat) : Except Flaw (Nat × List (Nat × ChangeKind)) :=
+/-- The covered prefix `bytes[0, e)` as a `ByteArray`: the input itself when `e` is its size
+(no copy: the usual single signature covering the whole file), else the copy `extract`
+(equal to `bytes.extract 0 e` in both cases, `Spec.SigCoverage.prefixOf_eq`). -/
+def prefixOf (bytes : ByteArray) (e : Nat) : ByteArray :=
+  if e = bytes.size then bytes else bytes.extract 0 e
+
+/-- **The signed document of a prefix**: the covered prefix `bytes[0, e)` ends at a revision
+end (`endsAtEof`), opens strictly as `dP`, and its chain is the oldest part of the file's chain
+`revs`. Returns the number of covered sections and `dP`. -/
+def coverageDoc (limits : Limits) (bytes : ByteArray) (revs : List Revision) (e : Nat) :
+    Except Flaw (Nat × OpenDoc) :=
   if bytes.size < e then .error .pastEof
   else
-    let pre := bytes.extract 0 e
+    let pre := prefixOf bytes e
     if !endsAtEof pre then .error .notRevisionEnd
     else
       match Xref.Chain.loadChain limits pre with
@@ -401,8 +434,92 @@ def coverageOf (limits : Limits) (bytes : ByteArray) (revs : List Revision) (d :
         match Open.strictOpen limits pre with
         | .error err => .error (.prefixNotStrict err)
         | .ok dP =>
-          if isTail revs revsP then .ok (revsP.length, sigCoverage limits d dP)
+          if isTail revs revsP then .ok (revsP.length, dP)
           else .error .chainMismatch
+
+/-- **The coverage of a prefix**: `coverageDoc` (the covered prefix `bytes[0, e)` ends at a
+revision end, opens strictly, and its chain is the oldest part of the file's chain `revs`),
+then `sigCoverage` of the displayed `d` against the signed document. Returns the number of
+covered sections and the object changes. -/
+def coverageOf (limits : Limits) (bytes : ByteArray) (revs : List Revision) (d : OpenDoc)
+    (e : Nat) : Except Flaw (Nat × List (Nat × ChangeKind)) :=
+  match coverageDoc limits bytes revs e with
+  | .error fl => .error fl
+  | .ok (k, dP) => .ok (k, sigCoverage limits d dP)
+
+/-! ## Trailer changes (task 14.19) -/
+
+/-- The trailer entries compared between the signed and the displayed document. -/
+inductive TrailerKey where
+  /-- `/Root`: the catalog, i.e. which document is displayed. -/
+  | root
+  /-- `/Encrypt`: whether and how the file is decrypted. -/
+  | encrypt
+  /-- `/Info`: the document information dictionary. -/
+  | info
+  deriving DecidableEq, Repr
+
+/-- The key as written in PDF (`/Root`, `/Encrypt`, `/Info`). -/
+def TrailerKey.text : TrailerKey → String
+  | .root => "/Root"
+  | .encrypt => "/Encrypt"
+  | .info => "/Info"
+
+/-- `/Info`. -/
+def nameInfo : Name := Name.ofString "Info"
+
+/-- The value of a compared key in a trailer: `/Root` as the reference the strict open uses
+(`Trailer.root?`), `/Encrypt` and `/Info` as the raw entries of the trailer dictionary
+(`none`: absent). -/
+def trailerValue (t : Trailer) : TrailerKey → Option PdfObject
+  | .root => t.root?.map fun (n, g) => .ref n g
+  | .encrypt => Dict.get? t.dict Xref.nameEncrypt
+  | .info => Dict.get? t.dict nameInfo
+
+/-- A compared trailer entry whose value differs between the signed and the displayed
+document. -/
+structure TrailerChange where
+  /-- The entry. -/
+  key : TrailerKey
+  /-- Its value in the signed document's trailer (`none`: absent). -/
+  signed : Option PdfObject
+  /-- Its value in the displayed document's trailer (`none`: absent). -/
+  now : Option PdfObject
+  deriving DecidableEq
+
+/-- The compared keys, in report order. -/
+def trailerKeys : List TrailerKey := [.root, .encrypt, .info]
+
+/-- **Trailer changes**: the compared entries (`/Root`, `/Encrypt`, `/Info`) whose value
+differs between the newest trailer of the displayed document `d` and that of the signed
+document `dP`, in the order of `trailerKeys`. -/
+def trailerChanges (d dP : OpenDoc) : List TrailerChange :=
+  trailerKeys.filterMap fun k =>
+    if trailerValue d.trailer k = trailerValue dP.trailer k then none
+    else some ⟨k, trailerValue dP.trailer k, trailerValue d.trailer k⟩
+
+/-- A PDF value as text (its PDF spelling; `absent` when missing). -/
+def valueText : Option PdfObject → String
+  | none => "absent"
+  | some o => String.ofList ((Print.printObj o).map fun b => Char.ofNat b.toNat)
+
+/-- `trailer /Root: 1 0 R → 11 0 R`. -/
+def TrailerChange.text (c : TrailerChange) : String :=
+  s!"trailer {c.key.text}: {valueText c.signed} → {valueText c.now}"
+
+/-! ## Bytes after the covered prefix (task 14.20) -/
+
+/-- Whether every byte of `bytes` from position `i` on is PDF whitespace (`Lex.isWhite`). -/
+def allWhiteFrom (bytes : ByteArray) (i : Nat) : Bool :=
+  if h : i < bytes.size then
+    if Lex.isWhite bytes[i] then allWhiteFrom bytes (i + 1) else false
+  else true
+termination_by bytes.size - i
+
+/-- **Bytes after the covered prefix**: `size - e` when a byte at or after `e` is not
+whitespace, else `0`. -/
+def trailingBytes (bytes : ByteArray) (e : Nat) : Nat :=
+  if allWhiteFrom bytes e then 0 else bytes.size - e
 
 /-! ## Per signature -/
 
@@ -416,9 +533,15 @@ structure Coverage where
   covered : Nat
   /-- The objects added, changed or freed after signing (`sigCoverage`). -/
   changes : List (Nat × ChangeKind)
+  /-- The trailer entries changed after signing (`trailerChanges`, task 14.19). -/
+  trailer : List TrailerChange
+  /-- Bytes after the covered prefix, `0` when only whitespace follows it (`trailingBytes`,
+  task 14.20). -/
+  trailing : Nat
 
 /-- **Check one signature field** of the displayed document `d` (chain `revs`): locate its
-dictionary, check `/ByteRange`, and compute the coverage of the covered prefix. -/
+dictionary, check `/ByteRange`, and compute the coverage of the covered prefix: the object
+changes, the trailer changes and the bytes after the prefix. -/
 def checkField (limits : Limits) (revs : List Revision) (d : OpenDoc) (f : SigField) :
     Except Flaw Coverage :=
   match f.value with
@@ -434,9 +557,11 @@ def checkField (limits : Limits) (revs : List Revision) (d : OpenDoc) (f : SigFi
         match checkRange d.bytes.size (locateContents d n g) br with
         | .error fl => .error fl
         | .ok (a, b, c) =>
-          match coverageOf limits d.bytes revs d (b + c) with
+          match coverageDoc limits d.bytes revs (b + c) with
           | .error fl => .error fl
-          | .ok (k, ch) => .ok ⟨(a, b, c), revs.length, k, ch⟩
+          | .ok (k, dP) =>
+            .ok ⟨(a, b, c), revs.length, k, sigCoverage limits d dP, trailerChanges d dP,
+              trailingBytes d.bytes (b + c)⟩
     | _ => .error .notSigDict
   | _ => .error .notIndirect
 
@@ -499,5 +624,13 @@ private def rng (xs : List Int) : PdfObject := .array (xs.map .int)
 #guard findContents (bs "<< /Contents (ab) >>") 100 2 .key == none
 #guard findContents (bs "<< /A 1 >>") 100 2 .key == none
 #guard isOk (parseRange (rng [0, 1, 2, 3]))
+
+#guard allWhiteFrom (bs "x\n%%EOF\n \r\n") 7
+#guard !allWhiteFrom (bs "x\n%%EOF\n x") 7
+#guard allWhiteFrom (bs "abc") 3 && allWhiteFrom (bs "abc") 9
+#guard trailingBytes (bs "%%EOF\nxref") 6 == 4 && trailingBytes (bs "%%EOF\n\n") 6 == 0
+#guard (TrailerChange.text ⟨.root, some (.ref 1 0), some (.ref 11 0)⟩) ==
+  "trailer /Root: 1 0 R → 11 0 R"
+#guard (TrailerChange.text ⟨.info, some (.ref 7 0), none⟩) == "trailer /Info: 7 0 R → absent"
 
 end SafePdf.Core.Sig.Coverage
