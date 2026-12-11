@@ -1024,8 +1024,9 @@ weak-algorithm warnings; `summary`/`headline`/`notes` give the honest statuses o
 abbrev SigVerdict := Core.Sig.Verify.SigVerdict
 
 /-- **Verifies the signatures of a PDF** (`Core.Sig.Verify.verifySignatures`), purely:
-`anchors` are the trust-anchor certificates as DER (the shells read them from the user's
-anchor directory or the platform export, `docs/signatures.md` §Trust model), `now` is the
+`anchors` are the trust-anchor certificates as DER, supplied by the shell from individual files
+or a user-set directory (task 14.22a builds the directory) and never read by the core
+(`docs/signatures.md` §Trust model), `now` is the
 time to judge certificate validity at. The file must open on the strict path (a repaired file
 has no trustworthy revision structure), else `Error.pdf`; then one verdict per signature
 field. Bounded by `limits` (field walk, DER sizes, chain length). A valid summary implies the

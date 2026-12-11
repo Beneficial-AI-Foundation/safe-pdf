@@ -231,14 +231,28 @@ optimistic one; they show nothing for a document without signature fields,
 and open a details panel with the same per-signature text: field and page, headline, signer,
 claimed times (unverified), coverage statement with changes, trailer changes and undisplayed
 bytes, each check with its reason, chain status, reason and path, "revocation: not checked",
-warnings and notes. They differ in the badge:
+warnings and notes.
+
+**One badge rule** (`Shell/SigBadge.lean`, task 14.21) decides the class in both shells: each
+signature's class from its summary, ranked
+
+  valid < changed < unsupported < signer not trusted < not verified < invalid
+
+and the worst one is the document's badge (the first of that class names it); "not verified"
+is the class of an answer without a verdict. An unsupported signature is its own class, with the
+core's `unsupported: …` headline in the details. Proved there: the ranking is a total order
+(`Class.le_refl`, `le_trans`, `le_antisymm`, `le_total`), the worst verdict is one of them
+(`worst_mem`) and an upper bound (`worst_max`), the document's class (`docClass`) is none
+exactly without signature fields (`docClass_eq_none_iff`) and valid only when every signature
+covers the whole document (`docClass_valid`); and **both shells show the same class on the same
+answer** (`Ffi.Sigs.shells_agree`, via `App.Sigs.badge_kind`). They differ only in the words:
 
 | | Tk viewer (bar under the toolbar, task 14.10a) | macOS app (titlebar accessory, task 14.10b) |
 |---|---|---|
-| Text | the **full headline** of the weakest signature, e.g. `valid, 2 objects changed after signing; revocation not checked`; with several, prefixed `N signatures: ` or `K of N signatures: ` | **short words**: `signature valid`, the core's summary for a changed document, `signer not trusted`, `signature invalid`, `signature not verified`; with several, `N signatures valid` or `N signatures: …`; no verdict: `signatures not verified` (the reason in the tooltip and the panel) |
-| Classes | valid (green), changed (yellow), not trusted and unsupported (orange), invalid (red), not verified (grey) | valid < changed < signer not trusted < not verified < invalid; **an unsupported signature is shown as "not verified"** |
+| Text | the **full headline** of the weakest signature, e.g. `valid, 2 objects changed after signing; revocation not checked` or `unsupported: SubFilter ETSI.RFC3161 is not supported; revocation not checked`; with several, prefixed `N signatures: ` or `K of N signatures: ` | **short words**: `signature valid`, the core's summary for a changed document, `signature unsupported`, `signer not trusted`, `signature invalid`; with several, `N signatures valid` or `N signatures: …`; no verdict: `signatures not verified` (the reason in the tooltip and the panel) |
+| Classes (the shared rule) | valid (green), changed (yellow), unsupported and not trusted (orange), not verified (grey), invalid (red) | the same classes (C `SAFEPDF_SIG_BADGE_*`, codes in rank order); unsupported and not trusted orange, invalid red |
 | Not verified | `not verified (WHY)`; a file that does not open strictly shows it only when the leniently opened document is signed (else every repaired unsigned file would get a bar) | always for a file that does not open strictly, a failure or the deadline |
-| Proved (`Shell/App/Sigs.lean` / `Shell/Ffi/Sigs.lean`) | `badge_not_optimistic` (the badge is at least as bad as every verdict), `badge_valid` (a valid badge ⇒ every signature covers the whole document), `badge_none_iff`, `ofOutcome_failed`, `ofOutcome_notVerified` | `docBadge_valid` (valid ⇒ every summary is "covers the whole document"), `docBadge_eq_none_iff` (no badge iff no signature field), `docBadge_notVerified`, `docBadge_failed`, `docBadge_mem` |
+| Proved (`Shell/App/Sigs.lean` / `Shell/Ffi/Sigs.lean`) | `badge_not_optimistic` (the badge is at least as bad as every verdict), `badge_valid` (a valid badge ⇒ every signature covers the whole document), `badge_none_iff`, `badge_kind` (the kind is `SigBadge.docClass`), `ofOutcome_failed`, `ofOutcome_notVerified` | `docBadge_valid` (valid ⇒ every summary is "covers the whole document"), `docBadge_eq_none_iff` (no badge iff no signature field), `docBadge_notVerified`, `docBadge_failed`, `docBadge_mem`, `docBadge_upper`, `docBadge_eq_worst`, `shells_agree` |
 
 The inspector's `signatures` view prints the whole verdict as stable text (the golden files
 `Tests/golden/sig/*.expected`) or JSON lines (`--json`); see [api.md](api.md#signatures).
@@ -286,7 +300,7 @@ bytes is **not proved** — the `worker` suite checks it per case (33 files).
 | Trailer changes and undisplayed bytes are reported; with no trailer change and no listed reachable object the displayed graph is the signed one | **proved** | `trailerChanges_eq_nil_iff`, `catalog_unchanged`, `reach_iff`, `same_view`, `trailingBytes_eq_zero_iff` (`Spec/SigCoverage.lean`) |
 | A valid summary means every check passed, the coverage is `verifyCoverage`'s, the chain is a trusted `buildChain` over the given anchors and time; "covers the whole document" unfolds to the file; "N objects changed" never hides a trailer change | **proved** | `summary_valid`, `summary_whole`, `summary_whole_exact`, `summary_changed`, `summary_changed_trailer`, `verifySignatures_reports`, `verifySignatures_valid`, `verifySignatures_whole` (`Core/Sig/Verify.lean`); `SafePdf.Api.verifySignatures_valid` (`Api.lean`) |
 | Worker answer = in-process verdict, projected | **proved** (on the opened document's bytes) + **fixture-tested** | `sigAnswerOf_verdicts`, `answer_verifySigs` (`Shell/Worker/Serve.lean`); `Tests/Worker.lean` |
-| Badges never optimistic; "valid" only when every signature covers the whole document | **proved** | `badge_not_optimistic`, `badge_valid`; `docBadge_valid` (see above) |
+| Badges never optimistic; "valid" only when every signature covers the whole document; both shells show the same class | **proved** | `badge_not_optimistic`, `badge_valid`; `docBadge_valid`; `SigBadge.worst_max`, `shells_agree` (see above) |
 | The shells show the verdicts | **smoke-tested** | `scripts/viewer-smoke.sh` case `14.10a signatures`; `macos/tests/core_test.c` `test_sigs`, `scripts/macos-smoke.sh 14.10b` (macOS in CI only) |
 | Verdicts agree with other tools | **differential-tested** on generated files | `scripts/differential-signatures.sh` (below) |
 

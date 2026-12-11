@@ -1300,14 +1300,15 @@ fi
 # Anchors… sets them (the session's `anchors`: the files, without the panel; DER, then the same
 # root as PEM); the time is fixed inside the fixtures' validity (`sig-now`, as
 # scripts/differential-signatures.sh), not the clock. No anchors: "signer not trusted"; the root:
-# valid; changed after signing; invalid; a file that does not open strictly: "not verified" with
-# the reason; an unsigned file: no badge.
+# valid; changed after signing; invalid; unsupported (its own class, task 14.21); a file that
+# does not open strictly: "not verified" with the reason; an unsigned file: no badge.
 if wanted "14.10b sigs"; then
 case_begin "14.10b signatures"
 mkdir -p "$work/sig"
 cp Tests/golden/sig/p256-sha512-detached.pdf "$work/sig/whole.pdf"
 cp Tests/golden/sig/annotated.pdf Tests/golden/sig/root.der "$work/sig/"
 cp Tests/fixtures-sig-verify/tampered.pdf "$work/sig/tampered.pdf"
+cp Tests/fixtures-sig-verify/rfc3161.pdf "$work/sig/rfc3161.pdf"
 cp Tests/fixtures-sig-verify/root.der "$work/sig/verify-root.der"
 cp Tests/adversarial/sig-br-trailing-junk.pdf "$work/sig/junk.pdf"
 python3 -I -c 'import base64, sys, textwrap
@@ -1345,6 +1346,10 @@ anchors $IN/sig/verify-root.der
 open $IN/sig/tampered.pdf
 expect sig-badge = invalid
 expect sig-text = signature invalid
+open $IN/sig/rfc3161.pdf
+expect sig-badge = unsupported
+expect sig-text = signature unsupported
+expect sig-details ~ unsupported: SubFilter ETSI.RFC3161 is not supported
 open $IN/sig/junk.pdf
 expect sig-badge = not-verified
 expect sig-text = signatures not verified

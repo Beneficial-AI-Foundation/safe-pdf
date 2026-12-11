@@ -11,8 +11,8 @@
 //   and kept for the session only — they are not persisted (no bookmark, no defaults), so the
 //   next launch starts with none. Each read is recorded in the Files Touched log.
 // * SigVerify: the C call and its callback (as Rendering's); the time is `Date()`, passed as data.
-// * SigBadge: the titlebar accessory (valid / changed after signing / signer not trusted /
-//   not verified / invalid; none for a document without signature fields; "checking
+// * SigBadge: the titlebar accessory (valid / changed after signing / unsupported / signer not
+//   trusted / not verified / invalid — the classes and ranking both shells share; none for a document without signature fields; "checking
 //   signatures…" while the worker runs).
 // * SignaturesWindow: the details (per signature: field, signer, the claimed signing time marked
 //   unverified, coverage with trailer changes and undisplayed bytes, every check, the chain path,
@@ -61,6 +61,7 @@ struct SigReport: Sendable {
     static let badgeNone = Int(SAFEPDF_SIG_BADGE_NONE.rawValue)
     static let badgeValid = Int(SAFEPDF_SIG_BADGE_VALID.rawValue)
     static let badgeChanged = Int(SAFEPDF_SIG_BADGE_CHANGED.rawValue)
+    static let badgeUnsupported = Int(SAFEPDF_SIG_BADGE_UNSUPPORTED.rawValue)
     static let badgeNotTrusted = Int(SAFEPDF_SIG_BADGE_NOT_TRUSTED.rawValue)
     static let badgeNotVerified = Int(SAFEPDF_SIG_BADGE_NOT_VERIFIED.rawValue)
     static let badgeInvalid = Int(SAFEPDF_SIG_BADGE_INVALID.rawValue)
@@ -295,6 +296,7 @@ enum SigVerify {
         switch badge {
         case SigReport.badgeValid: return "valid"
         case SigReport.badgeChanged: return "changed"
+        case SigReport.badgeUnsupported: return "unsupported"
         case SigReport.badgeNotTrusted: return "not-trusted"
         case SigReport.badgeNotVerified: return "not-verified"
         case SigReport.badgeInvalid: return "invalid"
@@ -307,6 +309,7 @@ enum SigVerify {
         switch badge {
         case SigReport.badgeValid: return ("checkmark.seal.fill", NSColor.systemGreen)
         case SigReport.badgeChanged: return ("checkmark.seal", NSColor.systemOrange)
+        case SigReport.badgeUnsupported: return ("exclamationmark.triangle", NSColor.systemOrange)
         case SigReport.badgeNotTrusted: return ("questionmark.diamond", NSColor.systemOrange)
         case SigReport.badgeInvalid: return ("xmark.seal.fill", NSColor.systemRed)
         default: return ("seal", NSColor.secondaryLabelColor)

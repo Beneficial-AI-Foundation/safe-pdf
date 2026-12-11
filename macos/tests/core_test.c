@@ -18,7 +18,7 @@
  * Tests/fixtures-sig-verify, Tests/adversarial/sig-*, found next to GOLDEN_DIR) through
  * safepdf_doc_verify_sigs: the badge, its text and the details for valid, changed, untrusted,
  * invalid and unverifiable files, anchors as DER and as PEM, none, too many, and a release
- * with the verification still queued.
+ * with the verification still queued; task 14.21 adds an unsupported signature (its own class).
  */
 #include "../safepdf_core.h"
 
@@ -975,6 +975,20 @@ static void test_sigs(void) {
     if (x) {
         CHECK(x->badge == SAFEPDF_SIG_BADGE_INVALID && strcmp(x->badge_text, "signature invalid") == 0,
               "tampered: invalid (%d \"%s\")", x->badge, x->badge_text);
+        safepdf_free_sigs(x);
+    }
+
+    /* Unsupported (task 14.21): its own class, the core's "unsupported: ..." headline in the
+       details. */
+    x = verify("../fixtures-sig-verify/rfc3161.pdf", &vder, 1);
+    if (x) {
+        CHECK(x->state == SAFEPDF_SIGS_VERDICTS && x->badge == SAFEPDF_SIG_BADGE_UNSUPPORTED &&
+                  strcmp(x->badge_text, "signature unsupported") == 0,
+              "rfc3161: unsupported (%d \"%s\")", x->badge, x->badge_text);
+        CHECK(x->count == 1 && x->sigs[0].badge == SAFEPDF_SIG_BADGE_UNSUPPORTED &&
+                  strncmp(x->sigs[0].headline, "unsupported: ", 13) == 0,
+              "rfc3161: headline \"%s\"", x->count ? x->sigs[0].headline : "");
+        CHECK(strstr(x->detail, "unsupported: SubFilter ETSI.RFC3161") != NULL, "detail \"%s\"", x->detail);
         safepdf_free_sigs(x);
     }
 

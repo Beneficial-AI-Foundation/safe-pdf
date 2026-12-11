@@ -3136,7 +3136,9 @@ case_begin "14.10a signatures"
 #     the toolbar; "Signature details…" opens a panel per signature (field, signer, claimed
 #     times marked unverified, coverage, each check, the chain path, revocation not checked).
 #     Run A (`--anchor=` both test roots): valid (covers the whole document), changed (2 objects
-#     changed after signing), invalid (digest mismatch), two signatures (the weaker one counted),
+#     changed after signing), invalid (digest mismatch), unsupported (`rfc3161.pdf`: its own kind
+#     with the core's "unsupported: …" headline, task 14.21), two signatures (the weaker one
+#     counted),
 #     a file that does not open strictly (`sig-isa-no-xref.pdf`: "not verified (… data after
 #     %%EOF)"), an unsigned file (no bar), a stalled `verifySigs` (no bar while it runs, then
 #     "not verified (the document took too long …)" after the deadline, heartbeat gap < 250 ms).
@@ -3146,9 +3148,10 @@ mkdir -p "$sgA" "$sgB"
 sgF="$repo/Tests/fixtures-sig-verify"
 cp "$sgF/rsa.pdf" "$sgA/valid.pdf"; cp "$sgF/annotated.pdf" "$sgA/changed.pdf"
 cp "$sgF/tampered.pdf" "$sgA/invalid.pdf"; cp "$repo/Tests/golden/sig/two-sigs.pdf" "$sgA/twosigs.pdf"
+cp "$sgF/rfc3161.pdf" "$sgA/unsupported.pdf"
 cp "$repo/Tests/adversarial/sig-isa-no-xref.pdf" "$sgA/notverified.pdf"
 cp "$work/two.pdf" "$sgA/unsigned.pdf"; cp "$sgF/rsa.pdf" "$sgA/stall.pdf"
-printf 'valid\nchanged\ninvalid\ntwosigs\nnotverified\nunsigned\nstall\n' > "$sgA/order.txt"
+printf 'valid\nchanged\ninvalid\nunsupported\ntwosigs\nnotverified\nunsigned\nstall\n' > "$sgA/order.txt"
 cp "$sgF/rsa.pdf" "$sgB/untrusted.pdf"; printf 'untrusted\n' > "$sgB/order.txt"
 if [ ! -x "$repo/.lake/build/bin/worker" ]; then
   echo "FAIL: sigs: no worker executable" >&2; fail=1
@@ -3186,6 +3189,7 @@ badge("valid", "valid", "valid, covers the whole document" + RNC)
 badge("changed", "changed", "valid, 2 objects changed after signing" + RNC)
 need(v.get("invalid-badge", "").startswith("invalid: digest mismatch") and v.get("invalid-badge", "").endswith(RNC), "invalid badge: %r" % v.get("invalid-badge"))
 need(v.get("invalid", "").startswith("packed true kind invalid "), "invalid: %r" % v.get("invalid"))
+badge("unsupported", "unsupported", "unsupported: SubFilter ETSI.RFC3161 is not supported" + RNC)
 need(re.match(r"1 of 2 signatures: valid, \d+ objects? changed after signing" + RNC + "$", v.get("twosigs-badge", "")), "two signatures badge: %r" % v.get("twosigs-badge"))
 need(v.get("twosigs", "").startswith("packed true kind changed sigs verdicts 2"), "twosigs: %r" % v.get("twosigs"))
 need(v.get("notverified", "").startswith("packed true kind notVerified sigs notVerified doc true"), "notverified: %r" % v.get("notverified"))
@@ -3209,6 +3213,7 @@ for w in ["field Sig1, page 1", "Trust anchors: 2 certificates", "Time for certi
     need(w in t, "valid details lack %r" % w)
 need("changed after signing: 3 changed, 8 added" in v.get("changed-text", ""), "changed details: %r" % v.get("changed-text"))
 need("digest:        mismatch" in v.get("invalid-text", ""), "invalid details: %r" % v.get("invalid-text"))
+need("unsupported: SubFilter ETSI.RFC3161 is not supported" in v.get("unsupported-text", ""), "unsupported details: %r" % v.get("unsupported-text"))
 need("Signature 2 of 2" in v.get("twosigs-text", ""), "two signatures details: %r" % v.get("twosigs-text"))
 need("Not verified: " in v.get("notverified-text", "") and "Nothing about this document" in v.get("notverified-text", ""), "notverified details: %r" % v.get("notverified-text"))
 need("Trust anchors: 0 certificates" in v.get("untrusted-text", "") and re.search(r"chain: +(untrusted|incomplete) ", v.get("untrusted-text", "")) and "chain:         trusted" not in v.get("untrusted-text", ""), "untrusted details: %r" % v.get("untrusted-text"))
