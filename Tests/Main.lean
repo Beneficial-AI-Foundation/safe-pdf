@@ -47,6 +47,9 @@ import Tests.DictKeys
 import Tests.Worker
 import Tests.WorkerConfinement
 import Tests.Scaling
+import Tests.Effect
+import Tests.WorkerEffect
+import Tests.InspectEffect
 
 /-!
 # Test runner
@@ -113,7 +116,10 @@ def suites : List Suite :=
     { name := "dict-keys", run := SafePdf.Tests.DictKeys.run },
     { name := "worker", run := SafePdf.Tests.Worker.run },
     { name := "worker-confinement", run := SafePdf.Tests.WorkerConfinement.run },
-    { name := "scaling", run := SafePdf.Tests.Scaling.run } ]
+    { name := "scaling", run := SafePdf.Tests.Scaling.run },
+    { name := "effect", run := SafePdf.Tests.Effect.run },
+    { name := "worker-effect", run := SafePdf.Tests.WorkerEffect.run },
+    { name := "inspect-effect", run := SafePdf.Tests.InspectEffect.run } ]
 
 end SafePdf.Tests
 

@@ -305,6 +305,7 @@ final class AttachmentsPanel: NSView, NSTableViewDataSource, NSTableViewDelegate
         }
         do {
             try data.write(to: url, options: .atomic)
+            FilesTouched.record(.attachmentSaved, url.path)
             return "saved attachment \(rows[i].name) (\(data.count) bytes) to \(name)"
         } catch {
             return "cannot save attachment to \(name): \(error.localizedDescription)"

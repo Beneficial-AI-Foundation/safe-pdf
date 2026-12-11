@@ -126,9 +126,18 @@ jobs:
             fonts-urw-base35 qpdf mupdf-tools
           dpkg-query -W -f '${Package} ${Version}\n' 'tk*-dev' fonts-urw-base35  || true
 
-      # The smoke test's 1d case compares against the inspector's text.
-      - name: Build viewer and inspector
-        run: lake build viewer viewer-dev inspect worker
+      # The smoke test's 1d case compares against the inspector's text. Task 17.4a: the smoke,
+      # interleave and corpus scripts drive `viewer-test` (the viewer plus its test hooks, never
+      # shipped); the smoke test checks the shipped `viewer` from outside. Task 13.14a: the
+      # fallback case compares the release `viewer` with `viewer-dev` (in-process fallback).
+      - name: Build viewer, viewer-dev, viewer-test and inspector
+        run: lake build viewer viewer-dev viewer-test inspect worker
+
+      # Task 17.7: no camera, microphone or network symbol referenced by our code in the
+      # built viewer and worker (object and call-site level; the static Lean runtime's own
+      # libuv/TCP code is attributed to the toolchain), no capture/network library linked.
+      - name: Capability scan of the viewer and worker binaries
+        run: python3 -I scripts/capability-scan.py --require viewer --require worker
 
       # Task 12.6: the viewer runs on the pinned corpus subset (scripts/corpus/pinned.txt,
       # each file pinned by SHA-256 in corpus/manifest.json). actions/cache v4.2.0.
@@ -145,15 +154,6 @@ jobs:
       # also run on that real paper (viewer-smoke.sh SAFEPDF_SMOKE_PAPERS default).
       - name: Viewer smoke test (Xvfb)
         run: env -u DISPLAY scripts/viewer-smoke.sh --no-build
-
-      # Task 13.50: the bib-lean integration scripts (launch, text, annotations, self-test,
-      # window; docs/biblean.md). Each starts its own Xvfb directly (xvfb-run would reuse fd 3,
-      # the token pipe). Nothing ran them before, so a title change went unnoticed.
-      - name: bib-lean integration tests (Xvfb)
-        run: |
-          for t in launch text annots selftest window; do
-            env -u DISPLAY Tests/biblean/$t-test.sh --no-build
-          done
 
       # Task 12.3 / M12: zoom, search and thumbnails interleaved on the pinned Transformer
       # paper; the peak RSS of the viewer and of every document worker must stay within the
@@ -238,6 +238,11 @@ jobs:
       # runs the same script after building macosFfi and worker).
       - name: Build the app (macos/build.sh)
         run: macos/build.sh
+
+      # Task 17.7: the app's main binary (Swift + C API + Lean), its bundled worker and the
+      # plists/entitlements: no capture or network framework, symbol, call site or usage key.
+      - name: Capability scan of SafePdf.app and the worker
+        run: python3 -I scripts/capability-scan.py --require worker --require app
 
       - name: C API suites (headless)
         run: macos/tests/run_all.sh

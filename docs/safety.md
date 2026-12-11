@@ -34,6 +34,8 @@ turn documents into droppers. The defender's problem is not one bug but a *class
 No JavaScript, no AcroForm/XFA forms, no launch actions or `GoToR`, no embedded-file
 execution, no multimedia/3D, no network access ([Plan.md](../Plan.md) §1). Most historical
 PDF exploit chains need one of these; here there is nothing to exploit.
+The bib-lean integration (a loopback HTTP client) was removed on 2026-12-10 (task 17.10, out of
+scope): the viewer opens no network connection.
 
 ### 2.2 Prove the rest
 
@@ -184,7 +186,11 @@ sandbox itself (§4). *Not isolated:* the GUI process (§5 item 7).
 * **The shell is thin and outside the TCB for document data**: Tk UI code makes no parsing
   decisions; its Tk-free logic modules carry `#guard`s and theorems (e.g. the proven
   injection-free `Tcl.quote`, so no document data is ever spliced into script text; URI
-  links are never auto-opened and are displayed as proven-printable ASCII).
+  links are never auto-opened and are displayed as proven-printable ASCII). Every constant
+  Tcl script and command the viewer defines passes the reference monitor's Tcl check (no
+  `socket`, `open`, `exec`, `file` or `send` as a Tcl word: `#guard`s in `Menu`/`Viewer`,
+  task 17.6), and as a belt the Tk shim deletes `exec`, `socket` and `send` right after Tk
+  starts. `open` and `file` stay, because Tk's own file dialog uses them.
 * **The write path is held to the same bar**: the annotation writer is a core function with
   C7; encrypted files are annotated with the document's own handler; the result is strictly
   re-parsed before a byte reaches disk.
@@ -198,7 +204,7 @@ with an empty environment and `/` as working directory, and can kill it at any t
 `c/worker_sandbox.c`):
 
 1. **Environment**: a non-empty environment makes it refuse to serve (exit 3). The client
-   passes none (`inheritEnv := false`), so `$HOME`, bib-lean's token and any credential of
+   passes none (`inheritEnv := false`), so `$HOME` and any credential of
    the GUI never reach the process that parses untrusted bytes.
 2. **Fonts first**: the substitute fonts are read from the fixed system font directories,
    every file in full, *before* confinement (measured: worker startup 7.8 → 13.0 ms median
@@ -275,7 +281,7 @@ byte-equal to in-process rendering through the confined worker.
   client's deadline kill is the bound on time.
 * Descriptors inherited from the parent stay usable; the client passes only
   stdin/stdout/stderr.
-* The GUI process itself (Tk, the C shim, clipboard, saves, bib-lean's token) is not
+* The GUI process itself (Tk, the C shim, clipboard, saves) is not
   sandboxed (item 7 below). Since 12.2c/12.2d it no longer renders, extracts text or
   resolves links in-process (when the worker runs); until Phase 13 it still **parsed the
   document itself** for the facts it needs at open, at Save and for previews. Since tasks
@@ -292,12 +298,10 @@ byte-equal to in-process rendering through the confined worker.
     on hover on two adversarial files)~~ — **done (13.14a)**: pointer motion asks the worker
     (also during a preview) and never extracts in this process. ~~At open it also waits on the
     worker's outline for up to the 20 s deadline on the UI thread~~ — **done (13.14a)**: the
-    outline is asynchronous. bib-lean's open before the window and its page text/text index
-    (`Launch`, `Sync.pageInfo`) go through a worker session too (13.14a). ~~`Save.preview` on
+    outline is asynchronous. ~~`Save.preview` on
     every edit of a saved mark (a strict reparse), `Save.build` with its strict reopen and
     read-back (145 + 87 ms on the wide catalog), on a parse of the read bytes made on first use
-    (`Viewer.localDoc`)~~ — **done (task 13.14b)**: Save, Save As…, Save to library and
-    bib-lean's probe/self-test saves take the update from the document worker's `saveBuild`
+    (`Viewer.localDoc`)~~ — **done (task 13.14b)**: Save and Save As… take the update from the document worker's `saveBuild`
     (IV seed and date from the GUI), append it to the bytes read, write the temporary file, run
     `strictCheck` in a fresh worker and only then rename; the window keeps running while it
     waits (a stalled worker ends at the deadline, nothing written); the preview of edited saved
@@ -351,7 +355,7 @@ byte-equal to in-process rendering through the confined worker.
   `Xfdf.Limits`); layout arithmetic on worker-supplied numbers. The release builds keep **no
   in-process fallback** (pending the human's confirmation, see the ledger's Blocked list).
   Implemented by tasks 13.13–13.16, all done: 13.13a/b (the requests), 13.14a (the Tk open,
-  outline, hover, bib-lean and the fallback switch), 13.14b (the Tk Save and preview), 13.15
+  outline, hover and the fallback switch), 13.14b (the Tk Save and preview), 13.15
   (the macOS shell's Lean side), 13.49 (its Swift open and Save off the main thread) and 13.16
   (the reach guard, below).
 
@@ -359,8 +363,7 @@ byte-equal to in-process rendering through the confined worker.
   `scripts/check-hygiene.sh` (about 0.6 s of its run; the whole guard about 5.5 s). It walks the
   call graph of the compiled definitions (the constants in definition values, plus
   `@[implemented_by]` targets, `_unsafe_rec` twins and `@[csimp]` replacements; not theorems or
-  types) from the release Tk viewer's `main` (`apps/SafePdfViewer.lean`, with `viewer
-  --biblean`) and from every `@[export]` of the macOS C API's modules and their imports (plus
+  types) from the release Tk viewer's `main` (`apps/SafePdfViewer.lean`) and from every `@[export]` of the macOS C API's modules and their imports (plus
   every `initialize` of the `SafePdf*` modules each imports), and fails on any path to
   `Core.Open.*`, `ObjParse.parseObject`/`parseIndirect`, `Parse.parseObjectAt`,
   `Content.runBytes`, text extraction (`Text.extractDocPage`, `Annot.extractDocPageAnnots`), the
@@ -402,6 +405,77 @@ on our C, a corpus dashboard where regressions block merge, and CI that scans th
 the built environment of the strict modules, audits axioms and checks the GUI's reach on
 every build. All of it is self-run: there is no corpus of in-the-wild exploit samples and no
 external review yet (§5 items 9, 11).
+For the unverified layers (C shims, Swift, the linked runtime, the bundle) CI runs
+`scripts/capability-scan.py` (task 17.7): our objects and call sites in the built `viewer`,
+`worker` and `SafePdf.app` may reference no camera, microphone or network API, no such
+library or framework may be linked, and no plist may carry a camera/microphone usage key or
+a device/network entitlement.
+
+### 2.6 Capability guarantees: camera, microphone, network, files (Phase 17)
+
+The shipped Lean executables (`viewer`, `worker`, `inspect`) are written over an effect
+type whose values are data. `SafePdf.Shell.Effect` defines `Capability`, the operation
+signature `Op` (one constructor per primitive the programs may perform), the deep monad
+`App`, and a pure **reference monitor** `Policy.check`. Each executable's `main` is
+`Run.run backend cfg program`. The interpreter `SafePdf.Shell.Run` matches on `Op`, runs
+`Policy.check` before every operation, and maps each allowed operation to one `IO`
+primitive. The model semantics `App.Reach` applies the same check, so the theorems below
+hold **for every `App` program**, whatever the event order or Tk callback nesting, and
+therefore for ours. Each claim is labelled with the level at which it holds.
+
+| Claim | Level | Where |
+|---|---|---|
+| No operation uses the camera, the microphone or the network: `Capability` has `.camera`, `.microphone` and `.network`, and no `Op` maps to them | **Proven** | `no_camera`, `no_microphone`, `no_network` (`∀ o : Op α, o.cap ≠ …`) and the trace forms `no_*_trace` |
+| Every file operation in every reachable trace is justified by an earlier grant. A read needs a grant minted by the open or save dialog, a confirmation or a command-line grant, or is a startup-font read before startup ends. A write needs a writable grant (save dialog, overwrite confirmation, inspector output) or names a file directly inside an inspector output folder. A metadata query names a granted path, a resolved name returned earlier, or the folder of one. A command-line grant names only a command-line argument (or the part after `=` in one) or a value an earlier `getEnv` of an inspector output variable returned, and only the inspector's monitor configuration allows a writable one | **Proven** | `fs_ops_user_justified`, `cliGrant_named` |
+| There is no delete: the only file operations are read, write, create-folder, query and the startup font read. An atomic save's temp file is created, renamed and cleaned up inside the one write primitive | **Proven** | `fs_ops_covered` |
+| The files-touched list is complete. The monitor's log equals the trace's file projection (operations are logged when issued, so failed attempts appear), and the Tk panel's rows are formatted from that log; that Tk displays them is shell code | **Proven** (log, row formatting) | `filesTouched_eq_fsOps`, `filesTouched_log_unchanged`, `Menu.panel_eq_fsOps` |
+| No Tcl command the Lean side emits contains `socket`, `open`, `exec`, `file` or `send` as a word, and none uses a numeric escape to spell one. Every constant script the viewer defines passes this check by `#guard` | **Proven** (stream); `#guard` (scripts) | `tclStream_safe`, `tcl_words_checked`; `Menu.scriptPasses` |
+| The worker's serve loop, for every input, issues only stdin/stdout/stderr, clock and lifecycle operations. Before confinement it reads fonts, applies its fences and confines itself | **Proven** | `worker_ops_stdio_only`, `Startup.worker_program_ops` |
+| The only process the shipped code can start is our own worker binary. Its path is fixed by the interpreter, not taken as an argument | **Proven** (no other spawn `Op`) + interpreter | `Op.workerSpawn`; `Run.lean` |
+| No shipped Lean code performs raw effectful IO outside the interpreter modules `SafePdf.Shell.Run*`. This covers the file system, processes, environment, stdio, clock, randomness, sockets and every `@[extern]` | **CI-enforced** | `scripts/envscan.lean --caps`, run by `scripts/check-hygiene.sh`; the allowlist is empty; planted violations fail it |
+| Our objects and call sites in the built `viewer`, `worker` and `SafePdf.app` reference no camera, microphone or network API. No such framework is linked. No plist carries a camera/microphone usage key or a device/network entitlement | **CI-enforced** | `scripts/capability-scan.py` (§2.5) |
+| Tk's own `exec`, `socket` and `send` commands are deleted before any Lean-emitted Tcl runs | **Belt** (runtime) | `safepdf_tk_init` in `c/tk_shim.c`; smoke case 1l |
+| A compromised worker cannot open files or reach the network | **Kernel-contained** | §2.4 (seatbelt / seccomp) |
+| The macOS app's Files Touched window lists what the Swift shell opened, saved, exported and imported | **CI-enforced** (Swift-side log, not proven) | `macos/App/FilesTouched.swift`, the app selftest |
+
+**What stays trusted, said plainly.**
+* The interpreter. `Run.lean` (≈360 lines) and its backends `Run/Tk.lean`,
+  `Run/Worker.lean`, `Run/Read.lean` and `Run/Fonts.lean` (≈340 lines together) are the
+  audited residue. One `match` arm per `Op` performs the primitive it names, after the
+  monitor allows it.
+* Tcl/Tk. Tk's file dialog uses Tcl's own `file`/`glob`/`open` internally, which is why
+  only `exec`, `socket` and `send` are deleted. Tk 9's start-up on X11 runs `exec ps`/`xrdb`
+  before the deletion.
+* AppKit, Swift and the OS. The macOS app's own file access is Swift code, covered by the
+  binary scan and the Files Touched log, not by a proof.
+* The Lean runtime and compiler (§4).
+
+**Honest exceptions, named in the statements.**
+* Startup font reads: the viewer and inspector before the first event, the worker before
+  confinement.
+* The worker's font read lives in the worker's own monitor, so the viewer's panel does not
+  list it.
+* The bytes the Swift shell hands to the C API.
+* `randomBytes` reads `/dev/urandom` inside its primitive.
+* A data word that is exactly a forbidden Tcl word as a plain widget argument is refused
+  rather than sent, and the viewer shows the refusal. Document text does not hit this in
+  practice: titles and copied text go through Tcl variables, and outline titles are sent with
+  a trailing line break (so an outline entry titled `open` is shown).
+
+**Removed for these claims.**
+* The bib-lean loopback client (2026-12-10), so `no_network` has no exception.
+* The smoke, drive and screenshot hooks, which now live only in the test executable
+  `viewer-test`. The shipped `viewer` binary contains none of their strings (smoke case
+  "17.4a shipped viewer").
+
+**Cost (17.11, measured 2026-12-10 on one machine, base `d963f97` = main vs the phase tip,
+five alternating rounds).**
+* Viewer time-to-display median: 16.67 ms → 16.61 ms.
+* Open median: 31.4 → 30.5 ms.
+* 60 inspector runs (raster + text): 865 → 871 ms. The raster outputs are byte-identical.
+* `lake exe tests`: 76.2 s → 76.4 s, with three more suites.
+* Peak viewer RSS: 77.8 → 82.5 MiB. The deep effect layer costs no measurable time; the
+  memory difference is about 5 MiB.
 
 ## 3. How this compares
 
@@ -422,8 +496,8 @@ Four groups attack the "hostile PDF" problem (full tables in [comparison.md](com
 4. **Containment** (Dangerzone, Chrome's pdfium sandbox): assume compromise and contain it.
    Chromium's sandbox keeps a full interactive viewer; only Dangerzone's pixel
    reconstruction is lossy — containment itself is not. Our *core* has nothing to contain
-   (no IO by type), but the viewer process — Tk, the C shim, clipboard, saves, bib-lean's
-   token — does, which is why process isolation composes with our approach (§5).
+   (no IO by type), but the viewer process — Tk, the C shim, clipboard, saves —
+   does, which is why process isolation composes with our approach (§5).
 
 What no other project provides: machine-checked termination of full xref resolution,
 proven decompression-bomb rejection, proven unambiguity across revisions, same-pass text
@@ -439,6 +513,9 @@ provenance (C6), a repair path proven total and bounded that never overrides a s
   assertions build (§2.2, S1), which covers the generated C and the inline runtime functions
   but not the prebuilt runtime library. The strict core also relies on Lean core's `withPtrEq`
   (an `@[implemented_by]` inside Lean core; §2.2, S1).
+* **The capability interpreter** (§2.6): `SafePdf.Shell.Run` and its backends perform each
+  monitor-approved operation with one `IO` primitive. They are audited, not proven, and the
+  capability theorems are about the model they implement.
 * **The C shim and Tk.** `c/tk_shim.c` and the Tcl/Tk libraries are C in the shell process.
   They never parse document bytes, but they share the address space with everything else.
   Our C runs under ASan and UBSan in CI and is built with hardening flags (task 13.11); the
@@ -536,10 +613,10 @@ security review; those items protect the user even if every current theorem is c
     and Save's disk-state compare and read-back; with `allowRepair := false` no `Repair.*`
     function runs (`openFileLogged_strictOnly`: 0 repair attempts; suite `capped-read`).
 0b. **A stoppable, restricted document worker**: run the core plus document-derived font and
-    image processing in a child process the GUI can kill; broker file, clipboard, save and
-    bib-lean access in the GUI; keep the library token out of the child. *Status: done
+    image processing in a child process the GUI can kill; broker file, clipboard and save
+    access in the GUI; keep the GUI's credentials out of the child. *Status: done
     (Phases 12 and 13).* The worker confines itself before its first request (macOS; Linux
-    since 12.c1 on CI; §2.4) with an empty environment, so the token never reaches it;
+    since 12.c1 on CI; §2.4) with an empty environment;
     rendering, text and links moved onto it in 12.2c/12.2d, opening, saving and previews in
     13.14a, 13.14b, 13.15 and 13.49; the reach guard (13.16) shows the release GUI roots no
     longer reach the parser, interpreter, rasterizer or writer, except as listed in §4. Left:
@@ -617,7 +694,7 @@ security review; those items protect the user even if every current theorem is c
    top of* the proofs: it contains Tk/C-shim compromise, which the proofs do not cover.
    *Status: open* (outside Phase 13, Decisions 2026-11-25). Phase 13 took the document work
    out of the GUI process (item 0b), so what such a sandbox would contain is the toolkit, the
-   C shim, file and clipboard access and bib-lean's token, not the parser.
+   C shim and file and clipboard access, not the parser.
 8. **Audit the C shim**: it is small by design; keep it reviewable, consider generating the
    event-dispatch tables from Lean. *Status: partly done:* our C runs under ASan and UBSan in
    CI and is built with stack protection, `_FORTIFY_SOURCE=2` and format warnings (task 13.11);
@@ -678,7 +755,7 @@ are in `.github/workflows/ci.yml` since 2026-11-24.
     restatements (done so far: W9–W15 rules each re-prove it); never add an in-place write;
     keep strict-reparse-before-write mandatory.
 13. **Supply chain**: toolchain pinned (done); keep the no-dependencies policy for the core
-    (Batteries enters only via the bib-lean pairing — keep it out of `Core/` proofs);
+    (no Batteries — keep it out of `Core/` proofs);
     reproducible builds and signed releases before distribution. *Status:* the one Lake
     dependency is the pinned pure-Lean `jpeg2000` decoder (Decisions 2026-11-26), and the core
     uses `Std` ordered sets and maps shipped with the toolchain (Decisions 2026-11-28, 13.2);

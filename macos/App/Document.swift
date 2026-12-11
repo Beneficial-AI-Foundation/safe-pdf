@@ -57,6 +57,9 @@ import SafePdfC
     /// is read from the synchronous accessors, which answer from the worker's open-time facts
     /// (task 13.15), so this never waits for the worker (task 13.49).
     init(handle h: OpaquePointer, url: URL) {
+        // Task 17.8: the Files Touched log (every way of opening a file comes through here: the
+        // blocking `init(url:)` and the asynchronous `Document.open`, task 13.49).
+        FilesTouched.record(.opened, url.path)
         handle = h
         self.url = url
         let n = safepdf_doc_page_count(h)

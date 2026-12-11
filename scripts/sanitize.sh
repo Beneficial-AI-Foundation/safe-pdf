@@ -166,7 +166,7 @@ __attribute__((constructor)) static void safepdf_san_report_file(void) {
   snprintf(p, sizeof p, "%s/%s.%ld.log", SAFEPDF_SAN_LOG_DIR, SAFEPDF_SAN_EXE, (long)getpid());
   int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
   if (fd < 0) return;
-  /* Above the low descriptors: the viewer's bib-lean path reads an inherited fd 3. */
+  /* Above the low descriptors, which the programs may inherit or use. */
   int hi = fcntl(fd, F_DUPFD_CLOEXEC, 20);
   if (hi >= 0) { close(fd); fd = hi; }
   /* gcc links ASan and UBSan as two libraries, each with its own report file (clang: one

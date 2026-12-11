@@ -6,6 +6,7 @@ import SafePdf.Shell.App.Select
 import SafePdf.Shell.App.Links
 import SafePdf.Shell.Views.Common
 import SafePdf.Shell.App.Save
+import SafePdf.Shell.Effect.AllOps
 
 /-!
 # The document worker: request handling and loop (task 12.2a)
@@ -81,21 +82,34 @@ so that the GUI can stop it (kill) at any time and, in task 12.2b, run it in a s
   (deadline, `RLIMIT_CPU`, memory ceiling).
 
 Nothing but frames is written to stdout. The executable's `main` is in
-`SafePdf.Shell.Worker.Main`; this module holds everything else, so tests can import it.
+`SafePdf.Shell.Worker.Main`, its startup in `SafePdf.Shell.Worker.Startup`; this module holds
+the request handling and the loop, so tests can import it.
+
+**Task 17.2 (Plan.md §6 "Phase 17 — Capability theorems").** The loop is an `App` program
+(`serveStep`, `serveLoop`, `serve`) over `Op.readStdin`/`Op.writeStdout` (`Wire.stdinFrame`,
+`Wire.stdoutWrite`), `Op.selfArmCpu`, the test hooks' `Op.sleep`/`Op.monoNanos`, and
+`Op.exit`, run by the interpreter (`SafePdf.Shell.Run`). `worker_ops_stdio_only` proves that
+every operation it can issue, for every input, has capability `stdio`, `clock` or
+`lifecycle`. The loop has a fuel argument (2⁶⁴ requests in the shipped worker, `serveFuel`)
+so that it is a finite-depth value the theorem unfolds; the theorem holds for every fuel.
 -/
 
 namespace SafePdf.Shell.Worker.Serve
 
 open SafePdf SafePdf.Core
-open SafePdf.Shell.Worker
+open SafePdf.Shell.Worker SafePdf.Shell.Effect
 open SafePdf.Shell.Worker.Protocol (Request Response ErrorKind)
 
-/-- The worker's state: the open document and the substitute fonts (loaded at startup). -/
+/-- The worker's state: the open document, the substitute fonts (loaded at startup) and the
+test hook's request names. -/
 structure State where
   /-- The open document. -/
   doc : Option Api.Document := none
   /-- Substitute fonts for non-embedded standard-14 faces. -/
   subst : Raster.Subst.SubstFonts := {}
+  /-- The requests the test stall applies to (`--test-stall-on=NAMES`, tasks 13.14a/13.15;
+  `TestHooks.stalls`; empty: `render` only). Set at startup, never changed. -/
+  stallOn : List String := []
 
 /-- The protocol's target of an API target. -/
 def target : Api.Target → Protocol.Target
@@ -602,33 +616,179 @@ def answer (st : State) (req : Request) (limits : Limits := {}) : State × Respo
     | none => (st, .error .noDocument "no document is open")
     | some d => (st, answerDocB d st.subst (requestBudget d.limits) req)
 
-/-- The request loop, starting with the substitute fonts `subst`. Its only effects are reading
-stdin and writing stdout, and `beforeEach`, run before every decoded request (task 12.3: the
-worker re-arms its CPU-time fence there, `Sandbox.armCpu`). Returns the exit status. -/
-def loop (limits : Limits) (subst : Raster.Subst.SubstFonts) (stallMs : Nat := 0)
-    (beforeEach : IO Unit := pure ()) (spinMs : Nat := 0) : IO UInt32 := do
-  let stdin ← IO.getStdin
-  let stdout ← IO.getStdout
-  let mut st : State := { subst }
-  repeat
-    match ← readFrame stdin (Protocol.requestCap limits) with
-    | .eof => return 0
-    | .truncated _ => return 1
-    | .tooLong len =>
-      writeAll stdout (Protocol.frameResponse limits (.error .tooLong
-        s!"request of {len} bytes exceeds the cap of {Protocol.requestCap limits} bytes"))
-      return 2
-    | .frame payload =>
-      match Protocol.decodeBody Protocol.request payload with
-      | .error e =>
-        writeAll stdout (Protocol.frameResponse limits (.error .malformed (reprStr e)))
-      | .ok req =>
-        beforeEach
-        TestHooks.beforeRequest stallMs req spinMs
-        let (st', resp) := answer st req limits
-        st := st'
-        writeAll stdout (Protocol.frameResponse limits resp)
-        if let .quit := req then return 0
-  return 0
+/-! ## The serve loop as an `App` program (task 17.2) -/
+
+/-- What one round of the serve loop leaves: go on with a state, or stop with an exit status. -/
+inductive Next where
+  /-- Serve the next request with this state. -/
+  | cont (st : State)
+  /-- Stop with this exit status. -/
+  | stop (code : UInt8)
+
+/-- **One round of the serve loop**: read a frame (`Wire.stdinFrame`, cap
+`Protocol.requestCap`), and either stop (end of input: 0, end of input inside a frame: 1, an
+oversized header: answer `error .tooLong`, then 2) or answer it on stdout: a payload that does
+not decode gets `error .malformed`; a decoded request first re-arms the CPU-time fence
+(`Op.selfArmCpu`, task 12.3), runs the test hooks (`TestHooks.beforeRequest`), then is
+answered purely (`answer`); `quit` stops with 0 after its answer. -/
+def serveStep (limits : Limits) (stallMs spinMs : Nat) (st : State) : App Next :=
+  App.bind (stdinFrame (Protocol.requestCap limits)) fun
+  | .eof => pure (.stop 0)
+  | .truncated _ => pure (.stop 1)
+  | .tooLong len =>
+    App.bind (stdoutWrite (Protocol.frameResponse limits (.error .tooLong
+        s!"request of {len} bytes exceeds the cap of {Protocol.requestCap limits} bytes")))
+      fun _ => pure (.stop 2)
+  | .frame payload =>
+    match Protocol.decodeBody Protocol.request payload with
+    | .error e =>
+      App.bind (stdoutWrite (Protocol.frameResponse limits (.error .malformed (reprStr e))))
+        fun _ => pure (.cont st)
+    | .ok req =>
+      App.bind (App.op .selfArmCpu) fun _ =>
+      App.bind (TestHooks.beforeRequest stallMs req spinMs st.stallOn) fun _ =>
+      App.bind (App.lazy fun _ => answer st req limits) fun r =>
+      App.bind (stdoutWrite (Protocol.frameResponse limits r.2)) fun _ =>
+        match req with
+        | .quit => pure (.stop 0)
+        | _ => pure (.cont r.1)
+
+/-- **The serve loop** for at most `fuel` requests, then the exit status (0 when the fuel runs
+out, as at end of input). The fuel only makes the loop a finite-depth value that theorems can
+unfold; the shipped worker runs `serveFuel` rounds. -/
+def serveLoop (limits : Limits) (stallMs spinMs : Nat) : Nat → State → App UInt8
+  | 0, _ => pure 0
+  | fuel + 1, st => App.bind (serveStep limits stallMs spinMs st) fun
+    | .cont st' => serveLoop limits stallMs spinMs fuel st'
+    | .stop code => pure code
+
+/-- The shipped worker's fuel: 2⁶⁴ requests (more than a worker can be sent; at one request
+per nanosecond it lasts five centuries). -/
+def serveFuel : Nat := 2 ^ 64
+
+/-- **The worker after startup**: the serve loop from state `st`, then `exit` with its status.
+The shipped worker runs `serve limits stallMs spinMs serveFuel { subst }`. -/
+def serve (limits : Limits) (stallMs spinMs fuel : Nat) (st : State) : App Empty :=
+  App.bind (serveLoop limits stallMs spinMs fuel st) fun code => App.exit code
+
+/-! ## `worker_ops_stdio_only` -/
+
+/-- **The operations the serve loop may issue**: one read of stdin, a write to stdout or stderr,
+the monotonic clock, a sleep, exit, re-arming the CPU-time fence. -/
+def Op.serveOp : {β : Type} → Op β → Bool
+  | _, .readStdin _ | _, .writeStdout .. | _, .writeStderr .. | _, .monoNanos | _, .sleep _
+  | _, .exit _ | _, .selfArmCpu => true
+  | _, _ => false
+
+/-- `Op.serveOp` as an operation predicate. -/
+def ServeOp : OpPred := fun _ o => Op.serveOp o = true
+
+/-- A serve-loop operation starts no thread and installs no handler. -/
+theorem serveOp_closed : ServeOp.Closed := by
+  intro β o h
+  cases o <;> simp_all [ServeOp, Op.serveOp, Op.spawned, Op.handlers]
+
+/-- A serve-loop operation has capability `stdio`, `clock` or `lifecycle`. -/
+theorem serveOp_cap (β : Type) (o : Op β) (h : ServeOp β o) :
+    o.cap ∈ [.stdio, .clock, .lifecycle] := by
+  cases o <;> simp_all [ServeOp, Op.serveOp, Op.cap]
+
+/-- The reads of `Wire.stdinExact` are serve-loop operations. -/
+theorem stdinExactGo_allOps (n fuel : Nat) (buf : ByteArray) :
+    App.AllOps ServeOp (stdinExactGo n fuel buf) := by
+  induction fuel generalizing buf with
+  | zero => exact trivial
+  | succ fuel ih =>
+    simp only [stdinExactGo]
+    split
+    · refine ⟨rfl, fun chunk => ?_⟩
+      try dsimp only
+      split
+      · trivial
+      · exact ih _
+    · trivial
+
+/-- `Wire.stdinFrame` issues only serve-loop operations. -/
+theorem stdinFrame_allOps (cap : Nat) : App.AllOps ServeOp (stdinFrame cap) := by
+  simp only [stdinFrame, App.AllOps]
+  refine ⟨stdinExactGo_allOps _ _ _, fun hdr => ?_⟩
+  split
+  · trivial
+  · split
+    · trivial
+    · split
+      · trivial
+      · exact ⟨stdinExactGo_allOps _ _ _, fun body => by (try dsimp only); split <;> exact trivial⟩
+
+/-- The test hooks issue only serve-loop operations (`sleep`, `monoNanos`). -/
+theorem beforeRequest_allOps (stallMs : Nat) (req : Request) (spinMs : Nat)
+    (stallOn : List String) :
+    App.AllOps ServeOp (TestHooks.beforeRequest stallMs req spinMs stallOn) := by
+  have spinGo : ∀ d fuel, App.AllOps ServeOp (TestHooks.spinGo d fuel) := by
+    intro d fuel
+    induction fuel with
+    | zero => exact trivial
+    | succ fuel ih =>
+      simp only [TestHooks.spinGo, App.AllOps]
+      exact ⟨rfl, fun now => by (try dsimp only); split; exact ih; exact trivial⟩
+  unfold TestHooks.beforeRequest
+  refine ⟨?_, fun _ => ?_⟩
+  · split
+    · show Op.serveOp (Op.sleep _) = true; simp [Op.serveOp]
+    · exact trivial
+  · split
+    · split
+      · exact ⟨rfl, fun _ => spinGo _ _⟩
+      · exact trivial
+    · exact trivial
+
+/-- One round issues only serve-loop operations. -/
+theorem serveStep_allOps (limits : Limits) (stallMs spinMs : Nat) (st : State) :
+    App.AllOps ServeOp (serveStep limits stallMs spinMs st) := by
+  simp only [serveStep, App.AllOps]
+  refine ⟨stdinFrame_allOps _, fun inc => ?_⟩
+  cases inc with
+  | eof | truncated => trivial
+  | tooLong len => exact ⟨rfl, fun _ => trivial⟩
+  | frame payload =>
+    simp only
+    split
+    · exact ⟨rfl, fun _ => trivial⟩
+    · refine ⟨rfl, fun _ => ⟨beforeRequest_allOps _ _ _ _, fun _ =>
+        ⟨⟨trivial, fun _ => trivial⟩, fun _ => ⟨rfl, fun _ => ?_⟩⟩⟩⟩
+      split <;> trivial
+
+/-- The serve loop, for any fuel and state, issues only serve-loop operations. -/
+theorem serveLoop_allOps (limits : Limits) (stallMs spinMs fuel : Nat) (st : State) :
+    App.AllOps ServeOp (serveLoop limits stallMs spinMs fuel st) := by
+  induction fuel generalizing st with
+  | zero => exact trivial
+  | succ fuel ih =>
+    simp only [serveLoop, App.AllOps]
+    refine ⟨serveStep_allOps _ _ _ _, fun nx => ?_⟩
+    cases nx with
+    | cont st' => exact ih st'
+    | stop => trivial
+
+/-- **`worker_ops_stdio_only`** (Decisions 17.1 §5): the worker after startup, `serve`, for
+every startup configuration (`limits`, the test hooks' `stallMs`/`spinMs`), every fuel and
+every state (the open document, the substitute fonts):
+1. as a program tree, every operation node, for every result of every operation before it
+   (so for every input on stdin), is a serve-loop operation (`Op.serveOp`: `readStdin`,
+   `writeStdout`, `writeStderr`, `monoNanos`, `sleep`, `exit`, `selfArmCpu`);
+2. in the model semantics, under any monitor configuration and for every oracle (every input),
+   every event of every reachable trace is an operation with capability `stdio`, `clock` or
+   `lifecycle` (no callback, no file, worker, UI, environment or randomness operation). -/
+theorem worker_ops_stdio_only (limits : Limits) (stallMs spinMs fuel : Nat) (st : State) :
+    App.AllOps ServeOp (serve limits stallMs spinMs fuel st) ∧
+    ∀ (mc : MonitorConfig) (c : Effect.Config),
+      App.Reach mc (serve limits stallMs spinMs fuel st) c →
+      ∀ e ∈ c.trace, e.cap = .stdio ∨ e.cap = .clock ∨ e.cap = .lifecycle := by
+  have hp : App.AllOps ServeOp (serve limits stallMs spinMs fuel st) := by
+    simp only [serve, App.AllOps]
+    exact ⟨serveLoop_allOps _ _ _ _ _, fun code => (App.allOps_exit code).2 rfl⟩
+  refine ⟨hp, fun mc c hr e he => ?_⟩
+  have := App.reach_caps serveOp_closed _ serveOp_cap hp hr e he
+  simpa using this
 
 end SafePdf.Shell.Worker.Serve

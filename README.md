@@ -34,6 +34,13 @@ In short:
   exceeding an explicit limit returns `Error.limitExceeded` instead of slowing down; no ambient authority;
   unambiguous interpretation across incremental updates; local, visible failure (a bad page
   never breaks another, repaired files are flagged).
+* **Capabilities (proven):** the viewer, worker and inspector are written over an effect
+  type checked by a reference monitor, so no operation can use the camera, the microphone or
+  the network, files are read and written only under a grant (open/save dialog, command
+  line, or the inspector's output variables), there is no delete operation, and the Files
+  touched panel lists every file operation issued. CI keeps raw IO out of everything but the
+  interpreter and checks that our code in the built binaries and the macOS plists makes no
+  camera, microphone or network reference ([docs/safety.md §2.6](docs/safety.md)).
 * **Correctness (proven):** coordinate round-trips, text ↔ glyph-position correspondence;
   the lexer, object parser and content-stream interpreter each ≡ an executable spec;
   extracted text comes from the same interpreter pass that renders the page (a provenance
@@ -52,10 +59,10 @@ guard (`scripts/check-hygiene.sh`) checks this and the core's coding rules on ev
 ### Deliberately left out
 
 JavaScript, interactive forms (AcroForm/XFA), launch actions and links to other files,
-embedded-file execution, multimedia and 3D, and network access (the only socket is the
-optional loopback connection to a local bib-lean server). Annotations are saved as an
-incremental update, never by rewriting the file: to a new file, or over the opened file after
-the user confirms (a temporary file, then an atomic rename). The original bytes stay a prefix,
+embedded-file execution, multimedia and 3D, and network access: the viewer opens no network
+connection (the bib-lean integration was removed on 2026-12-10 as out of scope).
+Annotations are saved as an incremental update, never by rewriting the file: to a new file,
+or over the opened file after the user confirms (a temporary file, then an atomic rename). The original bytes stay a prefix,
 so a deleted note's text remains recoverable from the earlier revision; the viewer says so.
 
 ## Status

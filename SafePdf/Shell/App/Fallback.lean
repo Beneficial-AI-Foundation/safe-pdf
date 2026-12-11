@@ -16,18 +16,22 @@ The decision is pending the human's confirmation, so the policy is this one modu
   viewer calls them only through a record handed to it at start-up, never by name.
 * `InProcess.ops` — **the only record of them** (the parser, interpreter, renderer and writer
   calls behind the fallback). It is referenced by `install` alone.
-* `install` — called only by the root of the development/test executable `viewer-dev`
-  (`apps/SafePdfViewerDev.lean`, `lake build viewer-dev`) before anything else runs. **The
-  switch is at compile time**: the release executable `viewer` (`apps/SafePdfViewer.lean`) never
-  calls it, so the release program does not contain a reference to `InProcess` at all, and no
-  environment variable or argument can switch it to in-process work. 13.16's reach guard
-  (`scripts/envscan.lean --reach`) checks exactly that: from the release `main`, nothing under
-  `Fallback.InProcess` (nor any parser, interpreter, renderer or writer entry point) is
-  reachable. Giving release builds the fallback back would be: `install` in
-  `apps/SafePdfViewer.lean` too, and the guard's target and the Decision updated.
-* `allowed`, `installed` — whether this process may do document work in-process when the worker
-  is off (`SAFEPDF_VIEWER_WORKER=0`, honoured only then) or missing, and the record to do it
-  with. The status line always says so (`Viewer.startWorker`).
+* The record goes to the viewer in its hooks (`Viewer.Hooks.fallback`), passed only by the root
+  of the development/test executable `viewer-dev` (`apps/SafePdfViewerDev.lean`, `lake build
+  viewer-dev`). **The switch is at compile time**: the release executable `viewer`
+  (`apps/SafePdfViewer.lean`) passes empty hooks, so the release program does not contain a
+  reference to `InProcess` at all, and no environment variable or argument can switch it to
+  in-process work. 13.16's reach guard (`scripts/envscan.lean --reach`) checks exactly that:
+  from the release `main`, nothing under `Fallback.InProcess` (nor any parser, interpreter,
+  renderer or writer entry point) is reachable. Giving release builds the fallback back would
+  be: the record in `apps/SafePdfViewer.lean` too, and the guard's target and the Decision
+  updated. With it the viewer works in-process when the worker is off
+  (`SAFEPDF_VIEWER_WORKER=0`, honoured only then) or missing; the status line always says so
+  (`Viewer.startWorker`).
+
+Since the Phase 17 merge (2026-12-11) every operation is a pure function: the viewer, an
+`Effect.App` program, supplies the date, the IV seed (`Op.randomBytes`) and the evaluation
+(`App.lazy`) itself. (Before, a global `IO.Ref` set by `install` held the record.)
 -/
 
 namespace SafePdf.Shell.App.Fallback
@@ -47,7 +51,7 @@ structure Ops where
   /-- Renders page `p` at a zoom and user rotation with a fresh budget, the substitute fonts and
   a layers state (`Raster.Glyph.renderDocPagePartial`, the worker's call). -/
   render : Limits → Core.Doc.Doc → Nat → Rat → Core.Doc.Rotation → Core.Raster.Subst.SubstFonts →
-    Option Core.Doc.OptionalContent.State → IO (Except Error Core.Raster.Glyph.PageRender)
+    Option Core.Doc.OptionalContent.State → Except Error Core.Raster.Glyph.PageRender
   /-- The text index of page `p` under a layers state (`Annot.extractDocPageAnnots`). -/
   pageText : Limits → Core.Doc.Doc → Nat → Option Core.Doc.OptionalContent.State →
     Except String Select.PageIndex
@@ -57,23 +61,22 @@ structure Ops where
   attachment : Limits → Core.Doc.Doc → Core.Doc.Attachments.Attachment → Except String ByteArray
   /-- The document with the store's saved-mark edits applied, dated (`Save.preview`). -/
   preview : Limits → Core.Doc.Doc → Marks.Store → String → Except String (Option Core.Doc.Doc)
-  /-- A Save of the store (`Save.buildNow`, checked strictly): the bytes, the marks read back,
-  the marks written or deleted, the protection notes. -/
-  build : Limits → Core.Doc.Doc → Marks.Store →
-    IO (Except String (ByteArray × Nat × Nat × List String))
+  /-- A Save of the store dated `date` with the IV seed `seed` (`Save.build`, checked strictly):
+  the bytes, the marks read back, the marks written or deleted, the protection notes. -/
+  build : Limits → Core.Doc.Doc → Marks.Store → String → ByteArray →
+    Except String (ByteArray × Nat × Nat × List String)
 
 namespace InProcess
 
 /-- The renderer call of the fallback (as the worker's `render`). -/
 def render (limits : Limits) (doc : Core.Doc.Doc) (p : Nat) (zoom : Rat) (rot : Core.Doc.Rotation)
     (subst : Core.Raster.Subst.SubstFonts) (oc : Option Core.Doc.OptionalContent.State) :
-    IO (Except Error Core.Raster.Glyph.PageRender) := do
+    Except Error Core.Raster.Glyph.PageRender :=
   match doc.pages[p]? with
   | some page =>
-    IO.lazyPure fun _ =>
-      (Core.Raster.Glyph.renderDocPagePartial limits doc page zoom rot
-        (Core.Filter.Budget.init limits) (subst := subst) (oc := oc)).1
-  | none => return .error (.malformed 0 "page index out of range")
+    (Core.Raster.Glyph.renderDocPagePartial limits doc page zoom rot
+      (Core.Filter.Budget.init limits) (subst := subst) (oc := oc)).1
+  | none => .error (.malformed 0 "page index out of range")
 
 /-- The text index of page `p` (as the worker's `pageIndex`). -/
 def pageText (limits : Limits) (doc : Core.Doc.Doc) (p : Nat)
@@ -93,12 +96,12 @@ def openDoc (limits : Limits) (bytes : ByteArray) :
   | .ok d => .ok (d.doc, Worker.Serve.factsOf limits d.doc)
   | .error e => .error e.message
 
-/-- A Save of the store in this process (`Save.buildNow`). -/
-def build (limits : Limits) (doc : Core.Doc.Doc) (store : Marks.Store) :
-    IO (Except String (ByteArray × Nat × Nat × List String)) := do
-  match ← Save.buildNow limits doc store with
-  | .error e => return .error e
-  | .ok (bytes, got, n) => return .ok (bytes, got.length, n, Save.notesFor limits doc n)
+/-- A Save of the store in this process (`Save.build`, dated `date`, IV seed `seed`). -/
+def build (limits : Limits) (doc : Core.Doc.Doc) (store : Marks.Store) (date : String)
+    (seed : ByteArray) : Except String (ByteArray × Nat × Nat × List String) :=
+  match Save.build limits doc store date seed with
+  | .error e => .error e
+  | .ok (bytes, got, n) => .ok (bytes, got.length, n, Save.notesFor limits doc n)
 
 /-- **The record of the in-process operations** — referenced only by `install`. -/
 def ops : Ops where
@@ -112,17 +115,5 @@ def ops : Ops where
   build := build
 
 end InProcess
-
-/-- The in-process operations this process may use (`none`: release build). Set by `install`
-only. -/
-initialize installed : IO.Ref (Option Ops) ← IO.mkRef none
-
-/-- **The development build's switch** (`apps/SafePdfViewerDev.lean` calls it before `main`
-runs; the release `viewer` never does): installs `InProcess.ops`. -/
-def install : IO Unit := installed.set (some InProcess.ops)
-
-/-- Whether this process may do document work in-process when the worker is off or missing:
-only the development build (`install`). -/
-def allowed : IO Bool := return (← installed.get).isSome
 
 end SafePdf.Shell.App.Fallback

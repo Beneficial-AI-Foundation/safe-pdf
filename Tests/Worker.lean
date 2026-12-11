@@ -42,7 +42,7 @@ executable (`.lake/build/bin/worker`, a default build target) through
 * **Startup flags**: `--no-subst` renders as in process without substitute fonts; a font search
   naming missing directories renders as the default; `--limits` reaches the worker; an unknown
   flag ends the worker with status 5.
-* **Task 12.3, resource fences** (`--mem-limit-mib=`, `--cpu-limit-s=`, `Sandbox.fence`): a
+* **Task 12.3, resource fences** (`--mem-limit-mib=`, `--cpu-limit-s=`, `Op.selfFence`): a
   worker with a 64 MiB ceiling asked for a ~124 MB render is ended (the watchdog: status 6;
   on Linux possibly an allocation failure under the rlimit backstop) instead of answering, while one with the
   viewer's ceiling renders the same page; a worker with a 1 s CPU fence that busy-loops 4 s
