@@ -10,11 +10,11 @@ verdict files `Tests/golden/sig/*.expected`) or as JSON lines (consumed by
 `scripts/corpus/signed.py`, the differential against `pdfsig` and `openssl cms -verify`).
 
 The verdict is pure and takes the trust anchors and the time as data (`docs/signatures.md`
-§Trust model, S4). The inspector reads them from two environment variables:
+§Trust model, S4). The inspector takes them from the command line and the environment:
 
-* `SAFEPDF_ANCHORS=FILE[:FILE…]` — certificate files, each DER or PEM (a PEM file may hold
-  several `CERTIFICATE` blocks). Unset or empty: no anchors (every chain is "signer not
-  trusted"). A file that cannot be read (or is larger than `Limits.maxDerBytes`) is reported on
+* `--anchor=FILE` (repeatable; task 14.12b, was `SAFEPDF_ANCHORS`) — certificate files, each
+  DER or PEM (a PEM file may hold several `CERTIFICATE` blocks). None given: no anchors
+  (every chain is "signer not trusted"). A file that cannot be read (or is larger than `Limits.maxDerBytes`) is reported on
   stderr and skipped; certificates that do not parse are dropped by the verdict itself
   (`X509.parseAll`).
 * `SAFEPDF_NOW=SECONDS` — the time to judge certificate validity at, in seconds since the Unix
@@ -39,12 +39,11 @@ the strict path, which `verifySignatures` requires). Per signature: `index` (1-b
 `notTrusted`, `unsupported`) and `summaryText`.
 
 **Effects** (task 14.12b, Phase 17's effect layer, Decisions 17.1): the view is an
-`Effect.App` program. It reads the two variables with `Op.getEnv` (`EnvKey.anchors`,
-`EnvKey.now`); `SAFEPDF_ANCHORS` is an input-list variable (`EnvKey.isInputList`), so the
-monitor lets each of its components (`Effect.inputPaths`) become a read-only grant
-(`Op.cliGrant f false`, as the inspector does for its input, `cliGrant_named`), and each anchor
-file is read once through it by the capped `Op.readFile` (`Limits.maxDerBytes`). Output goes
-to stdout/stderr only.
+`Effect.App` program. Each anchor file is a command-line argument (`--anchor=FILE`), so its
+read grant is `Op.cliGrant FILE false`, allowed by the monitor exactly as for the input files
+(`Effect.cliGrant_named`: an argument ends in `=FILE`), and it is read once by the capped
+`Op.readFile` (`Limits.maxDerBytes`). `SAFEPDF_NOW` is read with `Op.getEnv` (`EnvKey.now`, a
+number, never a path). Output goes to stdout/stderr only.
 -/
 
 namespace SafePdf.Shell.Views.Signatures
@@ -109,10 +108,10 @@ def certsOfFile (bytes : ByteArray) : List ByteArray :=
     else [bytes]
   | none => [bytes]
 
-open SafePdf.Shell.Effect (App inputPaths) in
-/-- Read one anchor file: its read-only grant (`Op.cliGrant f false`, allowed because `f` is a
-component of `SAFEPDF_ANCHORS` just read), then the capped read (`Limits.maxDerBytes`). An I/O
-error is the outer `.error`, a limit or read error the inner one. -/
+open SafePdf.Shell.Effect (App) in
+/-- Read one anchor file: its read grant (`Op.cliGrant f false`, allowed because `f` came from a
+`--anchor=f` argument), then the capped read (`Limits.maxDerBytes`). An I/O error is the outer
+`.error`, a limit or read error the inner one. -/
 def readAnchorFile (lim : Limits) (f : String) :
     App (Except IO.Error (Except Error ByteArray)) :=
   App.tryCatch
@@ -122,14 +121,13 @@ def readAnchorFile (lim : Limits) (f : String) :
       pure (.ok r))
     fun e => pure (.error e)
 
-open SafePdf.Shell.Effect (App inputPaths) in
-/-- Read the anchors named by `SAFEPDF_ANCHORS` (colon-separated files, `Effect.inputPaths`);
-a file that cannot be read is reported on stderr and skipped. -/
-def readAnchors (lim : Limits) : App (List ByteArray) := do
-  let some spec ← Cli.env .anchors | return []
+open SafePdf.Shell.Effect (App) in
+/-- Read the anchor files given with `--anchor=FILE` (`Config.anchors`, in order); a file that
+cannot be read is reported on stderr and skipped. -/
+def readAnchors (cfg : Config) : App (List ByteArray) := do
   let mut out : List ByteArray := []
-  for f in inputPaths spec do
-    match ← readAnchorFile lim f with
+  for f in cfg.anchors do
+    match ← readAnchorFile cfg.limits f with
     | .ok (.ok b) => out := out ++ certsOfFile b
     | .ok (.error e) => Cli.eprintln s!"inspect: anchor {f}: {renderError e}"
     | .error e => Cli.eprintln s!"inspect: anchor {f}: {e}"
@@ -314,10 +312,10 @@ def verdictJson (path : String) (k : Nat) (v : SigVerdict) : String :=
 /-- The `signatures` view. -/
 def view : View where
   name := "signatures"
-  description := "signature verdicts per field (SAFEPDF_ANCHORS=cert[:cert…] DER/PEM trust anchors, SAFEPDF_NOW=unix seconds, required)"
+  description := "signature verdicts per field (--anchor=cert DER/PEM trust anchor, repeatable; SAFEPDF_NOW=unix seconds, required)"
   run cfg i := do
     let some now ← readNow | return
-    let anchors ← readAnchors cfg.limits
+    let anchors ← readAnchors cfg
     let opened := Summary.openMode i.result
     match Core.Sig.Verify.verifySignatures cfg.limits i.bytes anchors now with
     | .error e =>

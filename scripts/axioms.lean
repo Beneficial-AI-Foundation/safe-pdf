@@ -2325,6 +2325,3 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Shell.App.Menu.panelRows_length
 #print axioms SafePdf.Shell.App.Menu.panelRows_getElem
 #print axioms SafePdf.Shell.App.Menu.panel_eq_fsOps
-#print axioms SafePdf.Shell.Effect.foldl_after_envInputs
-#print axioms SafePdf.Shell.Effect.mem_envInputs
-#print axioms SafePdf.Shell.Effect.cliGrant_output_named
