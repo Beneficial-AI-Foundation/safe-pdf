@@ -284,6 +284,9 @@ import UniformTypeIdentifiers
         } else {
             say("session: worker \(Core.workerPath() ?? "?")")
         }
+        // As at launch (AppDelegate): the remembered anchor folders (task 14.22b; only from the
+        // suite SAFEPDF_TEST_DEFAULTS_SUITE names, never the user's defaults).
+        TrustAnchors.restore()
         for raw in text.components(separatedBy: "\n") {
             lineNo += 1
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -412,8 +415,9 @@ import UniformTypeIdentifiers
         case "open-start": openStart(rest(line, after: 1))
         case "heartbeat": heartbeatCommand(a.first == "on")
         case "skip": skips.append(rest(line, after: 1)); say("  SKIP: \(rest(line, after: 1))")
-        // Task 14.10b: the trust anchors as File → Trust Anchors… sets them (the files given,
-        // without the panel), the time verifications use, and a verification of the document.
+        // Task 14.10b: the trust anchors as File → Trust Anchors… sets them (the files or
+        // folders given, without the panel; task 14.22b: a folder is remembered), the time
+        // verifications use, and a verification of the document.
         case "anchors": say("  " + TrustAnchors.set(a.map { URL(fileURLWithPath: $0) })); waitIdle()
         case "anchors-clear": TrustAnchors.clear(); waitIdle()
         case "sig-now": TrustAnchors.fixedNow = Date(timeIntervalSince1970: Double(a.first ?? "") ?? 0)
@@ -1305,7 +1309,12 @@ import UniformTypeIdentifiers
         case "sig-count": return String(wc.sigReport?.entries.count ?? 0)
         case "sig-why": return wc.sigReport?.why ?? ""
         case "sig-details": return wc.sigWindow.text
-        case "anchors": return String(TrustAnchors.anchors.count)
+        case "anchors": return String(TrustAnchors.certs.count)
+        // Task 14.22b: the files read, the remembered folders ("-": none), the notes, the log.
+        case "anchor-files": return String(TrustAnchors.read.count)
+        case "anchor-folders": return TrustAnchors.folders.isEmpty ? "-" : TrustAnchors.folders.joined(separator: "|")
+        case "anchor-notes": return TrustAnchors.notes.joined(separator: "|")
+        case "files-touched": return FilesTouched.lines().joined(separator: "|")
         default: return "<unknown key \(key)>"
         }
     }

@@ -86,6 +86,13 @@ extern lean_object *safepdf_lean_attachment_size_after(uint8_t has, uint64_t lis
 extern lean_object *safepdf_lean_identity_line(lean_object *path, uint8_t has, uint8_t in_memory);
 extern lean_object *safepdf_lean_action_describe(lean_object *labels, size_t n, uint8_t kind,
                                                  size_t page, lean_object *text);
+extern lean_object *safepdf_lean_anchor_names(lean_object *names);
+extern lean_object *safepdf_lean_anchor_set_empty(lean_object *unit);
+extern lean_object *safepdf_lean_anchor_set_add(lean_object *a, lean_object *src, lean_object *bytes);
+extern lean_object *safepdf_lean_anchor_set_skip(lean_object *a, lean_object *src, lean_object *why);
+extern uint8_t safepdf_lean_anchor_set_full(lean_object *a);
+extern lean_object *safepdf_lean_anchor_set_certs(lean_object *a);
+extern lean_object *safepdf_lean_anchor_set_notes(lean_object *a);
 
 /* ================================================================ runtime and threads */
 
@@ -1402,6 +1409,125 @@ char *safepdf_identity_line(const char *path, bool in_memory) {
     ensure_thread();
     return take_string(safepdf_lean_identity_line(lean_mk_string(path ? path : ""), path ? 1 : 0,
                                                   in_memory ? 1 : 0));
+}
+
+/* ================================================================ trust anchors (14.22b) */
+
+int safepdf_anchor_names(const char *const *names, size_t n, size_t *order, size_t *count) {
+    if (!initialised || !count || (n && (!names || !order))) return -1;
+    *count = 0;
+    ensure_thread();
+    lean_object *arr = lean_alloc_array(n, n);
+    for (size_t i = 0; i < n; i++) lean_array_cptr(arr)[i] = lean_mk_string(names[i] ? names[i] : "");
+    lean_object *r = safepdf_lean_anchor_names(arr);
+    uint64_t k = u64_at(r, 0);
+    int rc = k <= n && lean_sarray_size(r) == 8 * (1 + k) ? 0 : -1;
+    for (size_t i = 0; rc == 0 && i < (size_t)k; i++) {
+        uint64_t v = u64_at(r, 1 + i);
+        if (v >= n) rc = -1;
+        else order[i] = (size_t)v;
+    }
+    if (rc == 0) *count = (size_t)k;
+    lean_dec(r);
+    return rc;
+}
+
+/* The set is a Lean value (Views.Signatures.AnchorSet); every export consumes its arguments. */
+struct safepdf_anchor_set {
+    lean_object *set;
+};
+
+safepdf_anchor_set *safepdf_anchor_set_new(void) {
+    if (!initialised) return NULL;
+    safepdf_anchor_set *s = malloc(sizeof *s);
+    if (!s) return NULL;
+    ensure_thread();
+    s->set = safepdf_lean_anchor_set_empty(lean_box(0));
+    return s;
+}
+
+int safepdf_anchor_set_add(safepdf_anchor_set *s, const char *source, const uint8_t *bytes,
+                           size_t len) {
+    if (!s || (!bytes && len)) return -1;
+    ensure_thread();
+    lean_object *b = lean_alloc_sarray(1, len, len);
+    if (len) memcpy(lean_sarray_cptr(b), bytes, len);
+    s->set = safepdf_lean_anchor_set_add(s->set, lean_mk_string(source ? source : ""), b);
+    return 0;
+}
+
+int safepdf_anchor_set_skip(safepdf_anchor_set *s, const char *source, const char *why) {
+    if (!s) return -1;
+    ensure_thread();
+    s->set = safepdf_lean_anchor_set_skip(s->set, lean_mk_string(source ? source : ""),
+                                          lean_mk_string(why ? why : ""));
+    return 0;
+}
+
+bool safepdf_anchor_set_full(const safepdf_anchor_set *s) {
+    if (!s) return false;
+    ensure_thread();
+    lean_inc(s->set);
+    return safepdf_lean_anchor_set_full(s->set) != 0;
+}
+
+int safepdf_anchor_set_certs(const safepdf_anchor_set *s, safepdf_bytes **certs, size_t *count) {
+    if (!s || !certs || !count) return -1;
+    *certs = NULL;
+    *count = 0;
+    ensure_thread();
+    lean_inc(s->set);
+    lean_object *r = safepdf_lean_anchor_set_certs(s->set);
+    const uint8_t *p = lean_sarray_cptr(r);
+    size_t size = lean_sarray_size(r), off = 8;
+    uint64_t n = u64_at(r, 0);
+    int rc = size >= 8 && n <= size / 8 ? 0 : -1;
+    safepdf_bytes *v = NULL;
+    if (rc == 0 && n) {
+        v = calloc((size_t)n, sizeof *v);
+        if (!v) rc = -1;
+    }
+    size_t got = 0;
+    for (; rc == 0 && got < (size_t)n; got++) {
+        if (size - off < 8) { rc = -1; break; }
+        uint64_t len = rd64(p + off);
+        off += 8;
+        if (len > size - off) { rc = -1; break; }
+        v[got].data = malloc(len ? (size_t)len : 1);
+        if (!v[got].data) { rc = -1; break; }
+        if (len) memcpy(v[got].data, p + off, (size_t)len);
+        v[got].len = (size_t)len;
+        off += (size_t)len;
+    }
+    if (rc == 0 && off != size) rc = -1;
+    lean_dec(r);
+    if (rc != 0) {
+        safepdf_free_anchor_certs(v, got);
+        return -1;
+    }
+    *certs = v;
+    *count = (size_t)n;
+    return 0;
+}
+
+char *safepdf_anchor_set_notes(const safepdf_anchor_set *s) {
+    if (!s) return NULL;
+    ensure_thread();
+    lean_inc(s->set);
+    return take_string(safepdf_lean_anchor_set_notes(s->set));
+}
+
+void safepdf_free_anchor_set(safepdf_anchor_set *s) {
+    if (!s) return;
+    ensure_thread();
+    lean_dec(s->set);
+    free(s);
+}
+
+void safepdf_free_anchor_certs(safepdf_bytes *certs, size_t count) {
+    if (!certs) return;
+    for (size_t i = 0; i < count; i++) free(certs[i].data);
+    free(certs);
 }
 
 /* ================================================================ v2: frees */

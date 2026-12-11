@@ -519,4 +519,135 @@ def intOfBits (n : Nat) : Int :=
 #guard intOfBits (2 ^ 64 - 1) == -1
 #guard intOfBits (2 ^ 63) == -(2 ^ 63)
 
+/-! ## Anchor folders and the anchor set of the macOS app (task 14.22b)
+
+The app reads its trust anchors itself (AppKit's file I/O, recorded in its Files Touched log),
+but what it keeps is decided here, by the 14.22a rules of `Views.Signatures` (the inspector's and
+the Tk viewer's `loadAnchors`): a folder's entries are filtered and ordered by `anchorOrder`
+(`anchorNames`: `*.der/*.cer/*.crt/*.pem` in any case, sorted by name), and the files' bytes
+go into an `AnchorSet` (`anchorSetAdd`: `certsOfFile`, then `AnchorSet.add` under the session's
+limits), which C holds as an opaque value. The certificates sent with a verification are
+`anchorSetCerts` of that set, within `Limits.maxSigAnchors` / `maxSigAnchorBytes`
+(`anchorSet_ok`), so the request is not refused for its anchors. -/
+
+/-- The name of entry `i` of a folder listing (`""` past its end). -/
+def nameAt (names : Array String) (i : Nat) : String := names[i]?.getD ""
+
+/-- **The order an anchor folder is read in**: the indices of the entries of `names` that
+`Views.Signatures.isAnchorName` keeps, sorted by name (`anchorOrder_names`: exactly
+`Views.Signatures.anchorNames`). -/
+def anchorOrder (names : Array String) : List Nat :=
+  ((List.range names.size).filter fun i => Views.Signatures.isAnchorName (nameAt names i)).mergeSort
+    fun i j => decide (nameAt names i ≤ nameAt names j)
+
+/-- The listing read by index is the listing. -/
+theorem map_nameAt_range (names : Array String) :
+    (List.range names.size).map (nameAt names) = names.toList := by
+  apply List.ext_getElem
+  · simp
+  · intro i _ h2
+    have h : i < names.size := by simpa using h2
+    simp [nameAt, h]
+
+/-- **`anchorOrder` is the 14.22a rule**: the names at its indices are `anchorNames` of the
+listing (the same filter, the same order). -/
+theorem anchorOrder_names (names : Array String) :
+    (anchorOrder names).map (nameAt names) = Views.Signatures.anchorNames names.toList := by
+  unfold anchorOrder Views.Signatures.anchorNames
+  rw [List.map_mergeSort (s := fun a b => decide (a ≤ b)) (fun _ _ _ _ => rfl)]
+  rw [← map_nameAt_range names, List.filter_map]
+  rfl
+
+#guard (anchorOrder #["b.pem", "notes.txt", "a.der", "A.der", "c.CRT"]) == [3, 2, 0, 4]
+#guard anchorOrder #[] == []
+
+/-- The index list for C: the count, then each index (64-bit little-endian, `Flat.putU64`). -/
+def anchorOrderBlob (names : Array String) : ByteArray :=
+  let o := anchorOrder names
+  o.foldl Flat.putU64 (Flat.putU64 .empty o.length)
+
+/-- `anchorOrderBlob` for the C side (`safepdf_anchor_names`). -/
+@[export safepdf_lean_anchor_names]
+def anchorNamesC (names : Array String) : ByteArray := anchorOrderBlob names
+
+/-- The limits the app's anchor set is bounded by: the session's (`Limits.default`, as the C
+API's documents use). -/
+def anchorLimits : Limits := Limits.default
+
+/-- The empty anchor set (`safepdf_anchor_set_new`). -/
+@[export safepdf_lean_anchor_set_empty]
+def anchorSetEmpty (_ : Unit) : Views.Signatures.AnchorSet := {}
+
+/-- Adds an anchor file's bytes, read from `src` (a path, for the notes): its certificates
+(`certsOfFile`: every `CERTIFICATE` block of a PEM file, or the bytes as DER) as far as they fit
+(`AnchorSet.add`: past the limit the set is full, with a note). -/
+@[export safepdf_lean_anchor_set_add]
+def anchorSetAdd (a : Views.Signatures.AnchorSet) (src : String) (bytes : ByteArray) :
+    Views.Signatures.AnchorSet :=
+  a.add anchorLimits src (Views.Signatures.certsOfFile bytes)
+
+/-- A source that could not be read (`src: why`, a note; nothing added). -/
+@[export safepdf_lean_anchor_set_skip]
+def anchorSetSkip (a : Views.Signatures.AnchorSet) (src why : String) :
+    Views.Signatures.AnchorSet :=
+  a.skip src why
+
+/-- Whether the set is full (no further file should be read). -/
+@[export safepdf_lean_anchor_set_full]
+def anchorSetFull (a : Views.Signatures.AnchorSet) : UInt8 := if a.full then 1 else 0
+
+/-- The set's certificates for C: their number, then each one's length and bytes
+(`decodeAnchors`' format). -/
+@[export safepdf_lean_anchor_set_certs]
+def anchorSetCerts (a : Views.Signatures.AnchorSet) : ByteArray :=
+  a.certs.foldl (fun b c => Flat.putU64 b c.size ++ c) (Flat.putU64 .empty a.certs.length)
+
+/-- The set's notes for C, one per line (NUL characters replaced, `Flat.cText`). -/
+@[export safepdf_lean_anchor_set_notes]
+def anchorSetNotes (a : Views.Signatures.AnchorSet) : String :=
+  Flat.cText ("\n".intercalate a.notes)
+
+/-- Skipping a source keeps the set within the limits. -/
+theorem AnchorSet_skip_bounded (a : Views.Signatures.AnchorSet) (src why : String)
+    (h : a.Bounded anchorLimits) : (anchorSetSkip a src why).Bounded anchorLimits := h
+
+/-- **Every anchor set the app builds is within the limits** (from `anchorSetEmpty` by
+`anchorSetAdd` and `anchorSetSkip`: `AnchorSet.add_bounded`). -/
+inductive Built : Views.Signatures.AnchorSet → Prop where
+  /-- The empty set. -/
+  | empty : Built (anchorSetEmpty ())
+  /-- A file added. -/
+  | add {a : Views.Signatures.AnchorSet} (src : String) (b : ByteArray) :
+      Built a → Built (anchorSetAdd a src b)
+  /-- A source skipped. -/
+  | skip {a : Views.Signatures.AnchorSet} (src why : String) :
+      Built a → Built (anchorSetSkip a src why)
+
+/-- A built set is bounded. -/
+theorem Built.bounded {a : Views.Signatures.AnchorSet} (h : Built a) :
+    a.Bounded anchorLimits := by
+  induction h with
+  | empty => exact Views.Signatures.AnchorSet.empty_bounded _
+  | add src b _ ih => exact Views.Signatures.AnchorSet.add_bounded _ _ _ _ ih
+  | skip src why _ ih => exact ih
+
+/-- **The certificates of a built set pass the worker's anchor check** (`Protocol.anchorsOk`
+under the session's limits): a verification is not refused for anchors the app collected. -/
+theorem anchorSet_ok {a : Views.Signatures.AnchorSet} (h : Built a) :
+    Worker.Protocol.anchorsOk anchorLimits a.certs = true := by
+  obtain ⟨h1, h2, h3⟩ := h.bounded
+  have h4 : (a.certs.map ByteArray.size).sum ≤ anchorLimits.maxSigAnchorBytes := by
+    rw [← h3]; exact h2
+  simp only [Worker.Protocol.anchorsOk, Worker.Protocol.anchorBytes, Bool.and_eq_true]
+  exact ⟨decide_eq_true h1, decide_eq_true h4⟩
+
+#guard (anchorSetFull ((List.range 1025).foldl
+  (fun a i => anchorSetAdd a s!"f{i}" (ByteArray.mk #[1])) (anchorSetEmpty ()))) == 1
+#guard ((List.range 1024).foldl
+  (fun a i => anchorSetAdd a s!"f{i}" (ByteArray.mk #[1])) (anchorSetEmpty ())).certs.length == 1024
+#guard (anchorSetNotes (anchorSetSkip (anchorSetEmpty ()) "/a/x.der" "unreadable")) ==
+  "/a/x.der: unreadable"
+#guard ((decodeAnchors (anchorSetCerts (anchorSetAdd (anchorSetEmpty ()) "x"
+  (ByteArray.mk #[7, 8])))).map (·.map (·.toList))) == some [[7, 8]]
+
 end SafePdf.Shell.Ffi.Sigs

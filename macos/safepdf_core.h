@@ -719,6 +719,45 @@ char *safepdf_action_describe(const safepdf_action *a, const char *const *labels
     blanked; `path` NULL: no document. Never the document's /Title. malloc'd. */
 char *safepdf_identity_line(const char *path, bool in_memory);
 
+/* ----------------------------------------------------------------- trust anchors (14.22b) */
+
+/* The app reads its anchor files and folders itself (and records each read in Files Touched);
+   what it keeps follows the inspector's and the Tk viewer's rules (task 14.22a,
+   Views.Signatures.loadAnchors), decided in Lean (SafePdf/Shell/Ffi/Sigs.lean). */
+
+/** The entries of an anchor folder to read, in order (Sigs.anchorOrder = anchorNames): the
+    indices into `names` (`n` file names, as listed) of those named *.der, *.cer, *.crt or *.pem
+    (any case), sorted by name. `order` is caller storage for `n` indices; `*count` gets how
+    many were written. 0 on success. */
+int safepdf_anchor_names(const char *const *names, size_t n, size_t *order, size_t *count);
+
+/** A set of trust anchors being collected (Views.Signatures.AnchorSet): at most
+    `maxSigAnchors` certificates of at most `maxSigAnchorBytes` bytes in all (Sigs.anchorSet_ok:
+    a verification is never refused for them). Main thread only. */
+typedef struct safepdf_anchor_set safepdf_anchor_set;
+
+/** An empty set (NULL when the core is not initialised or out of memory). */
+safepdf_anchor_set *safepdf_anchor_set_new(void);
+/** Add the bytes of the anchor file `source` (a path, for the notes): its certificates (PEM
+    blocks, or the bytes as DER) as far as they fit; past the limit the set is full and a note
+    says so. 0 on success. */
+int safepdf_anchor_set_add(safepdf_anchor_set *s, const char *source, const uint8_t *bytes,
+                           size_t len);
+/** Note that `source` could not be read (`why`). 0 on success. */
+int safepdf_anchor_set_skip(safepdf_anchor_set *s, const char *source, const char *why);
+/** Whether the set is full: no further anchor file should be read. */
+bool safepdf_anchor_set_full(const safepdf_anchor_set *s);
+/** The set's certificates (DER), in order, for safepdf_doc_verify_sigs: `*certs` gets a
+    malloc'd array of `*count` buffers (NULL with 0 when empty), freed with
+    safepdf_free_anchor_certs. 0 on success. */
+int safepdf_anchor_set_certs(const safepdf_anchor_set *s, safepdf_bytes **certs, size_t *count);
+/** The set's notes ("SOURCE: why", one per line; "" when none). malloc'd. */
+char *safepdf_anchor_set_notes(const safepdf_anchor_set *s);
+/** Free a set. NULL is allowed. */
+void safepdf_free_anchor_set(safepdf_anchor_set *s);
+/** Free the certificates of safepdf_anchor_set_certs. NULL is allowed. */
+void safepdf_free_anchor_certs(safepdf_bytes *certs, size_t count);
+
 /* ----------------------------------------------------------------- tests only */
 
 /** TESTS ONLY (macos/tests/core_test.c): parses the document's bytes and renders `page` IN THIS

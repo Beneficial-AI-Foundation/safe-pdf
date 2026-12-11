@@ -1334,7 +1334,7 @@ expect sig-details ~ signing time: 2026-12-11 20:35:23 UTC (claimed by the signe
 expect sig-details ~ coverage: revisions 1 of 1; changed after signing: none
 expect sig-details ~ path: O=safe-pdf tests, CN=safe-pdf matrix root
 expect sig-details ~ digest: ok
-expect sig-details ~ Trust anchors: 1 certificate file(s)
+expect sig-details ~ Trust anchors: 1 certificate(s) from 1 file(s)
 anchors $IN/sig/root.pem
 expect anchors = 1
 expect sig-badge = valid
@@ -1364,6 +1364,78 @@ expect anchors = 0
 expect errors = 0
 EOF
 run_session c1410b "$work/c1410b.txt"
+fi
+
+# 14.22b: an anchor folder, remembered across launches. File → Trust Anchors… with a folder (the
+# session's `anchors DIR`): its *.der/*.cer/*.crt/*.pem files (any case; not notes.txt, not the
+# folder dir.der) are read, each read and the listing logged in Files Touched. Each session is a
+# new launch of the app: the folder comes back from the defaults (a suite of its own,
+# SAFEPDF_TEST_DEFAULTS_SUITE, deleted afterwards; never the user's defaults), a certificate
+# added to it counts at the next document open, a symbolic link in it is followed, and after
+# Clear Trust Anchors the next launch has none. The limit (1024 certificates, the first kept with
+# a note) is core_test's test_anchor_set.
+if wanted "14.22b anchor folder"; then
+case_begin "14.22b anchor folder"
+suite="org.safe-pdf.SafePDF.smoke-$$"
+defaults delete "$suite" >/dev/null 2>&1 || true
+mkdir -p "$work/sig" "$work/anchordir/dir.der"
+cp Tests/golden/sig/p256-sha512-detached.pdf "$work/sig/whole.pdf"
+cp Tests/golden/sig/root.der "$work/sig/root.der"
+cp Tests/fixtures-sig-verify/other-root.der "$work/anchordir/OTHER.CER"
+echo "not a certificate" > "$work/anchordir/notes.txt"
+session_env=(SAFEPDF_TEST_DEFAULTS_SUITE="$suite")
+cat > "$work/c1422b-1.txt" <<'EOF'
+sig-now 1796472000
+expect anchor-folders = -
+expect anchors = 0
+open $IN/sig/whole.pdf
+expect sig-badge = not-trusted
+anchors $IN/anchordir
+expect anchor-folders = $IN/anchordir
+expect anchors = 1
+expect anchor-files = 1
+expect files-touched ~ anchor folder
+expect files-touched ~ $IN/anchordir/OTHER.CER
+expect sig-badge = not-trusted
+expect sig-details ~ Trust anchors: 1 certificate(s) from 1 file(s)
+expect sig-details ~ folder(s) kept across launches
+expect errors = 0
+EOF
+run_session c1422b-1 "$work/c1422b-1.txt"
+cat > "$work/c1422b-2.txt" <<'EOF'
+sig-now 1796472000
+expect anchor-folders = $IN/anchordir
+expect anchors = 1
+copy-file $IN/sig/root.der $IN/anchordir/root.der
+open $IN/sig/whole.pdf
+expect anchors = 2
+expect files-touched ~ $IN/anchordir/root.der
+expect sig-badge = valid
+expect errors = 0
+EOF
+run_session c1422b-2 "$work/c1422b-2.txt"
+rm -f "$work/anchordir/root.der"
+ln -s ../sig/root.der "$work/anchordir/link.der"
+cat > "$work/c1422b-3.txt" <<'EOF'
+sig-now 1796472000
+expect anchors = 2
+open $IN/sig/whole.pdf
+expect sig-badge = valid
+anchors-clear
+expect anchor-folders = -
+expect anchors = 0
+expect sig-badge = not-trusted
+expect errors = 0
+EOF
+run_session c1422b-3 "$work/c1422b-3.txt"
+cat > "$work/c1422b-4.txt" <<'EOF'
+expect anchor-folders = -
+expect anchors = 0
+expect errors = 0
+EOF
+run_session c1422b-4 "$work/c1422b-4.txt"
+session_env=()
+defaults delete "$suite" >/dev/null 2>&1 || true
 fi
 
 # Not applicable to the native app (docs/macos-smoke.md says why).

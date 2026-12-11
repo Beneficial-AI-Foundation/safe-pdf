@@ -33,6 +33,8 @@ import SafePdfC
         if let problem = Core.configureWorker() {
             Sheets.error("SafePDF cannot render documents", detail: problem, on: nil)
         }
+        // Task 14.22b: the remembered trust anchor folders (Signatures.swift).
+        TrustAnchors.restore()
         let wc = ensureWindow()
         wc.showWindow(nil)
         NSApp.activate()

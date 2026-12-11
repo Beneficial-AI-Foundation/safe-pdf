@@ -1059,6 +1059,95 @@ static void test_sigs(void) {
     free(vroot);
 }
 
+/* Task 14.22b: the macOS app's anchor folder order and its bounded anchor set (the rules of
+   task 14.22a, decided in Lean: Sigs.anchorOrder, Views.Signatures.AnchorSet). */
+static void test_anchor_set(void) {
+    const char *names[] = { "b.pem", "notes.txt", "a.der", "A.der", "c.CRT", ".pem", "root.der.bak" };
+    size_t order[7], count = 99;
+    CHECK(safepdf_anchor_names(names, 7, order, &count) == 0 && count == 4 && order[0] == 3 &&
+              order[1] == 2 && order[2] == 0 && order[3] == 4,
+          "anchor names: A.der a.der b.pem c.CRT (count %zu)", count);
+    CHECK(safepdf_anchor_names(NULL, 0, NULL, &count) == 0 && count == 0, "no names");
+    CHECK(safepdf_anchor_names(NULL, 2, order, &count) != 0, "NULL names, count 2 -> error");
+
+    size_t rlen = 0;
+    char *rp = path_of("sig/root.der");
+    uint8_t *root = read_all(rp, &rlen);
+    free(rp);
+    if (!root) { CHECK(0, "read sig/root.der"); return; }
+    char *pem = pem_of(root, rlen);
+    size_t plen = strlen(pem);
+    char *two = malloc(2 * plen + 1);
+    if (!two) { CHECK(0, "malloc"); free(pem); free(root); return; }
+    memcpy(two, pem, plen);
+    memcpy(two + plen, pem, plen + 1);
+
+    /* DER, a PEM file with two blocks, a file that could not be read. */
+    safepdf_anchor_set *s = safepdf_anchor_set_new();
+    CHECK(s != NULL, "new anchor set");
+    if (s) {
+        CHECK(safepdf_anchor_set_add(s, "/d/root.der", root, rlen) == 0, "add DER");
+        CHECK(safepdf_anchor_set_add(s, "/d/two.pem", (const uint8_t *)two, 2 * plen) == 0, "add PEM");
+        CHECK(safepdf_anchor_set_skip(s, "/d/x.cer", "cannot read") == 0, "skip");
+        CHECK(!safepdf_anchor_set_full(s), "not full");
+        safepdf_bytes *certs = NULL;
+        size_t n = 0;
+        CHECK(safepdf_anchor_set_certs(s, &certs, &n) == 0 && n == 3, "three certificates (%zu)", n);
+        for (size_t i = 0; certs && i < n; i++)
+            CHECK(certs[i].len == rlen && memcmp(certs[i].data, root, rlen) == 0, "certificate %zu is the root", i);
+        char *notes = safepdf_anchor_set_notes(s);
+        CHECK(notes && strcmp(notes, "/d/x.cer: cannot read") == 0, "notes \"%s\"", notes ? notes : "");
+        free(notes);
+        safepdf_sig_list *x = n ? verify("sig/p256-sha512-detached.pdf", certs, n) : NULL;
+        if (x) {
+            CHECK(x->badge == SAFEPDF_SIG_BADGE_VALID, "the set's certificates: valid (%d)", x->badge);
+            safepdf_free_sigs(x);
+        }
+        safepdf_free_anchor_certs(certs, n);
+        safepdf_free_anchor_set(s);
+    }
+
+    /* Past the limit (1024 certificates): the first ones are kept, a note says so, no further
+       file is wanted, and a verification with them is not refused. */
+    s = safepdf_anchor_set_new();
+    if (s) {
+        safepdf_anchor_set_add(s, "/d/0-root.der", root, rlen);
+        uint8_t junk = 0x5a;
+        size_t added = 1;
+        while (!safepdf_anchor_set_full(s) && added < 2000) {
+            safepdf_anchor_set_add(s, "/d/junk.der", &junk, 1);
+            added++;
+        }
+        CHECK(safepdf_anchor_set_full(s) && added == 1025, "full after 1025 files (%zu)", added);
+        safepdf_bytes *certs = NULL;
+        size_t n = 0;
+        CHECK(safepdf_anchor_set_certs(s, &certs, &n) == 0 && n == 1024, "1024 kept (%zu)", n);
+        CHECK(n && certs[0].len == rlen, "the first file's certificate is kept");
+        char *notes = safepdf_anchor_set_notes(s);
+        CHECK(notes && strstr(notes, "/d/junk.der: over the anchor limit (1024 certificates"),
+              "limit note \"%s\"", notes ? notes : "");
+        free(notes);
+        safepdf_sig_list *x = n ? verify("sig/p256-sha512-detached.pdf", certs, n) : NULL;
+        if (x) {
+            CHECK(x->state == SAFEPDF_SIGS_VERDICTS && x->badge == SAFEPDF_SIG_BADGE_VALID,
+                  "1024 anchors, the root first: valid, not refused (%d %d \"%s\")", x->state, x->badge,
+                  x->why);
+            safepdf_free_sigs(x);
+        }
+        safepdf_free_anchor_certs(certs, n);
+        safepdf_free_anchor_set(s);
+    }
+    char *none = safepdf_anchor_set_notes(NULL);
+    CHECK(safepdf_anchor_set_add(NULL, "x", root, rlen) != 0 && !safepdf_anchor_set_full(NULL) && none == NULL,
+          "NULL set -> error");
+    free(none);
+    safepdf_free_anchor_set(NULL);
+    safepdf_free_anchor_certs(NULL, 0);
+    free(two);
+    free(pem);
+    free(root);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s WORKER GOLDEN_DIR\n", argv[0]);
@@ -1084,6 +1173,7 @@ int main(int argc, char **argv) {
     test_errors();
     test_sidebar();
     test_sigs();
+    test_anchor_set();
     printf("core_test: %d checks, %d failures (%.0f ms)\n", checks, failures, now_ms() - t0);
     return failures ? 1 : 0;
 }
