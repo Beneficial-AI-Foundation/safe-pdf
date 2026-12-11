@@ -193,6 +193,70 @@ tolerance:
 
 Details in the `positions.py` docstring (`anchored_blocks`, `slide_runs`).
 
+## Signed PDFs (task 14.12, M14 (1))
+
+**Survey** (`python3 -I scripts/corpus/signed.py survey`, 2026-12-11, 81 files): **no corpus
+file has a signature form field** (`/FT /Sig`; objects read from `qpdf --qdf
+--object-streams=disable --decrypt`, so object streams and encrypted files are covered;
+`pdfsig` agrees: 0 signatures everywhere). The one signature in the corpus is a **usage-rights
+signature** in USCIS G-1145's catalog (`/Perms /UR3`, Adobe "Reader extensions",
+`adbe.pkcs7.detached`, RSA, ByteRange covering the whole file): OpenSSL verifies it, but it is
+not a form field, so neither `pdfsig` nor our field-based verdict reports it (both list 0
+signatures). Signed government PDFs (e.g. GPO's govinfo.gov, public domain) were not fetched:
+the sandbox needs an approval for `www.govinfo.gov`. Until real signed files are added, the
+differential runs on generated fixtures.
+
+**Fixtures.** `Tests/golden/sig/generate.py` (extends 14.8's generator; throwaway OpenSSL keys)
+writes a representative subset of RSA-2048/3072 and ECDSA P-256/P-384 × PKCS#1 v1.5/PSS ×
+SHA-256/384/512 × `ETSI.CAdES.detached`/`adbe.pkcs7.detached`/`adbe.pkcs7.sha1`: every
+(key, hash) pair once, the SubFilter a Latin square over them, every RSA cell in both paddings
+(18 files; EC leaves under an ECDSA P-384 intermediate carried in the bag), plus
+`annotated.pdf` (signed, then an annotation added), `two-sigs.pdf` (the second signature added
+by an incremental update) and `two-sigs-annotated.pdf`; about 100 KB in all. The golden
+verdicts are `*.pdf.expected` (the inspector's text `signatures` view at
+`SAFEPDF_NOW=1796472000` with `SAFEPDF_ANCHORS=Tests/golden/sig/root.der`;
+`signed.py golden Tests/golden/sig [--update]`). Regenerating the fixtures changes keys and
+signing times, so regenerate the goldens with them.
+
+**Differential** (`scripts/differential-signatures.sh`, CI job `differential-objects`):
+per signature, matched by ByteRange, our verdict against
+
+| tool | what | anchors and time |
+|---|---|---|
+| OpenSSL | integrity: `openssl cms -verify -noverify -binary -inform DER -content <covered bytes>` on the `/Contents` DER at the ByteRange gap (`adbe.pkcs7.sha1`: the encapsulated content must be SHA-1 of the covered bytes; `adbe.x509.rsa_sha1`: `pkeyutl -verifyrecover` and the DigestInfo); trust: the same with anchors | `-CAfile <anchors> -no-CApath -no-CAstore -attime NOW -purpose any` |
+| NSS | trust: `vfychain -pp -u 4` (PKIX, email signer) on the signer and the bag | `-t <anchor>` for each anchor (explicit anchors only, no database), `-b NOW` |
+| pdfsig | integrity, "Total document signed" vs our coverage (whole document iff it covers every revision), trust | a fresh NSS database holding exactly the anchors (`certutil -A -t C,C,C`, `-nssdir`), `-no-ocsp`; pdfsig judges at the wall clock, so its trust is compared only when NOW is within 30 days of it |
+| ours | `inspect --json --view signatures` | `SAFEPDF_ANCHORS=<files>`, `SAFEPDF_NOW=NOW` |
+
+Rules: integrity (digest + signature value) must agree with every tool that gives a definite
+answer; trust (trusted or not) and its reason class (expired / no path to an anchor / other)
+must agree with OpenSSL and NSS whenever integrity holds. Trust *policy* still differs by tool
+even with the same anchors: OpenSSL runs with `-purpose any`, NSS checks the email-signer usage
+(EKU `emailProtection` when an EKU is present), we accept the document-signing EKUs of 14.5 —
+the fixtures carry no EKU, so these do not differ there.
+
+Results (2026-12-11, pdfsig 25.03.0, OpenSSL 3.5.7, NSS 3.134 vfychain): **0 unexplained
+disagreements**; the matrix 103 checks agree, 23 known; 14.8's fixtures with their root, an
+unrelated root and at 2037-01-01 all agree apart from the known rows. The documented
+differences (rules in `signed.py`, printed as `KNOWN` with the rule id):
+
+* `pdfsig-pkcs7sha1-digest`: pdfsig reports "Digest Mismatch" for `adbe.pkcs7.sha1` when the
+  SignerInfo digest is not SHA-1 (it hashes the covered bytes with the SignerInfo's algorithm
+  and compares with the encapsulated SHA-1 digest); OpenSSL and we verify them (ISO 32000-1
+  §12.8.3.3.1 fixes SHA-1 for the encapsulated digest only). With SHA-1 throughout (14.8's
+  `sha1.pdf`) pdfsig agrees.
+* `pdfsig-unverified-subfilter`: pdfsig does not verify `adbe.x509.rsa_sha1` or
+  `ETSI.RFC3161` ("Signature has not yet been verified").
+* `pdfsig-stale-nss-error`: pdfsig 25.03 reports "Unknown issue with Certificate or corrupted
+  data" for chains NSS accepts: it reads `PORT_GetError()` after `CERT_PKIXVerifyCert`
+  returned `SECSuccess` (gdb: return 0, stale error −8157 `SEC_ERROR_EXTENSION_NOT_FOUND`);
+  `vfychain -pp` with the same anchors and usage says "Chain is good". Counted known only when
+  NSS (vfychain) agrees with us.
+* `reason-order`: a signer certificate both expired and without a path to the anchor — we
+  report the missing issuer, NSS the expiry.
+* `ours-structure-stricter`: we refuse a malformed ByteRange before any cryptography (14.7);
+  `ours-unsupported-subfilter`: SubFilters outside 14.6's four are unsupported by design.
+
 ## Licensing
 
 arXiv PDFs are copyrighted by their authors under varying licenses. They are fetched by URL

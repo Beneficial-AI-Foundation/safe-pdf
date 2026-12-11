@@ -1,0 +1,48 @@
+file:       Tests/golden/sig/two-sigs.pdf
+open:       strict
+now:        2026-12-05 12:00:00Z
+anchors:    1
+signatures: 2
+signature 1:
+  field:        Sig1
+  page:         1
+  subfilter:    adbe.pkcs7.detached
+  byterange:    ok [0 554 3680 553]
+  coverage:     revisions 1 of 2; changed after signing: 8 changed, 9 added
+  container:    ok
+  digest:       ok
+  signature:    ok
+  ess:          absent
+  key:          same
+  chain:        trusted (ok)
+    path:       O=safe-pdf tests, CN=safe-pdf matrix rsa2048
+    path:       O=safe-pdf tests, CN=safe-pdf matrix root
+  signer:       O=safe-pdf tests, CN=safe-pdf matrix rsa2048
+  signing time: 261211203523Z (claimed, unverified)
+  /M:           D:20261205000000Z (claimed, unverified)
+  revocation:   not checked
+  warnings:     none
+  summary:      valid, 2 objects changed after signing
+  headline:     valid, 2 objects changed after signing; revocation not checked
+signature 2:
+  field:        Sig2
+  page:         1
+  subfilter:    ETSI.CAdES.detached
+  byterange:    ok [0 4509 8135 162]
+  coverage:     revisions 2 of 2; changed after signing: none
+  container:    ok
+  digest:       ok
+  signature:    ok
+  ess:          ok
+  key:          same
+  chain:        trusted (ok)
+    path:       O=safe-pdf tests, CN=safe-pdf matrix p256
+    path:       O=safe-pdf tests, CN=safe-pdf matrix EC CA
+    path:       O=safe-pdf tests, CN=safe-pdf matrix root
+  signer:       O=safe-pdf tests, CN=safe-pdf matrix p256
+  signing time: 261211203523Z (claimed, unverified)
+  /M:           D:20261205000000Z (claimed, unverified)
+  revocation:   not checked
+  warnings:     none
+  summary:      valid, covers the whole document
+  headline:     valid, covers the whole document; revocation not checked

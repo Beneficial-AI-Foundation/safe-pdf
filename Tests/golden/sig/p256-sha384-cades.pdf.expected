@@ -1,0 +1,27 @@
+file:       Tests/golden/sig/p256-sha384-cades.pdf
+open:       strict
+now:        2026-12-05 12:00:00Z
+anchors:    1
+signatures: 1
+signature 1:
+  field:        Sig1
+  page:         1
+  subfilter:    ETSI.CAdES.detached
+  byterange:    ok [0 542 4268 429]
+  coverage:     revisions 1 of 1; changed after signing: none
+  container:    ok
+  digest:       ok
+  signature:    ok
+  ess:          ok
+  key:          same
+  chain:        trusted (ok)
+    path:       O=safe-pdf tests, CN=safe-pdf matrix p256
+    path:       O=safe-pdf tests, CN=safe-pdf matrix EC CA
+    path:       O=safe-pdf tests, CN=safe-pdf matrix root
+  signer:       O=safe-pdf tests, CN=safe-pdf matrix p256
+  signing time: 261211203523Z (claimed, unverified)
+  /M:           D:20261205000000Z (claimed, unverified)
+  revocation:   not checked
+  warnings:     none
+  summary:      valid, covers the whole document
+  headline:     valid, covers the whole document; revocation not checked
