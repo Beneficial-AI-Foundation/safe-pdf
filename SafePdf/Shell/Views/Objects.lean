@@ -437,55 +437,55 @@ def jsonLine (f : Found) : String :=
 /-- Bytes per chunk when a string's hex goes straight to the output (`hexEmit`). -/
 def emitChunk : Nat := 65536
 
-/-- Write the lowercase hex of `s` to `out` in chunks of `emitChunk` bytes, so a huge string
+/-- Write the lowercase hex of `s` to the output (`Cli.print`) in chunks of `emitChunk` bytes, so a huge string
 never becomes one `String` (task 13.67c). -/
-def hexEmit (out : IO.FS.Stream) (s : ByteArray) : IO Unit := do
+def hexEmit (s : ByteArray) : Effect.App Unit := do
   for i in [0:s.size:emitChunk] do
-    out.putStr (s.foldl (fun a b => (a.push (hexDigit (b.toNat / 16))).push
+    Cli.print (s.foldl (fun a b => (a.push (hexDigit (b.toNat / 16))).push
       (hexDigit (b.toNat % 16))) "" i (min s.size (i + emitChunk)))
 
 mutual
-/-- Write `jsonValue o` to `out` (the same text) without building it: strings go out in hex
+/-- Write `jsonValue o` to the output (the same text) without building it: strings go out in hex
 chunks (`hexEmit`), arrays and dictionaries member by member. -/
-def jsonEmit (out : IO.FS.Stream) : PdfObject → IO Unit
-  | .string s => do out.putStr "\"b:"; hexEmit out s; out.putStr "\""
-  | .array xs => do out.putStr "["; jsonEmitItems out true xs; out.putStr "]"
-  | .dict d => do out.putStr "{"; jsonEmitEntries out true d; out.putStr "}"
-  | o => out.putStr (jsonValue o)
+def jsonEmit : PdfObject → Effect.App Unit
+  | .string s => do Cli.print "\"b:"; hexEmit s; Cli.print "\""
+  | .array xs => do Cli.print "["; jsonEmitItems true xs; Cli.print "]"
+  | .dict d => do Cli.print "{"; jsonEmitEntries true d; Cli.print "}"
+  | o => Cli.print (jsonValue o)
 
 /-- Write array items as `jsonItems` joined by `, ` (`first`: no separator before the
 first). -/
-def jsonEmitItems (out : IO.FS.Stream) (first : Bool) : List PdfObject → IO Unit
+def jsonEmitItems (first : Bool) : List PdfObject → Effect.App Unit
   | [] => pure ()
   | x :: xs => do
-    if !first then out.putStr ", "
-    jsonEmit out x
-    jsonEmitItems out false xs
+    if !first then Cli.print ", "
+    jsonEmit x
+    jsonEmitItems false xs
 
 /-- Write dictionary entries as `jsonEntries` joined by `, `. -/
-def jsonEmitEntries (out : IO.FS.Stream) (first : Bool) : List (Name × PdfObject) → IO Unit
+def jsonEmitEntries (first : Bool) : List (Name × PdfObject) → Effect.App Unit
   | [] => pure ()
   | (k, v) :: rest => do
-    if !first then out.putStr ", "
-    out.putStr (jsonString (nameText k) ++ ": ")
-    jsonEmit out v
-    jsonEmitEntries out false rest
+    if !first then Cli.print ", "
+    Cli.print (jsonString (nameText k) ++ ": ")
+    jsonEmit v
+    jsonEmitEntries false rest
 end
 
-/-- Write `jsonLine f` and a newline to `out`, the value through `jsonEmit` (task 13.67c: the
+/-- Write `jsonLine f` and a newline to the output, the value through `jsonEmit` (task 13.67c: the
 line of an object with a huge string is never built in memory). -/
-def jsonLineEmit (out : IO.FS.Stream) (f : Found) : IO Unit := do
+def jsonLineEmit (f : Found) : Effect.App Unit := do
   match f.outcome with
   | .ok io =>
-    out.putStr s!"\{\"num\": {f.num}, \"gen\": {f.gen}, \"offset\": {f.offset}, \"value\": "
+    Cli.print s!"\{\"num\": {f.num}, \"gen\": {f.gen}, \"offset\": {f.offset}, \"value\": "
     match io.body with
-    | .obj o => jsonEmit out o
+    | .obj o => jsonEmit o
     | .stream st =>
-      out.putStr "{\"stream\": {\"dict\": "
-      jsonEmit out (.dict st.dict)
-      out.putStr s!", \"length\": {st.data.size}}}"
-    out.putStr "}\n"
-  | .err _ => out.putStr (jsonLine f ++ "\n")
+      Cli.print "{\"stream\": {\"dict\": "
+      jsonEmit (.dict st.dict)
+      Cli.print s!", \"length\": {st.data.size}}}"
+    Cli.print "}\n"
+  | .err _ => Cli.print (jsonLine f ++ "\n")
 
 /-! ## Text -/
 
@@ -615,13 +615,12 @@ def view : View where
     let errs := errorCount shown
     let ok := shown.length - errs
     if cfg.json then
-      let out ← IO.getStdout
-      for f in shown do jsonLineEmit out f
-      IO.println (jsonObject [("summary", jsonObject [("objects", toString ok),
+      for f in shown do jsonLineEmit f
+      Cli.println (jsonObject [("summary", jsonObject [("objects", toString ok),
                                                       ("errors", toString errs)])])
     else
       for f in shown do
-        (textBlock f).forM IO.println
-      IO.println s!"objects: {ok} found, {errs} errors"
+        (textBlock f).forM Cli.println
+      Cli.println s!"objects: {ok} found, {errs} errors"
 
 end SafePdf.Shell.Views.Objects

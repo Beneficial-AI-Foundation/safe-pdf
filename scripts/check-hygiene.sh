@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Proof-hygiene guard (Plan.md section 3 rule 3, tasks 0.3, 13.9 and 13.16). Run from the repo root.
-#   scripts/check-hygiene.sh [--root DIR] [--lib DIR] [--no-axioms] [--no-envscan] [--no-source] [--no-reach]
+# Proof-hygiene guard (Plan.md section 3 rule 3, tasks 0.3, 13.9, 13.16 and 17.3b). Run from the repo root.
+#   scripts/check-hygiene.sh [--root DIR] [--lib DIR] [--no-axioms] [--no-envscan] [--no-source] [--no-reach] [--no-capscan]
 # --root DIR     scan DIR's sources (and the strict modules found there) instead of the current
 #                directory (for testing the guard itself, scripts/test-hygiene.sh)
 # --lib DIR      extra directory with built .oleans of the modules under --root (the self-test)
@@ -8,11 +8,19 @@
 # --no-envscan   skip the environment scan (scripts/envscan.lean; it needs built .oleans)
 # --no-source    skip the source scan
 # --no-reach     skip the reach guard (scripts/envscan.lean --reach; it needs built .oleans)
+# --no-capscan   skip the capability scan (task 17.3b, scripts/envscan.lean --caps): it builds the
+#                .oleans of the shipped executables' root modules (SafePdfViewer, SafePdfWorker,
+#                SafePdfInspect; no Tk needed, only linking `viewer` needs Tk), runs the scan's
+#                synthetic self-test, the scan, and the planted fixtures
+#                (scripts/capscan-fixtures/run.sh). It always runs on the repository, not --root.
 # Steps: source scan (hygiene.py), `#print axioms` (axioms.lean), environment scan (envscan.lean),
 # reach guard (envscan.lean --reach, task 13.16: no GUI root reaches the parser, interpreter,
-# renderer or writer). On the real tree the reach guard first builds the .oleans of its roots
-# (`lake build +SafePdfViewer SafePdfFfi`: Lean modules only, no Tk, no C; a no-op when built); with
-# --root it takes every module under DIR/SafePdf/Shell as a root module (the self-test).
+# renderer or writer), capability scan (envscan.lean --caps, task 17.3b: the shipped executables
+# reach IO only through the interpreter SafePdf.Shell.Run). One script, scripts/envscan.lean,
+# holds all three scans (capscan.lean was folded into it in the Phase 17 merge, 2026-12-11). On
+# the real tree the reach guard first builds the .oleans of its roots (`lake build +SafePdfViewer
+# SafePdfFfi`: Lean modules only, no Tk, no C; a no-op when built); with --root it takes every
+# module under DIR/SafePdf/Shell as a root module (the self-test).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +31,7 @@ axioms=1
 envscan=1
 source=1
 reach=1
+capscan=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) root="${2:?--root needs a directory}"; shift 2 ;;
@@ -31,7 +40,8 @@ while [ $# -gt 0 ]; do
     --no-envscan) envscan=0; shift ;;
     --no-source) source=0; shift ;;
     --no-reach) reach=0; shift ;;
-    *) echo "usage: $0 [--root DIR] [--lib DIR] [--no-axioms] [--no-envscan] [--no-source] [--no-reach]" >&2; exit 2 ;;
+    --no-capscan) capscan=0; shift ;;
+    *) echo "usage: $0 [--root DIR] [--lib DIR] [--no-axioms] [--no-envscan] [--no-source] [--no-reach] [--no-capscan]" >&2; exit 2 ;;
   esac
 done
 
@@ -104,5 +114,21 @@ if [ "$reach" = 1 ]; then
       fi
     fi
   ) || status=1
+fi
+
+# The capability scan runs on the repository only (not on a --root fixture of the self-test).
+if [ "$capscan" = 1 ] && [ "$root" = "." ]; then
+  cd "$repo"
+  # `lake build` does not build the viewer's modules (the `viewer` exe is not a default target),
+  # and a stale .olean would be scanned silently, so build the three roots' .oleans here.
+  if ! out="$(lake build +SafePdfViewer +SafePdfWorker +SafePdfInspect 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    echo "capscan: building the executables' root modules failed" >&2
+    status=1
+  else
+    lake env lean --run scripts/envscan.lean --caps --selftest || status=1
+    lake env lean --run scripts/envscan.lean --caps || status=1
+    scripts/capscan-fixtures/run.sh -q || status=1
+  fi
 fi
 exit $status

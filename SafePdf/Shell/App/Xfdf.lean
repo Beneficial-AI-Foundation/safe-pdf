@@ -3,6 +3,7 @@ import Std.Data.TreeMap
 import SafePdf.Shell.App.Marks
 import SafePdf.Core.Annot
 import SafePdf.Shell.Read
+import SafePdf.Shell.App.Ops
 
 /-!
 # XFDF import and export of user marks (tasks 9.5d, 9.11; Plan.md §6 Phase 9 "Persistence — annotations inside the PDF", §10 `SafePdf/Shell/`)
@@ -1187,6 +1188,20 @@ def readFile (lim : Limits) (path : String) (pages : Option Nat := none) :
       return .error (Error.tooLarge (max size (lim.maxBytes + 1)) lim.maxBytes).message
     | .ok bytes => return (readXfdf lim bytes pages).mapError Error.message
   catch e => return .error s!"cannot read {path}: {e}"
+
+/-- **`readFile` on the effect layer** (task 17.4b, Plan.md §6 "Phase 17 — Capability
+theorems"): the file of the grant `g` (an open dialog's answer) through `Op.readFile` with the
+cap `lim.maxBytes`; its size for the too-large message through `Op.query .size`. -/
+def readGrant (lim : Limits) (g : Effect.Grant) (pages : Option Nat := none) :
+    Effect.App (Except String Report) :=
+  Effect.App.tryCatch (do
+      match ← Effect.App.perform (.readFile g lim.maxBytes .inputBytes) with
+      | .error _ =>
+        let size : Nat ← Effect.App.tryCatch (Effect.App.perform (.query .size g.path))
+          fun _ => pure 0
+        return .error (Error.tooLarge (max size (lim.maxBytes + 1)) lim.maxBytes).message
+      | .ok bytes => return (readXfdf lim bytes pages).mapError Error.message)
+    fun e => return .error s!"cannot read {g.path}: {e}"
 
 /-! ## Checks -/
 

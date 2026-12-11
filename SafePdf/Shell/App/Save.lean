@@ -8,6 +8,7 @@ import SafePdf.Core.Doc.Nav
 import SafePdf.Api
 import SafePdf.Shell.Read
 import Std.Time.DateTime.Timestamp
+import SafePdf.Shell.App.Ops
 
 /-!
 # Saving marks into the PDF (task 9.5c; Plan.md §4 S8/C7, §6 Phase 9 "Persistence — annotations inside the PDF", §10 `SafePdf/Shell/`)
@@ -137,6 +138,7 @@ namespace SafePdf.Shell.App.Save
 open SafePdf.Core
 open SafePdf.Core.Raster.Geom (Pt Box)
 open SafePdf.Shell.App.Marks (Mark Color Store)
+open SafePdf.Shell.Effect (App Grant)
 
 /-! ## Dates -/
 
@@ -564,9 +566,11 @@ def writeAtomic (path : String) (bytes : ByteArray)
 inductive Route where
   /-- Nothing unsaved: nothing to do. -/
   | nothing
-  /-- The document belongs to a library (bib-lean): Save to library (`PUT`). -/
+  /-- The document belongs to a library: Save to library. No caller passes `library` since
+  task 17.10 removed the bib-lean reader mode; the route stays for the FFI's numbering
+  (`FfiMarks.route`). -/
   | library
-  /-- Opened from memory without a library: no file to write into, Save As…. -/
+  /-- Opened from memory: no file to write into, Save As…. -/
   | saveAs
   /-- Write into the opened file; `ask`: first ask Overwrite / Save As… / Cancel. -/
   | overwrite (ask : Bool)
@@ -773,9 +777,7 @@ def saveDialogOptions (aqua : Bool) (label ext : String) : List String :=
 #guard !(saveDialogOptions true "XFDF" "xfdf").contains "-filetypes"
 
 /-- **The folder a file dialog starts in** (task 9.r6): `dir` (the opened file's folder) when
-`usable` (an existing, writable folder of a file on disk), else the home folder, else `.`. A
-document from memory (bib-lean) has no folder of its own: its "path" is the library's name,
-which said `.` — the viewer process's working directory. -/
+`usable` (an existing, writable folder of a file on disk), else the home folder, else `.`. -/
 def dialogDir (dir : String) (usable : Bool) (home : Option String) : String :=
   if usable then dir else (home.filter (!·.isEmpty)).getD "."
 
@@ -1393,6 +1395,58 @@ def write (limits : Limits) (doc : Doc.Doc) (store : Store) (target : String)
                    total := got.length,
                    notes := notesFor limits doc n }
     catch e => return .error s!"cannot write {target}: {oneLine (toString e)}"
+
+/-! ## Save on the effect layer (task 17.4b)
+
+Plan.md §6 "Phase 17 — Capability theorems". The Tk viewer saves through these `App` forms:
+the file is named by a **grant** (a save dialog's answer, or the overwrite confirmation of the
+opened file, `Op.askChoice`), the randomness is `Op.randomBytes`, the comparison with the disk
+is `Op.readFile` of the opened file's grant and the write is `Op.writeFileAtomic` (temporary
+sibling, read-back, permissions kept, rename: one primitive). The `IO` forms above stay for the
+macOS FFI (`FfiMarks`) and the tests (`Tests/CappedRead`); the viewer reaches none of them. -/
+
+/-- `seedFor` on the effect layer: fresh randomness (`Op.randomBytes`, `seedSize` bytes of
+each source) for an encrypted document, else empty. -/
+def seedApp (doc : Doc.Doc) : App (Except String ByteArray) := do
+  if doc.file.crypt.isNone then return .ok ByteArray.empty
+  App.tryCatch (do return .ok (← App.perform (.randomBytes seedSize)))
+    fun e => return .error s!"cannot save an encrypted document: {oneLine (toString e)}"
+
+/-- `buildNow` on the effect layer, dated `date` (the caller's clock). -/
+def buildApp (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String) :
+    App (Except String (ByteArray × List Mark × Nat)) := do
+  match ← seedApp doc with
+  | .error e => return .error e
+  | .ok seed => App.lazy fun _ => build limits doc store date seed
+
+/-- `diskStateAt` on the effect layer: the file of the grant `g` (the opened file) compared
+with the `opened` bytes, read with the cap `opened.size` (`Op.readFile`); `.missing` when it
+cannot be read. -/
+def diskStateApp (opened : ByteArray) (g : Grant) : App DiskState :=
+  App.tryCatch (do
+      match ← App.perform (.readFile g opened.size .inputBytes) with
+      | .ok b => return diskState opened (some b)
+      | .error _ => return .changed)
+    fun _ => return .missing
+
+/-- **Atomic write** of `bytes` into the grant's file (`Op.writeFileAtomic`, the replaced
+file's permissions kept; `resolve`: a symbolic link in the path is followed, so it stays one). -/
+def writeAtomicApp (g : Grant) (bytes : ByteArray) (resolve : Bool := false) : App Unit :=
+  App.perform (.writeFileAtomic g bytes true resolve)
+
+/-- `write` on the effect layer: builds and checks the bytes (`buildApp`), then writes them
+into the grant's file atomically. -/
+def writeApp (limits : Limits) (doc : Doc.Doc) (store : Store) (g : Grant) (date : String) :
+    App (Except String Outcome) := do
+  match ← buildApp limits doc store date with
+  | .error e => return .error e
+  | .ok (bytes, got, n) =>
+    App.tryCatch (do
+        writeAtomicApp g bytes
+        return .ok { path := g.path, marks := n,
+                     appended := bytes.size - doc.file.bytes.size, size := bytes.size,
+                     total := got.length, notes := notesFor limits doc n })
+      fun e => return .error s!"cannot write {g.path}: {oneLine (toString e)}"
 
 /-! ## Status texts shared by the shells (task 11.3e2)
 

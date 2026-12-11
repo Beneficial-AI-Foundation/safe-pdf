@@ -339,11 +339,7 @@ def xrefJson (path : String) (rep : XrefReport) (nanos : Nat) : String :=
       ("traceAgrees", toString rep.agrees), ("xrefMs", formatMs nanos) ]
 
 /-- Time a pure computation. -/
-def timed {α : Type} (f : Unit → α) : IO (α × Nat) := do
-  let t0 ← IO.monoNanosNow
-  let a ← IO.lazyPure f
-  let t1 ← IO.monoNanosNow
-  pure (a, t1 - t0)
+def timed {α : Type} (f : Unit → α) : Effect.App (α × Nat) := Cli.timed f
 
 /-- The `xref` view. -/
 def xrefView : View where
@@ -351,10 +347,10 @@ def xrefView : View where
   description := "strict xref chain trace: per section offset, kind, entry counts, trailer; merged section; where a strict error happened"
   run cfg i := do
     let (rep, nanos) ← timed fun _ => xrefReport cfg.limits i.bytes
-    if cfg.json then IO.println (xrefJson i.path rep nanos)
+    if cfg.json then Cli.println (xrefJson i.path rep nanos)
     else
-      (xrefText i.path rep).forM IO.println
-      IO.println s!"time:       {formatMs nanos} ms"
+      (xrefText i.path rep).forM Cli.println
+      Cli.println s!"time:       {formatMs nanos} ms"
 
 /-! ## `revisions` view -/
 
@@ -462,10 +458,10 @@ def revisionsView : View where
       let h := historyListed rep.trace
       (rep, h.length)
     let rep := rep.1
-    if cfg.json then IO.println (revisionsJson i.path rep.trace rep nanos)
+    if cfg.json then Cli.println (revisionsJson i.path rep.trace rep nanos)
     else
-      (revisionsText i.path rep.trace rep).forM IO.println
-      IO.println s!"time:       {formatMs nanos} ms"
+      (revisionsText i.path rep.trace rep).forM Cli.println
+      Cli.println s!"time:       {formatMs nanos} ms"
 
 /-! ## `repair` view -/
 
@@ -638,9 +634,9 @@ def repairView : View where
   description := "run the repair scan regardless of strict success: objects found, failures, root, validation, diff vs strict xref (capped)"
   run cfg i := do
     let (r, nanos) ← timed fun _ => repairReport cfg.limits i.bytes
-    if cfg.json then IO.println (repairJson i.path r nanos)
+    if cfg.json then Cli.println (repairJson i.path r nanos)
     else
-      (repairText i.path cfg.limits r).forM IO.println
-      IO.println s!"time:       {formatMs nanos} ms"
+      (repairText i.path cfg.limits r).forM Cli.println
+      Cli.println s!"time:       {formatMs nanos} ms"
 
 end SafePdf.Shell.Views.Xref

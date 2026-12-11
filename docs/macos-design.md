@@ -199,6 +199,16 @@ reopen's layout, as specified.
 3. Then turn `scripts/macos-smoke.sh`'s 13.15 cases into heartbeat checks (the window keeps
    handling events while the stalled open or save runs), as the Tk smoke's 12.2c case does.
 
+**Files Touched** (task 17.8, Plan.md §6 "Phase 17 — Capability theorems"; ledger Decisions
+17.1 §9). Since the Swift shell does the file I/O, the list of files the app touched is kept by
+the Swift shell itself (`macos/App/FilesTouched.swift`): each open (`Document.init`, every way
+in), save, XFDF export and import and attachment save records its path, and Window → Files
+Touched shows the list. This is a Swift-side log, **CI-enforced, not proven** (the self-test
+checks it after an open and a save; the App Sandbox and `scripts/capability-scan.py` enforce
+what the app can reach); the Tk viewer's panel is the proven one, the Lean reference monitor's
+log (`Effect.filesTouched_eq_fsOps`). The window is not a `Menu.Cmd`, so the C API's command
+table is unchanged.
+
 ## 4. Tasks (ledger Phase 11, 11.3a–11.6)
 
 * **11.3a — C API v2 over the worker**: document handles with retain/release (close cancels
