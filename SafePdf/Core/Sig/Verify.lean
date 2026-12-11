@@ -28,11 +28,13 @@ the trust anchors are DER certificates and `now` is a `Time` passed by the calle
   `adbe.x509.rsa_sha1` with its `/Cert`; any other is *unsupported*), and `Cms.verify` checks
   the digest of the covered bytes against the signed messageDigest (or inside the signature
   when there are no signed attributes) and the signature value with the signer certificate's
-  key. The covered bytes are built once per signature into one buffer of exactly `a + c` bytes
-  (`coveredBytes`, equal to `Coverage.covered`, `coveredBytes_eq`) and hashed once by
-  `Cms.verify` (twice for `adbe.pkcs7.sha1`). *Not streaming*: `Cms.verify` and the digest
-  registry take whole `ByteArray`s; hashing the two ranges in place needs an incremental hash
-  API and a `Cms` entry point taking the digest (outside this task, recorded).
+  key. **Streaming** (task 14.18): the covered bytes are never copied; `Cms.verifyDigests`
+  takes their digests, which `rangeDigests` computes by feeding the two ByteRange ranges
+  of the file in place to the incremental SHA-1/SHA-2 (`Sha1.update`, `Sha2.update256`, …),
+  so the memory per signature is a few pending bytes beyond the input. `rangeDigests` is the
+  digest of `Coverage.covered` (`rangeDigests_eq`), so the check is exactly `Cms.verify` over
+  the covered bytes (`verifyDigests_range`). Each verification hashes the ranges once (twice
+  for `adbe.pkcs7.sha1`; up to four times for `adbe.x509.rsa_sha1`, one per digest tried).
 * **Key match**: the SubjectPublicKeyInfo `Cms` verified with (`CmsResult.signerKey`) is
   parsed by X.509's key parser and must equal the key X.509 parsed from the signer
   certificate (`KeyMatch.same`); a different key makes the signature invalid.
@@ -368,7 +370,9 @@ def nameWidget : Name := Name.ofString "Widget"
 def nameParent : Name := Name.ofString "Parent"
 
 /-- **The covered bytes in one buffer**: `bytes[0, a) ++ bytes[b, b + c)` copied into one
-array allocated with capacity `a + c` (no intermediate copies). -/
+array allocated with capacity `a + c` (no intermediate copies). The verdict does not use it
+since task 14.18 (it hashes the ranges in place, `rangeDigests`); kept for callers that want
+the bytes. -/
 def coveredBytes (bytes : ByteArray) (a b c : Nat) : ByteArray :=
   let first := bytes.copySlice 0 (ByteArray.emptyWithCapacity (a + c)) 0 a
   bytes.copySlice b first first.size c
@@ -397,6 +401,41 @@ theorem copySlice_end (bytes x : ByteArray) (b c : Nat) :
 theorem coveredBytes_eq (bytes : ByteArray) (a b c : Nat) :
     coveredBytes bytes a b c = Coverage.covered bytes a b c := by
   simp only [coveredBytes, copySlice_empty, copySlice_end, Coverage.covered]
+
+/-- **The digests of the covered bytes, in place** (task 14.18): each hash fed the two ranges
+`bytes[0, a)` and `bytes[b, b + c)` of the file without copying them (SHA-224 has no
+implementation and is never asked for: empty). -/
+def rangeDigests (bytes : ByteArray) (a b c : Nat) : Cms.ContentDigests
+  | .sha1 => Crypt.Sha1.final (Crypt.Sha1.update (Crypt.Sha1.update Crypt.Sha1.init bytes 0 a)
+      bytes b (b + c))
+  | .sha256 => Crypt.Sha2.final256 (Crypt.Sha2.update256
+      (Crypt.Sha2.update256 Crypt.Sha2.init256 bytes 0 a) bytes b (b + c))
+  | .sha384 => Crypt.Sha2.final384 (Crypt.Sha2.update512
+      (Crypt.Sha2.update512 Crypt.Sha2.init384 bytes 0 a) bytes b (b + c))
+  | .sha512 => Crypt.Sha2.final512 (Crypt.Sha2.update512
+      (Crypt.Sha2.update512 Crypt.Sha2.init512 bytes 0 a) bytes b (b + c))
+  | .sha224 => ByteArray.empty
+
+/-- **The in-place digests are the digests of the covered bytes** (`Coverage.covered`, the
+bytes the ByteRange covers): by the two-window theorems of the incremental hashes. -/
+theorem rangeDigests_eq (bytes : ByteArray) (a b c : Nat) :
+    rangeDigests bytes a b c = Cms.coveredDigests (Coverage.covered bytes a b c) := by
+  funext h
+  cases h
+  · exact Crypt.Sha1.final_update_update bytes 0 a bytes b (b + c)
+  · rfl
+  · exact Crypt.Sha2.final256_update_update bytes 0 a bytes b (b + c)
+  · exact Crypt.Sha2.final384_update_update bytes 0 a bytes b (b + c)
+  · exact Crypt.Sha2.final512_update_update bytes 0 a bytes b (b + c)
+
+/-- **The streamed check is the check over the covered bytes**: `Cms.verifyDigests` with the
+in-place digests is `Cms.verify` over `Coverage.covered` (what the verdict ran before task
+14.18, through the copy `coveredBytes`, `coveredBytes_eq`). -/
+theorem verifyDigests_range (lim : Limits) (sf : SubFilter) (contents : ByteArray)
+    (certs : List ByteArray) (bytes : ByteArray) (a b c : Nat) :
+    Cms.verifyDigests lim sf contents certs (rangeDigests bytes a b c) =
+      Cms.verify lim sf contents certs (Coverage.covered bytes a b c) := by
+  rw [rangeDigests_eq, Cms.verify_eq]
 
 /-- Whether a flaw is about the `/ByteRange` itself (rather than the revision rule). -/
 def isRangeFlaw : Flaw → Bool
@@ -647,7 +686,8 @@ def cryptoOfResult (cx : Ctx) (sfn : String) (r : CmsResult) : Crypto :=
       | p, _ => p) }
 
 /-- **The cryptographic checks of one signature**: SubFilter, `/Contents` at the gap,
-`Cms.verify` over the covered bytes, key match, chain. -/
+`Cms.verifyDigests` with the digests of the covered bytes computed in place (`rangeDigests`;
+the same as `Cms.verify` over the covered bytes, `verifyDigests_range`), key match, chain. -/
 def cryptoOf (cx : Ctx) (sd : Option Dict) (rng : Except Flaw (Nat × Nat × Nat)) : Crypto :=
   let sfName : Option String := sd.bind fun sd =>
     match Dict.get? sd nameSubFilter with
@@ -668,7 +708,7 @@ def cryptoOf (cx : Ctx) (sd : Option Dict) (rng : Except Flaw (Nat × Nat × Nat
           let certs := match sd, sf with
             | some sd, .x509RsaSha1 => certsOf cx.d cx.lim sd
             | _, _ => []
-          match Cms.verify cx.lim sf contents certs (coveredBytes cx.d.bytes a b c) with
+          match Cms.verifyDigests cx.lim sf contents certs (rangeDigests cx.d.bytes a b c) with
           | .error e => { subFilter := sfName, cms := cmsErrorStatus e }
           | .ok r => cryptoOfResult cx sfn r
 
@@ -899,6 +939,10 @@ theorem verifySignatures_valid {lim : Limits} {bytes : ByteArray} {anchors : Lis
 
 #guard coveredBytes "0123456789".toUTF8 3 6 4 == Coverage.covered "0123456789".toUTF8 3 6 4
 #guard (coveredBytes "0123456789".toUTF8 3 6 4).toList == "0126789".toUTF8.toList
+#guard (rangeDigests "0123456789".toUTF8 3 6 4 .sha256).data ==
+  (Crypt.Sha2.sha256 (Coverage.covered "0123456789".toUTF8 3 6 4)).data
+#guard (rangeDigests "0123456789".toUTF8 3 6 4 .sha1).data ==
+  (Crypt.Sha1.sha1 "0126789".toUTF8).data
 #guard contentsAt "<< /Contents <ab12> >>".toUTF8 13 19 == some ⟨#[0xab, 0x12]⟩
 #guard contentsAt "<< /Contents <ab12> >>".toUTF8 13 18 == none
 #guard contentsAt "<< /Contents (ab) >>".toUTF8 13 17 == none

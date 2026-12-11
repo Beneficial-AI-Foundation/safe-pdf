@@ -15,6 +15,11 @@ import Tests.Rsa
   digest lengths, and `Rsa.verifyPkcs1v15 .sha1` accepts a SHA-1 signature built from the
   registry's function.
 * A throughput figure for `Sha1.sha1` against `Sha2.sha256` (information only).
+* **Incremental hashing** (task 14.18): for SHA-1, SHA-256, SHA-384 and SHA-512, feeding a
+  1 000-byte message as two windows split at every point, as three windows at many pairs of
+  points, and as a window inside a larger array gives the one-shot digest; so does feeding
+  1 MiB in uneven chunks (1, 63, 64, 65, 127, 128, 129, 4 097 bytes, …) and windows that run
+  past the array's end (clamped).
 -/
 
 namespace SafePdf.Tests.Sha1
@@ -63,6 +68,91 @@ def timeMs (reps : Nat) (act : UInt8 → Nat) : IO Float := do
   let s := ts.qsort (· < ·)
   return (s.getD (s.size / 2) 0).toFloat / 1.0e6
 
+/-- A hash in incremental form: the digest of the windows `(a, i, j)` (of any arrays), fed in
+order, and the one-shot function. -/
+structure Inc where
+  /-- Name. -/
+  name : String
+  /-- Feeds the windows in order and returns the digest. -/
+  feed : List (ByteArray × Nat × Nat) → ByteArray
+  /-- The one-shot digest. -/
+  oneShot : ByteArray → ByteArray
+
+/-- The digest of the windows `(i, j)` of one array `m`, fed in order. -/
+def Inc.run (h : Inc) (m : ByteArray) (ws : List (Nat × Nat)) : ByteArray :=
+  h.feed (ws.map fun (i, j) => (m, i, j))
+
+/-- The four hashes. -/
+def incs : List Inc := [
+  ⟨"sha1", fun ws => Sha1.final (ws.foldl (fun s (a, i, j) => Sha1.update s a i j) Sha1.init),
+    Sha1.sha1⟩,
+  ⟨"sha256", fun ws => Sha2.final256
+    (ws.foldl (fun s (a, i, j) => Sha2.update256 s a i j) Sha2.init256), Sha2.sha256⟩,
+  ⟨"sha384", fun ws => Sha2.final384
+    (ws.foldl (fun s (a, i, j) => Sha2.update512 s a i j) Sha2.init384), Sha2.sha384⟩,
+  ⟨"sha512", fun ws => Sha2.final512
+    (ws.foldl (fun s (a, i, j) => Sha2.update512 s a i j) Sha2.init512), Sha2.sha512⟩]
+
+/-- The test message `(13 i + 7) mod 256`, `i < n`. -/
+def msgOf (n : Nat) : ByteArray := ⟨(Array.range n).map fun i => ((13 * i + 7) % 256).toUInt8⟩
+
+/-- Consecutive windows covering `[0, n)` with the chunk sizes `cs`, repeated. -/
+def chunks (n : Nat) (cs : List Nat) : List (Nat × Nat) := Id.run do
+  let mut out : Array (Nat × Nat) := #[]
+  let mut p := 0
+  let mut k := 0
+  for _ in [0:n + 1] do
+    if p < n then
+      let c := max 1 (cs.getD (k % cs.length) 1)
+      out := out.push (p, min n (p + c))
+      p := min n (p + c)
+      k := k + 1
+  return out.toList
+
+/-- The incremental checks of one hash; returns failures. -/
+def runInc (h : Inc) : IO Nat := do
+  let n := 1000
+  let m := msgOf n
+  let whole := (h.oneShot m).data
+  let mut f := 0
+  -- Two windows, every split point.
+  let mut bad2 := 0
+  for k in [0:n + 1] do
+    if (h.run m [(0, k), (k, n)]).data != whole then bad2 := bad2 + 1
+  f := f + (← check s!"{h.name}: two windows ({bad2} bad split points)" (bad2 == 0))
+  -- Three windows, split points k < l on a grid around the block sizes.
+  let pts := [0, 1, 2, 55, 56, 57, 63, 64, 65, 111, 112, 113, 127, 128, 129, 191, 192, 255, 256,
+    257, 383, 384, 500, 511, 512, 513, 640, 767, 768, 999, 1000]
+  let mut bad3 := 0
+  for k in pts do
+    for l in pts do
+      if k ≤ l && (h.run m [(0, k), (k, l), (l, n)]).data != whole then bad3 := bad3 + 1
+  f := f + (← check s!"{h.name}: three windows ({bad3} bad pairs)" (bad3 == 0))
+  -- A window inside a larger array, and windows of two different arrays.
+  let other := msgOf 300
+  let mut badw := 0
+  for i in pts do
+    for j in pts do
+      if i ≤ j then
+        if (h.run m [(i, j)]).data != (h.oneShot (m.extract i j)).data then badw := badw + 1
+        let jj := j % 301
+        if (h.feed [(m, i, j), (other, 7, jj)]).data !=
+            (h.oneShot (m.extract i j ++ other.extract 7 jj)).data then
+          badw := badw + 1
+  f := f + (← check s!"{h.name}: inner windows and two arrays ({badw} bad)" (badw == 0))
+  -- Windows past the end are clamped; empty and reversed windows feed nothing.
+  f := f + (← check s!"{h.name}: clamped window"
+    ((h.run m [(0, 400), (400, n + 77)]).data == whole))
+  f := f + (← check s!"{h.name}: empty and reversed windows"
+    ((h.run m [(0, 0), (0, 500), (700, 600), (500, 500), (500, n)]).data == whole))
+  -- 1 MiB in uneven chunks.
+  let big := msgOf (1024 * 1024 + 3)
+  let bigWhole := (h.oneShot big).data
+  for cs in [[1, 63, 64, 65, 127, 128, 129, 4097], [4096], [131072, 1, 7], [1048579]] do
+    f := f + (← check s!"{h.name}: 1 MiB in chunks {cs}"
+      ((h.run big (chunks big.size cs)).data == bigWhole))
+  return f
+
 /-- Runs the suite; returns the number of failures. -/
 def run : IO Nat := do
   let mut f := 0
@@ -84,6 +174,10 @@ def run : IO Nat := do
     f := f + (← check s!"{d.name}: DigestInfo contains OID TLV"
       ((a.digestInfoPrefix.toList.drop 4).take tail.size == tail.toList))
     f := f + (← check s!"{d.name}: hash length" ((d.hash "x".toUTF8).size == d.outLen))
+  -- Incremental hashing (task 14.18).
+  for h in incs do
+    f := f + (← runInc h)
+  IO.println s!"  sha1: incremental = one-shot for {incs.length} hashes"
   -- Throughput.
   let n := 16 * 1024 * 1024
   let buf : ByteArray := ⟨Array.replicate n 0x5a⟩
