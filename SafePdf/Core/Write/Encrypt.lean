@@ -229,7 +229,7 @@ def testCipher (m : Method) (key seed : ByteArray) (n : Nat) : ByteArray :=
 /-! ## Strings of an object (rule E4) -/
 
 /-- A string encryptor: string counter and plaintext to ciphertext. -/
-abbrev StringEnc := Nat → List UInt8 → Except Error (List UInt8)
+abbrev StringEnc := Nat → ByteArray → Except Error ByteArray
 
 mutual
 /-- Encrypt every string of an object with `f`, numbering strings from `c` in depth-first
@@ -285,7 +285,7 @@ the AES IVs (rule E3'). -/
 def stringEnc (st : State) (num gen : Nat) (seed : ByteArray := ByteArray.empty) : StringEnc :=
   let m := st.handler.strF
   let key := objectKey m st.fileKey num gen
-  fun c s => (encryptBytes m st.fileKey key num gen c 0x73 (bytesOf s) seed).map ByteArray.toList
+  fun c s => encryptBytes m st.fileKey key num gen c 0x73 s seed
 
 /-- **Entry point.** Encrypt direct object `o` written as object `num gen` (rule E4): every
 string, except in the encryption dictionary itself; `seed` feeds the AES IVs (rule E3'). -/

@@ -2,6 +2,7 @@ import SafePdf.Shell.Effect
 import SafePdf.Shell.Run.Read
 import SafePdf.Shell.Run.Fonts
 import SafePdf.Shell.App.Tcl
+import Std.Time.DateTime.Timestamp
 
 /-!
 # The interpreter of `App` programs (task 17.3)
@@ -46,6 +47,32 @@ def defaultWritable (path : String) : IO Bool := do
     return true
   catch _ => return false
 
+/-- The stdio configuration of a worker process (`Worker.workerStdio`). -/
+abbrev workerStdio : IO.Process.StdioConfig :=
+  { stdin := .piped, stdout := .piped, stderr := .null }
+
+/-- A started worker. -/
+structure WorkerProc where
+  /-- The process. -/
+  child : IO.Process.Child workerStdio
+  /-- Its exit status once reaped. -/
+  status : IO.Ref (Option UInt32)
+
+/-- Whether the worker has exited (its status; reaps it). Never throws. -/
+def WorkerProc.exited? (w : WorkerProc) : IO (Option UInt32) := do
+  if let some s ← w.status.get then return some s
+  match ← (try w.child.tryWait catch _ => pure none) with
+  | some s => w.status.set (some s); return some s
+  | none => return none
+
+/-- Kill (unless exited) and reap (`Worker.Client.kill`). Never throws. -/
+def WorkerProc.kill (w : WorkerProc) : IO (Option UInt32) := do
+  if let some s ← w.exited? then return some s
+  try w.child.kill catch _ => pure ()
+  match ← (try some <$> w.child.wait catch _ => pure none) with
+  | some s => w.status.set (some s); return some s
+  | none => return none
+
 /-- **The executable-specific primitives.** -/
 structure Backend where
   /-- Load Tcl/Tk and register `::safepdf::emit` (`Shim.init`). -/
@@ -74,6 +101,10 @@ structure Backend where
   copyMode : String → System.FilePath → IO Unit := fun _ _ => pure ()
   /-- Our worker executable (`worker` next to this executable). -/
   workerExe : IO System.FilePath := do return (← IO.appDir) / "worker"
+  /-- Stop a worker that missed its deadline after `waitedMs` ms on `what` (`Op.workerStopOverdue`,
+  task 13.c7): the plain kill; the test executable's backend may send `SIGABRT` first and log
+  the stop (`Smoke.stopOverdue`). -/
+  stopOverdue : WorkerProc → String → Nat → IO (Option UInt32) := fun w _ _ => w.kill
   /-- The worker's environment size (`Sandbox.envCount`). -/
   envCount : IO Nat := throw (unavailable "the worker sandbox")
   /-- `Sandbox.fenceRaw`. -/
@@ -91,17 +122,6 @@ structure Backend where
 
 /-- The backend without Tk and without the worker sandbox (the inspector). -/
 def Backend.default : Backend := {}
-
-/-- The stdio configuration of a worker process (`Worker.workerStdio`). -/
-abbrev workerStdio : IO.Process.StdioConfig :=
-  { stdin := .piped, stdout := .piped, stderr := .null }
-
-/-- A started worker. -/
-structure WorkerProc where
-  /-- The process. -/
-  child : IO.Process.Child workerStdio
-  /-- Its exit status once reaped. -/
-  status : IO.Ref (Option UInt32)
 
 /-- The interpreter's state: the monitor and, when recording, the trace (`Event.label`s). -/
 structure RunState where
@@ -189,21 +209,6 @@ def freshBytes (n : Nat) : IO ByteArray := do
     throw (IO.userError "no randomness from the operating system")
   return parts.foldl (· ++ ·) ByteArray.empty
 
-/-- Whether the worker has exited (its status; reaps it). Never throws. -/
-def WorkerProc.exited? (w : WorkerProc) : IO (Option UInt32) := do
-  if let some s ← w.status.get then return some s
-  match ← (try w.child.tryWait catch _ => pure none) with
-  | some s => w.status.set (some s); return some s
-  | none => return none
-
-/-- Kill (unless exited) and reap (`Worker.Client.kill`). Never throws. -/
-def WorkerProc.kill (w : WorkerProc) : IO (Option UInt32) := do
-  if let some s ← w.exited? then return some s
-  try w.child.kill catch _ => pure ()
-  match ← (try some <$> w.child.wait catch _ => pure none) with
-  | some s => w.status.set (some s); return some s
-  | none => return none
-
 mutual
 /-- **The machine**: runs `p` with continuation `k` (the model's `Thread.Silent` steps and
 `perform` for operations). -/
@@ -254,6 +259,15 @@ partial def perform {α : Type} (c : Ctx) (o : Op α) : IO α := do
 /-- **The primitives**: one `IO` primitive per operation. -/
 partial def runPrim {α : Type} (c : Ctx) : Op α → IO α
   | .readFile g cap kind => Shell.Read.readFile g.path cap kind
+  | .listDir g => do
+    -- Task 14.22a: the regular files directly inside (`metadata` follows symbolic links; an
+    -- entry whose metadata cannot be read is left out).
+    let mut names : List String := []
+    for e in ← System.FilePath.readDir g.path do
+      let file ← try pure ((← e.path.metadata).type == .file) catch _ => pure false
+      if file then names := e.fileName :: names
+    return names.reverse
+  | .readChild g name cap kind => Shell.Read.readFile (childPath g.path name) cap kind
   | .writeFile g b => IO.FS.writeBinFile g.path b
   | .writeFileAtomic g b keepMode resolve => do
     let path ← if resolve then
@@ -306,6 +320,7 @@ partial def runPrim {α : Type} (c : Ctx) : Op α → IO α
     readExact (IO.FS.Stream.ofHandle p.child.stdout) n presize
   | .workerPoll w => do (← c.worker w).exited?
   | .workerKill w => do (← c.worker w).kill
+  | .workerStopOverdue w what ms => do c.backend.stopOverdue (← c.worker w) what ms
   | .workerFound => do
     let exe ← c.backend.workerExe
     return (exe.toString, ← exe.pathExists)
@@ -319,6 +334,7 @@ partial def runPrim {α : Type} (c : Ctx) : Op α → IO α
     s.write b
     if fl then s.flush
   | .monoNanos => IO.monoNanosNow
+  | .wallSeconds => return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
   | .sleep ms => IO.sleep ms
   | .randomBytes n => freshBytes n
   | .getEnv k => IO.getEnv k.name

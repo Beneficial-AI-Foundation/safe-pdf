@@ -7,7 +7,8 @@
 // sidebar's panels, the page mode's panel, native full screen with the identity line (task
 // 11.3d2, SidebarViewController, FullScreen.swift); Save, Save As…, XFDF import / export, the
 // unsaved-marks question on close and on opening another file, the reopen after Save keeping
-// the view (task 11.3e2, SaveController).
+// the view (task 11.3e2, SaveController); the signature badge in the titlebar, the details
+// panel and the verification again when the trust anchors change (task 14.10b, Signatures.swift).
 // Plan.md §6 Phase 11; docs/macos-design.md §2 (window with full-size content view, unified
 // toolbar, title = document name with proxy icon; NSSplitViewController sidebar) and §3
 // decision 1 (enabled rules from the exported Menu.Ctx table).
@@ -17,7 +18,7 @@ import SafePdfC
 
 final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation,
     NSToolbarItemValidation, SafePdfCommandTarget, ZoomPresetTarget, ViewChoiceTarget, MarksCommandTarget,
-    SaveHost
+    SaveHost, SignaturesCommandTarget
 {
     let pages = PageViewController()
     let sidebar = SidebarViewController()
@@ -38,6 +39,28 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     private(set) var saver = SaveController(dialogs: SheetDialogs(window: { nil }))
     /// The unsaved-marks question was answered for this close (the next close goes through).
     private var closeConfirmed = false
+    /// The open in flight (task 13.49: opens run off the main thread): the file, nil when none.
+    private(set) var opening: URL?
+    /// Numbers the opens: a result is used only when no newer open (or a close) came after it.
+    private var openGeneration = 0
+    /// Where an open's error goes instead of the sheet (the smoke session; nil in the app):
+    /// title and detail.
+    var onOpenError: ((String, String) -> Void)?
+    /// Task 14.10b: the open document's signature report (nil: none yet), whether a verification
+    /// is running, its request, a counter that drops superseded answers (never stale data), the
+    /// titlebar badge and the details panel.
+    private(set) var sigReport: SigReport?
+    private(set) var sigChecking = false
+    private var sigRequest: safepdf_request_id = 0
+    private var sigGeneration = 0
+    private var sigCheckedAt = Date()
+    private var sigAccessory: NSTitlebarAccessoryViewController?
+    let sigWindow = SignaturesWindow()
+
+    /// An open or a save is in flight (task 13.49): Open, Save, Save As… and the XFDF commands
+    /// are disabled meanwhile (`isEnabled`); a close or quit during a save is refused with a
+    /// status (SaveController.confirmDiscard).
+    var busy: Bool { opening != nil || saver.busy }
 
     init() {
         let window = NSWindow(
@@ -90,6 +113,9 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         wireSidebar()
         saver = SaveController(dialogs: SheetDialogs(window: { [weak self] in self?.window }))
         saver.host = self
+        // Task 14.10b: new trust anchors → verify the open document again.
+        NotificationCenter.default.addObserver(self, selector: #selector(anchorsChanged(_:)),
+                                               name: TrustAnchors.changed, object: nil)
         window.center()
         window.setFrameAutosaveName("SafePDFDocumentWindow")
         updateChrome()
@@ -110,24 +136,55 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     func openConfirmed(_ url: URL) { load(url) }
 
     /// The reopen after Save (task 11.3e2; Viewer.afterWrite): the written file, keeping the
-    /// view mode, zoom, rotation, page, sidebar and layers (9.r8).
-    func reopenAfterSave(_ url: URL, keep: KeptView?) -> Bool {
-        load(url, keep: keep)
-        return pdf?.url.standardizedFileURL == url.standardizedFileURL
+    /// view mode, zoom, rotation, page, sidebar and layers (9.r8). Asynchronous (task 13.49):
+    /// `done` gets whether the written file is now the window's document.
+    func reopenAfterSave(_ url: URL, keep: KeptView?, done: @escaping @MainActor (Bool) -> Void) {
+        load(url, keep: keep) { [weak self] opened in
+            done(opened && self?.pdf?.url.standardizedFileURL == url.standardizedFileURL)
+        }
     }
 
-    /// Loads `url` into this window (no question); `keep`: the reopen after Save.
-    private func load(_ url: URL, keep: KeptView? = nil) {
+    /// Loads `url` into this window (no question); `keep`: the reopen after Save. Task 13.49:
+    /// the open runs off the main thread (Document.open); the window keeps its current document
+    /// and handles events meanwhile (the subtitle says "opening …", Open, Save, Save As… and XFDF
+    /// are disabled). A newer open or a close supersedes it: its result is dropped (a document
+    /// is released). Errors appear as a sheet. `done` (when given) runs once with whether this
+    /// open's document is now shown (false for a failed or superseded open).
+    private func load(_ url: URL, keep: KeptView? = nil, done: (@MainActor (Bool) -> Void)? = nil) {
         let t0 = Core.nowMs()
-        let doc: Document
-        do {
-            doc = try Document(url: url)
-        } catch {
-            Sheets.error("“\(url.lastPathComponent)” could not be opened.", detail: error.message, on: window)
-            return
+        openGeneration += 1
+        let gen = openGeneration
+        opening = url
+        updateChrome()
+        Document.open(url) { [weak self] result in
+            guard let self, gen == self.openGeneration else {
+                // Superseded (or the window is gone): a document opened is released here.
+                done?(false)
+                return
+            }
+            self.opening = nil
+            switch result {
+            case .failure(let error):
+                self.updateChrome()
+                self.openFailed(url, error.message)
+                done?(false)
+            case .success(let doc):
+                NSLog("SafePDF: opened %@ (%d pages) in %.1f ms", url.lastPathComponent, doc.pageCount,
+                      Core.nowMs() - t0)
+                self.showOpened(doc, url: url, keep: keep)
+                done?(true)
+            }
         }
-        NSLog("SafePDF: opened %@ (%d pages) in %.1f ms", url.lastPathComponent, doc.pageCount,
-              Core.nowMs() - t0)
+    }
+
+    /// An open failed: the C API's message as a sheet on the window (or to `onOpenError`).
+    private func openFailed(_ url: URL, _ message: String) {
+        let title = "“\(url.lastPathComponent)” could not be opened."
+        if let hook = onOpenError { hook(title, message) } else { Sheets.error(title, detail: message, on: window) }
+    }
+
+    /// Shows the opened `doc` in this window (the second half of the open, on the main thread).
+    private func showOpened(_ doc: Document, url: URL, keep: KeptView?) {
         // The reopen after a save keeps the layers' state (Tk 9.r11b).
         if keep != nil { doc.layers = pdf?.layers }
         pdf = doc
@@ -147,6 +204,9 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         updateChrome()
         if keep == nil { applyFullScreenSetting(doc) }
+        // Task 14.22b: the anchor folders are read again at every open (new certificates count).
+        TrustAnchors.reload()
+        verifySignatures()
     }
 
     /// Task 11.3d1: the search field runs Find; the selection's changes update Copy's state;
@@ -264,6 +324,75 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         return stack
     }
 
+    // MARK: signatures (task 14.10b)
+
+    /// Verifies the open document's signatures with the session's trust anchors at the clock's
+    /// time (TrustAnchors), in its worker. Until the answer arrives the badge says "checking
+    /// signatures…"; the previous report is dropped first and an answer for an older request
+    /// or another document is ignored, so the badge never shows a stale verdict. A failure
+    /// arrives as a "not verified (why)" report. Without a document: no badge.
+    func verifySignatures() {
+        if sigRequest != 0, let doc = pdf { safepdf_doc_cancel(doc.handle, sigRequest) }
+        sigRequest = 0
+        sigGeneration += 1
+        sigReport = nil
+        sigChecking = false
+        guard let doc = pdf else {
+            updateSigBadge()
+            return
+        }
+        let gen = sigGeneration
+        sigChecking = true
+        sigCheckedAt = TrustAnchors.now
+        let id = SigVerify.submit(handle: doc.handle, anchors: TrustAnchors.data, now: sigCheckedAt) {
+            [weak self, weak doc] report in
+            guard let self, gen == self.sigGeneration, let doc, self.pdf === doc else { return }
+            self.sigRequest = 0
+            self.sigChecking = false
+            self.sigReport = report ?? SigReport(error: "the verification was cancelled")
+            self.updateSigBadge()
+        }
+        if id == 0 {
+            sigChecking = false
+            sigReport = SigReport(error: "the verification could not be started")
+        }
+        sigRequest = id
+        updateSigBadge()
+    }
+
+    /// The titlebar badge and the details panel for the current state.
+    private func updateSigBadge() {
+        if let old = sigAccessory, let i = window?.titlebarAccessoryViewControllers.firstIndex(of: old) {
+            window?.removeTitlebarAccessoryViewController(at: i)
+        }
+        sigAccessory = nil
+        sigWindow.update(report: sigReport, checking: sigChecking, document: pdf?.url.lastPathComponent,
+                         checkedAt: sigCheckedAt)
+        guard let window,
+              let view = SigBadge.view(report: sigReport, checking: sigChecking, target: self,
+                                       action: #selector(showSignatures(_:)))
+        else { return }
+        let acc = NSTitlebarAccessoryViewController()
+        acc.view = view
+        acc.layoutAttribute = .trailing
+        window.addTitlebarAccessoryViewController(acc)
+        sigAccessory = acc
+    }
+
+    /// Whether the titlebar shows a signature badge (the smoke session reads it).
+    var sigBadgeShown: Bool { sigAccessory != nil }
+
+    /// File → Signatures…, or a click on the badge: the details panel.
+    @objc func showSignatures(_ sender: Any?) {
+        guard pdf != nil else { return }
+        sigWindow.show(sender)
+    }
+
+    /// TrustAnchors.changed: verify again with the new anchors.
+    @objc private func anchorsChanged(_ n: Notification) {
+        if pdf != nil { verifySignatures() }
+    }
+
     // MARK: chrome states
 
     /// What the enabled rules look at (Viewer.menuCtx): first and last spread, history.
@@ -319,7 +448,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         } else {
             chromeToolbar?.setPage(entry: "", of: "", force: true)
         }
-        window?.subtitle = Self.subtitle(pdf: pdf, pages: pages)
+        // Task 13.49: an open in flight says so (the current document stays meanwhile).
+        window?.subtitle = opening.map { "opening \($0.lastPathComponent)…" } ?? Self.subtitle(pdf: pdf, pages: pages)
         chromeToolbar?.setZoom(pages.canvas.zoomChoice)
         chromeToolbar?.setViewChoice(pages.canvas.modes.choice)
         sidebar.isShown = !(sidebarItem?.isCollapsed ?? true)
@@ -358,6 +488,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     func isEnabled(_ cmd: Int) -> Bool {
         guard Commands.implemented.contains(cmd), let st = states, cmd >= 0,
               cmd < st.commandEnabled.count else { return false }
+        // Task 13.49: Open, Save, Save As… and XFDF wait for an open or save in flight.
+        if busy && Commands.waitForWorker.contains(cmd) { return false }
         return st.commandEnabled[cmd]
     }
 
@@ -563,6 +695,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         if item.action == DocumentToolbar.zoomSelector || item.action == DocumentToolbar.viewSelector {
             return pdf != nil
         }
+        if item.action == #selector(showSignatures(_:)) { return pdf != nil }
         return true
     }
 
@@ -602,11 +735,16 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
 
     func windowWillClose(_ notification: Notification) {
         closeConfirmed = false
+        // Task 13.49: an open in flight is superseded (its document is released on arrival).
+        openGeneration += 1
+        opening = nil
         identity?.sync(show: false, url: nil)
         pages.show(nil)
         sidebar.show(nil, pages: pages)
         pdf = nil
         setFlags(repaired: false, encrypted: false)
+        verifySignatures() // no document: drops a running verification, removes the badge
+        sigWindow.close()
     }
 
     // MARK: sidebar (task 11.3d2)

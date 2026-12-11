@@ -267,7 +267,7 @@ structure Listing where
 
 /-- A string value, if it is one. -/
 def strOf : PdfObject → Option (List UInt8)
-  | .string s => some s
+  | .string s => some (byteList s)
   | _ => none
 
 /-- The stream dictionary of object `n g` and its stored data size, if it is a stream. -/
@@ -322,7 +322,7 @@ def entryOf (doc : Doc) (limits : Limits) (specNum : Option Nat) (key : Option (
     (n, fileNameOf n)
   match fs with
   | .string s =>
-    let (n, f) := named (some s)
+    let (n, f) := named (some (byteList s))
     some { name := n, fileName := f, specNum, problem := some .notEmbedded }
   | .dict d =>
     let nm := (strOf (getL doc limits d "UF")).orElse fun _ =>

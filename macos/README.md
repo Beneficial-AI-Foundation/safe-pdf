@@ -13,9 +13,9 @@ a header is silent the text says so. When this text and a header differ, the hea
 
 | Header | Implementation | Role | Test program |
 |---|---|---|---|
-| `safepdf_core.h` | `safepdf_core.c` | Document layer over the confined worker: open, reference counting, page geometry, open settings, asynchronous requests (render, page index, links, outline, labels, attachments, attachment bytes, layers), cancel; the sidebar's rules (11.3d2); the test-only in-process render | `tests/core_test.c` (144 checks) |
+| `safepdf_core.h` | `safepdf_core.c` | Document layer over the confined worker: open, reference counting, page geometry, open settings, asynchronous requests (render, page index, links, outline, labels, attachments, attachment bytes, layers), cancel; the sidebar's rules (11.3d2); the test-only in-process render; opens through the worker's facts and the asynchronous open (13.15); partial pages (13.32); the signature verification, badge and details (14.10b); the trust anchors' folder order and bounded set (14.22b) | `tests/core_test.c` (259 checks on Linux) |
 | `safepdf_view.h` | `safepdf_view.c` | View and chrome logic: zoom, rotation, re-anchoring, spreads and layout, zoom and view-mode drop-downs, page field, commands, menus, key table, toolbar, enabled states, cursor; wheel step, page text, history, page → screen (11.3c2) | `tests/view_test.c` (314) |
-| `safepdf_marks.h` | `safepdf_marks.c` | Marks store (highlight, note, free text, ink) with undo/redo, Save (incremental update bytes), XFDF import and export, dialog texts; tool, bubble and pop-over rules (11.3e1); the preview, status texts and dialog helpers (11.3e2) | `tests/marks_test.c` (148) |
+| `safepdf_marks.h` | `safepdf_marks.c` | Marks store (highlight, note, free text, ink) with undo/redo, Save (incremental update bytes), XFDF import and export, dialog texts; tool, bubble and pop-over rules (11.3e1); the preview, status texts and dialog helpers (11.3e2); stores from open documents, Save and preview through the workers (13.15) | `tests/marks_test.c` (173) |
 | `safepdf_select.h` | `safepdf_select.c` | Text selection, copy and search over a page's index; pointer, links and the search allowance (11.3d1) | `tests/select_test.c` (70) |
 
 The Lean side is `SafePdf/Shell/Ffi.lean`, `Ffi/V2.lean`, `Ffi/Flat.lean`, `Ffi/Sidebar.lean`,
@@ -43,22 +43,29 @@ out of Lean objects; nothing with a theorem or `#guard` is reimplemented in C.
 * View: the header sends other threads to core's rules (`safepdf_thread_enter` /
   `safepdf_thread_exit`). It says nothing more about concurrent calls.
 * Marks: a store is locked on every call, so it may be used from several threads. The header asks
-  that each such thread be registered with `safepdf_thread_enter`. `safepdf_marks_preview` works on
-  a snapshot taken under the lock (its objects marked thread-shared first), so it may run on a
-  background thread while the GUI edits.
+  that each such thread be registered with `safepdf_thread_enter`. `safepdf_marks_preview` and
+  (task 13.15) `safepdf_marks_save_build` work on a snapshot taken under the lock (its objects
+  marked thread-shared first), so they may run on a background thread while the GUI edits.
 * Select: a page handle is immutable; any thread may call and use handles concurrently.
 * Completion callbacks of core requests: see the next section.
 
 ### Requests, callbacks and dispatch queues (core)
 
 * A document (`safepdf_document`) comes from `safepdf_doc_open_file` (capped read, at most
-  `Limits.maxInputBytes + 1` bytes) or `safepdf_doc_open_bytes` (the buffer is copied). Both parse
-  in this process, so page count, sizes, geometry, open settings, the repaired and encrypted flags
-  and `safepdf_doc_bytes` are synchronous. Each document gets its own confined `worker` process,
-  spawned on the first request and sent the bytes, never the path.
+  `Limits.maxInputBytes + 1` bytes) or `safepdf_doc_open_bytes` (the buffer is copied). Neither
+  parses in this process (task 13.15): each document gets its own confined `worker` process, sent
+  the bytes (never the path), and the open blocks until the worker has answered `info` and
+  `docFacts`, each within the deadline (a stalled worker: "the document took too long (…)"; a
+  document that does not open: the worker's message). Page count, sizes, geometry, open settings,
+  the repaired and encrypted flags, thumbnails and the layers toggle are then synchronous, answered
+  from those facts. `safepdf_doc_open_file_async` runs the same open on a global queue and calls
+  back exactly once on the caller's queue.
 * `safepdf_open_options` (NULL means all defaults): `worker_path`, `deadline_ms` (0 means 20000),
-  `strict` (the repair path never runs), `test_stall_ms` (tests only: the worker sleeps before
-  each render).
+  `strict` (the repair path never runs), and for tests only `test_stall_ms` / `test_stall_on`
+  (the worker sleeps before the named requests; default: renders) and `test_zero_render_work`
+  (every page with content is drawn partly). An open with NULL options reads the same test settings
+  from `SAFEPDF_TEST_WORKER_STALL_MS`, `SAFEPDF_TEST_WORKER_STALL_ON`, `SAFEPDF_TEST_DEADLINE_MS` and
+  `SAFEPDF_TEST_ZERO_RENDER_WORK` (the smoke sessions of the app).
 * Every `safepdf_doc_<request>` call returns a request id greater than 0 and later calls its
   callback exactly once, on the dispatch queue the caller passed (`dispatch_async_f`). A call with
   a NULL document, queue or callback returns 0 and never calls back.
@@ -69,11 +76,12 @@ out of Lean objects; nothing with a theorem or `#guard` is reimplemented in C.
   A callback never receives the document, so it can run after the document is gone.
 * Callbacks run outside Lean, on the caller's queue, and may call the API again (for example to
   submit the next request).
-* Worker requests are render, page index, links and outline: they have priorities
-  (`SAFEPDF_PRIO_CURRENT` 0, `SAFEPDF_PRIO_VISIBLE` 1, `SAFEPDF_PRIO_THUMBNAIL` 2; oldest first among
-  equals), cancel and a deadline. Page labels, attachments, attachment bytes and layers are
-  computed in this process on a Lean task, because the worker protocol has no request for them;
-  they take no priority. `safepdf_doc_raise` makes a queued worker request more urgent.
+* Worker requests are render, page index, links, outline and attachment bytes: they have
+  priorities (`SAFEPDF_PRIO_CURRENT` 0, `SAFEPDF_PRIO_VISIBLE` 1, `SAFEPDF_PRIO_THUMBNAIL` 2; oldest
+  first among equals; attachment bytes take 0), cancel and a deadline. Page labels, the attachments
+  list and layers are answered from the open-time facts on a Lean task; they take no priority.
+  `safepdf_doc_raise` makes a queued worker request more urgent. A render whose page the worker
+  stopped at the render work allowance arrives with `safepdf_image.partial` set (task 13.32).
 * `safepdf_layers_toggle` is synchronous (0, or -1 with `*error`).
 * The view, marks, select and sidebar functions are synchronous; they take no queue and call no
   callback.
@@ -89,7 +97,7 @@ out of Lean objects; nothing with a theorem or `#guard` is reimplemented in C.
   stopped)". A crashed worker gives "the document worker stopped: ...". The next request spawns a
   fresh worker and sends the bytes again.
 * `safepdf_doc_release` drops one reference. The last one closes the document: queued requests are
-  cancelled, a request in flight is stopped, in-process requests that have not started are
+  cancelled, a request in flight is stopped, fact requests that have not started are
   cancelled, and the call blocks until every outstanding request's callback has been enqueued (not
   run), so it may be called from a callback's own queue. Then the handle is freed.
 * **Known gap** (ledger, task 11.3a1; the header does not mention it): release can block for up to
@@ -116,7 +124,7 @@ out of Lean objects; nothing with a theorem or `#guard` is reimplemented in C.
   results are UTF-8 and NUL-terminated (a NUL in document text becomes U+FFFD) and live as long as
   the struct. Input pointers are borrowed for the duration of the call.
 * Core: `safepdf_free_image`, `_page_index`, `_links`, `_outline`, `_labels`, `_attachments`,
-  `_bytes` (frees the data and the struct), `_layers`, `_open_settings`.
+  `_bytes` (frees the data and the struct), `_layers`, `_open_settings`, `_sigs`.
   `safepdf_free_layers_state` frees the arrays of a `safepdf_layers_state` in caller storage
   (written by `safepdf_layers_toggle`) and zeroes it. The sidebar's `char *` results and the
   arrays of `safepdf_sidebar_thumbs_wanted` / `_thumb_evict` are `free()`d.
@@ -177,15 +185,17 @@ a line says otherwise.
 | `safepdf_init` | Initialise the Lean runtime and the core's modules; 0 on success; idempotent |
 | `safepdf_thread_enter` / `safepdf_thread_exit` | Register / unregister a non-main thread (optional: threads register on their first call) |
 | `safepdf_set_worker_path` | Default worker executable for later opens (copied; NULL clears); 0 on success |
-| `safepdf_doc_open_file` | Open a PDF path through the capped read; NULL with `*error` on failure |
-| `safepdf_doc_open_bytes` | Open a PDF from a buffer (copied); NULL with `*error` on failure |
+| `safepdf_doc_open_file` | Open a PDF path through the capped read and the worker (`info`, `docFacts`; blocks, each within the deadline); NULL with `*error` on failure |
+| `safepdf_doc_open_bytes` | Open a PDF from a buffer (copied), as above; NULL with `*error` on failure |
+| `safepdf_doc_open_file_async` | `safepdf_doc_open_file` on a global queue; calls back exactly once on the caller's queue with the document or the error (task 13.15); 0 submitted, -1 refused |
+| `safepdf_doc_byte_count` | The number of bytes the document was opened from (the changed-on-disk check's read cap) |
 | `safepdf_doc_retain` / `safepdf_doc_release` | Add / drop a reference; the last release closes the document (cancels, drains, blocks until callbacks are enqueued) |
 | `safepdf_doc_page_count` | Number of pages (synchronous) |
 | `safepdf_doc_page_size` | Displayed size in points (CropBox with `/Rotate`); -1 out of range |
 | `safepdf_doc_page_geom` | The effective CropBox as exact rationals and `/Rotate` in degrees (for `safepdf_view_layout`); -1 on a bad page or a coordinate beyond 64 bits |
 | `safepdf_doc_is_repaired` / `safepdf_doc_is_encrypted` | Nonzero when the file opened only through repair / is encrypted (empty user password) |
 | `safepdf_doc_open_settings` / `safepdf_free_open_settings` | The open settings (`Core.Doc.OpenSettings.read`, `View.modesOf`, `Links.jumpOf`, `Toolbar.zoomChoiceOf`): `/PageLayout` as view modes, `/Direction /R2L`, `/PageMode`, `/NonFullScreenPageMode`, the open destination and its zoom, the viewer preferences, the window title (`/DisplayDocTitle`), and the notes of what was not honoured; 0 / -1 |
-| `safepdf_doc_bytes` | A copy of the bytes the document was opened from (the marks store is created from them); free with `safepdf_free_bytes` |
+| `safepdf_doc_bytes` | A copy of the bytes the document was opened from; free with `safepdf_free_bytes` |
 | `safepdf_doc_render` | Render a page at `zoom_num/zoom_den` px/pt with an extra clockwise rotation (quarter turns) under a layers state (NULL: default). Worker |
 | `safepdf_doc_page_index` | The selection and search index of a page under a layers state. Worker |
 | `safepdf_doc_links` | The links of a page. Worker |
@@ -194,6 +204,7 @@ a line says otherwise.
 | `safepdf_doc_attachments` | The attachments, listed (nothing decoded), with their annotations' icons. In process |
 | `safepdf_doc_attachment_bytes` | The decoded bytes of attachment `index` (under the viewer's limits). In process |
 | `safepdf_doc_layers` | The layers panel rows and the default layers state. In process |
+| `safepdf_doc_verify_sigs` / `safepdf_free_sigs` | Verify every signature field (task 14.10b) with the trust-anchor buffers the user chose (DER or PEM, copied) at a time given as `int64` Unix seconds (the app's clock, as data). Worker (`verifySigs`), priority 1. Delivers OK with a `safepdf_sig_list` — the document's badge and its text, why there is no verdict, the tooltip, and per signature (at most `SAFEPDF_SIGS_MAX`) its class, field, signer, summary, headline, claimed signing time and detail lines (at most `SAFEPDF_SIG_LINES_MAX`) — in every case but a closed document (CANCELLED): a file that does not open strictly, anchors beyond the limits, a stopped worker or the deadline arrive as badge `NOT_VERIFIED` with the reason |
 | `safepdf_doc_cancel` | Cancel a request (queued: dropped; in flight over 250 ms: its worker killed) |
 | `safepdf_doc_raise` | Make a queued worker request more urgent |
 | `safepdf_layers_toggle` | Toggle a layers-panel row in a state (radio groups, locked groups, inert headings); the new state into caller storage; synchronous |
@@ -211,6 +222,8 @@ a line says otherwise.
 | `safepdf_attachment_size_after` | The size column after a decode (`Attach.sizeColumn`: the decoded size, or "error"; the listed size first) |
 | `safepdf_action_describe` | An outline action in words with labels and the page count (`Links.describe`) |
 | `safepdf_identity_line` | The trusted full-screen identity line (`Viewer.identityLine`; controls and bidi overrides blanked; never `/Title`) |
+| `safepdf_anchor_names` | The entries of an anchor folder to read, in order (task 14.22b; `Sigs.anchorOrder`, proved equal to 14.22a's `Views.Signatures.anchorNames`: `*.der/*.cer/*.crt/*.pem` in any case, sorted by name): indices into the listing |
+| `safepdf_anchor_set_new`, `_add`, `_skip`, `_full`, `_certs`, `_notes`; `safepdf_free_anchor_set`, `safepdf_free_anchor_certs` | The trust anchors being collected (task 14.22b): a Lean `Views.Signatures.AnchorSet` held opaquely; a file's bytes are split by `certsOfFile` and added while they fit (`maxSigAnchors` = 1024 certificates, `maxSigAnchorBytes` = 8 MiB; past the limit the set is full, the first certificates are kept and a note says so); `_certs` gives the DER certificates for `safepdf_doc_verify_sigs`, which never refuses them (`Sigs.anchorSet_ok`); main thread |
 | `safepdf_test_render_sync` | TESTS ONLY: renders in this process on the calling thread, as the worker would, for byte comparisons |
 | `safepdf_free_image`, `_page_index`, `_links`, `_outline`, `_labels`, `_attachments`, `_bytes`, `_layers`, `_layers_state` | Free a delivered result (NULL allowed) |
 
@@ -263,7 +276,8 @@ and `has_stream`. The list also carries `icons` (`safepdf_attachment_icon`: page
 | Function | Contract |
 |---|---|
 | `safepdf_marks_init` | Initialise the marks module (calls `safepdf_init`); 0; idempotent |
-| `safepdf_marks_create` | The store of a PDF's bytes, its saved marks listed as saved; NULL with `*error` |
+| `safepdf_marks_create_doc` | The store of an open document (task 13.15: the worker's open-time facts), its saved marks listed as saved; keeps a reference to the document; NULL with `*error` |
+| `safepdf_marks_create` | The store of a PDF's bytes: opens them through a worker (default options), then `safepdf_marks_create_doc`; NULL with `*error` |
 | `safepdf_marks_retain` / `safepdf_marks_release` | Add / drop a reference |
 | `safepdf_marks_get_state` | Counts, dirty flag, undo / redo availability |
 | `safepdf_marks_list` / `safepdf_marks_list_all` / `safepdf_free_mark_list` | The marks of a page / of every page |
@@ -277,7 +291,7 @@ and `has_stream`. The list also carries `icons` (`safepdf_attachment_icon`: page
 | `safepdf_marks_delete` | Delete a mark (a highlight's comment goes with it) |
 | `safepdf_marks_undo` / `safepdf_marks_redo` | One step; -1 "nothing to undo" / "nothing to redo" |
 | `safepdf_marks_output_estimate` | Upper bound of the saved file's size |
-| `safepdf_marks_save_build` / `safepdf_free_save_result` | Build the incremental update Save writes (64 fresh bytes needed for an encrypted file); `SAFEPDF_SAVE_OK` or an error code |
+| `safepdf_marks_save_build` / `safepdf_free_save_result` | Build the file Save writes: the update from the document's worker (`saveBuild`), appended to the opened bytes, strictly checked by a fresh worker (`strictCheck`), task 13.15; blocks, each wait within the deadline; 64 fresh bytes needed for an encrypted file; `SAFEPDF_SAVE_OK` or an error code |
 | `safepdf_marks_disk_state` | Whether the file on disk still holds the bytes the store came from |
 | `safepdf_marks_save_route` | Save's route (`Save.route`) |
 | `safepdf_marks_overwrite_question` / `_changed_question` / `_unsaved_question` | The dialogs' texts |
@@ -291,7 +305,7 @@ and `has_stream`. The list also carries `icons` (`safepdf_attachment_icon`: page
 | `safepdf_marks_bubble_layout` | A bubble's size and buttons with their commands and tooltips |
 | `safepdf_marks_bubble_place` | Where a bubble goes for the selection rectangles (`Bubble.place`, theorem `place_inside`; y down) |
 | `safepdf_marks_escape_closes` | What Escape closes among the open transients (`Toolbar.onEscape`: the topmost) |
-| `safepdf_marks_preview` | The preview bytes (`Save.preview`): the document with only the changes of saved marks applied, empty when none; runs on a snapshot |
+| `safepdf_marks_preview` | The preview bytes (`Save.preview` in the document's worker, task 13.15): the opened bytes followed by the update with only the changes of saved marks, empty when none; runs on a snapshot |
 | `safepdf_marks_output_ceiling` | The save / export output ceiling (`Budget.ceilings.poolBytes`, 192 MiB) |
 | `safepdf_marks_saved_status` / `safepdf_marks_import_status` | The status after a save / an import |
 | `safepdf_marks_xfdf_target` | `STEM.xfdf` next to the PDF |
@@ -344,15 +358,17 @@ Lean's runtime libraries, and print `NAME: N checks, 0 failures`.
 
 | Command | What it does |
 |---|---|
-| `macos/tests/run.sh` | `macos/build.sh`, `lake build worker`, then `core_test WORKER Tests/golden`: open, open settings on generated three-page files, page geometry (`tree.pdf` CropBoxes and `/Rotate` against `tree.pdf.expected`), async worker render byte-equal to the in-process render (`safepdf_test_render_sync`, rotations 0–3), cancel (queued and in flight), release with pending requests, the 700 ms deadline against a 3 s stall and respawn, strict mode, the sidebar rules, error paths |
+| `macos/tests/run.sh` | `macos/build.sh`, `lake build worker`, then `core_test WORKER Tests/golden`: open, open settings on generated three-page files, page geometry (`tree.pdf` CropBoxes and `/Rotate` against `tree.pdf.expected`), async worker render byte-equal to the in-process render (`safepdf_test_render_sync`, rotations 0–3), cancel (queued and in flight), release with pending requests, the 700 ms deadline against a 3 s stall and respawn, a stalled open (`openDoc`, `docFacts`: fails at the deadline; the asynchronous open returns at once), a partial page (zero render work allowance), strict mode, the sidebar rules, error paths |
 | `macos/tests/run_view.sh` | builds `safepdf_view.c` with the core shim, runs `view_test` (zoom, layout, drop-downs, commands, menus, keys, toolbar, cursors, the not-initialised failures, wheel steps, page text, history, page → screen) |
-| `macos/tests/run_marks.sh` | runs `marks_test` on three goldens (plain, AES-128, RC4-128), writes `saved.pdf` and `export.xfdf` under `macos/build/marks-test/`, then `lake build inspect`, runs `inspect` on `saved.pdf`, and runs `qpdf --check` on it when `qpdf` is installed (skipped with a message otherwise) |
+| `macos/tests/run_marks.sh` | builds the worker, runs `marks_test` on three goldens (plain, AES-128, RC4-128) through it (stores, saves and previews through the workers; a save stalled in `saveBuild` or `strictCheck` fails at the deadline), writes `saved.pdf` and `export.xfdf` under `macos/build/marks-test/`, then `lake build inspect`, runs `inspect` on `saved.pdf`, and runs `qpdf --check` on it when `qpdf` is installed (skipped with a message otherwise) |
 | `macos/tests/run_select.sh` | runs `select_test WORKER Tests/golden` (selection, copy, search, Find Next/Previous steps, pointer and links, the allowance) |
 | `macos/tests/run_all.sh` | compiles `tests/all_headers.c` (all four headers, `-Wall -Wextra -Werror`), runs the four scripts above in turn, then lists the global symbols the four `safepdf_*.o` objects define (`nm -g -U`) and fails on a duplicate. Prints one summary line; exit status is non-zero on any failure |
 
 Counts on 2026-11-24 (task 11.3f, `macos/tests/run_all.sh`): `core_test: 144 checks, 0 failures`, `view_test: 314 checks, 0
 failures`, `marks_test: 148 checks, 0 failures`, `select_test: 70 checks, 0 failures`, `no duplicate
-global symbols (193 defined in 4 objects)`, `run_all.sh: ok`.
+global symbols (193 defined in 4 objects)`, `run_all.sh: ok`. Task 13.15 brings `core_test` to 161 and `marks_test` to
+173 checks (counted on Linux against a stand-in for libdispatch, with the worker stall hook of
+task 13.14a simulated; the `macos` CI job is the reference).
 
 `lake build macosFfi` is also a step of the Linux CI `build` job, so the `#guard`s of
 `FfiView.lean`, `FfiMarks.lean`, `FfiSelect.lean` and `Ffi/Flat.lean` run there. Since task 11.4 the
@@ -399,6 +415,7 @@ none pending since 11.3e2).
 | `SelfTestSidebar.swift` | The self-test's checks of 11.3d2 and 11.3f (thumbnails, outline, attachments with the size probe and the icon click, layers, page modes, identity line) |
 | `SelfTestMarks.swift` | The self-test's checks of 11.3e1 (marks on the page) |
 | `SelfTestSave.swift` | The self-test's checks of 11.3e2 and 11.3f (Save, XFDF, the preview and the thumbnails following it) |
+| `Signatures.swift` | The signature badge in the titlebar, the details panel (File → Signatures…), the trust anchors of the session (File → Trust Anchors…, Clear Trust Anchors) and the `safepdf_doc_verify_sigs` call (task 14.10b) |
 | `SelfTestCutPaste.swift` | The self-test's checks of 11.6a (page field width, ⌘X / ⌘V of marks, the highlighter cursor, sliding jumps) |
 | `Sheets.swift` | Open and save panels and alerts as document-modal sheets |
 | `SidebarViewController.swift` | The sidebar item with its four panels and the switcher; wires them to the page view |
@@ -561,13 +578,74 @@ Window → Files Touched lists every file the app touched since it started, in o
 and what was done: **opened** (recorded in `Document.init(url:)`, which every way of opening goes
 through: the open panel, drag and drop, Open Recent, the command line, the reopen after a save),
 **saved** (`SaveController.writeAtomic`: Save, Save As…), **exported** (the same write for Export
-Annotations…), **imported** (the read of an XFDF file) and **attachment saved** (Save attachment
-as…). It is a **Swift-side log: CI-enforced, not proven** (ledger Decisions 17.1 §9). The Tk
+Annotations…), **imported** (the read of an XFDF file), **attachment saved** (Save attachment
+as…), **trust anchor** (the read of a certificate file chosen with File → Trust Anchors… or found
+in a chosen folder, tasks 14.10b and 14.22b) and **anchor folder** (the listing of a chosen anchor
+folder: at the choice, at launch and at every document open, task 14.22b). It is a **Swift-side log: CI-enforced, not proven** (ledger Decisions 17.1 §9). The Tk
 viewer's Files touched… panel shows the Lean reference monitor's log, proven equal to the
 trace's file operations (`Effect.filesTouched_eq_fsOps`); AppKit's file I/O is not Lean code, so
 here the shell records each access itself at those sites, the self-test (`SelfTestSave.swift`)
-checks the log after an open, a save, an XFDF export and import, and the App Sandbox and the
-binary scan (`scripts/capability-scan.py`) are what enforce it.
+checks the log after an open, a save, an XFDF export and import, and the binary scan
+(`scripts/capability-scan.py`) is what enforces it. The app is **not** built with App Sandbox
+(`build.sh` signs ad hoc, with no entitlements), so the GUI process is not kernel-contained
+(`docs/safety.md` §5); only the worker confines itself.
+
+## Signatures (14.10b)
+
+Every document is verified when it opens (and again when it is reopened after a save, and in
+every window when the trust anchors change) by `safepdf_doc_verify_sigs`: the worker's
+`verifySigs` (task 14.9) with the session's trust anchors and `Date()` as Unix seconds, passed as
+data. The texts are made in Lean (`SafePdf/Shell/Ffi/Sigs.lean`) from the worker's verdicts — the
+core's summary, headline and notes and the inspector's per-check words — so the app shows the Tk
+viewer's vocabulary and only lays the strings out.
+
+* **Badge** (a titlebar accessory on the right, `SigBadge`): **valid** only when every signature
+  covers the whole document (`Sigs.docBadge_valid`); **changed** with the core's summary ("valid,
+  2 objects changed after signing", a trailer change, undisplayed bytes); **signer not trusted**;
+  **invalid**; **not verified** for an unsupported signature, a file that does not open strictly
+  (no verdict at all, `docs/signatures.md`), anchors beyond the limits, a stopped worker or the
+  deadline — with the reason in the tooltip and the panel, never an earlier verdict. No badge
+  for a document without signature fields (`Sigs.docBadge_eq_none_iff`). With several
+  signatures the worst one is named ("2 signatures: signer not trusted"). While the worker runs
+  the badge says "checking signatures…"; a new verification first drops the old report, and an
+  answer for an older request or another document is ignored.
+* **Details** (File → Signatures…, or a click on the badge; `SignaturesWindow`): the badge, the
+  anchors in use, the time checked at, then per signature its field and page, headline, signer,
+  the claimed signing time and `/M` marked "claimed by the signer, not verified", the coverage
+  (revisions, objects changed after signing, trailer changes, bytes after the signed revision
+  not displayed), ByteRange, container, digest, signature, ESS, key, the chain and its path
+  (signer first), "revocation: not checked", warnings and the notes every verdict carries.
+* **Trust anchors** (File → Trust Anchors…, an `NSOpenPanel` taking folders and files, several
+  at once; File → Clear Trust Anchors): certificates the user chooses, DER or PEM (a PEM file may
+  hold several `CERTIFICATE` blocks; split into DER in pure Lean, `Views.Signatures.certsOfFile`).
+  A choice replaces the previous one. A chosen **folder** (task 14.22b) is **remembered across
+  launches** and read again at launch and at every document open, so certificates added to it
+  count: its regular files directly inside (not recursive; symbolic links followed) named
+  `*.der`, `*.cer`, `*.crt`, `*.pem` in any case, in name order — the rule of the inspector's and
+  the Tk viewer's `--anchor-dir` (task 14.22a), decided in Lean (`safepdf_anchor_names`).
+  Chosen **files** are kept **for the session only**. The folder is remembered as a plain path
+  in the app's defaults (key `TrustAnchorFolders`): the app is not under App Sandbox (it is
+  signed ad hoc without entitlements), so it may read any path the user can and a
+  security-scoped bookmark would add nothing; a sandboxed build would need one, with the
+  entitlement `com.apple.security.files.bookmarks.app-scope`. Clear Trust Anchors forgets the
+  folder. Each file is read through the capped read (at most 4 MiB) and every read and folder
+  listing is recorded in Files Touched. The set is bounded as 14.22a's: at most 1024
+  certificates of 8 MiB in all, the first ones in that order kept and no further file read, with
+  a note (`safepdf_anchor_set_*`); the details panel lists the anchors in use, where they come
+  from and what was not used. There is no bundled list and the system's stores are never read
+  (ledger Decisions 14.11); without anchors every chain is "signer not trusted". The self-test
+  and the smoke sessions never read or write the user's defaults (a session uses the suite
+  `SAFEPDF_TEST_DEFAULTS_SUITE` names, else remembers nothing).
+
+Tests: `tests/core_test.c` (`test_sigs`: valid with the root as DER and as PEM, no anchors,
+changed, invalid, no verdict, unsigned, too many anchors, bad arguments, a release with the
+verification queued; `test_anchor_set`: the folder order, DER and a two-block PEM file, a note,
+the limit reached with the first certificate kept and the verification not refused; also run on
+Linux by `scripts/sanitize.sh`'s glue step), the self-test (the CI file's verification answers),
+`scripts/macos-smoke.sh 14.10b` (the badge and the panel on the signature fixtures, anchors as
+DER and PEM, through the app's own window controller) and `scripts/macos-smoke.sh 14.22b` (an
+anchor folder over four launches: chosen, restored at the next launch, a certificate added and
+a symbolic link counted at a document open, forgotten after Clear Trust Anchors).
 
 ## Preview of edited saved marks (11.3e2, 11.3f)
 

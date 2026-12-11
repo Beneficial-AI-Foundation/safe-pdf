@@ -3,19 +3,34 @@ import SafePdf.Shell.Read
 import SafePdf.Shell.Fonts
 import SafePdf.Shell.Worker.Client
 import SafePdf.Shell.Ffi.Flat
+import SafePdf.Shell.Ffi.Sigs
 import SafePdf.Shell.Views.Common
 import SafePdf.Shell.App.Toolbar
 
 /-!
-# C API v2, document layer over the worker (task 11.3a1)
+# C API v2, document layer over the worker (tasks 11.3a1, 13.15)
 
 Plan.md §6 Phase 11; `docs/macos-design.md` §3 decisions 2 and 4: the native shell reads the
-file through the capped read (task 12.1), keeps the parse it needs for layout (page count and
-sizes), and hands the bytes to a **confined document worker** (`Worker.Session`, tasks
-12.2a–d) that renders pages and answers the text index, link and outline requests with
-priorities, cancellation, a deadline kill and respawn. Completion is reported to C through one
-`@[extern]` callback (`deliver`); `macos/safepdf_core.c` copies the result into flat C structs
-and enqueues the caller's callback on its dispatch queue.
+file through the capped read (task 12.1), keeps the bytes it read, and hands them to a
+**confined document worker** (`Worker.Session`, tasks 12.2a–d) that renders pages and answers
+the text index, link and outline requests with priorities, cancellation, a deadline kill and
+respawn. Completion is reported to C through one `@[extern]` callback (`deliver`);
+`macos/safepdf_core.c` copies the result into flat C structs and enqueues the caller's callback
+on its dispatch queue.
+
+**One parse per open, in the worker** (task 13.15; the 13.12 Decision "Document work leaves the
+GUI processes"). This module never parses the document in the app process: `openBytes` starts
+the session, asks the worker for `info` (page count, repaired, encrypted) and `docFacts` (per
+page the CropBox and `/Rotate` as the shells lay them out and the label; the open settings; the
+layers configuration; the attachments list; the protection state; the saved-marks scan) and
+waits for both — bounded by the request deadline, so a stalled worker fails the open with
+`timeoutText` instead of hanging. Every synchronous accessor of the C API (page count, sizes,
+geometry, flags, open settings, layers toggle, thumbnails) is answered from these open-time
+facts; the labels, attachments list and layers panel are delivered asynchronously from them (the
+C API keeps its shape); an attachment's bytes come from the worker's `attachment i`. The only
+in-process parse left is the **test-only** `testRender` (`safepdf_test_render_sync`, called by
+`macos/tests/core_test.c` alone), which compares the worker's pixels with the same renderer in
+this process.
 
 Unverified shell code (`IO`). The exports here are **not** the public C API: they take and
 return Lean objects and are wrapped by `macos/safepdf_core.c` (`macos/safepdf_core.h`). Every
@@ -23,28 +38,43 @@ object parameter is owned (Lean v4.36 rejects `@&` on `@[export]`), so the C sid
 the handle before each call.
 
 * **Where each request runs.** Renders, the selection/search index (`pageIndex`), links
-  (`viewLinks`) and the outline go to the worker, as in the Tk viewer (12.2c/d). The protocol
-  has no request for page labels, attachments or the layers configuration; like the Tk viewer
-  (`docs/viewer.md`: "the parse the GUI keeps for layout, page labels, open settings,
-  attachments, the layers panel and Save"), they are computed from the in-process parse on a
-  dedicated Lean task and delivered the same way. Their priority is ignored.
+  (`viewLinks`), the outline and an attachment's bytes (`attachment`) go to the worker, as in
+  the Tk viewer. Page labels, the attachments list and the layers panel are answered from the
+  open-time facts on a dedicated Lean task and delivered the same way; their priority is ignored.
 * **Delivery.** Every accepted request is delivered **exactly once** (`deliver`): OK with its
-  blob, an error with its text, or cancelled. Worker requests are delivered from a task mapped
-  over the session's reply (`IO.mapTask`); in-process ones from their own task. The tasks are
-  kept in `Doc.tasks` until they finish so that none is dropped unreferenced.
+  blob, an error with its text, or cancelled; a render also carries whether the page is
+  **partial** (task 13.32: the worker spent the render work allowance, `Response.image …
+  complete`). Worker requests are delivered from a task mapped over the session's reply
+  (`IO.mapTask`); fact requests from their own task. The tasks are kept in `Doc.tasks` until they
+  finish so that none is dropped unreferenced.
+* **Save and preview** (`ask`, `fresh`): `Shell.FfiMarks` sends `saveBuild` and `preview` to the
+  document's session (`ask`, waiting on the calling thread) and `strictCheck` to a **fresh**
+  worker spawned for that one request (`fresh`) with the same executable, limits and test
+  settings.
+* **Signatures** (task 14.10b, `verifySigs`): the worker's `verifySigs` with the trust anchors
+  and the time the app passes as data, submitted to the document's session (priority 1, cancel
+  and the deadline as for every worker request) and delivered as the blob of `Ffi.Sigs.blob`:
+  the verdicts, or "not verified" with the reason when the file does not open strictly, the
+  anchors exceed the limits or the request fails — never an error that leaves an old verdict
+  on screen.
 * **Close.** `shutdown` closes the session (queued requests are dropped as cancelled, a request
-  in flight is killed) and marks in-process requests that have not started as cancelled; the C
-  side then waits until every outstanding request has been delivered.
+  in flight is killed) and marks fact requests that have not started as cancelled; the C side
+  then waits until every outstanding request has been delivered.
 * **Worker crash or deadline.** A request without an answer within the deadline kills the
   worker (`failed .timeout`), a crashed worker gives `failed (.exited …)`; both are delivered as
   errors with the Tk viewer's text, and the next request spawns a fresh worker and sends the
   bytes again (`Session.ensureClient`).
+* **Test settings** (`TestCfg`, tests only): a stall of the worker (`stallMs`, the worker's
+  `--test-stall-ms` hook through `SAFEPDF_WORKER_TEST_STALL_MS`), the request kinds it applies to
+  (`stallOn`, comma-separated request names such as `openDoc,docFacts,saveBuild,strictCheck`,
+  passed as `SAFEPDF_WORKER_TEST_STALL_ON`; empty: the hook's default, `render`), and a render
+  work allowance of zero (`zeroRenderWork`: every page with content stops, task 13.32's test).
 -/
 
 namespace SafePdf.Shell.Ffi.V2
 
 open SafePdf SafePdf.Core
-open SafePdf.Shell.Worker (Session Reply ClientError)
+open SafePdf.Shell.Worker (Session SessionConfig Reply ClientError)
 
 /-- The limits of every document the C API opens (the Tk viewer's `Viewer.limits`). -/
 def limits : Limits := Limits.default
@@ -53,32 +83,82 @@ def limits : Limits := Limits.default
 `workerDeadlineMs`). -/
 def defaultDeadlineMs : Nat := 20000
 
-/-- A request in flight: its C id, its worker request id (`none`: answered in this process)
-and whether the C side cancelled it. -/
+/-- A request in flight: its C id, its worker request id (`none`: answered from the facts) and
+whether the C side cancelled it. -/
 structure Pending where
   /-- The C request id. -/
   cid : UInt64
   /-- The session's request id, for worker requests. -/
   sid : Option Nat
-  /-- Cancelled by the C side (in-process requests check it before they start). -/
+  /-- Cancelled by the C side (fact requests check it before they start). -/
   cancelled : Bool := false
+
+/-- **Test settings** of an open (`safepdf_open_options`' test fields; all off in an
+application). -/
+structure TestCfg where
+  /-- The worker sleeps this many ms before the requests named by `stallOn` (0: off). -/
+  stallMs : Nat := 0
+  /-- The request names the stall applies to, comma-separated (`""`: the hook's default). -/
+  stallOn : String := ""
+  /-- Start the worker with a render work allowance of zero (`renderStepFactor = 0`,
+  `renderStepFloor = 0`): every page with content is drawn partly (task 13.32's test). -/
+  zeroRenderWork : Bool := false
+
+/-- The environment entries a session passes to the workers it spawns for `t` (test hooks only;
+`Worker.spawn` maps the known ones to command-line flags). -/
+def TestCfg.env (t : TestCfg) : Array (String × Option String) :=
+  (if t.stallMs != 0 then #[("SAFEPDF_WORKER_TEST_STALL_MS", some (toString t.stallMs))] else #[]) ++
+  (if t.stallMs != 0 && !t.stallOn.isEmpty then #[("SAFEPDF_WORKER_TEST_STALL_ON", some t.stallOn)]
+   else #[])
+
+#guard (TestCfg.env {}).isEmpty
+#guard (TestCfg.env { stallMs := 5, stallOn := "docFacts" }).size == 2
+#guard (TestCfg.env { stallOn := "docFacts" }).isEmpty
+
+/-- The limits the worker runs with for test settings `t` (the viewer's, or a zero render work
+allowance). -/
+def TestCfg.limits (t : TestCfg) : Limits :=
+  if t.zeroRenderWork then { V2.limits with renderStepFactor := 0, renderStepFloor := 0 }
+  else V2.limits
+
+/-- One page as the C API answers it: the facts' CropBox, the rotation (`none`: the worker sent
+a rotation above 3 quarter turns, the page has no geometry) and the label. -/
+structure PageOut where
+  /-- The effective CropBox (page space). -/
+  crop : Raster.Geom.Box
+  /-- The effective `/Rotate`. -/
+  rotate : Option Doc.Rotation
+  /-- The label (`""`: none). -/
+  label : String
+
+/-- A page of the facts as the C API answers it. -/
+def PageOut.ofFacts (p : Worker.Protocol.PageFacts) : PageOut :=
+  ⟨p.crop, Worker.rotationOfNat? p.rotation, p.label⟩
 
 /-- An open document as the C side sees it: an opaque `lean_object *`. -/
 structure Handle where
-  /-- The in-process parse (page count, sizes, labels, attachments, layers). -/
-  api : Api.Document
-  /-- The bytes the document was opened from (task 11.3e1: the marks store is created from
-  them, `safepdf_doc_bytes`). -/
+  /-- The bytes the document was opened from (the capped read's, or the caller's buffer): the
+  worker gets them, Save appends its update to them, the disk-state check compares them. -/
   bytes : ByteArray
+  /-- Whether the repair path is allowed (not strict). -/
+  allowRepair : Bool
   /-- The worker session of this document (one worker process per document). -/
   session : Session
+  /-- How the session starts its workers (`fresh` starts one more the same way). -/
+  cfg : SessionConfig
+  /-- The test settings (environment of the spawned workers). -/
+  test : TestCfg
   /-- The deadline the session runs with (for the error text). -/
   deadlineMs : Nat
-  /-- The page labels (computed on first use). -/
-  labels : Thunk (Array String)
-  /-- The attachments (computed on first use). -/
-  listing : Thunk Core.Doc.Attachments.Listing
-  /-- The optional content configuration (computed on first use). -/
+  /-- The open-time facts (the worker's `docFacts` answer). -/
+  facts : Worker.Protocol.DocFacts
+  /-- The pages of `facts`, indexed. -/
+  pages : Array PageOut
+  /-- Opened by the repair path (the worker's `info`). -/
+  repaired : Bool
+  /-- Encrypted (the worker's `info`). -/
+  encrypted : Bool
+  /-- The optional content configuration (`facts.layers`, decoded on first use). -/
   ocCfg : Thunk (Option Core.Doc.OptionalContent.Config)
   /-- Requests not delivered yet. -/
   pending : IO.Ref (List Pending)
@@ -92,10 +172,11 @@ def docId : Nat := 1
 
 /-- **The C callback** (`macos/safepdf_core.c`): delivers the outcome of the request whose C
 record is `token` — `status` 0 OK (`blob`, and `w`·`h` for an image), 1 error (`msg`),
-2 cancelled. It copies what it needs before it returns and never calls back into Lean. -/
+2 cancelled; `part` 1 for a render whose page is partial (task 13.32), else 0. It copies what it
+needs before it returns and never calls back into Lean. -/
 @[extern "safepdf_c_deliver"]
 opaque deliver (token : USize) (status : UInt8) (msg : @& String) (blob : @& ByteArray)
-  (w h : USize) : IO Unit
+  (w h : USize) (part : UInt8) : IO Unit
 
 /-- The kinds of request (`safepdf_core.c` passes the number). -/
 inductive Kind where
@@ -123,6 +204,10 @@ structure Out where
   w : Nat := 0
   /-- Image height (renders). -/
   h : Nat := 0
+  /-- Renders (tasks 13.4d, 13.32): the page is **partial** — the worker spent the render work
+  allowance and the RGBA bytes are the pixels painted until then. Delivered to C as `deliver`'s
+  `part` (`safepdf_image.partial`). -/
+  partialPage : Bool := false
 
 /-- An error outcome. -/
 def Out.err (m : String) : Out := { status := 1, msg := m }
@@ -146,6 +231,36 @@ def timeoutText (deadlineMs : Nat) : String :=
   let t := if deadlineMs % 1000 == 0 then s!"{deadlineMs / 1000} s" else s!"{deadlineMs} ms"
   s!"the document took too long (no answer within {t}; its worker was stopped)"
 
+/-- **The error text of a reply that is not the expected answer** (pure): cancelled, the
+deadline, a stopped worker, the worker's own error message, or another message. -/
+def replyText (deadlineMs : Nat) : Reply → String
+  | .cancelled => "the request was cancelled (the document was closed)"
+  | .failed .timeout => timeoutText deadlineMs
+  | .failed e => s!"the document worker stopped: {failText e}"
+  | .response (.error _ msg) _ => msg
+  | .response _ _ => "the document worker answered with another message"
+
+#guard replyText 700 (.failed .timeout) ==
+  "the document took too long (no answer within 700 ms; its worker was stopped)"
+#guard replyText 700 (.response (.error .pageFailed "no") 0) == "no"
+
+/-- The prefix `Session.ensureClient` puts before the worker's message when the document does
+not open. -/
+def openFailPrefix : String := "the document worker could not open the document: "
+
+/-- **The error text of an open whose `info` failed** (pure): the worker's own message when the
+document does not open (the core's text, as the in-process open gave it), else `replyText`. -/
+def openFailText (deadlineMs : Nat) : Reply → String
+  | .failed (.exited d) =>
+    match d.dropPrefix? openFailPrefix with
+    | some rest => rest.toString
+    | none => s!"the document worker stopped: {d}"
+  | r => replyText deadlineMs r
+
+#guard openFailText 20000 (.failed (.exited (openFailPrefix ++ "not a PDF"))) == "not a PDF"
+#guard openFailText 20000 (.failed .timeout) ==
+  "the document took too long (no answer within 20 s; its worker was stopped)"
+
 /-- **The outcome of a worker reply** for a request of kind `k` (pure). An image is checked
 against its size before C copies it. -/
 def outOfReply (k : Kind) (deadlineMs : Nat) : Reply → Out
@@ -155,42 +270,49 @@ def outOfReply (k : Kind) (deadlineMs : Nat) : Reply → Out
   | .response (.error _ msg) _ => .err msg
   | .response r _ =>
     match k, r with
-    | .render, .image w h data =>
-      if data.size == 4 * w * h then { status := 0, blob := data, w, h }
+    | .render, .image w h data complete =>
+      if data.size == 4 * w * h then { status := 0, blob := data, w, h, partialPage := !complete }
       else .err s!"the document worker sent a malformed image ({w}x{h}, {data.size} bytes)"
     | .pageIndex, .pageIndex cs ds hs => .ok (Flat.pageIndex cs ds hs)
     | .links, .viewLinks ls => .ok (Flat.links ls)
     | .outline, .outline items => .ok (Flat.outline items)
+    | .attachmentBytes, .attachment b => .ok b
     | _, _ => .err "the document worker answered with another message"
 
 #guard (outOfReply .render 20000 .cancelled).status == 2
 #guard (outOfReply .render 20000 (.failed .timeout)).msg ==
   "the document took too long (no answer within 20 s; its worker was stopped)"
-#guard (outOfReply .render 500 (.response (.image 1 1 (ByteArray.mk #[1, 2, 3, 4])) 0)).status == 0
-#guard (outOfReply .render 500 (.response (.image 2 1 (ByteArray.mk #[1, 2, 3, 4])) 0)).status == 1
+#guard (outOfReply .render 500 (.response (.image 1 1 (ByteArray.mk #[1, 2, 3, 4]) true) 0)).status == 0
+#guard (outOfReply .render 500 (.response (.image 2 1 (ByteArray.mk #[1, 2, 3, 4]) true) 0)).status == 1
+-- Task 13.4d: a partial page is a successful render with the flag set.
+#guard (outOfReply .render 500 (.response (.image 1 1 (ByteArray.mk #[1, 2, 3, 4]) false) 0)).status == 0
+#guard (outOfReply .render 500 (.response (.image 1 1 (ByteArray.mk #[1, 2, 3, 4]) false) 0)).partialPage
+#guard !(outOfReply .render 500 (.response (.image 1 1 (ByteArray.mk #[1, 2, 3, 4]) true) 0)).partialPage
 #guard (outOfReply .links 500 (.response (.outline []) 0)).msg ==
   "the document worker answered with another message"
+-- Task 13.15: an attachment's bytes come from the worker.
+#guard (outOfReply .attachmentBytes 500 (.response (.attachment (ByteArray.mk #[7])) 0)).blob ==
+  ByteArray.mk #[7]
+#guard (outOfReply .attachmentBytes 500 (.response (.error .pageFailed "no attachment 3") 0)).msg ==
+  "no attachment 3"
 
-/-- **The answer of an in-process request** (labels, attachments, an attachment's bytes, the
-layers panel) on the document `d` (pure; the thunks are forced here). -/
-def answerHere (d : Handle) (k : Kind) (index : Nat) : Out :=
+/-- The page labels of the facts, one per page. -/
+def Handle.labels (d : Handle) : Array String := d.pages.map (·.label)
+
+/-- **The answer of a fact request** (labels, attachments, the layers panel) on the document
+`d`, from its open-time facts (pure). -/
+def answerHere (d : Handle) (k : Kind) : Out :=
   match k with
-  | .labels => .ok (Flat.labels d.labels.get)
-  | .attachments => .ok (Flat.attachments d.listing.get)
-  | .attachmentBytes =>
-    match d.listing.get.entries[index]? with
-    | none => .err s!"no attachment {index} (the document lists {d.listing.get.entries.length})"
-    | some a =>
-      match Core.Doc.Attachments.decode d.api.doc limits a with
-      | .ok b => .ok b
-      | .error e => .err (Shell.renderError e)
+  | .labels => .ok (Flat.labels d.labels)
+  | .attachments => .ok (Flat.attachments d.facts.attachments)
   | .layers => .ok (Flat.layers d.ocCfg.get)
-  | _ => .err "not an in-process request"
+  | _ => .err "not a fact request"
 
 /-- Calls the C callback with `o`; never throws (a failure of the call itself is ignored: the
 C side has nothing else to deliver). -/
 def deliverOut (token : USize) (o : Out) : IO Unit :=
-  try deliver token o.status o.msg o.blob o.w.toUSize o.h.toUSize catch _ => pure ()
+  try deliver token o.status o.msg o.blob o.w.toUSize o.h.toUSize (if o.partialPage then 1 else 0)
+  catch _ => pure ()
 
 /-- Forgets request `cid` (delivered). -/
 def Handle.forget (d : Handle) (cid : UInt64) : IO Unit :=
@@ -204,7 +326,7 @@ def Handle.keep (d : Handle) (t : Task (Except IO.Error Unit)) : IO Unit := do
     if !(← IO.hasFinished x) then live := live.push x
   d.tasks.set live
 
-/-- The worker request of kind `k` (`none`: answered in this process, or a bad argument with
+/-- The worker request of kind `k` (`none`: answered from the facts, or a bad argument with
 its message). -/
 def workerRequest (k : Kind) (page num den rot : Nat) (layers : ByteArray) :
     Except String (Option Worker.Protocol.Request) := do
@@ -220,6 +342,7 @@ def workerRequest (k : Kind) (page num den rot : Nat) (layers : ByteArray) :
   | .pageIndex => return some (.pageIndex page oc)
   | .links => return some (.viewLinks page)
   | .outline => return some .outline
+  | .attachmentBytes => return some (.attachment page)
   | _ => return none
 
 /-- **Submits a request** of kind number `kind` for document `d`, delivered to the C record
@@ -253,7 +376,7 @@ def submit (d : Handle) (token : USize) (cid : UInt64) (kind : UInt8) (page : US
       let t ← IO.asTask (prio := .dedicated) do
         let cancelled := ((← d.pending.get).find? (·.cid == cid)).any (·.cancelled)
         let out ← if cancelled || (← d.closed.get) then pure Out.cancelled
-          else IO.lazyPure fun _ => answerHere d k page.toNat
+          else IO.lazyPure fun _ => answerHere d k
         d.forget cid
         deliverOut token out
       d.keep t
@@ -262,7 +385,7 @@ def submit (d : Handle) (token : USize) (cid : UInt64) (kind : UInt8) (page : US
       deliverOut token (.err s!"cannot start the request: {e}")
 
 /-- **Cancels** request `cid`: a worker request is dropped while queued and its worker killed
-after `SessionConfig.preemptMs` when in flight; an in-process request that has not started is
+after `SessionConfig.preemptMs` when in flight; a fact request that has not started is
 delivered as cancelled. A delivered (or unknown) id changes nothing. -/
 @[export safepdf_lean_doc_cancel]
 def cancel (d : Handle) (cid : UInt64) : IO Unit := do
@@ -279,12 +402,82 @@ def raise (d : Handle) (cid : UInt64) (prio : UInt8) : IO Unit := do
     if let some sid := p.sid then d.session.raise sid prio.toNat
 
 /-- **Closes** the document's session: queued requests are delivered as cancelled, a request in
-flight is killed, the worker stops; in-process requests not started yet are delivered as
-cancelled. The C side waits for every delivery afterwards. -/
+flight is killed, the worker stops; fact requests not started yet are delivered as cancelled.
+The C side waits for every delivery afterwards. -/
 @[export safepdf_lean_doc_shutdown]
 def shutdown (d : Handle) : IO Unit := do
   d.closed.set true
   d.session.shutdown
+
+/-! ## Signatures (task 14.10b) -/
+
+/-- The outcome of a `verifySigs` request that does not reach the worker: "not verified" with
+`why`, as a delivery. -/
+def sigsFailed (why : String) : Out := .ok (Sigs.blob (.failed why))
+
+/-- **Verifies the document's signatures** in its worker (task 14.10b; the worker's
+`verifySigs`, task 14.9), delivered to the C record `token` (C id `cid`, cancellable with
+`cancel`). `anchors` holds the trust-anchor buffers the user chose (`Sigs.decodeAnchors`: DER,
+or PEM split by `Sigs.anchorsOf`); `now` is the bits of the app's clock as signed seconds since
+the Unix epoch (`Sigs.intOfBits`). Anchors that do not decode or exceed the session's limits
+(`Protocol.anchorsOk`) are delivered as "not verified" without asking the worker; a reply is
+delivered as `Sigs.replyBlob` (a cancelled one as cancelled). Never throws: every call delivers
+exactly once. -/
+@[export safepdf_lean_doc_verify_sigs]
+def verifySigs (d : Handle) (token : USize) (cid : UInt64) (anchors : ByteArray) (now : UInt64) :
+    IO Unit := do
+  if ← d.closed.get then
+    deliverOut token .cancelled
+    return
+  let some bufs := Sigs.decodeAnchors anchors
+    | deliverOut token (sigsFailed "the trust anchors are malformed")
+  let as := Sigs.anchorsOf bufs
+  if !Worker.Protocol.anchorsOk d.cfg.limits as then
+    deliverOut token (sigsFailed (Worker.Protocol.anchorsRefusal d.cfg.limits as))
+    return
+  try
+    let (sid, t) ← d.session.submit docId (.verifySigs as (Sigs.intOfBits now.toNat)) 1
+    d.pending.modify (⟨cid, some sid, false⟩ :: ·)
+    let dl := d.deadlineMs
+    let t2 ← IO.mapTask (fun r => do
+      d.forget cid
+      deliverOut token (match Sigs.replyBlob dl r with
+        | some b => .ok b
+        | none => .cancelled)) t
+    d.keep t2
+  catch e => deliverOut token (sigsFailed s!"cannot submit the request: {e}")
+
+/-! ## Save, preview and the strict check (task 13.15) -/
+
+/-- **Asks the document's worker** `req` (priority `prio`) and waits for the reply on the
+calling thread (bounded by the session's deadline; `cancelled` once the document is closed). -/
+def Handle.ask (d : Handle) (req : Worker.Protocol.Request) (prio : Nat := 0) : IO Reply := do
+  if ← d.closed.get then return .cancelled
+  let (_, t) ← d.session.submit docId req prio
+  IO.wait t
+
+/-- **Asks a fresh worker** `req` (no document: the `strictCheck` of a Save's output): spawned
+with the session's executable, limits, font search and test settings, killed after the
+deadline, closed afterwards. -/
+def Handle.fresh (d : Handle) (req : Worker.Protocol.Request) : IO Reply := do
+  let c ← try
+      let c ← Worker.spawn d.cfg.exe d.cfg.limits d.test.env d.cfg.start
+      pure (Except.ok c)
+    catch e => pure (Except.error s!"cannot start the document worker: {e}")
+  match c with
+  | .error m => return .failed (.exited m)
+  | .ok c =>
+    let t0 ← IO.monoNanosNow
+    match ← c.request req (some d.deadlineMs) with
+    | .ok r =>
+      let ns := (← IO.monoNanosNow) - t0
+      c.close
+      return .response r ns
+    | .error e =>
+      discard c.kill
+      return .failed e
+
+/-! ## Opening -/
 
 /-- The worker's font search and resource ceilings, as the Tk viewer starts it
 (`Viewer.workerStart`): `SAFEPDF_SUBST_FONTS=0`, `$HOME`, `$SAFEPDF_FONT_DIR`, the viewer's
@@ -296,20 +489,24 @@ def workerStart : IO Worker.Protocol.StartConfig := do
            memLimitMiB := App.Budget.ceilings.workerMemMiB,
            cpuLimitS := App.Budget.ceilings.workerCpuS }
 
-/-- **Opens a document from its bytes** (the GUI's capped read or the caller's buffer): parses
-it in this process (`Api.openBytes`, the viewer's limits; `strict`: no repair path) and starts
-its worker session with the bytes. `worker` is the worker executable (`""`: `worker` next to
-this process's executable), `deadlineMs` the request deadline (0: `defaultDeadlineMs`),
-`stallMs` a test hook (the worker sleeps before each render). A relative `worker` is resolved
-against the current directory. Throws an `IO.userError` with the
-English error text when the bytes do not open or there is no worker executable. -/
+/-- Closes the session of an open that failed and throws `m`. -/
+def failOpen {α : Type} (s : Session) (m : String) : IO α := do
+  s.shutdown
+  throw (IO.userError m)
+
+/-- **Opens a document from its bytes** (the GUI's capped read or the caller's buffer) **in a
+worker** (task 13.15: no parse in this process): starts the document's session with the bytes
+(`strict`: no repair path), asks the worker for `info` and then `docFacts`, and waits for both
+on the calling thread — each bounded by the deadline, so a stalled worker fails the open with
+`timeoutText`. `worker` is the worker executable (`""`: `worker` next to this process's
+executable; a relative path is resolved against the current directory), `deadlineMs` the request
+deadline (0: `defaultDeadlineMs`), `stallMs`, `stallOn` and `zeroWork` test settings
+(`TestCfg`). Throws an `IO.userError` with the English error text when there is no worker
+executable, the document does not open (the worker's message), or the worker does not answer. -/
 @[export safepdf_lean_doc_open_bytes]
 def openBytes (bytes : ByteArray) (worker : String) (deadlineMs : USize) (strict : UInt8)
-    (stallMs : USize) : IO Handle := do
+    (stallMs : USize) (stallOn : String) (zeroWork : UInt8) : IO Handle := do
   let allowRepair := strict == 0
-  let api ← match Api.openBytes bytes { limits, allowRepair } with
-    | .ok d => pure d
-    | .error e => throw (IO.userError e.message)
   let exe : System.FilePath ← if worker.isEmpty then pure ((← IO.appDir) / "worker")
     else pure worker
   -- The session starts the worker with `/` as working directory: a relative path would name
@@ -317,56 +514,75 @@ def openBytes (bytes : ByteArray) (worker : String) (deadlineMs : USize) (strict
   let exe ← if exe.isAbsolute then pure exe else pure ((← IO.currentDir) / exe)
   if !(← exe.pathExists) then throw (IO.userError s!"no document worker at {exe}")
   let deadlineMs := if deadlineMs == 0 then defaultDeadlineMs else deadlineMs.toNat
-  let session ← Session.start { exe, limits, deadlineMs, start := ← workerStart }
-  if stallMs != 0 then session.setEnv #[("SAFEPDF_WORKER_TEST_STALL_MS", some (toString stallMs))]
+  let test : TestCfg := { stallMs := stallMs.toNat, stallOn, zeroRenderWork := zeroWork != 0 }
+  let cfg : SessionConfig := { exe, limits := test.limits, deadlineMs, start := ← workerStart }
+  let session ← Session.start cfg
+  let env := test.env
+  if !env.isEmpty then session.setEnv env
   session.setDoc (some (docId, bytes, allowRepair))
-  let doc := api.doc
-  return { api, bytes, session, deadlineMs,
-           labels := Thunk.mk fun _ => App.Links.labels doc limits
-           listing := Thunk.mk fun _ => Core.Doc.Attachments.list doc limits
-           ocCfg := Thunk.mk fun _ =>
-             (Core.Doc.OptionalContent.read (Core.Content.Run.resolve (Core.Text.docSource limits doc))
-               limits (Core.Filter.Budget.init limits) doc.catalog).1
+  let (_, ti) ← session.submit docId .info 0
+  let (repaired, encrypted) ← match ← IO.wait ti with
+    | .response (.docInfo _ r e) _ => pure (r, e)
+    | r => failOpen session (openFailText deadlineMs r)
+  let (_, tf) ← session.submit docId .docFacts 0
+  let facts ← match ← IO.wait tf with
+    | .response (.docFacts f) _ => pure f
+    | r => failOpen session s!"cannot read the document's facts: {replyText deadlineMs r}"
+  let layers := facts.layers
+  return { bytes, allowRepair, session, cfg, test, deadlineMs, facts,
+           pages := facts.pages.toArray.map PageOut.ofFacts, repaired, encrypted,
+           ocCfg := Thunk.mk fun _ => layers.map (·.toConfig)
            pending := ← IO.mkRef [], tasks := ← IO.mkRef #[], closed := ← IO.mkRef false }
 
 /-- **Opens the file `path`** through the capped read (`Shell.Read.readFile`, task 12.1: at
 most `maxInputBytes + 1` bytes through a handle), then `openBytes`. -/
 @[export safepdf_lean_doc_open_file]
 def openFile (path : String) (worker : String) (deadlineMs : USize) (strict : UInt8)
-    (stallMs : USize) : IO Handle := do
+    (stallMs : USize) (stallOn : String) (zeroWork : UInt8) : IO Handle := do
   let bytes ← match ← Read.readFile path limits.maxInputBytes .inputBytes with
     | .ok b => pure b
     | .error e => throw (IO.userError (Api.Error.pdf e).message)
-  openBytes bytes worker deadlineMs strict stallMs
+  openBytes bytes worker deadlineMs strict stallMs stallOn zeroWork
 
-/-- Number of pages. -/
+/-- Number of pages (the facts'). -/
 @[export safepdf_lean_doc_page_count]
-def pageCount (d : Handle) : USize := d.api.pageCount.toUSize
+def pageCount (d : Handle) : USize := d.pages.size.toUSize
+
+/-- The displayed size of a page (CropBox with `/Rotate` applied, `Raster.Geom.screenSize 1`,
+as `Api.pageInfo`); `none` without a valid rotation. -/
+def PageOut.size (p : PageOut) : Option (Rat × Rat) :=
+  p.rotate.map fun r => Raster.Geom.screenSize 1 r p.crop
+
+#guard (PageOut.size ⟨⟨0, 0, 612, 792⟩, some .r90, ""⟩) == some (792, 612)
+#guard (PageOut.size ⟨⟨0, 0, 612, 792⟩, none, ""⟩) == none
 
 /-- Displayed width and height in points of page `i` (CropBox, `/Rotate` applied), as a
 two-element `FloatArray`; empty when `i` is out of range. -/
 @[export safepdf_lean_doc_page_size]
 def pageSize (d : Handle) (i : USize) : FloatArray :=
-  match Api.pageInfo d.api i.toNat with
-  | .ok info => ⟨#[Flat.ratToFloat info.size.1, Flat.ratToFloat info.size.2]⟩
-  | .error _ => FloatArray.empty
+  match d.pages[i.toNat]?.bind PageOut.size with
+  | some (w, h) => ⟨#[Flat.ratToFloat w, Flat.ratToFloat h]⟩
+  | none => FloatArray.empty
 
 /-- **The bytes the document was opened from** (the capped read's, or the caller's buffer;
-task 11.3e1: the GUI creates the document's marks store from them, as the Tk viewer keeps the
-bytes it read for Save). -/
+task 11.3e1). -/
 @[export safepdf_lean_doc_bytes]
 def docBytes (d : Handle) : ByteArray := d.bytes
+
+/-- The number of bytes the document was opened from (task 13.15: the changed-on-disk check's
+read cap, without copying the bytes). -/
+@[export safepdf_lean_doc_byte_count]
+def byteCount (d : Handle) : USize := d.bytes.size.toUSize
 
 /-- Bit 0: the file was opened by the repair path; bit 1: it is encrypted. -/
 @[export safepdf_lean_doc_flags]
 def flags (d : Handle) : UInt8 :=
-  (if d.api.repaired then 1 else 0) + (if d.api.encrypted then 2 else 0)
+  (if d.repaired then 1 else 0) + (if d.encrypted then 2 else 0)
 
 /-- **Toggles layer row `row`** of the layers panel in state `state` (encoded,
 `Flat.encodeState`; empty: the document's default) with `Sidebar.layerToggle` (radio-button
 groups, locked groups unchanged; a heading changes nothing). Returns the new state as a blob
-(`Flat.state`); throws for a malformed state. Runs on the calling thread (it reads the
-document's optional content the first time). -/
+(`Flat.state`); throws for a malformed state. The configuration comes from the open-time facts. -/
 @[export safepdf_lean_doc_layers_toggle]
 def layersToggle (d : Handle) (state : ByteArray) (row : USize) : IO ByteArray := do
   match d.ocCfg.get with
@@ -403,17 +619,17 @@ def geomInts (b : Raster.Geom.Box) (r : Doc.Rotation) : List Int :=
 #guard (geomInts ⟨(2 : Rat) ^ 64, 0, 1, 1⟩ .r0).all fitsI64 == false
 
 /-- **The geometry of page `i`** for layout (`safepdf_doc_page_geom`): its effective CropBox
-(`Box.ofRect` of the page's crop rectangle, exactly the box `Api.pageInfo`, the renderer and the
-Tk viewer's layout use) and its effective `/Rotate`, as `geomInts` in the wire format (nine
-64-bit little-endian integers). Empty when `i` is out of range or a coordinate does not fit
-64 bits. -/
+(the facts' `Box.ofRect` of the page's crop rectangle, exactly the box `Api.pageInfo`, the
+renderer and the Tk viewer's layout use) and its effective `/Rotate`, as `geomInts` in the wire
+format (nine 64-bit little-endian integers). Empty when `i` is out of range, the rotation is not
+0–3 quarter turns, or a coordinate does not fit 64 bits. -/
 @[export safepdf_lean_doc_page_geom]
 def pageGeom (d : Handle) (i : USize) : ByteArray :=
-  match d.api.page i.toNat with
-  | .error _ => .empty
-  | .ok p =>
-    let xs := geomInts (Raster.Geom.Box.ofRect p.cropBox) p.rotate
+  match d.pages[i.toNat]? with
+  | some ⟨crop, some r, _⟩ =>
+    let xs := geomInts crop r
     if xs.all fitsI64 then xs.foldl putI64 .empty else .empty
+  | _ => .empty
 
 /-! ## Open settings (task 11.3c2) -/
 
@@ -437,19 +653,18 @@ structure OpenOut where
   /-- The title, then one note per issue. -/
   strs : Array String
 
-/-- **The open settings of `doc`** (`Core.Doc.OpenSettings.read`) as the Tk viewer applies them
-(`Viewer.applyOpenSettings`): `/PageLayout` → view modes (`View.modesOf`), `/Direction /R2L`,
-the page mode, the open destination (a destination or a GoTo only: `Links.jumpOf`; its zoom
-through `Toolbar.zoomChoiceOf` from Automatic Zoom, where every open starts), the viewer
-preferences, and the window title (`/DisplayDocTitle`: the `/Title` as text when not blank).
-Integers: layout flag, scroll mode (0 page, 1 vertical), spread mode (0 none, 1 odd, 2 even),
-right to left, page mode (−1 none, else `pageModeIdx`), destination flag, page, left
-(`optRatInts`), top (`optRatInts`), zoom kind and percent (`safepdf_zoom_choice`), hide
-toolbar, hide menubar, hide window UI, fit window, centre window, display doc title,
-`/NonFullScreenPageMode`. Strings: the title (`""` when not shown), then `Issue.message` of every
-issue (what was not honoured). -/
-def openSettingsOf (doc : Doc.Doc) : OpenOut :=
-  let o := Core.Doc.OpenSettings.read doc limits
+/-- **The open settings `o`** (`Core.Doc.OpenSettings.Settings`, here from the worker's facts)
+as the Tk viewer applies them (`Viewer.applyOpenSettings`): `/PageLayout` → view modes
+(`View.modesOf`), `/Direction /R2L`, the page mode, the open destination (a destination or a
+GoTo only: `Links.jumpOf`; its zoom through `Toolbar.zoomChoiceOf` from Automatic Zoom, where
+every open starts), the viewer preferences, and the window title (`/DisplayDocTitle`: the
+`/Title` as text when not blank). Integers: layout flag, scroll mode (0 page, 1 vertical),
+spread mode (0 none, 1 odd, 2 even), right to left, page mode (−1 none, else `pageModeIdx`),
+destination flag, page, left (`optRatInts`), top (`optRatInts`), zoom kind and percent
+(`safepdf_zoom_choice`), hide toolbar, hide menubar, hide window UI, fit window, centre window,
+display doc title, `/NonFullScreenPageMode`. Strings: the title (`""` when not shown), then
+`Issue.message` of every issue (what was not honoured). -/
+def openSettingsOf {n : Nat} (o : Core.Doc.OpenSettings.Settings n) : OpenOut :=
   let pr := o.prefs
   let b (x : Bool) : Int := if x then 1 else 0
   let lay : List Int := match o.layout with
@@ -478,10 +693,14 @@ def openSettingsOf (doc : Doc.Doc) : OpenOut :=
       ((o.title.map App.Links.textString).filter (·.any (· != ' '))).getD "" else ""
   { ints := ints.foldl putI64 .empty, strs := #[title] ++ (o.issues.map (·.message)).toArray }
 
+#guard (openSettingsOf (n := 1) {}).ints.size == 22 * 8
+#guard (openSettingsOf (n := 1) {}).strs == #[""]
+
 /-- **The open settings of the document** (`safepdf_doc_open_settings`): `openSettingsOf` on the
-in-process parse, on the calling thread. -/
+worker's facts (`OpenFacts.toSettings` for the facts' page count). -/
 @[export safepdf_lean_doc_open_settings]
-def openSettings (d : Handle) : OpenOut := openSettingsOf d.api.doc
+def openSettings (d : Handle) : OpenOut :=
+  openSettingsOf (d.facts.openSettings.toSettings d.pages.size)
 
 /-- The rotation of `q` quarter turns clockwise (`none` above 3). -/
 def rotOfQuarters : Nat → Option Doc.Rotation
@@ -489,27 +708,31 @@ def rotOfQuarters : Nat → Option Doc.Rotation
 
 /-- **TESTS ONLY** (`safepdf_test_render_sync`, `macos/tests/core_test.c`): renders page `i` in
 this process, on the calling thread, with the call the worker answers a render with
-(`Raster.Glyph.renderDocPage` at `num / den` with `rot` extra quarter turns, a fresh decode
-budget, the substitute fonts found on this system, the default layers state). Returns the
-width and height (eight bytes each, `Flat.putU64`) followed by the RGBA bytes; throws an
-`IO.userError` for a bad page, zoom or rotation, or a core error. The C test compares it with
-the worker's answer to `safepdf_doc_render` byte for byte. -/
+(`Raster.Glyph.renderDocPagePartial` at `num / den` with `rot` extra quarter turns, a fresh decode
+budget, the substitute fonts found on this system, the default layers state). The one parse of
+the document in the app process that is left (task 13.15): it opens the document's bytes here,
+for this comparison alone; the application never calls it. Returns the width and height (eight
+bytes each, `Flat.putU64`) followed by the RGBA bytes; throws an `IO.userError` for a bad page,
+zoom or rotation, or a core error. The C test compares it with the worker's answer to
+`safepdf_doc_render` byte for byte. -/
 @[export safepdf_lean_doc_test_render]
 def testRender (d : Handle) (i : USize) (num den : USize) (rot : UInt8) : IO ByteArray := do
   if num == 0 || den == 0 then throw (IO.userError "zoom must be positive")
   let some r := rotOfQuarters rot.toNat
     | throw (IO.userError s!"rotation must be 0–3 quarter turns (got {rot})")
   let zoom : Rat := (num.toNat : Rat) / (den.toNat : Rat)
-  match d.api.page i.toNat with
+  let a ← match Api.openBytes d.bytes { limits, allowRepair := d.allowRepair } with
+    | .ok a => pure a
+    | .error e => throw (IO.userError e.message)
+  match a.page i.toNat with
   | .error e => throw (IO.userError e.message)
   | .ok p =>
-    let a := d.api
     let subst ← Fonts.loadSubstFonts a.limits
     let res ← IO.lazyPure fun _ =>
-      (Raster.Glyph.renderDocPage a.limits a.doc p zoom r (Filter.Budget.init a.limits)
+      (Raster.Glyph.renderDocPagePartial a.limits a.doc p zoom r (Filter.Budget.init a.limits)
         (subst := subst)).1
     match res with
-    | .ok img => return Flat.putU64 (Flat.putU64 .empty img.w) img.h ++ img.data
+    | .ok pr => return Flat.putU64 (Flat.putU64 .empty pr.image.w) pr.image.h ++ pr.image.data
     | .error e => throw (IO.userError (Api.Error.pdf e).message)
 
 end SafePdf.Shell.Ffi.V2

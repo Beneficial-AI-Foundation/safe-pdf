@@ -21,8 +21,9 @@ dependencies) unless stated otherwise.
 
 Out of scope: password entry and owner-password authentication (not supported: files that do
 not open with the empty user password are refused, rule C4), public-key security handlers,
-digital-signature *verification* (signatures are never checked, only detected for the save
-policy), and the unverified Tk shell other than the two functions above.
+digital-signature *verification* (Phase 14, after this package was written: SHA-1, RSA
+PKCS#1 v1.5/PSS, ECDSA P-256/P-384, X.509 and CMS, with their vectors and proofs, are listed in
+[signatures.md](signatures.md); the save policy below still only *detects* signatures), and the unverified Tk shell other than the two functions above.
 
 ## 2. Threat model
 

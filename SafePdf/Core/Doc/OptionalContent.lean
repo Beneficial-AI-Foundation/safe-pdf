@@ -124,7 +124,27 @@ inductive Order where
   | group (k : Key)
   /-- A nested list (an array; its first element, when a string, is its label). -/
   | node (label : Option (List UInt8)) (kids : List Order)
-  deriving Repr, Inhabited
+  deriving Inhabited
+
+mutual
+/-- `Repr` of an entry at precedence `prec`, in the format `deriving Repr` produces. It is
+written by hand because the derived instance for this nested inductive is `partial`. -/
+def Order.reprAux : Order → Nat → Std.Format
+  | .group k, prec =>
+    Repr.addAppParen (Std.Format.group (Std.Format.nest (if prec >= 1024 then 1 else 2)
+      ("SafePdf.Core.Doc.OptionalContent.Order.group" ++ Std.Format.line ++ reprArg k))) prec
+  | .node label kids, prec =>
+    Repr.addAppParen (Std.Format.group (Std.Format.nest (if prec >= 1024 then 1 else 2)
+      ("SafePdf.Core.Doc.OptionalContent.Order.node" ++ Std.Format.line ++ reprArg label ++
+        Std.Format.line ++ PdfObject.reprListFmt (Order.reprList kids)))) prec
+
+/-- The `Repr` of each entry of a list of entries. -/
+def Order.reprList : List Order → List Std.Format
+  | [] => []
+  | x :: xs => Order.reprAux x 0 :: Order.reprList xs
+end
+
+instance : Repr Order := ⟨Order.reprAux⟩
 
 /-- One optional content group of `/OCGs`. -/
 structure Group where
@@ -210,7 +230,7 @@ def orderNode (rec : Nat → σ → List PdfObject → List Order × Nat × σ) 
   match ys with
   | .string l :: rest =>
     let r := rec n s rest
-    (Order.node (some l) r.1, r.2.1, r.2.2)
+    (Order.node (some (byteList l)) r.1, r.2.1, r.2.2)
   | _ =>
     let r := rec n s ys
     (Order.node none r.1, r.2.1, r.2.2)
@@ -297,7 +317,7 @@ def groupOf (s : σ) (k : Key) : Group × σ :=
   match R s (.ref k.1 k.2) with
   | (.dict d, s) =>
     let (name, s) := match get R s d "Name" with
-      | (.string b, s) => (b, s)
+      | (.string b, s) => (byteList b, s)
       | (_, s) => ([], s)
     let (vs, s) := match get R s d "Usage" with
       | (.dict u, s) =>
@@ -327,7 +347,7 @@ def read (lim : Limits) (s : σ) (cat : Dict) : Option Config × σ :=
       | (.dict d, s) => (d, s)
       | (_, s) => ([], s)
     let (name, s) := match get R s d "Name" with
-      | (.string b, s) => (b, s)
+      | (.string b, s) => (byteList b, s)
       | (_, s) => ([], s)
     let (base, s) := match get R s d "BaseState" with
       | (.name n, s) =>
@@ -495,7 +515,7 @@ private def vis (o : PdfObject) (objs : List (Nat × PdfObject) := []) : Bool :=
 -- reading the default configuration
 private def cat (props : PdfObject) : Dict := [(nm "OCProperties", props)]
 private def objs0 : List (Nat × PdfObject) :=
-  [(1, .dict [(nm "Type", nmo "OCG"), (nm "Name", .string [65])]),
+  [(1, .dict [(nm "Type", nmo "OCG"), (nm "Name", .string [65].toByteArray)]),
    (2, .dict [(nm "Type", nmo "OCG")]),
    (3, .dict [(nm "Type", nmo "OCG"), (nm "Usage", .dict [(nm "View",
       .dict [(nm "ViewState", nmo "OFF")])])])]
@@ -509,9 +529,9 @@ private def rd (props : PdfObject) : Option Config := (read (tbl objs0) {} () (c
 #guard (stateOf (rd (.dict [(nm "OCGs", .array [r 1, r 2]),
   (nm "D", .dict [(nm "ON", .array [r 1]), (nm "OFF", .array [r 1])])]))).off == [(1, 0)]
 #guard ((rd (.dict [(nm "OCGs", .array [r 1]),
-  (nm "D", .dict [(nm "Name", .string [68])])])).map (·.name)) == some [68]
+  (nm "D", .dict [(nm "Name", .string [68].toByteArray)])])).map (·.name)) == some [68]
 #guard ((rd (.dict [(nm "OCGs", .array [r 1, r 2]), (nm "D", .dict [
-  (nm "Order", .array [r 1, .array [.string [76], r 2]]),
+  (nm "Order", .array [r 1, .array [.string [76].toByteArray, r 2]]),
   (nm "RBGroups", .array [.array [r 1, r 2]]), (nm "Locked", .array [r 2])])])).map
     fun c => (c.order.length, c.rbGroups, c.locked, c.groups.map (·.name))) ==
   some (2, [[(1, 0), (2, 0)]], [(2, 0)], [[65], []])

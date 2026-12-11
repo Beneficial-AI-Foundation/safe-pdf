@@ -125,6 +125,23 @@
 #      after the deadline with the status saying so, a fresh worker for the same document and
 #      for the next file, render times in-process vs through the worker; (12.2d) the page text
 #      index and links read by the worker equal the in-process ones.
+#   13.14a. the open through the worker (SAFEPDF_VIEWER_SMOKE_MODE=open): a stalled open ends
+#      after the deadline with "cannot open: the document took too long" while the window
+#      stays responsive, the next file opens, the wide-dictionary and long-path files open;
+#      the fallback switch (SAFEPDF_VIEWER_SMOKE_MODE=fallback): release `viewer` vs `viewer-dev`.
+#   14.10a. the signature bar and details panel (SAFEPDF_VIEWER_SMOKE_MODE=sigs) on the signature
+#      fixtures, verdicts from the document worker: valid, objects changed after signing,
+#      invalid, two signatures, a file that does not open strictly ("not verified" with the
+#      reason), an unsigned file (no bar), a stalled `verifySigs` ("not verified" after the
+#      deadline, no bar meanwhile, the window responsive); without anchors: signer not trusted.
+#   14.22a. trust anchors from a folder (`--anchor-dir=DIR`: a DER and a PEM root, a text file and
+#      a sub-folder ignored): valid, 2 anchors, nothing skipped.
+#   13.14b. Save and the preview through the worker (SAFEPDF_VIEWER_SMOKE_MODE=savewk): a save
+#      stalled in `saveBuild` and one stalled in the fresh worker's `strictCheck` end after the
+#      deadline with a message while the window stays responsive and the file stays untouched;
+#      a successful save; the preview of a recoloured saved mark by a second worker session; a
+#      refused save (a page over the 4,096-annotation cap) leaves the file untouched; opening B
+#      while A's open is stalled opens B at once.
 # Uses $DISPLAY when an X server answers there, else `xvfb-run -a`; on macOS the viewer runs
 # natively on Tk Aqua (task 10.11, docs/viewer.md "Smoke test on macOS"). Ends with a summary of
 # the cases passed / skipped / failed. Exit 0 on success.
@@ -138,7 +155,7 @@ if [ "${1:-}" != "--no-build" ]; then
   # Task 12.2c: the viewer renders through the `worker` executable next to it. Task 17.4a: the
   # smoke steps and the drive hook live in `viewer-test`; the shipped `viewer` is checked from
   # outside (case 17.4a).
-  lake build viewer viewer-test worker
+  lake build viewer viewer-dev viewer-test worker
 fi
 # Every case drives the window through the smoke steps: `viewer-test`. `$shipped` is the
 # shipped `viewer` (case 17.4a: no test hook in it).
@@ -239,18 +256,49 @@ if [ "$platform" = aqua ] && [ "${SAFEPDF_SMOKE_FOREGROUND:-}" != 1 ]; then
 fi
 export SAFEPDF_SMOKE_BG
 
+# Time scale (task 13.c5): SAFEPDF_TIME_SCALE (a whole number, default 1) multiplies the worker
+# deadlines of the runs (SAFEPDF_WORKER_DEADLINE_MS: 4 s in 12.2c, 13.14a, 13.14b; 20 s, the
+# viewer's own default, in the others), the elapsed-time bounds derived from them and
+# run_viewer's timeouts. scripts/sanitize.sh sets it for its ASan/UBSan build, whose worker and
+# viewer run several times slower. With 1 (the release smoke) every value is the one written.
+tscale="${SAFEPDF_TIME_SCALE:-1}"
+case "$tscale" in
+  ''|*[!0-9]*|0) echo "viewer-smoke: SAFEPDF_TIME_SCALE must be a whole number >= 1, not '$tscale'" >&2; exit 2 ;;
+esac
+export SAFEPDF_TIME_SCALE="$tscale"
+if [ "$tscale" != 1 ]; then
+  export SAFEPDF_WORKER_DEADLINE_MS=$((20000 * tscale))
+  echo "viewer-smoke: time scale $tscale (worker deadlines, elapsed bounds and run timeouts multiplied)"
+fi
+# ts MS: MS times the scale.
+ts() { echo $(($1 * tscale)); }
+
 work="$(mktemp -d)"
 tcl_log="$work/tcl-errors.log"
+# Task 13.c7: SAFEPDF_SMOKE_SAVE_TXT=DIR (set by scripts/sanitize.sh) copies the runs' text state
+# files (*.txt, each under 1 MB, with their case directories) into DIR at exit, for the CI
+# artifact; the photos stay out.
+save_txt() {
+  [ -n "${SAFEPDF_SMOKE_SAVE_TXT:-}" ] || return 0
+  mkdir -p "$SAFEPDF_SMOKE_SAVE_TXT"
+  (cd "$work" && find . -name '*.txt' -size -1000k -print) | while IFS= read -r f; do
+    mkdir -p "$SAFEPDF_SMOKE_SAVE_TXT/$(dirname "$f")"
+    cp "$work/$f" "$SAFEPDF_SMOKE_SAVE_TXT/$f"
+  done
+}
 # Task 17.4b: every `viewer-test` run appends its capability monitor's refusal count and a
 # forged-grant check here (`Viewer.Smoke.refusalReport`); case "17.4b zero refusals" checks it.
 export SAFEPDF_SMOKE_REFUSALS="$work/refusals.log"
 if [ -n "${SAFEPDF_SMOKE_KEEP:-}" ]; then
   echo "viewer-smoke: keeping the outputs in $work (SAFEPDF_SMOKE_KEEP)"
+  trap 'save_txt' EXIT
 else
-  trap 'rm -rf "$work"' EXIT
+  trap 'save_txt; rm -rf "$work"' EXIT
 fi
 
-# run_viewer DIR FILE: smoke-mode run with a 60 s timeout (`viewer_timeout=S` before the call: S s). Files open in vertical scrolling
+# run_viewer DIR FILE [OPTION...]: smoke-mode run with a 60 s timeout (`viewer_timeout=S` before
+# the call: S s; both times the time scale); the options (task 14.10a: `--anchor=CERT`) go before
+# FILE. Files open in vertical scrolling
 # since 9.r1; the cases written for the single-page view keep it through SAFEPDF_VIEWER_VIEW
 # (set it empty for the real default, as case 1o does).
 run_viewer() {
@@ -258,7 +306,7 @@ run_viewer() {
   local o e rc=0
   o="$(mktemp)"; e="$(mktemp)"
   SAFEPDF_VIEWER_VIEW="${SAFEPDF_VIEWER_VIEW-single}" SAFEPDF_VIEWER_SMOKE="$1" \
-    timeout "${viewer_timeout:-60}" "${wrap[@]}" "$viewer" "$2" >"$o" 2>"$e" || rc=$?
+    timeout "$(ts "${viewer_timeout:-60}")" "${wrap[@]}" "$viewer" "${@:3}" "$2" >"$o" 2>"$e" || rc=$?
   cat "$o"; cat "$e" >&2
   grep -h 'Tcl error' "$o" "$e" >> "$tcl_log" || true
   rm -f "$o" "$e"
@@ -2720,6 +2768,9 @@ case_begin "10.10 tint"
 # joined to them (paragraph break); a selection from mid line 3 to mid line 5 draws 3 bands
 # (start glyph to line end, full line, line start to end glyph) that touch, and the paper
 # between two selected lines is tinted (a sel photo pixel with alpha there).
+# Search status (13.68): the viewer reads it once the page has settled (`hit-settled`: no render,
+# poll or deferred resize pending, bounded by 5 s times SAFEPDF_TIME_SCALE), so the late redraw
+# from the find bar's resize has happened and must have kept "hit 1/561 on page 1".
 python3 -I -c '
 import sys
 lines = b"".join(b"0 -15 Td (%s) Tj\n" % (b"safe " * 14) for _ in range(40))
@@ -2787,6 +2838,7 @@ gap = re.search(r"sel=image\((\d+) (\d+) (\d+) (\d+)\)", v.get("sel3-gap", ""))
 if not gap or int(gap.group(4)) == 0: errs.append("paper between selected lines not tinted: %r" % v.get("sel3-gap"))
 if int(hit.get("items", 0)) != 561: errs.append("search: %r hit items, want 561" % hit.get("items"))
 if "hit 1/561 on page 1" not in v.get("hit", ""): errs.append("search status: %r" % v.get("hit"))
+if not v.get("hit-settled", "").startswith("true"): errs.append("search: page not settled: %r" % v.get("hit-settled"))
 if closed != {"items": "0", "photos": "0"}: errs.append("after closing: %r" % v.get("closed"))
 if aqua and int(hit.get("photos", 99)) > 12:
     errs.append("561 hits made %r photos (one per colour and size expected)" % hit.get("photos"))
@@ -2976,11 +3028,12 @@ else cp "$work/nav.pdf" "$work/out-worker/next.pdf"; fi
 if [ ! -x "$repo/.lake/build/bin/worker" ]; then
   echo "FAIL: worker: no worker executable" >&2; fail=1
 else
-  SAFEPDF_VIEWER_SMOKE_MODE=worker SAFEPDF_WORKER_DEADLINE_MS=4000 \
+  SAFEPDF_VIEWER_SMOKE_MODE=worker SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" \
     run_viewer "$work/out-worker" "$work/two.pdf" || { echo "FAIL: worker run failed" >&2; fail=1; }
   cat "$work/out-worker/worker.txt" 2>/dev/null || true
   python3 -I -c '
-import re, sys
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
 try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
 except OSError: print("FAIL: worker: no worker.txt", file=sys.stderr); sys.exit(1)
 v = dict(l.split(": ", 1) for l in lines if ": " in l)
@@ -3007,7 +3060,7 @@ need(0 <= num("noblock", r"max-gap-ms (\d+)") < 250, "no-block: the heartbeat st
 need(0 <= num("b-event-ms", r"(\d+)") < 250, "the zoom event blocked (b): %r" % v.get("b-event-ms"))
 need("error: rendering stopped: the document took too long" in v.get("stalled", ""), "stalled page: %r" % v.get("stalled"))
 need(num("stalled", r"timeouts (\d+)") >= 1, "no timeout counted: %r" % v.get("stalled"))
-need(4000 <= num("stalled", r"elapsed-ms (\d+)") < 30000, "stalled: elapsed: %r" % v.get("stalled"))
+need(4000 * S <= num("stalled", r"elapsed-ms (\d+)") < 30000 * S, "stalled: elapsed: %r" % v.get("stalled"))
 need(0 <= num("stalled", r"max-gap-ms (\d+)") < 250, "stalled: the heartbeat stalled: %r" % v.get("stalled"))
 need("cannot render: rendering stopped: the document took too long" in v.get("stalled-status", ""), "status: %r" % v.get("stalled-status"))
 need(v.get("respawn", "").startswith("image ") and num("respawn", r"spawns (\d+)") > num("stalled", r"spawns (\d+)"),
@@ -3022,6 +3075,349 @@ sys.exit(1 if errs else 0)
 ' "$work/out-worker/worker.txt" || fail=1
 fi
 
+case_begin "13.14a open"
+# 13.14a. The open through the document worker (SAFEPDF_VIEWER_SMOKE_MODE=open,
+#     `Viewer.smokeOpen`, deadline SAFEPDF_WORKER_DEADLINE_MS=4000): the viewer reads the file
+#     and the worker answers the document facts (no parse in the viewer process). Each open
+#     returns at once while a 10 ms Tcl heartbeat runs: (stall) workers that sleep ten minutes
+#     before `openDoc`/`docFacts`: the open event returns at once, the heartbeat's largest gap
+#     stays under 250 ms, after the deadline there is no document and the status line says
+#     "cannot open: the document took too long"; (next) the next file (as in 12.2c) opens in a
+#     fresh worker, its outline arriving asynchronously; (wide, long) the wide-dictionary and
+#     long-path adversarial files open without freezing the window.
+mkdir -p "$work/out-open"
+cp "$work/two.pdf" "$work/out-open/stall.pdf"
+cp "$work/out-worker/next.pdf" "$work/out-open/next.pdf" 2>/dev/null || cp "$work/nav.pdf" "$work/out-open/next.pdf"
+cp "$repo/Tests/adversarial/wide-dict.pdf" "$work/out-open/wide.pdf"
+cp "$repo/Tests/adversarial/long-path.pdf" "$work/out-open/long.pdf"
+if [ ! -x "$repo/.lake/build/bin/worker" ]; then
+  echo "FAIL: open: no worker executable" >&2; fail=1
+else
+  SAFEPDF_VIEWER_SMOKE_MODE=open SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" viewer_timeout=120 \
+    run_viewer "$work/out-open" "$work/two.pdf" || { echo "FAIL: open run failed" >&2; fail=1; }
+  cat "$work/out-open/open.txt" 2>/dev/null || true
+  python3 -I -c '
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: open: no open.txt", file=sys.stderr); sys.exit(1)
+v = dict(l.split(": ", 1) for l in lines if ": " in l)
+errs = []
+def need(cond, msg):
+    if not cond: errs.append(msg)
+def num(k, rx):
+    m = re.search(rx, v.get(k, ""))
+    return int(m.group(1)) if m else -1
+if "error" in v: errs.append("smoke step failed: %s" % v["error"])
+need(re.match(r"doc true pages 2 image ", v.get("open", "")), "open: %r" % v.get("open"))
+for p in ["stall", "next", "wide", "long"]:
+    need(0 <= num(p + "-event-ms", r"(\d+)") < 250, "%s: the open event blocked: %r" % (p, v.get(p + "-event-ms")))
+    need(0 <= num(p, r"max-gap-ms (\d+)") < 250, "%s: the heartbeat stalled: %r" % (p, v.get(p)))
+need(v.get("stall", "").startswith("doc false pages 0"), "stall: a document opened: %r" % v.get("stall"))
+need(4000 * S <= num("stall", r"elapsed-ms (\d+)") < 30000 * S, "stall: elapsed: %r" % v.get("stall"))
+need(num("stall", r"timeouts (\d+)") >= 1, "stall: no timeout counted: %r" % v.get("stall"))
+need("cannot open: the document took too long" in v.get("stall-status", ""), "stall status: %r" % v.get("stall-status"))
+need(re.match(r"doc true pages [1-9]\d* image \d+x\d+ outline [1-9]", v.get("next", "")), "next file: %r" % v.get("next"))
+need(num("next", r"spawns (\d+)") > num("stall", r"spawns (\d+)"), "next file: no fresh worker: %r" % v.get("next"))
+need(re.match(r"doc true pages [1-9]", v.get("wide", "")), "wide-dict: %r" % v.get("wide"))
+need("cannot open" not in v.get("wide-status", ""), "wide-dict status: %r" % v.get("wide-status"))
+need(re.match(r"doc true pages [1-9]", v.get("long", "")), "long-path: %r" % v.get("long"))
+need("cannot open" not in v.get("long-status", ""), "long-path status: %r" % v.get("long-status"))
+need("done" in lines, "the run did not finish")
+for p in ["stall", "next", "wide", "long"]: print("open: %s: %s" % (p, v.get(p)))
+for e in errs: print("FAIL: open: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work/out-open/open.txt" || fail=1
+fi
+
+case_begin "14.10a signatures"
+# 14.10a. The signature bar and its details panel (SAFEPDF_VIEWER_SMOKE_MODE=sigs,
+#     `Viewer.Smoke.smokeSigs`, deadline SAFEPDF_WORKER_DEADLINE_MS=4000, the fixtures' time
+#     SAFEPDF_VIEWER_TEST_NOW=1796472000): the release viewer asks the document worker
+#     (`verifySigs`) after each open and shows the projected verdict's headline in a bar under
+#     the toolbar; "Signature details…" opens a panel per signature (field, signer, claimed
+#     times marked unverified, coverage, each check, the chain path, revocation not checked).
+#     Run A (`--anchor=` both test roots): valid (covers the whole document), changed (2 objects
+#     changed after signing), invalid (digest mismatch), unsupported (`rfc3161.pdf`: its own kind
+#     with the core's "unsupported: …" headline, task 14.21), two signatures (the weaker one
+#     counted),
+#     a file that does not open strictly (`sig-isa-no-xref.pdf`: "not verified (… data after
+#     %%EOF)"), an unsigned file (no bar), a stalled `verifySigs` (no bar while it runs, then
+#     "not verified (the document took too long …)" after the deadline, heartbeat gap < 250 ms).
+#     Run B (no anchors): "signer not trusted".
+sgA="$work/out-sigs-a"; sgB="$work/out-sigs-b"
+mkdir -p "$sgA" "$sgB"
+sgF="$repo/Tests/fixtures-sig-verify"
+cp "$sgF/rsa.pdf" "$sgA/valid.pdf"; cp "$sgF/annotated.pdf" "$sgA/changed.pdf"
+cp "$sgF/tampered.pdf" "$sgA/invalid.pdf"; cp "$repo/Tests/golden/sig/two-sigs.pdf" "$sgA/twosigs.pdf"
+cp "$sgF/rfc3161.pdf" "$sgA/unsupported.pdf"
+cp "$repo/Tests/adversarial/sig-isa-no-xref.pdf" "$sgA/notverified.pdf"
+cp "$work/two.pdf" "$sgA/unsigned.pdf"; cp "$sgF/rsa.pdf" "$sgA/stall.pdf"
+printf 'valid\nchanged\ninvalid\nunsupported\ntwosigs\nnotverified\nunsigned\nstall\n' > "$sgA/order.txt"
+cp "$sgF/rsa.pdf" "$sgB/untrusted.pdf"; printf 'untrusted\n' > "$sgB/order.txt"
+if [ ! -x "$repo/.lake/build/bin/worker" ]; then
+  echo "FAIL: sigs: no worker executable" >&2; fail=1
+else
+  SAFEPDF_VIEWER_SMOKE_MODE=sigs SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" \
+    SAFEPDF_VIEWER_TEST_NOW=1796472000 viewer_timeout=120 \
+    run_viewer "$sgA" "$sgA/valid.pdf" "--anchor=$sgF/root.der" \
+      "--anchor=$repo/Tests/golden/sig/root.der" || { echo "FAIL: sigs run A failed" >&2; fail=1; }
+  SAFEPDF_VIEWER_SMOKE_MODE=sigs SAFEPDF_VIEWER_TEST_NOW=1796472000 \
+    run_viewer "$sgB" "$sgB/untrusted.pdf" || { echo "FAIL: sigs run B failed" >&2; fail=1; }
+  cat "$sgA/sigs.txt" "$sgB/sigs.txt" 2>/dev/null | grep -v -- '-text: ' || true
+  python3 -I -c '
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
+v, errs = {}, []
+for f in sys.argv[1:]:
+    try: lines = open(f, encoding="utf-8").read().splitlines()
+    except OSError: errs.append("no %s" % f); continue
+    if "done" not in lines: errs.append("%s: the run did not finish" % f)
+    for l in lines:
+        k, _, x = l.partition(": ")
+        if k == "error": errs.append("smoke step failed: %s" % x)
+        v[k] = x
+def need(cond, msg):
+    if not cond: errs.append(msg)
+def num(k):
+    m = re.match(r"(\d+)", v.get(k, ""))
+    return int(m.group(1)) if m else -1
+RNC = "; revocation not checked"
+def badge(n, kind, text):
+    need(v.get(n, "").startswith("packed true kind %s " % kind), "%s: %r" % (n, v.get(n)))
+    need(v.get(n + "-badge", "") == text, "%s badge: %r" % (n, v.get(n + "-badge")))
+    need(v.get(n + "-panel") == "normal", "%s: details panel not shown: %r" % (n, v.get(n + "-panel")))
+badge("valid", "valid", "valid, covers the whole document" + RNC)
+badge("changed", "changed", "valid, 2 objects changed after signing" + RNC)
+need(v.get("invalid-badge", "").startswith("invalid: digest mismatch") and v.get("invalid-badge", "").endswith(RNC), "invalid badge: %r" % v.get("invalid-badge"))
+need(v.get("invalid", "").startswith("packed true kind invalid "), "invalid: %r" % v.get("invalid"))
+badge("unsupported", "unsupported", "unsupported: SubFilter ETSI.RFC3161 is not supported" + RNC)
+need(re.match(r"1 of 2 signatures: valid, \d+ objects? changed after signing" + RNC + "$", v.get("twosigs-badge", "")), "two signatures badge: %r" % v.get("twosigs-badge"))
+need(v.get("twosigs", "").startswith("packed true kind changed sigs verdicts 2"), "twosigs: %r" % v.get("twosigs"))
+need(v.get("notverified", "").startswith("packed true kind notVerified sigs notVerified doc true"), "notverified: %r" % v.get("notverified"))
+need(re.match(r"not verified \(.*data after %%EOF\)$", v.get("notverified-badge", "")), "notverified badge: %r" % v.get("notverified-badge"))
+need(v.get("unsigned", "").startswith("packed false kind none sigs verdicts 0 doc true"), "unsigned: %r" % v.get("unsigned"))
+need(v.get("unsigned-panel") == "none", "unsigned panel: %r" % v.get("unsigned-panel"))
+need(v.get("stall-pending") == "packed false sigs pending", "stall: a badge while verifying: %r" % v.get("stall-pending"))
+need(v.get("stall", "").startswith("packed true kind notVerified sigs notVerified doc true"), "stall: %r" % v.get("stall"))
+need(v.get("stall-badge", "").startswith("not verified (the document took too long"), "stall badge: %r" % v.get("stall-badge"))
+need(4000 * S <= num("stall-elapsed-ms") < 60000 * S, "stall elapsed: %r" % v.get("stall-elapsed-ms"))
+need(num("stall-timeouts") >= 1, "stall: no timeout counted: %r" % v.get("stall-timeouts"))
+need(0 <= num("stall-max-gap-ms") < 250, "stall: the heartbeat stalled: %r" % v.get("stall-max-gap-ms"))
+need(v.get("untrusted", "").startswith("packed true kind notTrusted "), "untrusted: %r" % v.get("untrusted"))
+need(v.get("untrusted-badge", "").startswith("signer not trusted: ") and v.get("untrusted-badge", "").endswith(RNC), "untrusted badge: %r" % v.get("untrusted-badge"))
+# The details panel: per check, the claimed time unverified, the path, revocation, the anchors.
+t = v.get("valid-text", "")
+for w in ["field Sig1, page 1", "Trust anchors: 2 certificates", "Time for certificate validity: 2026-12-05 12:00:00Z",
+          "(claimed by the signer, not verified)", "coverage:      revisions 1 of 1; changed after signing: none",
+          "digest:        ok", "signature:     ok", "chain:         trusted", "path (signer first):",
+          "CN=safe-pdf verify test root", "revocation:    not checked"]:
+    need(w in t, "valid details lack %r" % w)
+need("changed after signing: 3 changed, 8 added" in v.get("changed-text", ""), "changed details: %r" % v.get("changed-text"))
+need("digest:        mismatch" in v.get("invalid-text", ""), "invalid details: %r" % v.get("invalid-text"))
+need("unsupported: SubFilter ETSI.RFC3161 is not supported" in v.get("unsupported-text", ""), "unsupported details: %r" % v.get("unsupported-text"))
+need("Signature 2 of 2" in v.get("twosigs-text", ""), "two signatures details: %r" % v.get("twosigs-text"))
+need("Not verified: " in v.get("notverified-text", "") and "Nothing about this document" in v.get("notverified-text", ""), "notverified details: %r" % v.get("notverified-text"))
+need("Trust anchors: 0 certificates" in v.get("untrusted-text", "") and re.search(r"chain: +(untrusted|incomplete) ", v.get("untrusted-text", "")) and "chain:         trusted" not in v.get("untrusted-text", ""), "untrusted details: %r" % v.get("untrusted-text"))
+for e in errs: print("FAIL: sigs: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$sgA/sigs.txt" "$sgB/sigs.txt" || fail=1
+fi
+
+case_begin "14.22a anchor folder"
+# 14.22a. Trust anchors from a folder (`--anchor-dir=DIR`, SAFEPDF_VIEWER_SMOKE_MODE=sigs,
+#     SAFEPDF_VIEWER_TEST_NOW=1796472000): DIR holds the two test roots, one DER (`fixtures.der`)
+#     and one PEM (`golden.PEM`, upper-case extension), a text file and a sub-folder named
+#     `sub.pem` (both ignored); `rsa.pdf` opened with only that option shows the green bar
+#     (`valid, covers the whole document`), and the details panel counts 2 anchors and skips
+#     nothing.
+sgD="$work/out-sigs-dir"; sgDir="$work/anchors-dir"
+mkdir -p "$sgD" "$sgDir/sub.pem"
+cp "$repo/Tests/fixtures-sig-verify/root.der" "$sgDir/fixtures.der"
+python3 -I -c '
+import base64, sys
+der = open(sys.argv[1], "rb").read()
+b = base64.b64encode(der).decode()
+open(sys.argv[2], "w").write("-----BEGIN CERTIFICATE-----\n" +
+    "\n".join(b[i:i + 64] for i in range(0, len(b), 64)) + "\n-----END CERTIFICATE-----\n")
+' "$repo/Tests/golden/sig/root.der" "$sgDir/golden.PEM"
+printf 'not a certificate\n' > "$sgDir/readme.txt"
+cp "$repo/Tests/fixtures-sig-verify/rsa.pdf" "$sgD/valid.pdf"; printf 'valid\n' > "$sgD/order.txt"
+if [ ! -x "$repo/.lake/build/bin/worker" ]; then
+  echo "FAIL: anchor folder: no worker executable" >&2; fail=1
+else
+  SAFEPDF_VIEWER_SMOKE_MODE=sigs SAFEPDF_VIEWER_TEST_NOW=1796472000 \
+    run_viewer "$sgD" "$sgD/valid.pdf" "--anchor-dir=$sgDir" \
+    || { echo "FAIL: anchor folder run failed" >&2; fail=1; }
+  grep -v -- '-text: ' "$sgD/sigs.txt" 2>/dev/null || true
+  python3 -I -c '
+import sys
+v, errs = {}, []
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: lines = []; errs.append("no %s" % sys.argv[1])
+if lines and "done" not in lines: errs.append("the run did not finish")
+for l in lines:
+    k, _, x = l.partition(": ")
+    if k == "error": errs.append("smoke step failed: %s" % x)
+    v[k] = x
+if not v.get("valid", "").startswith("packed true kind valid "): errs.append("valid: %r" % v.get("valid"))
+if v.get("valid-badge") != "valid, covers the whole document; revocation not checked":
+    errs.append("badge: %r" % v.get("valid-badge"))
+t = v.get("valid-text", "")
+for w in ["Trust anchors: 2 certificates", "chain:         trusted", "CN=safe-pdf verify test root"]:
+    if w not in t: errs.append("details lack %r" % w)
+if "skipped:" in t: errs.append("details skip a file: %r" % t)
+for e in errs: print("FAIL: anchor folder: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$sgD/sigs.txt" || fail=1
+fi
+
+case_begin "13.14b save"
+# 13.14b. Save and the preview through the document worker (SAFEPDF_VIEWER_SMOKE_MODE=savewk,
+#     `Viewer.smokeSaveWk`, deadline SAFEPDF_WORKER_DEADLINE_MS=4000) on a copy of the two-page
+#     PDF: a highlight, then Save with workers that sleep ten minutes before `saveBuild`
+#     (stall-build) and, separately, before the fresh worker's `strictCheck` (stall-check): each
+#     ends after the deadline with "the document took too long" on the status line, the 10 ms
+#     heartbeat's largest gap stays under 250 ms, the file is byte-identical to its original, no
+#     temporary file is left, the marks stay unsaved; then the save succeeds (the original bytes a
+#     prefix of the result) and the file is reopened; the saved highlight recoloured is previewed
+#     by the worker (`preview`: `bytes ++ update` rendered by a second session; the page text
+#     still from the document's session, which starts no new worker; the pixel colour changes);
+#     a page over the 4,096-annotation cap (Tests/adversarial/objstm-annots.pdf) refuses the save
+#     with a message and leaves the file untouched; opening B while A's open is stalled opens B
+#     in well under the deadline (`Worker.Session.ensureClient` abandons A's open).
+mkdir -p "$work/out-savewk"
+cp "$work/two.pdf" "$work/out-savewk/doc.pdf"
+cp "$work/two.pdf" "$work/out-savewk/doc.orig.pdf"
+cp "$repo/Tests/adversarial/objstm-annots.pdf" "$work/out-savewk/cap.pdf"
+cp "$repo/Tests/adversarial/objstm-annots.pdf" "$work/out-savewk/cap.orig.pdf"
+cp "$work/two.pdf" "$work/out-savewk/a.pdf"
+cp "$work/nav.pdf" "$work/out-savewk/b.pdf"
+if [ ! -x "$repo/.lake/build/bin/worker" ]; then
+  echo "FAIL: savewk: no worker executable" >&2; fail=1
+else
+  SAFEPDF_VIEWER_SMOKE_MODE=savewk SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" viewer_timeout=120 \
+    run_viewer "$work/out-savewk" "$work/out-savewk/doc.pdf" || { echo "FAIL: savewk run failed" >&2; fail=1; }
+  cat "$work/out-savewk/savewk.txt" 2>/dev/null || true
+  python3 -I -c '
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: savewk: no savewk.txt", file=sys.stderr); sys.exit(1)
+v = dict(l.split(": ", 1) for l in lines if ": " in l)
+errs = []
+def need(cond, msg):
+    if not cond: errs.append(msg)
+def num(k, rx):
+    m = re.search(rx, v.get(k, ""))
+    return int(m.group(1)) if m else -1
+if "error" in v: errs.append("smoke step failed: %s" % v["error"])
+need(re.match(r"doc true pages 2 image ", v.get("open", "")), "open: %r" % v.get("open"))
+for k in ["stall-build", "stall-check"]:
+    need("ok false" in v.get(k, ""), "%s: the save succeeded: %r" % (k, v.get(k)))
+    need(4000 * S <= num(k, r"elapsed-ms (\d+)") < 30000 * S, "%s: elapsed: %r" % (k, v.get(k)))
+    need(0 <= num(k, r"max-gap-ms (\d+)") < 250, "%s: the heartbeat stalled: %r" % (k, v.get(k)))
+    need("same-file true" in v.get(k, ""), "%s: the file changed: %r" % (k, v.get(k)))
+    need("tmp-files 0" in v.get(k, ""), "%s: a temporary file was left: %r" % (k, v.get(k)))
+    need("dirty true" in v.get(k, ""), "%s: the marks were marked saved: %r" % (k, v.get(k)))
+    need(v.get(k + "-status", "").startswith("cannot save to doc.pdf: the document took too long"),
+         "%s status: %r" % (k, v.get(k + "-status")))
+need(num("stall-build", r"timeouts (\d+)") >= 1, "stall-build: no timeout counted: %r" % v.get("stall-build"))
+need("ok true" in v.get("saved", "") and "same-file false" in v.get("saved", ""), "saved: %r" % v.get("saved"))
+need(v.get("saved-status", "").startswith("saved 1 new, changed or deleted mark(s)"), "saved status: %r" % v.get("saved-status"))
+need(re.match(r"doc true marks 1 saved 1 dirty false", v.get("reopened", "")), "reopened: %r" % v.get("reopened"))
+pv = v.get("preview", "")
+need("changed true previewing true prefix true" in pv, "preview: %r" % pv)
+need(num("preview", r"preview-spawns (\d+)") >= 1, "preview: no second session: %r" % pv)
+m = re.search(r"main-spawns (\d+) (\d+)", pv)
+need(m is not None and m.group(1) == m.group(2), "preview: the document session started a worker: %r" % pv)
+need("text ok" in pv, "preview: page text: %r" % pv)
+px = re.match(r"before (.+) after (.+)$", v.get("preview-px", ""))
+need(px is not None and px.group(1) != px.group(2) and "<" not in px.group(0),
+     "preview: the pixel did not change: %r" % v.get("preview-px"))
+need(re.match(r"doc true pages [1-9]", v.get("cap", "")), "cap: %r" % v.get("cap"))
+need("ok false" in v.get("refused", "") and "same-file true" in v.get("refused", "")
+     and "tmp-files 0" in v.get("refused", ""), "refused: %r" % v.get("refused"))
+need(v.get("refused-status", "").startswith("cannot save to cap.pdf: ") and "took too long" not in v.get("refused-status", ""),
+     "refused status: %r" % v.get("refused-status"))
+need("opening true" in v.get("open-a", ""), "open-a: not stalled: %r" % v.get("open-a"))
+need(re.match(r"doc true pages [1-9]", v.get("open-b", "")), "open-b: %r" % v.get("open-b"))
+need(0 <= num("open-b", r"elapsed-ms (\d+)") < 2000 * S, "open-b: B waited for A: %r" % v.get("open-b"))
+need("cannot open" not in v.get("open-b-status", ""), "open-b status: %r" % v.get("open-b-status"))
+need("done" in lines, "the run did not finish")
+for k in ["stall-build", "stall-check", "saved", "preview", "preview-px", "refused-status", "open-b"]:
+    print("savewk: %s: %s" % (k, v.get(k)))
+for e in errs: print("FAIL: savewk: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work/out-savewk/savewk.txt" || fail=1
+  # The saved file: the original bytes a prefix (C7); qpdf --check when installed.
+  cmp_prefix "$work/out-savewk/doc.orig.pdf" "$work/out-savewk/doc.pdf" \
+    || { echo "FAIL: savewk: the original bytes are not a prefix of the saved file" >&2; fail=1; }
+  if command -v qpdf >/dev/null 2>&1; then
+    qpdf --check "$work/out-savewk/doc.pdf" >/dev/null 2>&1 \
+      || { echo "FAIL: savewk: qpdf --check on the saved file" >&2; fail=1; }
+  fi
+  cmp -s "$work/out-savewk/cap.orig.pdf" "$work/out-savewk/cap.pdf" \
+    || { echo "FAIL: savewk: the refused file changed" >&2; fail=1; }
+fi
+
+case_end
+# 13.14a. The in-process fallback (ledger Decision 13.12, `Fallback`; SAFEPDF_VIEWER_SMOKE_MODE=
+#     fallback, `Viewer.smokeFallback`): the release `viewer` ignores SAFEPDF_VIEWER_WORKER=0
+#     (the worker renders, the status line says so) and, without a worker executable
+#     (SAFEPDF_VIEWER_WORKER_EXE names a missing one), opens nothing and says "cannot open: no
+#     document worker"; the development build `viewer-dev` renders in-process in both
+#     situations and always says so on the status line. The release opens parse nothing in
+#     the viewer process (`parsed false`).
+viewer_dev="$repo/.lake/build/bin/viewer-dev"
+if [ ! -x "$viewer_dev" ]; then
+  # `--no-build` after a build without it (CI builds `viewer inspect worker`).
+  skip_case "13.14a fallback switch" "viewer-dev not built (lake build viewer-dev)"
+else
+  case_begin "13.14a fallback switch"
+  # Since the Phase 17 merge the smoke steps run only in `viewer-test`: the release side is
+  # `viewer-test` as it is, the development side `viewer-test` with the fallback record that
+  # `viewer-dev` passes (SAFEPDF_VIEWER_TEST_FALLBACK=1, `Smoke.hooksOfEnv`).
+  for variant in rel-off rel-missing dev-off dev-missing; do
+    mkdir -p "$work/out-fb-$variant"
+    envs=(SAFEPDF_VIEWER_SMOKE_MODE=fallback)
+    case "$variant" in dev-*) envs+=(SAFEPDF_VIEWER_TEST_FALLBACK=1);; esac
+    case "$variant" in
+      *-off) envs+=(SAFEPDF_VIEWER_WORKER=0);;
+      *-missing) envs+=(SAFEPDF_VIEWER_WORKER_EXE="$work/no-such-worker");;
+    esac
+    ( export "${envs[@]}"
+      run_viewer "$work/out-fb-$variant" "$work/two.pdf" >/dev/null 2>&1 ) || true
+  done
+  # The real `viewer-dev` (no smoke hooks) is run from outside: with SAFEPDF_VIEWER_WORKER=0 it
+  # must start and keep running (6 s), as the shipped viewer is checked in case 17.4a.
+  rc=0
+  "${wrap[@]}" timeout 6 env SAFEPDF_VIEWER_WORKER=0 "$viewer_dev" "$work/two.pdf" >/dev/null 2>&1 || rc=$?
+  echo "fallback: viewer-dev with SAFEPDF_VIEWER_WORKER=0: exit $rc"
+  [ "$rc" = 124 ] || { echo "FAIL: fallback: viewer-dev did not keep running (exit $rc)" >&2; fail=1; }
+  python3 -I -c '
+import sys
+errs = []
+def get(variant):
+    try: lines = open("%s/out-fb-%s/fallback.txt" % (sys.argv[1], variant), encoding="utf-8").read().splitlines()
+    except OSError: errs.append("%s: no fallback.txt" % variant); return {}
+    return dict(l.split(": ", 1) for l in lines if ": " in l)
+want = {
+  "rel-off": ("doc true worker true in-process false parsed false pages 2 image ", "SAFEPDF_VIEWER_WORKER=0 ignored"),
+  "rel-missing": ("doc false worker false in-process false parsed false pages 0", "cannot open: no document worker at"),
+  "dev-off": ("doc true worker false in-process true parsed true pages 2 image ", "development build: pages render in this process"),
+  "dev-missing": ("doc true worker false in-process true parsed true pages 2 image ", "development build: no document worker at"),
+}
+for k, (state, status) in want.items():
+    v = get(k)
+    print("fallback: %s: %s | %s" % (k, v.get("state"), v.get("status")))
+    if not v.get("state", "").startswith(state): errs.append("%s: state %r" % (k, v.get("state")))
+    if status not in v.get("status", ""): errs.append("%s: status %r" % (k, v.get("status")))
+for e in errs: print("FAIL: fallback: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work" || fail=1
+fi
+
 case_begin "17.4a shipped viewer"
 # 17.4a. The test hooks are only in `viewer-test`: the shipped `viewer` binary contains none of
 #     the test-only variable names (control: `viewer-test` contains the first), its usage text
@@ -3030,7 +3426,9 @@ case_begin "17.4a shipped viewer"
 #     Task 17.6: nor the C shim's macOS background-mode variables (`viewer-test` sets the
 #     shim's options through `safepdf_tk_test_options`; the shim reads no environment).
 for v in SAFEPDF_VIEWER_SMOKE SAFEPDF_VIEWER_DRIVE SAFEPDF_VIEWER_SHOT SAFEPDF_VIEWER_PLATFORM \
-    SAFEPDF_WORKER_DEADLINE_MS SAFEPDF_SMOKE_FOREGROUND SAFEPDF_SMOKE_TRACE_ACTIVATION; do
+    SAFEPDF_WORKER_DEADLINE_MS SAFEPDF_SMOKE_FOREGROUND SAFEPDF_SMOKE_TRACE_ACTIVATION \
+    SAFEPDF_VIEWER_WORKER_EXE SAFEPDF_WORKER_ABORT_FIRST_MS SAFEPDF_VIEWER_TEST_FALLBACK \
+    SAFEPDF_TIME_SCALE SAFEPDF_VIEWER_TEST_NOW; do
   n="$(LC_ALL=C grep -a -c "$v" "$shipped" || true)"
   echo "shipped viewer: $v: $n"
   [ "$n" = 0 ] || { echo "FAIL: the shipped viewer contains $v" >&2; fail=1; }

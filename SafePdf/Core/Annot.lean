@@ -372,7 +372,7 @@ def readOC {σ : Type} (src : Source σ) (s : σ) (cat : Dict) (limits : Limits 
   let (st, s) := Doc.OptionalContent.defaultState (Run.resolve src) limits s cat
   let (da, s) := match resolveOpt src s (Dict.get? cat (nm "AcroForm")) with
     | (.dict af, s) => match resolveOpt src s (Dict.get? af (nm "DA")) with
-      | (.string b, s) => (b, s)
+      | (.string b, s) => (byteList b, s)
       | (_, s) => ([], s)
     | (_, s) => ([], s)
   ({ state := st, acroDA := da }, s)
@@ -1501,8 +1501,11 @@ def textOf (bs : List UInt8) : List Char :=
   | 0xEF :: 0xBB :: 0xBF :: rest => utf8Chars rest
   | _ => bs.map pdfDocChar
 
-/-- `fz_windows_1252_from_unicode`: the Windows-1252 code of a character, if any. -/
-def win1252 (u : Char) : Option Nat :=
+/-- `fz_windows_1252_from_unicode`, as derived from the glyph names: the Windows-1252 code of a
+character, if any (codes 0x80–0x9F through `Font.winAnsiNames` and the Adobe Glyph List). The
+reference for `win1252`; it scans the glyph list up to 32 times per character outside
+Latin-1, about 100 µs (task 13.c4). -/
+def win1252Spec (u : Char) : Option Nat :=
   let n := u.toNat
   if n < 128 then some n
   else if 0xA0 ≤ n ∧ n ≤ 0xFF then some n
@@ -1511,6 +1514,38 @@ def win1252 (u : Char) : Option Nat :=
       match Font.winAnsiNames[c]? with
       | some g => Font.glyphToUnicode g == some (String.singleton u)
       | none => false
+
+/-- The character of each Windows-1252 code 0x80–0x9F (`none`: unassigned), the table
+`win1252Spec` derives from the glyph names (checked entry by entry below). -/
+def win1252High : Array (Option Char) := #[
+  some '\u20AC', none, some '\u201A', some '\u0192', some '\u201E', some '\u2026', some '\u2020',
+  some '\u2021', some '\u02C6', some '\u2030', some '\u0160', some '\u2039', some '\u0152', none,
+  some '\u017D', none, none, some '\u2018', some '\u2019', some '\u201C', some '\u201D',
+  some '\u2022', some '\u2013', some '\u2014', some '\u02DC', some '\u2122', some '\u0161',
+  some '\u203A', some '\u0153', none, some '\u017E', some '\u0178']
+
+/-- `fz_windows_1252_from_unicode`: the Windows-1252 code of a character, if any. Equal to
+`win1252Spec` on every character (task 13.c4): both take the first of the codes 0x80–0x9F
+that passes their test (here the first index of `win1252High` holding `u`, plus 0x80), and the
+`#guard` after this definition checks, for each of the 32 codes, that
+`win1252High` holds exactly what `win1252Spec`'s test accepts (`none` for the five codes it
+skips; otherwise the glyph name's text is `win1252High`'s character as a one-character
+string, or nothing when the entry is `none`), so the two tests agree for every `u`. -/
+def win1252 (u : Char) : Option Nat :=
+  let n := u.toNat
+  if n < 128 then some n
+  else if 0xA0 ≤ n ∧ n ≤ 0xFF then some n
+  else (win1252High.findIdx? (· == some u)).map (· + 128)
+
+#guard (List.range 32).all fun i =>
+  let c := i + 128
+  let t := (win1252High[i]?).getD none
+  if ([0x81, 0x8D, 0x8F, 0x90, 0x9D] : List Nat).contains c then t == none
+  else win1252High.size == 32 &&
+    (match Font.winAnsiNames[c]? with
+     | some g => Font.glyphToUnicode g
+     | none => none) ==
+      t.map String.singleton
 
 /-- The code written for a character (`REPLACEMENT` 0xB7 outside Windows-1252). -/
 def code1252 (u : Char) : Nat := (win1252 u).getD 0xB7
@@ -2012,7 +2047,7 @@ def inheritGet {σ : Type} (src : Source σ) (k : Name) : Nat → Dict → σ �
 def strOf {σ : Type} (src : Source σ) (s : σ) : Option PdfObject → List UInt8 × σ
   | none => ([], s)
   | some o => match Run.resolve src s o with
-    | (.string b, s) => (b, s)
+    | (.string b, s) => (byteList b, s)
     | (_, s) => ([], s)
 
 /-- An integer value (`pdf_dict_get_int`: a real is truncated; anything else 0). -/
@@ -2148,12 +2183,12 @@ def synthesize {σ : Type} (src : Source σ) (s : σ) (ad : Dict) (sub : Name) (
       let text := (textOf contents).take maxSynthText
       let (c, res, r) := match rcO, dsO with
         | .string rc, ds =>
-          let dsT := match ds with | .string b => textOf b | _ => []
-          freeTextAp st orect (richText true ((textOf rc).take maxSynthText)) qn da rd rot cl leO
+          let dsT := match ds with | .string b => textOf (byteList b) | _ => []
+          freeTextAp st orect (richText true ((textOf (byteList rc)).take maxSynthText)) qn da rd rot cl leO
             (some (richStyle da.size dsT))
         | _, .string ds =>
           freeTextAp st orect (richText false text) qn da rd rot cl leO
-            (some (richStyle da.size (textOf ds)))
+            (some (richStyle da.size (textOf (byteList ds))))
         | _, _ => freeTextAp st orect text qn da rd rot cl leO
       (some (c, res, r, none), s)
     else if sub = nm "Stamp" then
@@ -2351,7 +2386,7 @@ def runOne {σ ω : Type} (env : Env σ ω) (fuel : Nat) (fr : Frame) (st : St �
         | .done _ w s' => ⟨m, items, warnings + w, unsupported, ops, forms, truncated, s', obs⟩
         | .form job s' =>
           let w := job.w + job.tokW
-          match Run.runOps env fuel (job.frame fr)
+          match Run.runOps env fuel (job.frameC env.src s' fr)
               ⟨job.machine, pushAll items job.pre, warnings + w, unsupported, ops + 1,
                 forms + 1, truncated, s', obs⟩ job.ops with
           | ⟨_, items2, w2, u2, ops2, forms2, tr2, s2, obs2⟩ =>
@@ -2387,9 +2422,9 @@ theorem runOne_good {σ ω : Type} (env : Env σ ω) (fuel : Nat) (fr : Frame) (
             simp only [size_pushAll, Run.FormJob.machine, Run.formMachine, pendBit,
               Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Paint.maxItems] at h hcl ⊢
             omega
-          have h2 := Run.runOps_good env fuel _ (job.frame fr) _ job.ops h1
+          have h2 := Run.runOps_good env fuel _ (job.frameC env.src s' fr) _ job.ops h1
           revert h2
-          rcases Run.runOps env fuel (job.frame fr)
+          rcases Run.runOps env fuel (job.frameC env.src s' fr)
               ⟨job.machine, pushAll items job.pre, warnings + (job.w + job.tokW), unsupported,
                 ops + 1, forms + 1, truncated, s', obs⟩ job.ops with
             ⟨m2, items2, w2, u2, ops2, forms2, tr2, s2, obs2⟩
@@ -2411,15 +2446,25 @@ def budgetEnv {σ ω : Type} (env : Env σ ω) (bud : Budget) : Env σ ω :=
   { env with cfg := { env.cfg with limits := { env.cfg.limits with maxOpsPerPage := bud.ops } },
              maxForms := bud.forms }
 
-/-- The page frame: the page's resources, nothing visited, owner 0, identity base. -/
-def pageFrame (pageRes : Dict) : Frame := ⟨pageRes, [], 0, 0, Matrix.identity⟩
+/-- The page frame: the page's resources, nothing visited, owner 0, identity base, with the
+category cache of the page's resources over `src` resolved in state `s` (task 13.35: a
+category given by reference is resolved once for all appearances, not once per lookup). -/
+def pageFrame {σ : Type} (src : Source σ) (s : σ) (pageRes : Dict) : Frame :=
+  Frame.mkC src s pageRes [] 0 0 Matrix.identity
+
+/-- The page frame's category cache is valid (`Frame.mkC_valid`), so its lookups are
+`Run.resEntry` for a pure source (`Run.resEntryF_eq`). -/
+theorem pageFrame_valid {σ : Type} (src : Source σ) (s : σ) (pageRes : Dict) :
+    (pageFrame src s pageRes).cats.Valid src pageRes :=
+  Frame.mkC_valid src s pageRes [] 0 0 Matrix.identity
 
 /-- **Run the appearances** `ds` in order from a fresh runner state, all under the shared
 budget `bud`, appearances without own `/Resources` resolving in `pageRes`. The items are in
 page space, to be painted after the page content. -/
 def runAppearances {σ ω : Type} (env : Env σ ω) (bud : Budget) (pageRes : Dict)
     (ds : List Drawable) (s : σ) (obs : ω) : St σ ω :=
-  ds.foldl (runOne (budgetEnv env bud) (env.cfg.limits.maxXObjectDepth - 1) (pageFrame pageRes))
+  ds.foldl (runOne (budgetEnv env bud) (env.cfg.limits.maxXObjectDepth - 1)
+    (pageFrame env.src s pageRes))
     (St.init s obs)
 
 /-- Folding `runOne` keeps `Good`. -/
@@ -2442,7 +2487,7 @@ theorem runAppearances_items_le {σ ω : Type} (env : Env σ ω) (bud : Budget) 
     (ds : List Drawable) (s : σ) (obs : ω) :
     (runAppearances env bud pageRes ds s obs).items.size ≤ Paint.maxItems * bud.ops := by
   have h := foldl_runOne_good (budgetEnv env bud) (env.cfg.limits.maxXObjectDepth - 1)
-    (pageFrame pageRes) 0 ds _ (St.init_good _ s obs)
+    (pageFrame env.src s pageRes) 0 ds _ (St.init_good _ s obs)
   unfold Good at h
   have h3 := Nat.mul_le_mul_left Paint.maxItems h.2
   unfold runAppearances
@@ -2460,25 +2505,37 @@ def apRoots {σ : Type} (src : Source σ) (s : σ) (ds : List Drawable) : List (
     | ((rd, ow), s) => if ow = d.apNum ∧ d.apNum ≠ 0 then (acc.1 ++ [(d.apNum, rd)], s)
       else (acc.1, s)) ([], s)
 
+/-- **Specification of the fonts of the appearances** (a list scan per key): every font
+`Text.scanFonts` collects from `roots` (and the forms they use), added to the page's table
+`pageFonts` (a font already there is not built again); at most `Text.maxFonts` new font objects
+(`Text.loadStep`, as `Text.loadFontsSpec`). `loadAnnotFonts` computes the same table with an
+ordered index (`loadAnnotFonts_eq`). -/
+def loadAnnotFontsSpec {σ : Type} (limits : Limits) (src : Source σ) (s : σ)
+    (pageFonts : Text.FontTable) (roots : List (Nat × Dict)) : Text.FontTable × σ :=
+  let (es, s) := Text.scanFonts src (Text.maxFormFonts + 1 + roots.length) roots [] [] s
+  let (t, _, s) := es.foldl (Text.loadStep limits src) (pageFonts.entries, 0, s)
+  (Text.KeyTable.ofList t, s)
+
 /-- **Fonts of the appearances**: every font `Text.scanFonts` collects from `roots` (and the
 forms they use), added to the page's table `pageFonts` (a font already there is not built
-again); at most `Text.maxFonts` new font objects (as `Text.loadFonts`). -/
+again); at most `Text.maxFonts` new font objects (as `Text.loadFonts`). Built with the ordered
+index of `Text.loadTable` (task 13.31: a list scan and an append per entry made `n` fonts
+quadratic); equal to `loadAnnotFontsSpec` (`loadAnnotFonts_eq`). -/
 def loadAnnotFonts {σ : Type} (limits : Limits) (src : Source σ) (s : σ)
     (pageFonts : Text.FontTable) (roots : List (Nat × Dict)) : Text.FontTable × σ :=
   let (es, s) := Text.scanFonts src (Text.maxFormFonts + 1 + roots.length) roots [] [] s
-  let (t, _, s) := es.foldl (fun (acc : Text.FontTable × Nat × σ) (e : Text.FontEntry) =>
-    let (t, k, s) := acc
-    let (key, keys, o) := e
-    let add (fi : Text.FontInfo) : Text.FontTable :=
-      t ++ (keys.filter fun k' => (t.lookup k').isNone).map fun k' => (k', fi)
-    match t.lookup key with
-    | some fi => (add fi, k, s)
-    | none =>
-      if Text.maxFonts ≤ k then acc
-      else
-        let (fi, s') := Text.buildFont limits src s o
-        (add fi, k + 1, s')) (pageFonts, 0, s)
-  (t, s)
+  Text.loadTable (Text.buildFont limits src) pageFonts es s
+
+/-- **`loadAnnotFonts` is `loadAnnotFontsSpec`**: the ordered index changes the cost, not the
+table (same entries, same order, first entry of a key wins, same source state). -/
+theorem loadAnnotFonts_eq {σ : Type} (limits : Limits) (src : Source σ) (s : σ)
+    (pageFonts : Text.FontTable) (roots : List (Nat × Dict)) :
+    loadAnnotFonts limits src s pageFonts roots = loadAnnotFontsSpec limits src s pageFonts roots := by
+  unfold loadAnnotFonts loadAnnotFontsSpec
+  obtain ⟨es, s1⟩ := Text.scanFonts src (Text.maxFormFonts + 1 + roots.length) roots [] [] s
+  simp only []
+  rw [Text.loadTable_eq]
+  rfl
 
 /-- The annotations of a page, run. -/
 structure AnnotPage where
@@ -2573,10 +2630,9 @@ theorem withAnnots_glyphs (o : Text.Options) (pt : Text.PageText) (ap : AnnotPag
     (withAnnots o pt ap).glyphs =
       pt.glyphs ++ Text.extractAux ap.fonts pt.items.size ap.items.toList := rfl
 
-/-- **Text of a page with its annotations** (the text view's entry point, task 8.3b): the page
-run (`Text.extractDocPage`), then the annotations under the shared budget, combined by
-`withAnnots`. -/
-def extractDocPageAnnots (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
+/-- `extractDocPageAnnots` on the document as given (the object-stream window it holds, task
+13.57). -/
+@[noinline] def extractDocPageAnnotsW (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
     (budget : Filter.Budget) (o : Text.Options := {})
     (oc : Option Doc.OptionalContent.State := none) :
     (Except Error Text.PageText) × Filter.Budget :=
@@ -2586,6 +2642,16 @@ def extractDocPageAnnots (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
   | (.ok pt, b) =>
     let (ap, b) := docAnnots limits doc page pt.fonts (Budget.after limits pt) b (some st)
     (.ok (withAnnots (o.forPage page) pt ap), b)
+
+/-- **Text of a page with its annotations** (the text view's entry point, task 8.3b): the page
+run (`Text.extractDocPage`), then the annotations under the shared budget, combined by
+`withAnnots`; on the document with an object-stream call window (`Doc.Doc.withWindow`, task
+13.57: the caller's when it opened one), so that both passes share one window. -/
+def extractDocPageAnnots (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
+    (budget : Filter.Budget) (o : Text.Options := {})
+    (oc : Option Doc.OptionalContent.State := none) :
+    (Except Error Text.PageText) × Filter.Budget :=
+  extractDocPageAnnotsW limits doc.withWindow page budget o oc
 
 /-! ## 6. Checks -/
 
@@ -2612,6 +2678,8 @@ def extractDocPageAnnots (limits : Limits) (doc : Doc.Doc) (page : Doc.Page)
   strtof "x".toList == (0, false)
 #guard textOf [0xFE, 0xFF, 0, 65, 0x20, 0xAC] == ['A', '€'] && textOf [65, 66] == ['A', 'B']
 #guard win1252 '€' == some 0x80 && win1252 'é' == some 0xE9 && win1252 'Ω' == none
+#guard ['€', 'é', 'Ω', 'Ÿ', '™', '✓', '漢', '😀', '\u0081', '\u0090', 'ˆ', '˜', '•'].all fun u =>
+  win1252 u == win1252Spec u
 #guard breakLine (fun _ => 1 / 2) 10 12 "ab cd".toList 0 0 none == (3, 10)
 #guard (layoutLines (fun _ => 1 / 2) 10 100 5 "a\nb".toList).map (·.1) == [['a'], ['b']]
 #guard litStr ['(', 'é'] == "(\\(\\351)"

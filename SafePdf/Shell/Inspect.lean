@@ -10,13 +10,14 @@ import SafePdf.Shell.Views.Pages
 import SafePdf.Shell.Views.Svg
 import SafePdf.Shell.Views.Text
 import SafePdf.Shell.Views.Raster
+import SafePdf.Shell.Views.Signatures
 
 /-!
 # Inspector (unverified shell, Plan.md §6 MVP / visibility track)
 
 The debug CLI that shows what the parser sees, one view at a time:
 
-    inspect [--json] [--all] [--view NAME] <file>... [view]
+    inspect [--json] [--all] [--anchor=FILE]... [--anchor-dir=DIR]... [--view NAME] <file>... [view]
     inspect --list-views
     inspect --help
 
@@ -32,6 +33,12 @@ with the command line and `cliOutputs` (`Shell.inspectMain`). Its grant flow:
 * each input path is a command-line argument; `Op.cliGrant path false` mints its read grant,
   then the size and folder queries and the capped `Op.readFile` name that grant (a trailing
   argument is tested with `query .pathExists` after its own `cliGrant`);
+* the `signatures` view's trust-anchor files are command-line arguments too
+  (`--anchor=FILE`, repeatable): each is read through `Op.cliGrant FILE false`, which the
+  monitor allows because an argument ends in `=FILE` (task 14.12b); an anchor folder
+  (`--anchor-dir=DIR`, repeatable, task 14.22a) gets its read grant `Op.cliGrant DIR false`
+  the same way, is listed by `Op.listDir` and its certificate files are read by
+  `Op.readChild` under that grant (`Effect.listDir_justified`, `Effect.readChild_justified`);
 * the output paths come from the output variables `SAFEPDF_RASTER_DIR`, `SAFEPDF_SVG_DIR`
   and `SAFEPDF_STREAM_OUT`: the value read by `Op.getEnv` is the only path `Op.cliGrant p true`
   may name, and writes go only to that file or directly inside that folder (`Cli.childGrant`);
@@ -56,7 +63,8 @@ open SafePdf.Shell
 def views : List View :=
   [ Views.Summary.view, Views.Objects.view, Views.Resolve.view, Views.Xref.xrefView,
     Views.Xref.revisionsView, Views.Xref.repairView, Views.Streams.view, Views.Pages.view,
-    Views.Pages.outlineView, Views.Svg.opsView, Views.Svg.svgView, Views.Text.view, Views.Raster.view ]
+    Views.Pages.outlineView, Views.Svg.opsView, Views.Svg.svgView, Views.Text.view, Views.Raster.view,
+    Views.Signatures.view ]
 
 /-- The view used when none is named. -/
 def defaultView : String := "summary"
@@ -67,13 +75,16 @@ def findView (name : String) : Option View :=
 
 /-- Usage text. -/
 def usage : String :=
-  "usage: inspect [--json] [--all] [--view NAME] <file>... [view]
+  "usage: inspect [--json] [--all] [--anchor=FILE]... [--anchor-dir=DIR]... [--view NAME] <file>... [view]
        inspect --list-views
        inspect --help
 
 Runs a view (default: summary) on each file. Options:
   --json         machine-readable output (one JSON object per file, one line each)
   --all          show superseded definitions too (objects view)
+  --anchor=FILE  a trust-anchor certificate file, DER or PEM (signatures view; repeatable)
+  --anchor-dir=DIR  a folder of trust anchors: its files *.der, *.cer, *.crt, *.pem
+                 (signatures view; repeatable; not recursive)
   --view NAME    select a view explicitly
   --list-views   list available views
   --help         show this text
@@ -93,11 +104,16 @@ structure Args where
   help : Bool := false
   listViews : Bool := false
   view : Option String := none
+  /-- `--anchor=FILE` values, in order. -/
+  anchors : List String := []
+  /-- `--anchor-dir=DIR` values, in order. -/
+  anchorDirs : List String := []
   positionals : List String := []
 
 /-- Parse the command line; `.error msg` on a usage error. -/
 def parseArgs : List String → Args → Except String Args
-  | [], a => .ok { a with positionals := a.positionals.reverse }
+  | [], a => .ok { a with positionals := a.positionals.reverse, anchors := a.anchors.reverse,
+                          anchorDirs := a.anchorDirs.reverse }
   | "--json" :: rest, a => parseArgs rest { a with json := true }
   | "--all" :: rest, a => parseArgs rest { a with all := true }
   | "--help" :: rest, a => parseArgs rest { a with help := true }
@@ -106,7 +122,15 @@ def parseArgs : List String → Args → Except String Args
   | "--view" :: name :: rest, a => parseArgs rest { a with view := some name }
   | ["--view"], _ => .error "--view needs a view name"
   | arg :: rest, a =>
-    if arg.startsWith "-" && arg != "-" then .error s!"unknown option '{arg}'"
+    if arg.startsWith "--anchor=" then
+      let f := (arg.drop "--anchor=".length).toString
+      if f.isEmpty then .error "--anchor= needs a file"
+      else parseArgs rest { a with anchors := f :: a.anchors }
+    else if arg.startsWith "--anchor-dir=" then
+      let d := (arg.drop "--anchor-dir=".length).toString
+      if d.isEmpty then .error "--anchor-dir= needs a directory"
+      else parseArgs rest { a with anchorDirs := d :: a.anchorDirs }
+    else if arg.startsWith "-" && arg != "-" then .error s!"unknown option '{arg}'"
     else parseArgs rest { a with positionals := arg :: a.positionals }
 
 open SafePdf.Shell.Effect in
@@ -205,7 +229,8 @@ def main (argv : List String) : Effect.App UInt32 := do
   let some view := findView viewName
     | Cli.eprintln s!"inspect: unknown view '{viewName}'; available views:\n{viewListing}"
       return 2
-  let cfg : Config := { json := args.json, all := args.all }
+  let cfg : Config := { json := args.json, all := args.all, anchors := args.anchors,
+                        anchorDirs := args.anchorDirs }
   -- The startup exception: the substitute fonts, before any input file.
   let cfg ← if view.fonts then do pure { cfg with subst := ← Fonts.substFontsApp cfg.limits }
     else pure cfg

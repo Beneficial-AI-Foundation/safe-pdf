@@ -13,7 +13,14 @@ structure Limits where
   maxInputBytes : Nat := 1 <<< 30
   /-- Maximum decompressed bytes per stream. -/
   maxDecodedStreamBytes : Nat := 256 <<< 20
-  /-- Maximum total decompressed bytes per document. -/
+  /-- Maximum total decompressed bytes per document (the decoded-bytes budget a call starts
+  from, `Filter.Budget.init`). Also the most a call's object-stream window may hold (task 13.53,
+  `Core.Doc.ObjStmWin`): each of the `N` containers of a document gets `1/N` of it for the
+  duration of one call (`Core.Doc.Doc.withWindow`). Since task 13.57 the viewer paths
+  (navigation, text, rendering, annotations: `Core.Doc.Doc.getObjectV`) decode a container under
+  that share (`Core.Doc.shareLimits`: output cap three quarters of it, member count a 512th),
+  so the containers a call decodes output at most this many bytes in all; a container that needs
+  more is `limitExceeded` in those paths (the writer still reads it). -/
   maxDecodedTotalBytes : Nat := 1 <<< 30
   /-- Maximum image area in pixels. -/
   maxImagePixels : Nat := 1 <<< 28
@@ -142,12 +149,94 @@ structure Limits where
   the nesting depth of visibility expressions (`/VE`, §8.11.2.2) and references followed, and
   of nested `/Order` arrays. Exhausted fuel means visible. Never an error, no `LimitKind`. -/
   maxOCDepth : Nat := 32
+  /-- **Render work allowance, per page pixel** (task 13.4b, `Core.Raster.Clip.RState.limit`):
+  the counted steps (`RState.steps`, the quantity `Clip.renderItemsCounted_steps_le` and
+  `Fill.fillEdgesCounted_steps_le` bound) one page render may spend are
+  `max renderStepFloor (renderStepFactor · W · H)` for a page of `W × H` pixels at the
+  requested zoom (`Limits.renderAllowance`). Default 128: Letter at 72 dpi gets 62,042,112,
+  2.13 times the heaviest corpus page since stroke fills are charged (task 13.46;
+  `docs/render-work-calibration.md`); the allowance is per
+  pixel because a page's work grows with its area. Once the allowance is spent the render
+  stops after the current inner unit (one clip-mask level or one fill, `Clip.clipMaskC`): the
+  pixels so far are returned marked incomplete (`Glyph.renderDocPagePartial`), and
+  `Api.renderPage` answers `limitExceeded .renderWork`. -/
+  renderStepFactor : Nat := 128
+  /-- **Floor of the render work allowance** in counted steps (task 13.4b; default 2²⁰, one
+  Letter full-page fill), so that tiny pages stay workable. See `renderStepFactor`. -/
+  renderStepFloor : Nat := 1 <<< 20
+  /-- **Object-stream cache cap** in bytes (task 13.43, `Core.Doc.ObjStmIdx`): the most memory
+  the document-lifetime cache of decoded object-stream containers may hold (`Doc.getObjectC`,
+  used by navigation, text and rendering). A container is charged its decoded bytes plus 128
+  bytes per header entry for its constant-time index (`Core.Doc.objStmCost`). Each of the `N`
+  containers of a document gets an equal share of `maxCachedObjStmBytes / N`; a decode over its
+  share is not kept, so the cache holds at most this many bytes (`Core.Doc.Doc.objs_held_le`);
+  such a container is decoded again once per call into the call's window (task 13.53; in the
+  viewer paths every container that decodes fits its window share, task 13.57; the writer's
+  plain fetch decodes one over that share again at every fetch). A pure memory knob: it never changes a result, so no
+  `LimitKind` corresponds to it. Default 64 MiB: every corpus container is kept; the most any
+  corpus file needs under the equal share is 1,827,600 bytes (48 containers, the largest charged
+  38,075 bytes; 280,198 decoded bytes, 837,766 charged, in all), a 36-fold margin. -/
+  maxCachedObjStmBytes : Nat := 64 <<< 20
+  /-- **Maximum DER nesting depth** (task 14.1, `Core.Der.parsePrefixIn`): constructed values
+  (SEQUENCE, SET, constructed context tags) may nest at most this deep; a primitive has depth 0
+  (`Spec.Der.depth`). The deepest structure the signature path reads, a certificate extension
+  inside a timestamp token inside an unsigned attribute of a CMS `SignedData`, nests about 17
+  deep; the default leaves a wide margin and bounds the decoder's recursion. Excess is the
+  decoder's `DerError.depth` (the signature verdict reports it), not an `Error`. -/
+  maxDerDepth : Nat := 64
+  /-- **Maximum size in bytes of one decoded DER value** (task 14.1, `Core.Der.parsePrefixIn`),
+  checked from its header before anything inside it is decoded. The decoded tree holds at most
+  one node per two bytes, about 72 bytes of heap per node, so the default 4 MiB bounds one tree
+  at about 150 MB. Signature `/Contents` are typically 8–64 KiB (a few hundred KiB with embedded
+  revocation data). Excess is the decoder's `DerError.tooLarge`, not an `Error`. -/
+  maxDerBytes : Nat := 4 <<< 20
+  /-- **Maximum certificates on a chain** (task 14.5, `Core.Sig.X509.buildChain`), signer and
+  trust anchor included (values below 1 act as 1). Real document-signing chains have 2–4;
+  the bound caps chain building at `maxCertChain · (anchors + bag)` signature checks. A path
+  that would be longer is reported as an `unsupported` chain (`Reason.chainTooLong`), not an
+  `Error`. -/
+  maxCertChain : Nat := 10
+  /-- **Maximum number of field nodes visited** when harvesting signature fields from
+  `/AcroForm /Fields` (task 14.7, `Core.Sig.Coverage.harvest`; moved here by task 14.15), and the
+  most `/Kids` entries (and top-level `/Fields` entries) taken from one array. Further nodes are
+  not visited (their signatures are not reported), so no `LimitKind` corresponds to it. -/
+  maxSigNodes : Nat := 1000
+  /-- **Maximum `/Kids` depth** below `/AcroForm /Fields` followed when harvesting signature
+  fields (task 14.7, `Core.Sig.Coverage.harvestGo`; moved here by task 14.15). Deeper kids are
+  not visited; never an error, no `LimitKind`. (The annotation layer's `/Parent` bound is the
+  separate constant `Core.Annot.maxFieldDepth`.) -/
+  maxSigFieldDepth : Nat := 32
+  /-- **Maximum certificates in a signature's certificate bag** (task 14.17,
+  `Core.Sig.X509.buildChain`/`verifyChainDer`). Real CMS bags hold the signer and its chain,
+  2–10 certificates. Chain building tries every same-name bag certificate at each of up to
+  `maxCertChain` steps, so the bound caps it at `maxCertChain · (anchors + maxCertBag)`
+  signature checks. A larger bag is not searched: the chain is reported `unsupported`
+  (`Reason.tooManyCertificates`), not an `Error`. -/
+  maxCertBag : Nat := 32
+  /-- **Maximum trust anchors in one `verifySigs` request** (task 14.9,
+  `Shell.Worker.Protocol.anchorsOk`): the shells pass the certificates of the user's anchor
+  directory (or the Keychain export) to the document worker as request data; a request with more
+  is refused by the client before it is sent and by the worker before any is parsed. Chain
+  building costs at most `maxCertChain · (anchors + maxCertBag)` signature checks, so this also
+  bounds the verdict's work. A real anchor set holds a few to a few hundred certificates; the
+  operating systems' whole root stores hold about 150. Not a parse limit: no `LimitKind`. -/
+  maxSigAnchors : Nat := 1024
+  /-- **Maximum total bytes of the trust anchors in one `verifySigs` request** (task 14.9,
+  `Shell.Worker.Protocol.anchorsOk`; the sum of the DER sizes). Default 8 MiB: 1,024 anchors of
+  8 KiB, several times a typical root certificate (1–2 KiB). With `maxSigAnchors` it keeps the
+  request far below `requestCap` (`Protocol.default_verifySigs_room`). No `LimitKind`. -/
+  maxSigAnchorBytes : Nat := 8 <<< 20
   deriving Repr, Inhabited
 
 namespace Limits
 
 /-- The default limits. -/
 def default : Limits := {}
+
+/-- The render work allowance in counted steps of a `W × H` pixel page (task 13.4b):
+`max renderStepFloor (renderStepFactor · W · H)`. -/
+def renderAllowance (l : Limits) (W H : Nat) : Nat :=
+  max l.renderStepFloor (l.renderStepFactor * (W * H))
 
 end Limits
 

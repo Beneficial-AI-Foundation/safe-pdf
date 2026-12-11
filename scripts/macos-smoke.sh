@@ -85,11 +85,17 @@ watchlog="$work/front-app.log"
 # run_session NAME SCRIPT: runs the app on SCRIPT under the watcher (hard limit
 # ${session_timeout:-300} s); its log is in $work/out-NAME/session.txt. Fails the case on a
 # non-zero exit, a timeout or a watcher alert; a session's `skip` lines become skipped variants.
+# `session_env` (an array of NAME=VALUE, empty by default) is added to the app's environment:
+# the C API's test settings for opens with default options (macos/safepdf_core.h, "Tests only":
+# SAFEPDF_TEST_WORKER_STALL_MS / _STALL_ON, SAFEPDF_TEST_DEADLINE_MS,
+# SAFEPDF_TEST_ZERO_RENDER_WORK).
+session_env=()
 run_session() {
   local name="$1" script="$2" out="$work/out-$1" pid rc=0 t=0 leaked=0 limit
   limit=$(( ${session_timeout:-300} * 5 ))
   mkdir -p "$out"
-  SAFEPDF_MACOS_SESSION="$script" SAFEPDF_MACOS_SESSION_OUT="$out" SAFEPDF_SESSION_IN="$work" \
+  env ${session_env[@]+"${session_env[@]}"} \
+    SAFEPDF_MACOS_SESSION="$script" SAFEPDF_MACOS_SESSION_OUT="$out" SAFEPDF_SESSION_IN="$work" \
     "$bin" 2>"$out/stderr.log" &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
@@ -1156,6 +1162,280 @@ run_session cw "$work/cw.txt"
 if grep -q '^session: worker ' "$work/out-cw/stderr.log"; then echo "  $(grep '^session: worker ' "$work/out-cw/stderr.log")"
 else echo "FAIL: 12.2c: no worker" >&2; fail=1; fi
 skip_case "12.2c worker (stalled render)" "the Tk test hook for a stalled render has no native counterpart; the core's deadline is the C API's (macos/tests)"
+fi
+
+# 13.15 (Tk 13.14's smoke cases): one parse per open, in the worker. A worker stalled in its
+# open facts (`docFacts`) fails the open at the deadline with "the document took too long"; a
+# worker stalled in the save's build (`saveBuild`) or in the fresh worker's strict check
+# (`strictCheck`) fails the save the same way, writes nothing and keeps the marks unsaved. The
+# stalls use the worker hook's request names (`--test-stall-ms` extended by task 13.14a),
+# passed through the C API's test environment. Task 13.49 moved the window's open and Save off
+# the main thread, so these are heartbeat checks (as the Tk smoke's 13.14 cases): a 20 ms timer
+# on the main run loop keeps firing while the stalled request runs into the deadline (3 s; the
+# blocking calls of 13.15 left a gap of at least the deadline), the open and the Save return at
+# once (`last_ms`), a second Save is disabled while the first runs, a close is refused.
+if wanted "13.15 stalled"; then
+case_begin "13.15 stalled open"
+cat > "$work/c1315o.txt" <<'EOF'
+heartbeat on
+open $IN/two.pdf
+expect last_ms < 250
+expect opened = 0
+expect error ~ too long
+open $IN/latin.pdf
+expect opened = 0
+expect error ~ too long
+expect busy = 0
+heartbeat off
+expect heartbeat_gap < 500
+expect heartbeat_ticks > 20
+EOF
+session_env=(SAFEPDF_TEST_WORKER_STALL_MS=8000 SAFEPDF_TEST_WORKER_STALL_ON=docFacts SAFEPDF_TEST_DEADLINE_MS=3000)
+run_session c1315o "$work/c1315o.txt"
+session_env=()
+for stage in saveBuild strictCheck; do
+case_begin "13.15 stalled save ($stage)"
+cat > "$work/c1315s-$stage.txt" <<'EOF'
+fixture text3 $OUT/orig.pdf
+copy-file $OUT/orig.pdf $OUT/s.pdf
+open $OUT/s.pdf
+dblclick 1 0
+cmd highlight
+expect edited = 1
+remember size0 size:$OUT/s.pdf
+heartbeat on
+async on
+key cmd+s
+expect last_ms < 250
+expect busy = 1
+key cmd+s
+expect ran = 0
+close
+expect closed = 0
+async off
+wait
+expect busy = 0
+heartbeat off
+expect heartbeat_gap < 500
+expect heartbeat_ticks > 20
+expect size:$OUT/s.pdf = @size0
+expect dirty = 1
+expect pill ~ too long
+expect pills ~ closing cancelled: a save is in progress
+EOF
+session_env=(SAFEPDF_TEST_WORKER_STALL_MS=8000 "SAFEPDF_TEST_WORKER_STALL_ON=$stage" SAFEPDF_TEST_DEADLINE_MS=3000)
+run_session "c1315s-$stage" "$work/c1315s-$stage.txt"
+session_env=()
+done
+fi
+
+# 13.49: the window's open and Save run off the main thread (docs/macos-design.md §3, "Opening
+# and saving through the worker"), with healthy workers: the open returns at once and its
+# document arrives; an open superseded by a newer one is dropped (also when it arrives late); a
+# Save returns at once, a second Save is disabled meanwhile, the save writes the C7 update and
+# the reopen keeps the marks saved; the heartbeat keeps firing throughout.
+if wanted "13.49 async"; then
+case_begin "13.49 async open/save"
+cat > "$work/c1349.txt" <<'EOF'
+fixture text3 $OUT/orig.pdf
+copy-file $OUT/orig.pdf $OUT/s.pdf
+heartbeat on
+open $OUT/s.pdf
+expect last_ms < 250
+expect opened = 1
+expect doc = s.pdf
+expect busy = 0
+open-start $IN/latin.pdf
+expect busy = 1
+expect opening = latin.pdf
+expect subtitle ^ opening latin.pdf
+open $IN/two.pdf
+expect doc = two.pdf
+sleep 1000
+expect doc = two.pdf
+expect busy = 0
+open $OUT/s.pdf
+expect doc = s.pdf
+dblclick 1 0
+cmd highlight
+expect edited = 1
+answer overwrite
+async on
+key cmd+s
+expect last_ms < 250
+expect busy = 1
+key cmd+s
+expect ran = 0
+async off
+wait
+expect busy = 0
+expect saved = 1
+expect dirty = 0
+expect pill ^ saved 1 new
+prefix $OUT/orig.pdf $OUT/s.pdf
+heartbeat off
+expect heartbeat_gap < 1000
+expect heartbeat_ticks > 20
+EOF
+run_session c1349 "$work/c1349.txt"
+fi
+
+# 13.32 (Tk 13.4d): a page the worker stops at the render work allowance is shown with
+# "page drawn partly: render work limit reached" (the allowance set to zero for the session).
+if wanted "13.32 partial"; then
+case_begin "13.32 stopped page"
+cat > "$work/c1332.txt" <<'EOF'
+open $IN/two.pdf
+wait
+expect errors = 0
+expect pills ~ page drawn partly: render work limit reached
+EOF
+session_env=(SAFEPDF_TEST_ZERO_RENDER_WORK=1)
+run_session c1332 "$work/c1332.txt"
+session_env=()
+fi
+
+# 14.10b (Tk 14.10a's signature cases): the titlebar badge and the details panel over the
+# signature fixtures, through the worker's verifySigs. The anchors are set as File → Trust
+# Anchors… sets them (the session's `anchors`: the files, without the panel; DER, then the same
+# root as PEM); the time is fixed inside the fixtures' validity (`sig-now`, as
+# scripts/differential-signatures.sh), not the clock. No anchors: "signer not trusted"; the root:
+# valid; changed after signing; invalid; unsupported (its own class, task 14.21); a file that
+# does not open strictly: "not verified" with the reason; an unsigned file: no badge.
+if wanted "14.10b sigs"; then
+case_begin "14.10b signatures"
+mkdir -p "$work/sig"
+cp Tests/golden/sig/p256-sha512-detached.pdf "$work/sig/whole.pdf"
+cp Tests/golden/sig/annotated.pdf Tests/golden/sig/root.der "$work/sig/"
+cp Tests/fixtures-sig-verify/tampered.pdf "$work/sig/tampered.pdf"
+cp Tests/fixtures-sig-verify/rfc3161.pdf "$work/sig/rfc3161.pdf"
+cp Tests/fixtures-sig-verify/root.der "$work/sig/verify-root.der"
+cp Tests/adversarial/sig-br-trailing-junk.pdf "$work/sig/junk.pdf"
+python3 -I -c 'import base64, sys, textwrap
+d = open(sys.argv[1], "rb").read()
+b = "\n".join(textwrap.wrap(base64.b64encode(d).decode(), 64))
+open(sys.argv[2], "w").write("-----BEGIN CERTIFICATE-----\n" + b + "\n-----END CERTIFICATE-----\n")' \
+  "$work/sig/root.der" "$work/sig/root.pem"
+cat > "$work/c1410b.txt" <<'EOF'
+sig-now 1796472000
+open $IN/sig/whole.pdf
+expect anchors = 0
+expect sig-badge = not-trusted
+expect sig-shown = 1
+expect sig-text = signer not trusted
+expect sig-count = 1
+anchors $IN/sig/root.der
+expect anchors = 1
+expect sig-badge = valid
+expect sig-text = signature valid
+expect sig-details ~ valid, covers the whole document; revocation not checked
+expect sig-details ~ revocation: not checked
+expect sig-details ~ signing time: 2026-12-11 20:35:23 UTC (claimed by the signer, not verified)
+expect sig-details ~ coverage: revisions 1 of 1; changed after signing: none
+expect sig-details ~ path: O=safe-pdf tests, CN=safe-pdf matrix root
+expect sig-details ~ digest: ok
+expect sig-details ~ Trust anchors: 1 certificate(s) from 1 file(s)
+anchors $IN/sig/root.pem
+expect anchors = 1
+expect sig-badge = valid
+open $IN/sig/annotated.pdf
+expect sig-badge = changed
+expect sig-text = valid, 2 objects changed after signing
+expect sig-details ~ coverage: revisions 1 of 2
+anchors $IN/sig/verify-root.der
+open $IN/sig/tampered.pdf
+expect sig-badge = invalid
+expect sig-text = signature invalid
+open $IN/sig/rfc3161.pdf
+expect sig-badge = unsupported
+expect sig-text = signature unsupported
+expect sig-details ~ unsupported: SubFilter ETSI.RFC3161 is not supported
+open $IN/sig/junk.pdf
+expect sig-badge = not-verified
+expect sig-text = signatures not verified
+expect sig-why ~ data after %%EOF
+expect sig-details ~ not verified (
+expect sig-count = 0
+open $IN/latin.pdf
+expect sig-badge = none
+expect sig-shown = 0
+anchors-clear
+expect anchors = 0
+expect errors = 0
+EOF
+run_session c1410b "$work/c1410b.txt"
+fi
+
+# 14.22b: an anchor folder, remembered across launches. File → Trust Anchors… with a folder (the
+# session's `anchors DIR`): its *.der/*.cer/*.crt/*.pem files (any case; not notes.txt, not the
+# folder dir.der) are read, each read and the listing logged in Files Touched. Each session is a
+# new launch of the app: the folder comes back from the defaults (a suite of its own,
+# SAFEPDF_TEST_DEFAULTS_SUITE, deleted afterwards; never the user's defaults), a certificate
+# added to it counts at the next document open, a symbolic link in it is followed, and after
+# Clear Trust Anchors the next launch has none. The limit (1024 certificates, the first kept with
+# a note) is core_test's test_anchor_set.
+if wanted "14.22b anchor folder"; then
+case_begin "14.22b anchor folder"
+suite="org.safe-pdf.SafePDF.smoke-$$"
+defaults delete "$suite" >/dev/null 2>&1 || true
+mkdir -p "$work/sig" "$work/anchordir/dir.der"
+cp Tests/golden/sig/p256-sha512-detached.pdf "$work/sig/whole.pdf"
+cp Tests/golden/sig/root.der "$work/sig/root.der"
+cp Tests/fixtures-sig-verify/other-root.der "$work/anchordir/OTHER.CER"
+echo "not a certificate" > "$work/anchordir/notes.txt"
+session_env=(SAFEPDF_TEST_DEFAULTS_SUITE="$suite")
+cat > "$work/c1422b-1.txt" <<'EOF'
+sig-now 1796472000
+expect anchor-folders = -
+expect anchors = 0
+open $IN/sig/whole.pdf
+expect sig-badge = not-trusted
+anchors $IN/anchordir
+expect anchor-folders = $IN/anchordir
+expect anchors = 1
+expect anchor-files = 1
+expect files-touched ~ anchor folder
+expect files-touched ~ $IN/anchordir/OTHER.CER
+expect sig-badge = not-trusted
+expect sig-details ~ Trust anchors: 1 certificate(s) from 1 file(s)
+expect sig-details ~ folder(s) kept across launches
+expect errors = 0
+EOF
+run_session c1422b-1 "$work/c1422b-1.txt"
+cat > "$work/c1422b-2.txt" <<'EOF'
+sig-now 1796472000
+expect anchor-folders = $IN/anchordir
+expect anchors = 1
+copy-file $IN/sig/root.der $IN/anchordir/root.der
+open $IN/sig/whole.pdf
+expect anchors = 2
+expect files-touched ~ $IN/anchordir/root.der
+expect sig-badge = valid
+expect errors = 0
+EOF
+run_session c1422b-2 "$work/c1422b-2.txt"
+rm -f "$work/anchordir/root.der"
+ln -s ../sig/root.der "$work/anchordir/link.der"
+cat > "$work/c1422b-3.txt" <<'EOF'
+sig-now 1796472000
+expect anchors = 2
+open $IN/sig/whole.pdf
+expect sig-badge = valid
+anchors-clear
+expect anchor-folders = -
+expect anchors = 0
+expect sig-badge = not-trusted
+expect errors = 0
+EOF
+run_session c1422b-3 "$work/c1422b-3.txt"
+cat > "$work/c1422b-4.txt" <<'EOF'
+expect anchor-folders = -
+expect anchors = 0
+expect errors = 0
+EOF
+run_session c1422b-4 "$work/c1422b-4.txt"
+session_env=()
+defaults delete "$suite" >/dev/null 2>&1 || true
 fi
 
 # Not applicable to the native app (docs/macos-smoke.md says why).

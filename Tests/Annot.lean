@@ -524,7 +524,7 @@ def run83d : IO Nat := do
     -- the synthesised base-14 fonts are in the annotation font table (pseudo owner)
     failures := failures + (← check "synth fonts"
       ([(0, "Helv"), (1, "TiRo"), (2, "Cour"), (4, "Times")].all fun (i, n) =>
-        o.ap.fonts.any fun (k, _) => k == .res (Annot.synthNum i) (Name.ofString n)))
+        o.ap.fonts.entries.any fun (k, _) => k == .res (Annot.synthNum i) (Name.ofString n)))
     -- content: centred first line (MuPDF's `mutool draw -F stext` line starts at x 27.31)
     failures := failures + (← check "freetext layout"
       (match ds[0]? with
@@ -571,7 +571,7 @@ def run83d : IO Nat := do
          has c "114.648000 46.400000 cm\n0 g\nBT\n/Helv 12.000000 Tf\n(Inline caption) Tj" &&
            has c "20.000000 50.000000 m\n111.648000 50.000000 l\n188.352000 50.000000 m"
        | none => false))
-    failures := failures + (← check "cap font" (o.ap.fonts.any fun (k, _) =>
+    failures := failures + (← check "cap font" (o.ap.fonts.entries.any fun (k, _) =>
       k == .res (Annot.synthNum 0) (Name.ofString "Helv")))
     -- pixels from `mutool draw -r 72` (device y = 300 − page y): line, gap, slanted top line
     let samples : List (String × Nat × Nat × (Nat × Nat × Nat)) := [
@@ -694,7 +694,7 @@ def run83e : IO Nat := do
     -- fonts: the fallback's Courier, the rich Times / Helvetica
     failures := failures + (← check "rich fonts"
       ([(0, "Cour"), (1, "TiRo"), (2, "Helv"), (3, "TiRo")].all fun (i, n) =>
-        o.ap.fonts.any fun (k, _) => k == .res (Annot.synthNum i) (Name.ofString n)))
+        o.ap.fonts.entries.any fun (k, _) => k == .res (Annot.synthNum i) (Name.ofString n)))
     -- first glyph of each line: MuPDF 1.25.1 `-F stext` char origins (page y = 300 − y)
     let gs := Text.extractItems o.ap.fonts o.ap.items.toList
     let starts := [(22000000, 276800000), (22000000, 201800000), (22000000, 180200000),
@@ -758,7 +758,7 @@ def run : IO Nat := do
       (gs.map (fun g => (g.text, g.x.raw, g.y.raw)) ==
         [("A", 22000000, 154000000), ("A", 29200000, 154000000)]))
     failures := failures + (← check "free text font from AP resources"
-      (o.ap.fonts.any fun (k, _) => k == .obj 21 0))
+      (o.ap.fonts.entries.any fun (k, _) => k == .obj 21 0))
     failures := failures + (← check "budget"
       (o.ap.ops ≤ 1000000 && !o.ap.truncated && o.ap.forms == 4))
     -- pixels (device y = 200 − page y)

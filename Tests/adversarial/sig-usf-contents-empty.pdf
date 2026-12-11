@@ -1,0 +1,50 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [ 4 0 R 10 0 R ] /SigFlags 3 >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 300 200 ] /Contents 8 0 R /Resources << /Font << /F1 9 0 R >> >> /Annots [ 4 0 R 10 0 R ] >>
+endobj
+4 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Sig /T (Sig1) /V 5 0 R /Rect [ 0 0 0 0 ] /F 132 /P 3 0 R >>
+endobj
+5 0 obj
+<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 589 591 670]                                  /Contents <> /M (D:20261205000000Z) >>
+endobj
+7 0 obj
+<< /Producer (safe-pdf adversarial signature fixture) >>
+endobj
+8 0 obj
+<< /Length 51 >>
+stream
+BT /F1 14 Tf 20 120 Td (Pay 100 EUR to Alice) Tj ET
+endstream
+endobj
+9 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+10 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Amount) /V (100) /Rect [ 20 60 120 80 ] /P 3 0 R >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000117 00000 n 
+0000000176 00000 n 
+0000000329 00000 n 
+0000000442 00000 n 
+7 4
+0000000625 00000 n 
+0000000697 00000 n 
+0000000798 00000 n 
+0000000868 00000 n 
+trailer
+<< /Size 11 /Root 1 0 R /Info 7 0 R >>
+startxref
+981
+%%EOF

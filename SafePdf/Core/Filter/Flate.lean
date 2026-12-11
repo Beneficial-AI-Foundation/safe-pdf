@@ -36,7 +36,9 @@ A total, bounded decoder for DEFLATE (RFC 1951) and its zlib wrapper (RFC 1950),
   values, so the hot paths use multiplications by constants and the `twoPow` table instead;
   Adler-32 is a tail-recursive loop with division-free reductions (`adlerGo`), equal to the
   RFC fold (`adler32_eq_foldl`). Benchmark: `scripts/bench-flate.sh`.
-* Back-references are copied byte by byte, so overlapping copies (distance < length) work.
+* Back-references are copied byte by byte, so overlapping copies (distance < length) work
+  (`copyBack`); compiled code copies a long one as slices (`copyBackFast`, task 13.c6, equal by
+  the `@[csimp]` theorem `copyBack_eq_fast`).
 
 ## Measures
 
@@ -46,6 +48,8 @@ A total, bounded decoder for DEFLATE (RFC 1951) and its zlib wrapper (RFC 1950),
   bits. The progress fact is checked by an unreachable guard (proof-patterns §3.2).
 * `readLengths` (dynamic header): `total - lengths.size`; each code-length symbol adds ≥ 1.
 * Huffman decode (≤ 15 bit steps) and back-reference copy (≤ 258 steps): structural.
+* Compiled fast paths (task 13.c6): `repeatTo` (doubling) `n - acc.size`; `adlerU`
+  `e.toNat - i.toNat`; `adlerBlocks` structural on its fuel.
 
 Work bound: mechanised in `SafePdf/Spec/FlateWork.lean` (task 3.8b) with counted twins of
 `decodeGo`/`codes`/`stored`/`readLengths`/`readDynamic`/`blocks` whose first component is
@@ -455,6 +459,162 @@ theorem copyBack_size (d : Nat) (hd : 0 < d) (n : Nat) (b : ByteArray) (h : d �
   | zero => simp [copyBack]
   | succ n ih => simp [copyBack, ih, ByteArray.size_push]; omega
 
+/-! ### The fast copy (task 13.c6)
+
+`copyBack` pushes one byte at a time: a run (`objstm-overshare.pdf`: 130 MiB of spaces per
+container, back-references of length 258 at distance 1) costs a bounds check and a push call per
+byte. `copyBackFast` copies a reference longer than 16 bytes as one slice of the last
+`min d n` bytes, doubled until it covers `n` bytes when the reference overlaps (`d < n`), and
+appended at once; `copyBack_eq_fast` (`@[csimp]`) makes compiled code use it, so the decoder's
+definitions and every theorem about them are unchanged. -/
+
+/-- Reading below the end of a pushed `ByteArray` reads the original. -/
+theorem getElem_push_lt' {b : ByteArray} {x : UInt8} {i : Nat} (hi : i < b.size)
+    (h : i < (b.push x).size) : (b.push x)[i] = b[i] := by
+  simp only [ByteArray.getElem_eq_getElem_data, ByteArray.data_push]
+  exact Array.getElem_push_lt (by simpa using hi)
+
+/-- The byte just pushed onto a `ByteArray`. -/
+theorem getElem_push_eq' {b : ByteArray} {x : UInt8} (h : b.size < (b.push x).size) :
+    (b.push x)[b.size] = x := by
+  simp only [ByteArray.getElem_eq_getElem_data, ByteArray.data_push]
+  exact Array.getElem_push_eq
+
+/-- **`copyBack` by index**: the bytes before `b.size` are `b`'s, and byte `b.size + j` is
+`b[b.size - d + j % d]` (the last `d` bytes of `b` repeated). -/
+theorem copyBack_getElem (d : Nat) (hd : 0 < d) :
+    ∀ (n : Nat) (b : ByteArray) (h : d ≤ b.size) (i : Nat) (hi : i < (copyBack d hd n b h).size),
+      (copyBack d hd n b h)[i] =
+        if hib : i < b.size then b[i]
+        else b[b.size - d + (i - b.size) % d]'(by have := Nat.mod_lt (i - b.size) hd; omega)
+  | 0, b, h, i, hi => by
+    have : i < b.size := by simpa [copyBack] using hi
+    simp [copyBack, this]
+  | n + 1, b, h, i, hi => by
+    have hs := copyBack_size d hd (n + 1) b h
+    simp only [copyBack]
+    rw [copyBack_getElem d hd n]
+    have hpush : (b.push b[b.size - d]).size = b.size + 1 := ByteArray.size_push
+    by_cases hib : i < b.size
+    · have h1 : i < (b.push b[b.size - d]).size := by omega
+      rw [dite_eq_left_of_eq_true (eq_true h1), dite_eq_left_of_eq_true (eq_true hib), getElem_push_lt' hib]
+    · rw [dite_eq_right_of_eq_false (eq_false hib)]
+      by_cases hie : i = b.size
+      · subst hie
+        have h1 : b.size < (b.push b[b.size - d]).size := by omega
+        rw [dite_eq_left_of_eq_true (eq_true h1), getElem_push_eq']
+        simp
+      · have h1 : ¬ i < (b.push b[b.size - d]).size := by omega
+        rw [dite_eq_right_of_eq_false (eq_false h1)]
+        have hm : (i - b.size) % d = ((i - (b.size + 1)) % d + 1) % d := by
+          rw [Nat.mod_add_mod]
+          congr 1
+          omega
+        have hr := Nat.mod_lt (i - (b.size + 1)) hd
+        by_cases hlt : (i - (b.size + 1)) % d + 1 < d
+        · rw [Nat.mod_eq_of_lt hlt] at hm
+          have hidx : (b.push b[b.size - d]).size - d + (i - (b.push b[b.size - d]).size) % d
+              < b.size := by rw [hpush]; omega
+          rw [getElem_push_lt' hidx]
+          congr 1
+          rw [hpush, hm]
+          omega
+        · have he : (i - (b.size + 1)) % d + 1 = d := by omega
+          rw [he, Nat.mod_self] at hm
+          have hidx : (b.push b[b.size - d]).size - d + (i - (b.push b[b.size - d]).size) % d
+              = b.size := by rw [hpush]; omega
+          simp only [hidx]
+          rw [getElem_push_eq']
+          congr 1
+          rw [hm]
+          omega
+
+/-- `acc` doubled (`acc ++ acc`) until it has at least `n` bytes (task 13.c6). -/
+def repeatTo (n : Nat) (acc : ByteArray) (hpos : 0 < acc.size) : ByteArray :=
+  if n ≤ acc.size then acc
+  else repeatTo n (acc ++ acc) (by rw [ByteArray.size_append]; omega)
+termination_by n - acc.size
+decreasing_by rw [ByteArray.size_append]; omega
+
+/-- `repeatTo` has at least `n` bytes, a multiple of `k` bytes when `acc` has, and keeps the
+bytes of a `k`-periodic `acc` periodic. -/
+theorem repeatTo_spec (n k : Nat) (hk : 0 < k) (pat : ByteArray) (hpat : pat.size = k) :
+    ∀ (acc : ByteArray) (hpos : 0 < acc.size), acc.size % k = 0 →
+      (∀ j (hj : j < acc.size), acc[j] = pat[j % k]'(by rw [hpat]; exact Nat.mod_lt _ hk)) →
+      n ≤ (repeatTo n acc hpos).size ∧
+      ∀ j (hj : j < (repeatTo n acc hpos).size),
+        (repeatTo n acc hpos)[j] = pat[j % k]'(by rw [hpat]; exact Nat.mod_lt _ hk) := by
+  intro acc hpos hm hacc
+  induction acc, hpos using repeatTo.induct n with
+  | case1 acc hpos hle =>
+    rw [repeatTo]
+    simp only [hle, ↓reduceIte, true_and]
+    exact hacc
+  | case2 acc hpos hgt ih =>
+    rw [repeatTo]
+    simp only [hgt, ↓reduceIte]
+    apply ih
+    · rw [ByteArray.size_append, Nat.add_mod, hm, Nat.zero_add, Nat.zero_mod]
+    · intro j hj
+      by_cases hjs : j < acc.size
+      · rw [ByteArray.getElem_append_left hjs]
+        exact hacc j hjs
+      · rw [ByteArray.getElem_append_right (by omega)]
+        rw [hacc]
+        congr 1
+        obtain ⟨m, hmk⟩ := Nat.dvd_of_mod_eq_zero hm
+        rw [hmk, Nat.sub_mul_mod (by omega)]
+
+/-- The fast back-reference copy (task 13.c6): a copy of at most 16 bytes byte by byte
+(`copyBack`), a longer one as the slice of the last `min d n` bytes, doubled up to `n` bytes
+and appended at once. Equal to `copyBack` (`copyBack_eq_fast`). -/
+def copyBackFast (d : Nat) (hd : 0 < d) (n : Nat) (b : ByteArray) (h : d ≤ b.size) :
+    ByteArray :=
+  if n ≤ 16 then copyBack d hd n b h
+  else
+    let pat := b.extract (b.size - d) (b.size - d + min d n)
+    if hn : min d n = n then b ++ pat
+    else b ++ (repeatTo n pat (by simp only [pat, ByteArray.size_extract]; omega)).extract 0 n
+
+/-- **The fast copy is `copyBack`**, so compiled code uses it (`@[csimp]`). -/
+@[csimp] theorem copyBack_eq_fast : @copyBack = @copyBackFast := by
+  funext d hd n b h
+  unfold copyBackFast
+  split
+  · rfl
+  · rename_i hn16
+    have hs := copyBack_size d hd n b h
+    have hps : (b.extract (b.size - d) (b.size - d + min d n)).size = min d n := by
+      simp only [ByteArray.size_extract]; omega
+    dsimp only
+    split
+    · rename_i hn
+      apply ByteArray.ext_getElem
+      · rw [hs, ByteArray.size_append, hps, hn]
+      · intro i hi hi'
+        rw [copyBack_getElem]
+        by_cases hib : i < b.size
+        · rw [dite_eq_left_of_eq_true (eq_true hib), ByteArray.getElem_append_left hib]
+        · rw [dite_eq_right_of_eq_false (eq_false hib), ByteArray.getElem_append_right (by omega),
+            ByteArray.getElem_extract]
+          congr 1
+          have : i - b.size < d := by omega
+          rw [Nat.mod_eq_of_lt this]
+    · rename_i hn
+      have hmin : min d n = d := by omega
+      obtain ⟨hle, hrep⟩ := repeatTo_spec n d hd (b.extract (b.size - d) (b.size - d + min d n))
+        (by rw [hps, hmin]) _ (by rw [hps]; omega) (by rw [hps, hmin, Nat.mod_self])
+        (fun j hj => by congr 1; rw [hps, hmin] at hj; exact (Nat.mod_eq_of_lt hj).symm)
+      apply ByteArray.ext_getElem
+      · rw [hs, ByteArray.size_append, ByteArray.size_extract]; omega
+      · intro i hi hi'
+        rw [copyBack_getElem]
+        by_cases hib : i < b.size
+        · rw [dite_eq_left_of_eq_true (eq_true hib), ByteArray.getElem_append_left hib]
+        · rw [dite_eq_right_of_eq_false (eq_false hib), ByteArray.getElem_append_right (by omega),
+            ByteArray.getElem_extract, hrep, ByteArray.getElem_extract]
+          simp only [Nat.zero_add]
+
 /-! ## Block decoding -/
 
 set_option maxRecDepth 4000 in
@@ -696,6 +856,192 @@ theorem adler32_eq_foldl (data : ByteArray) :
     adler32 data = (let (a, b) := data.foldl adlerStep (1, 0); b * 65536 + a) := by
   unfold adler32
   rw [adlerGo_eq_foldl]
+
+/-! ### Adler-32 by blocks (task 13.c6)
+
+`adlerGo` reduces both sums at every byte and indexes with a `Nat`: about 2 ns per byte, a third
+of the time `Write.Incremental.firstNew` spent on the 1 GiB of `objstm-overshare.pdf`. Compiled
+code instead sums blocks of at most 65536 bytes in machine words (`adlerU`: a `USize` index,
+`UInt64` sums that cannot wrap within a block) and reduces once per block (`adlerBlocks`);
+`adler32_eq_fast` (`@[csimp]`) proves it equal, so `adler32` and its theorems are unchanged. -/
+
+/-- The unreduced Adler-32 sums (task 13.c6): bytes `i, i+1, …` below `e` of `data` added to
+`a`, and each new `a` added to `b`, without `% 65521`. -/
+def adlerPlain (data : ByteArray) (e i a b : Nat) : Nat × Nat :=
+  if h : i < e ∧ i < data.size then
+    let a' := a + data[i].toNat
+    adlerPlain data e (i + 1) a' (b + a')
+  else (a, b)
+termination_by e - i
+
+/-- `adlerPlain` in machine words (task 13.c6): a `USize` index and `UInt64` sums, for a block
+short enough that the sums do not wrap (`adlerU_eq`). -/
+def adlerU (data : ByteArray) (e i : USize) (a b : UInt64) (he : e.toNat ≤ data.size) :
+    UInt64 × UInt64 :=
+  if h : i < e then
+    let a' := a + (data.uget i (Nat.lt_of_lt_of_le (USize.lt_iff_toNat_lt.mp h) he)).toUInt64
+    adlerU data e (i + 1) a' (b + a') he
+  else (a, b)
+termination_by e.toNat - i.toNat
+decreasing_by
+  have hi := USize.lt_iff_toNat_lt.mp h
+  have he' := e.toNat_lt_size
+  rw [USize.toNat_add, USize.toNat_one, ← USize.size_eq_two_pow, Nat.mod_eq_of_lt (by omega)]
+  omega
+
+/-- **The word loop computes the unreduced sums** while they stay below `2 ^ 64`: `R` bounds
+the bytes left; `a` stays below `2 ^ 32` and `b` below `2 ^ 64`. -/
+theorem adlerU_eq (data : ByteArray) (e : USize) (he : e.toNat ≤ data.size) :
+    ∀ (R : Nat) (i : USize) (a b : UInt64), e.toNat - i.toNat ≤ R →
+      a.toNat + 255 * R < 4294967296 → b.toNat + R * 4294967296 < 18446744073709551616 →
+      ((adlerU data e i a b he).1.toNat, (adlerU data e i a b he).2.toNat) =
+        adlerPlain data e.toNat i.toNat a.toNat b.toNat := by
+  intro R
+  induction R with
+  | zero =>
+    intro i a b hR _ _
+    rw [adlerU, adlerPlain]
+    have : ¬ i < e := fun h => by have := USize.lt_iff_toNat_lt.mp h; omega
+    have : ¬ (i.toNat < e.toNat ∧ i.toNat < data.size) := by omega
+    simp only [*, ↓reduceDIte]
+  | succ R ih =>
+    intro i a b hR ha hb
+    rw [adlerU, adlerPlain]
+    by_cases h : i < e
+    · have hi := USize.lt_iff_toNat_lt.mp h
+      have hc : i.toNat < e.toNat ∧ i.toNat < data.size := ⟨hi, by omega⟩
+      rw [dite_eq_left_of_eq_true (eq_true h), dite_eq_left_of_eq_true (eq_true hc)]
+      have he' := e.toNat_lt_size
+      have hi1 : (i + 1).toNat = i.toNat + 1 := by
+        rw [USize.toNat_add, USize.toNat_one, ← USize.size_eq_two_pow,
+          Nat.mod_eq_of_lt (by omega)]
+      have hx : (data.uget i (Nat.lt_of_lt_of_le hi he)).toUInt64.toNat = data[i.toNat].toNat :=
+        UInt8.toNat_toUInt64 _
+      have hx8 := data[i.toNat].toNat_lt
+      have ha' : (a + (data.uget i (Nat.lt_of_lt_of_le hi he)).toUInt64).toNat =
+          a.toNat + data[i.toNat].toNat := by
+        rw [UInt64.toNat_add, hx, Nat.mod_eq_of_lt (by omega)]
+      have hb' : (b + (a + (data.uget i (Nat.lt_of_lt_of_le hi he)).toUInt64)).toNat =
+          b.toNat + (a.toNat + data[i.toNat].toNat) := by
+        rw [UInt64.toNat_add, ha', Nat.mod_eq_of_lt (by omega)]
+      rw [ih (i + 1) _ _ (by omega) (by omega) (by omega), hi1, ha', hb']
+    · have : ¬ (i.toNat < e.toNat ∧ i.toNat < data.size) := fun hc =>
+        h (USize.lt_iff_toNat_lt.mpr hc.1)
+      rw [dite_eq_right_of_eq_false (eq_false h), dite_eq_right_of_eq_false (eq_false this)]
+
+/-- The end of a block, as a `USize`, is the block's end. -/
+theorem toUSize_toNat_le {n m : Nat} (hn : n ≤ m) (hm : m < USize.size) : n.toUSize.toNat ≤ m := by
+  rw [USize.toNat_ofNat_of_lt' (Nat.lt_of_le_of_lt hn hm)]
+  exact hn
+
+/-- The Adler-32 sums from position `i` (each below 65521) by blocks of at most 65536 bytes
+(task 13.c6): the unreduced sums of a block in machine words (`adlerU`), then `% 65521`; at most
+`fuel` blocks (structural recursion; `adler32Fast` gives enough). -/
+def adlerBlocks (data : ByteArray) (hs : data.size < USize.size) :
+    Nat → Nat → Nat → Nat → Nat × Nat
+  | 0, _, a, b => (a, b)
+  | fuel + 1, i, a, b =>
+    if i < data.size then
+      let e := min (i + 65536) data.size
+      let r := adlerU data e.toUSize i.toUSize a.toUInt64 b.toUInt64
+        (toUSize_toNat_le (Nat.min_le_right _ _) hs)
+      adlerBlocks data hs fuel e (r.1.toNat % 65521) (r.2.toNat % 65521)
+    else (a, b)
+
+/-- `adlerGo` past the end returns its sums. -/
+theorem adlerGo_end (data : ByteArray) (i a b : Nat) (h : data.size ≤ i) :
+    adlerGo data i a b = (a, b) := by
+  rw [adlerGo, dite_eq_right_of_eq_false (eq_false (by omega))]
+
+/-- `adlerGo` from reduced sums reduces the unreduced sums of a stretch (`adlerPlain`), then
+goes on from where the stretch ends. -/
+theorem adlerGo_plain (data : ByteArray) (e : Nat) :
+    ∀ (i A B : Nat), adlerGo data i (A % 65521) (B % 65521) =
+      adlerGo data (max i (min e data.size)) ((adlerPlain data e i A B).1 % 65521)
+        ((adlerPlain data e i A B).2 % 65521) := by
+  intro i A B
+  induction i, A, B using adlerPlain.induct data e with
+  | case1 i A B hc a' ih =>
+    rw [adlerPlain, dite_eq_left_of_eq_true (eq_true hc)]
+    rw [adlerGo, dite_eq_left_of_eq_true (eq_true hc.2)]
+    have hx := data[i].toNat_lt
+    have h1 : mod65521 (A % 65521 + data[i].toNat) = (A + data[i].toNat) % 65521 := by
+      rw [mod65521_eq (by have := Nat.mod_lt A (show 0 < 65521 by decide); omega),
+        Nat.mod_add_mod]
+    have h2 : mod65521 (B % 65521 + (A + data[i].toNat) % 65521) =
+        (B + (A + data[i].toNat)) % 65521 := by
+      rw [mod65521_eq (by
+        have := Nat.mod_lt B (show 0 < 65521 by decide)
+        have := Nat.mod_lt (A + data[i].toNat) (show 0 < 65521 by decide)
+        omega), ← Nat.add_mod]
+    simp only [h1, h2]
+    rw [ih]
+    congr 1
+    omega
+  | case2 i A B hc =>
+    rw [adlerPlain, dite_eq_right_of_eq_false (eq_false hc)]
+    have : max i (min e data.size) = i := by omega
+    rw [this]
+
+/-- One block of `adlerBlocks`: the word sums of bytes `i … e - 1` (at most 65536), reduced, are
+where `adlerGo` stands after those bytes. -/
+theorem adlerU_block (data : ByteArray) (e i a b : Nat) (hp : e.toUSize.toNat ≤ data.size)
+    (hs : data.size < USize.size) (he1 : e ≤ data.size) (he3 : e ≤ i + 65536) (hie : i ≤ e)
+    (ha : a < 65521) (hb : b < 65521) :
+    adlerGo data e ((adlerU data e.toUSize i.toUSize a.toUInt64 b.toUInt64 hp).1.toNat % 65521)
+      ((adlerU data e.toUSize i.toUSize a.toUInt64 b.toUInt64 hp).2.toNat % 65521) =
+      adlerGo data i a b := by
+  have h64 : UInt64.size = 18446744073709551616 := rfl
+  have hiU : i.toUSize.toNat = i := USize.toNat_ofNat_of_lt' (by omega)
+  have heU : e.toUSize.toNat = e := USize.toNat_ofNat_of_lt' (by omega)
+  have haU : a.toUInt64.toNat = a := UInt64.toNat_ofNat_of_lt' (by omega)
+  have hbU : b.toUInt64.toNat = b := UInt64.toNat_ofNat_of_lt' (by omega)
+  have hr := adlerU_eq data e.toUSize hp 65536 i.toUSize a.toUInt64 b.toUInt64
+    (by rw [heU, hiU]; omega) (by rw [haU]; omega) (by rw [hbU]; omega)
+  simp only [heU, hiU, haU, hbU] at hr
+  have hr1 := congrArg Prod.fst hr
+  have hr2 := congrArg Prod.snd hr
+  dsimp only at hr1 hr2
+  rw [hr1, hr2]
+  have hg := adlerGo_plain data e i a b
+  rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at hg
+  have : max i (min e data.size) = e := by omega
+  rw [hg, this]
+
+/-- **The block loop is `adlerGo`** (from sums below 65521, with enough fuel). -/
+theorem adlerBlocks_eq (data : ByteArray) (hs : data.size < USize.size) :
+    ∀ (fuel i a b : Nat), data.size - i ≤ fuel * 65536 → a < 65521 → b < 65521 →
+      adlerBlocks data hs fuel i a b = adlerGo data i a b
+  | 0, i, a, b, hf, _, _ => by
+    rw [adlerBlocks, adlerGo_end data i a b (by omega)]
+  | fuel + 1, i, a, b, hf, ha, hb => by
+    rw [adlerBlocks]
+    by_cases h : i < data.size
+    · simp only [h, ↓reduceIte]
+      rw [adlerBlocks_eq data hs fuel _ _ _ (by omega) (Nat.mod_lt _ (by decide))
+        (Nat.mod_lt _ (by decide))]
+      exact adlerU_block data _ i a b _ hs (Nat.min_le_right _ _) (Nat.min_le_left _ _)
+        (by omega) ha hb
+    · simp only [h, ↓reduceIte]
+      rw [adlerGo_end data i a b (by omega)]
+
+/-- Adler-32 by blocks (task 13.c6; `adler32_eq_fast`): `adlerBlocks` when the data's size fits
+a `USize`, else `adler32`. -/
+def adler32Fast (data : ByteArray) : Nat :=
+  if hs : data.size < USize.size then
+    let (a, b) := adlerBlocks data hs (data.size / 65536 + 1) 0 1 0
+    b * 65536 + a
+  else adler32 data
+
+/-- **The block checksum is Adler-32**, so compiled code uses it (`@[csimp]`). -/
+@[csimp] theorem adler32_eq_fast : @adler32 = @adler32Fast := by
+  funext data
+  unfold adler32Fast
+  split
+  · rename_i hs
+    rw [adlerBlocks_eq data hs _ 0 1 0 (by omega) (by decide) (by decide)]
+    rfl
+  · rfl
 
 /-- Zlib stream (RFC 1950), with the output's size bound in its type; see `zlibDecode`. -/
 def zlibDecodeOut (limit : Nat) (input : ByteArray) (checkAdler : Bool) (cap : Nat := 0) :
@@ -1351,6 +1697,23 @@ private def stored70000Z : ByteArray :=
 #guard (build .litOrDist #[0, 0]).toBool
 #guard (build .litOrDist #[2, 2, 2, 2]).toBool
 #guard (build .codeLengths #[2, 2, 2, 2]).toBool
+
+-- Task 13.c6: the block Adler-32 and the slice copy against their specifications (`adlerGo`, a
+-- byte-indexed reference), across block boundaries and for overlapping and plain copies.
+private def pseudoBytes (n : Nat) : ByteArray :=
+  ⟨(Array.range n).map fun i => (i * 7919 % 251).toUInt8⟩
+#guard adler32 "Wikipedia".toUTF8 == 0x11E60398
+#guard [0, 1, 65535, 65536, 65537, 200000].all fun n =>
+  adler32 (pseudoBytes n) == (let (a, b) := adlerGo (pseudoBytes n) 0 1 0; b * 65536 + a)
+#guard adler32 ⟨Array.replicate 300000 255⟩ ==
+  (let (a, b) := adlerGo ⟨Array.replicate 300000 255⟩ 0 1 0; b * 65536 + a)
+private def copyRef (d n : Nat) (b : ByteArray) : ByteArray :=
+  b ++ ⟨(Array.range n).map fun j => b[b.size - d + j % d]?.getD 0⟩
+private def copyFast (d n : Nat) (b : ByteArray) : ByteArray :=
+  if h : 0 < d ∧ d ≤ b.size then copyBackFast d h.1 n b h.2 else b
+#guard [(1, 3), (1, 17), (1, 258), (2, 258), (3, 300), (5, 17), (16, 17), (17, 17), (40, 20),
+  (40, 258), (100, 258), (100, 100)].all fun (d, n) =>
+  copyFast d n (pseudoBytes 120) == copyRef d n (pseudoBytes 120)
 
 end Tests
 

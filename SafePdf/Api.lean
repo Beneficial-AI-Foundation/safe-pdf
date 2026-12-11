@@ -7,6 +7,7 @@ import SafePdf.Core.Text
 import SafePdf.Core.Annot
 import SafePdf.Core.Raster.Geom
 import SafePdf.Core.Raster.Glyph
+import SafePdf.Core.Sig.Verify
 import SafePdf.Shell.Read
 
 /-!
@@ -23,12 +24,13 @@ it inherits. `docs/api.md` is the user guide (Lake `require`, examples, stabilit
 | Function | Delegates to | Guarantees |
 |---|---|---|
 | `openBytes`, `openFile` | `SafePdf.parseWith`, `Core.Doc.ofSession` | S1 totality, S3 limits, S7 strict/repair flag (`openBytes_strict`) |
-| `Document.pageCount`, `pageInfo` | `Core.Doc.Doc.pages`, `Core.Doc.Nav.pageLabel` | total page access (Phase 4); CropBox ⊆ MediaBox |
+| `Document.pageCount`, `pageInfo` | `Core.Doc.Doc.pages`, `Core.Doc.Nav.pageLabel` (through the document's label index, `Document.pageLabel_eq`) | total page access (Phase 4); CropBox ⊆ MediaBox |
 | `pageText` | `Core.Annot.extractDocPageAnnots` / `Core.Text.extractDocPage` | C6 extracted = displayed, C3 text ↔ position (`glyph_provenance`, `glyph_codes`, `pageText_glyphs`) |
 | `renderPage` | `Core.Raster.Glyph.renderDocPage` | total, bounded (`Limits`), RGBA shape (`renderPage_size`) |
 | `optionalContent`, `ocState` | `Core.Doc.OptionalContent.read`, `stateOf` | total, bounded (`Limits.maxOCGroups`, `maxOCDepth`); no `/OCProperties` → nothing hidden (`isVisible_inactive`, `Run.runOps_oc_visible`) |
-| `outline`, `pageLinks`, `pageAnnotations` | `Core.Doc.Nav.outline`, `Nav.targetOf`, `/Annots` | cycle-safe walks (`outline_bounded`) |
+| `outline`, `pageLinks`, `pageAnnotations` | `Core.Doc.Nav.outline`, `Nav.targetOfC` (= `Nav.targetOf`), `/Annots` | cycle-safe walks (`outline_bounded`); `outline_eq`, `pageAnnotations_eq` |
 | `toScreen`, `toPage` | `Core.Raster.Geom.toScreenView`/`toPageView` | C2 round trips (`toPage_toScreen`, `toScreen_toPage`) |
+| `verifySignatures` | `Core.Sig.Verify.verifySignatures` (task 14.8) | pure, anchors and time as data (S4); valid ⇒ every check passed (`Sig.Verify.summary_valid`, `verifySignatures_valid`); revocation never checked |
 
 Every per-page call runs with a **fresh** decoded-bytes budget (`Filter.Budget.init`, as the
 viewer and the inspector's views do), so pages are independent and a call's cost is bounded
@@ -98,6 +100,14 @@ instance : ToString Error := ⟨Error.message⟩
 
 /-! ## Text strings -/
 
+/-- The PDFDocEncoding text of one byte (Annex D, through the glyph list): tab, line feed and
+carriage return are kept, other undefined bytes become U+FFFD. -/
+def pdfDocPiece (b : UInt8) : String :=
+  if b == 9 || b == 10 || b == 13 then String.singleton (Char.ofNat b.toNat)
+  else match (Font.pdfDocEncoding.glyph b.toNat).bind Font.glyphToUnicode with
+    | some s => s
+    | none => String.singleton Font.CMap.replacement
+
 /-- Decode a PDF text string (ISO 32000-2 §7.9.2.2): UTF-16BE after the `FE FF` byte-order
 mark, UTF-8 after `EF BB BF` (PDF 2.0), otherwise PDFDocEncoding (Annex D) through the glyph
 list; tab, line feed and carriage return are kept, other undefined bytes become U+FFFD. -/
@@ -111,12 +121,185 @@ def textString (bs : List UInt8) : String :=
   | _ => pdfDoc bs
 where
   /-- PDFDocEncoding, byte by byte. -/
-  pdfDoc (bs : List UInt8) : String :=
-    String.join (bs.map fun (b : UInt8) =>
-      if b == 9 || b == 10 || b == 13 then String.singleton (Char.ofNat b.toNat)
-      else match (Font.pdfDocEncoding.glyph b.toNat).bind Font.glyphToUnicode with
-        | some s => s
-        | none => String.singleton Font.CMap.replacement)
+  pdfDoc (bs : List UInt8) : String := String.join (bs.map pdfDocPiece)
+
+/-- `textString` of a packed string payload (task 13.67c): specified as
+`textString (byteList a)`, compiled as `textStringOfImpl` (`textStringOf_eq_impl`), which reads
+the array by index and appends to one `String`, without a byte list or a list of pieces. -/
+def textStringOf (a : ByteArray) : String := textString (byteList a)
+
+/-- PDFDocEncoding of `a[i], a[i+1], …` appended to `acc`. -/
+def pdfDocGo (a : ByteArray) (i : Nat) (acc : String) : String :=
+  if h : i < a.size then pdfDocGo a (i + 1) (acc ++ pdfDocPiece a[i]) else acc
+termination_by a.size - i
+
+/-- `pdfDocGo` appends `textString.pdfDoc` of the bytes from `i` on. -/
+theorem pdfDocGo_eq (a : ByteArray) (i : Nat) (acc : String) :
+    pdfDocGo a i acc = acc ++ textString.pdfDoc ((byteList a).drop i) := by
+  fun_induction pdfDocGo a i acc with
+  | case1 i acc h ih =>
+    rw [ih, byteList_drop a i h]
+    simp [textString.pdfDoc, String.join_cons, String.append_assoc]
+  | case2 i acc h =>
+    rw [List.drop_of_length_le (by simp; omega)]
+    simp [textString.pdfDoc]
+
+/-- UTF-16BE decoding (`CMap.utf16`) of `a[i], a[i+1], …` pushed onto `acc`. -/
+def utf16Go (a : ByteArray) (i : Nat) (acc : String) : String :=
+  if h : i + 1 < a.size then
+    let u := a[i].toNat * 256 + a[i + 1].toNat
+    if 0xD800 ≤ u ∧ u ≤ 0xDBFF then
+      if h2 : i + 3 < a.size then
+        let u2 := a[i + 2].toNat * 256 + a[i + 3].toNat
+        if 0xDC00 ≤ u2 ∧ u2 ≤ 0xDFFF then
+          utf16Go a (i + 4) (acc.push (Char.ofNat (0x10000 + (u - 0xD800) * 1024 + (u2 - 0xDC00))))
+        else utf16Go a (i + 2) (acc.push Font.CMap.replacement)
+      else utf16Go a (i + 2) (acc.push Font.CMap.replacement)
+    else if 0xDC00 ≤ u ∧ u ≤ 0xDFFF then utf16Go a (i + 2) (acc.push Font.CMap.replacement)
+    else utf16Go a (i + 2) (acc.push (Char.ofNat u))
+  else if h1 : i < a.size then acc.push (Char.ofNat a[i].toNat)
+  else acc
+termination_by a.size - i
+
+/-- Two bytes from index `i` on. -/
+theorem byteList_drop_two (a : ByteArray) (i : Nat) (h : i + 1 < a.size) :
+    (byteList a).drop i = a[i] :: a[i + 1] :: (byteList a).drop (i + 2) := by
+  rw [byteList_drop a i (by omega), byteList_drop a (i + 1) h]
+
+open Font.CMap in
+/-- `utf16` of a high surrogate followed by a low one. -/
+theorem utf16_pair (h l h2 l2 : UInt8) (rest : List UInt8)
+    (hu : 0xD800 ≤ h.toNat * 256 + l.toNat ∧ h.toNat * 256 + l.toNat ≤ 0xDBFF)
+    (hu2 : 0xDC00 ≤ h2.toNat * 256 + l2.toNat ∧ h2.toNat * 256 + l2.toNat ≤ 0xDFFF) :
+    utf16 (h :: l :: h2 :: l2 :: rest) =
+      Char.ofNat (0x10000 + (h.toNat * 256 + l.toNat - 0xD800) * 1024 +
+        (h2.toNat * 256 + l2.toNat - 0xDC00)) :: utf16 rest := by
+  rw [utf16]; simp [hu, hu2]
+
+open Font.CMap in
+/-- `utf16` of a high surrogate not followed by a low one. -/
+theorem utf16_high_bad (h l h2 l2 : UInt8) (rest : List UInt8)
+    (hu : 0xD800 ≤ h.toNat * 256 + l.toNat ∧ h.toNat * 256 + l.toNat ≤ 0xDBFF)
+    (hu2 : ¬(0xDC00 ≤ h2.toNat * 256 + l2.toNat ∧ h2.toNat * 256 + l2.toNat ≤ 0xDFFF)) :
+    utf16 (h :: l :: h2 :: l2 :: rest) = replacement :: utf16 (h2 :: l2 :: rest) := by
+  rw [utf16]; simp [hu, hu2]
+
+open Font.CMap in
+/-- `utf16` of a high surrogate at the end. -/
+theorem utf16_high_end (h l : UInt8) (rest : List UInt8)
+    (hu : 0xD800 ≤ h.toNat * 256 + l.toNat ∧ h.toNat * 256 + l.toNat ≤ 0xDBFF)
+    (hr : rest.length < 2) :
+    utf16 (h :: l :: rest) = replacement :: utf16 rest := by
+  match rest, hr with
+  | [], _ =>
+    conv => lhs; unfold utf16
+    simp [hu, utf16]
+  | [x], _ =>
+    conv => lhs; unfold utf16
+    simp [hu, utf16]
+
+open Font.CMap in
+/-- `utf16` of a unit that is not a high surrogate. -/
+theorem utf16_unit (h l : UInt8) (rest : List UInt8)
+    (hu : ¬(0xD800 ≤ h.toNat * 256 + l.toNat ∧ h.toNat * 256 + l.toNat ≤ 0xDBFF)) :
+    utf16 (h :: l :: rest) =
+      (if 0xDC00 ≤ h.toNat * 256 + l.toNat ∧ h.toNat * 256 + l.toNat ≤ 0xDFFF then replacement
+       else Char.ofNat (h.toNat * 256 + l.toNat)) :: utf16 rest := by
+  conv => lhs; unfold utf16
+  simp only [hu, ite_false]
+  split <;> rfl
+
+/-- `utf16Go` pushes `CMap.utf16` of the bytes from `i` on. -/
+theorem utf16Go_eq (a : ByteArray) (i : Nat) (acc : String) :
+    (utf16Go a i acc).toList = acc.toList ++ Font.CMap.utf16 ((byteList a).drop i) := by
+  fun_induction utf16Go a i acc with
+  | case1 i acc h u hu h2 u2 hu2 ih =>
+    rw [ih, byteList_drop_two a i h, byteList_drop_two a (i + 2) (by omega),
+      utf16_pair _ _ _ _ _ hu hu2]
+    simp [String.toList_push, u, u2]
+  | case2 i acc h u hu h2 u2 hu2 ih =>
+    rw [ih, byteList_drop_two a i h, byteList_drop_two a (i + 2) (by omega),
+      utf16_high_bad _ _ _ _ _ hu hu2]
+    simp [String.toList_push]
+  | case3 i acc h u hu h2 ih =>
+    rw [ih, byteList_drop_two a i h, utf16_high_end _ _ _ hu (by simp; omega)]
+    simp [String.toList_push]
+  | case4 i acc h u hu hl ih =>
+    rw [ih, byteList_drop_two a i h, utf16_unit _ _ _ hu]
+    simp [String.toList_push, u, hl]
+  | case5 i acc h u hu hl ih =>
+    rw [ih, byteList_drop_two a i h, utf16_unit _ _ _ hu]
+    simp [String.toList_push, u, hl]
+  | case6 i acc h h1 =>
+    rw [byteList_drop a i h1, List.drop_of_length_le (l := byteList a) (by simp; omega)]
+    simp [Font.CMap.utf16, String.toList_push]
+  | case7 i acc h h1 =>
+    rw [List.drop_of_length_le (by simp; omega)]
+    simp [Font.CMap.utf16]
+
+/-- Whether byte `i` exists and is `b`. -/
+def byteIs (a : ByteArray) (i : Nat) (b : UInt8) : Bool :=
+  if h : i < a.size then a[i] == b else false
+
+/-- `byteIs` reads the byte list. -/
+theorem byteIs_eq (a : ByteArray) (i : Nat) (b : UInt8) :
+    byteIs a i b = ((byteList a)[i]? == some b) := by
+  unfold byteIs
+  by_cases h : i < a.size
+  · have hi : i < (byteList a).length := by simpa using h
+    rw [List.getElem?_eq_getElem hi]
+    simp only [h, ↓reduceDIte]
+    simp [byteList]
+    rfl
+  · rw [List.getElem?_eq_none (by simp; omega)]
+    simp only [h, ↓reduceDIte]
+    rfl
+
+/-- The extract of a suffix is the packing of the dropped byte list. -/
+theorem extract_eq_drop (a : ByteArray) (i : Nat) :
+    a.extract i a.size = ⟨((byteList a).drop i).toArray⟩ := by
+  apply ByteArray.ext
+  simp [ByteArray.data_extract, byteList]
+  apply Array.toList_inj.mp
+  simp only [Array.toList_extract, List.extract_eq_take_drop]
+  exact List.take_of_length_le (by simp)
+
+/-- `textStringOf` by index: the byte-order marks tested in place, then `utf16Go`, a
+UTF-8 check of the extracted rest, or `pdfDocGo`. -/
+def textStringOfImpl (a : ByteArray) : String :=
+  if byteIs a 0 0xFE && byteIs a 1 0xFF then utf16Go a 2 ""
+  else if byteIs a 0 0xEF && byteIs a 1 0xBB && byteIs a 2 0xBF then
+    match String.fromUTF8? (a.extract 3 a.size) with
+    | some s => s
+    | none => pdfDocGo a 3 ""
+  else pdfDocGo a 0 ""
+
+/-- **The compiler runs `textStringOfImpl` for `textStringOf`.** -/
+@[csimp] theorem textStringOf_eq_impl : @textStringOf = @textStringOfImpl := by
+  funext a
+  have hu : utf16Go a 2 "" = Font.CMap.ofUtf16 ((byteList a).drop 2) := by
+    apply String.toList_injective
+    rw [utf16Go_eq]; simp [Font.CMap.ofUtf16]
+  unfold textStringOf textStringOfImpl
+  simp only [byteIs_eq, hu, pdfDocGo_eq, extract_eq_drop, String.empty_append]
+  generalize byteList a = l
+  match l with
+  | [] => simp [textString]
+  | [x] => simp [textString]
+  | [x, y] =>
+    by_cases hx : x = 0xFE <;> by_cases hy : y = 0xFF <;> simp_all [textString]
+  | x :: y :: z :: rest =>
+    by_cases hx : x = 0xFE <;> by_cases hy : y = 0xFF <;> simp_all [textString]
+    split
+    · simp_all
+    · simp_all
+    · rename_i hne
+      have : ¬((x = 239 ∧ y = 187) ∧ z = 191) := by
+        rintro ⟨⟨rfl, rfl⟩, rfl⟩
+        exact hne rest rfl
+      simp only [this, ite_false]
+
+
 
 /-! ## Opening -/
 
@@ -137,6 +320,12 @@ structure Document where
   parsed : SafePdf.Document
   /-- The page tree, flattened (`Core.Doc.Doc`). -/
   doc : Doc.Doc
+  /-- The page-label index (task 13.33), built on the first `pageInfo` and reused by every
+  later one: the `/PageLabels` tree is walked once per document, not once per page, and the
+  range of every page is found in one sweep (`Core.Doc.Nav.LabelIdx`). -/
+  labels : Thunk Doc.Nav.LabelIdx
+  /-- The index is that of the document's label table. -/
+  hlabels : labels.get.table = Doc.Nav.labelTable doc limits
 
 /-- **Open a PDF from its bytes.** Size check (`Limits.maxInputBytes`), header, strict xref
 chain else the repair path (`SafePdf.parseWith`), decryption (empty user password), page
@@ -150,7 +339,9 @@ def openBytes (bytes : ByteArray) (o : OpenOptions := {}) : Except Error Documen
   | (.ok d, _) =>
     match (Doc.ofSession d.session o.limits).1 with
     | .error e => .error (.pdf e)
-    | .ok doc => .ok ⟨o.limits, d, doc⟩
+    | .ok doc => .ok ⟨o.limits, d, doc,
+        Thunk.mk fun _ => Doc.Nav.LabelIdx.of (Doc.Nav.labelTable doc o.limits) doc.pages.size,
+        by rw [thunk_get_mk]; rfl⟩
 
 /-- **Open a PDF file** (the only `IO` in this module): the capped read `Shell.Read.readFile`
 (at most `Limits.maxInputBytes + 1` bytes through a handle, so a file that grows while it is
@@ -180,6 +371,15 @@ def version (d : Document) : Option (Nat × Nat) := d.parsed.version
 def page (d : Document) (i : Nat) : Except Error Doc.Page :=
   if h : i < d.doc.pages.size then .ok d.doc.pages[i] else .error (.pageOutOfRange i d.pageCount)
 
+/-- The raw label of page `i` through the document's label index (`pageLabel_eq`). -/
+def pageLabel (d : Document) (i : Nat) : List UInt8 := d.labels.get.label i
+
+/-- **The indexed label is `Core.Doc.Nav.pageLabel`** (task 13.33). -/
+theorem pageLabel_eq (d : Document) (i : Nat) :
+    d.pageLabel i = Doc.Nav.pageLabel d.doc d.limits i := by
+  unfold pageLabel Doc.Nav.pageLabel
+  rw [Doc.Nav.LabelIdx.label_eq, d.hlabels]
+
 end Document
 
 /-- **Strict mode (S7)**: a document opened with `allowRepair := false` was not repaired. -/
@@ -207,6 +407,14 @@ theorem openBytes_strict_no_repair {bytes : ByteArray} {o : OpenOptions}
   rw [hs]
   exact (SafePdf.parseLogged_strictOnly o.limits bytes).1
 
+/-- **The document's content source fetches without touching its budget** (task 13.33):
+`Text.docSource` is `Content.Source.PureFetch`, so the content runner's per-frame cache of
+category dictionaries given by reference reads exactly what `Content.Run.resEntry` reads
+(`Content.Run.resEntryF_eq`; with the per-page form cache: `FormCache.source_pureFetch`). -/
+theorem docSource_pureFetch (limits : Limits) (doc : Doc.Doc) :
+    (Text.docSource limits doc).PureFetch :=
+  fun _ _ _ _ => rfl
+
 /-! ## Pages -/
 
 /-- What a page looks like before rendering. -/
@@ -229,10 +437,11 @@ structure PageInfo where
 
 /-- **Page information** of page `i` (0-based): boxes, rotation, label. Total page access
 (Plan.md §6 Phase 4; `Core.Doc.cropBox_sub_media`: CropBox ⊆ MediaBox). The label walk is
-cycle-safe (`Core.Doc.Nav.labelTable_nodup`). -/
+cycle-safe (`Core.Doc.Nav.labelTable_nodup`) and runs once per document: the label comes
+from the document's label index (`Document.pageLabel_eq`: it is `Core.Doc.Nav.pageLabel`). -/
 def pageInfo (d : Document) (i : Nat) : Except Error PageInfo := do
   let p ← d.page i
-  let lbl := Doc.Nav.pageLabel d.doc d.limits i
+  let lbl := d.pageLabel i
   let crop := Raster.Geom.Box.ofRect p.cropBox
   return { index := i
            label := if lbl.isEmpty then toString (i + 1) else textString lbl
@@ -420,7 +629,8 @@ theorem pageText_glyphs {d : Document} {i : Nat} {o : TextOptions} {t : PageText
   | error e => simp [hp, bind, Except.bind, Except.map] at h
   | ok p =>
     simp only [hp, ho, bind, Except.bind, Bool.false_eq_true, ite_false] at h
-    unfold Text.extractDocPage at h
+    rw [Text.extractDocPage_eq_W] at h
+    unfold Text.extractDocPageW at h
     cases hdc : d.doc.decodeContentsB d.limits (Filter.Budget.init d.limits) p with
     | mk r b =>
       cases r with
@@ -469,7 +679,9 @@ def renderPage (d : Document) (i : Nat) (zoom : Rat) (rot : Rotation := .r0)
       | .error e => .error (.pdf e)
 
 /-- **RGBA shape**: a rendered page has exactly `4 · w · h` bytes
-(`Core.Raster.Glyph.renderPage_size`). -/
+(`Core.Raster.Glyph.renderPage_size`). A page `renderPage` returns is complete: one whose render
+work allowance (`Limits.renderStepFactor`) was spent is the error `limitExceeded .renderWork`
+(`renderPagePartial` returns its pixels). -/
 theorem renderPage_size {d : Document} {i : Nat} {zoom : Rat} {rot : Rotation}
     {oc : Option Doc.OptionalContent.State} {img : Image}
     (h : renderPage d i zoom rot oc = .ok img) : img.data.size = 4 * img.w * img.h := by
@@ -479,17 +691,65 @@ theorem renderPage_size {d : Document} {i : Nat} {zoom : Rat} {rot : Rotation}
   · rename_i p _
     split at h
     · cases h
-    · unfold Raster.Glyph.renderDocPage at h
-      generalize Text.ocStateFor d.limits d.doc (Filter.Budget.init d.limits) oc = q at h
-      obtain ⟨ocs, b0⟩ := q
-      cases hx : Text.extractDocPage d.limits d.doc p b0 {} (some ocs) with
+    · cases hr : Raster.Glyph.renderDocPage d.limits d.doc p zoom rot (Filter.Budget.init d.limits)
+          (oc := oc) with
       | mk r b =>
+        rw [hr] at h
         cases r with
-        | error e => simp [hx] at h
-        | ok pt =>
-          simp only [hx, Except.ok.injEq] at h
+        | error e => simp at h
+        | ok img' =>
+          simp only [Except.ok.injEq] at h
           subst h
-          exact Raster.Glyph.renderPage_size ..
+          exact Raster.Glyph.renderDocPage_size _ _ _ _ _ _ _ _ _ _ _ hr
+
+/-- A page rendered under the render work allowance: the pixels and whether the render ran to
+the end (task 13.4b). -/
+structure PartialRender where
+  /-- The rendered pixels. When `complete` is false: what was painted before the allowance
+  ran out (the groups open at that point composited), the rest of the page white. -/
+  image : Image
+  /-- `true`: the whole page was rendered (`renderPage` returns this image). `false`: the render
+  work allowance (`Limits.renderStepFactor`, `Limits.renderStepFloor`) was spent, the image is
+  incomplete (the stop reason is `limitExceeded .renderWork`). -/
+  complete : Bool
+
+/-- **Render page `i`, keeping the partial image** (task 13.4b): as `renderPage`, but a page
+whose render work allowance was spent is returned with the pixels drawn so far, marked
+incomplete (`PartialRender.complete = false`), instead of the error `limitExceeded .renderWork`.
+Every other failure is the same error as `renderPage`'s. -/
+def renderPagePartial (d : Document) (i : Nat) (zoom : Rat) (rot : Rotation := .r0)
+    (oc : Option Doc.OptionalContent.State := none) : Except Error PartialRender :=
+  match d.page i with
+  | .error e => .error e
+  | .ok p =>
+    if zoom ≤ 0 then .error (.badZoom zoom)
+    else
+      match (Raster.Glyph.renderDocPagePartial d.limits d.doc p zoom rot (Filter.Budget.init d.limits)
+          (oc := oc)).1 with
+      | .ok r => .ok ⟨r.image, !r.exceeded⟩
+      | .error e => .error (.pdf e)
+
+/-- **RGBA shape of a partial render**: `4 · w · h` bytes, complete or not. -/
+theorem renderPagePartial_size {d : Document} {i : Nat} {zoom : Rat} {rot : Rotation}
+    {oc : Option Doc.OptionalContent.State} {r : PartialRender}
+    (h : renderPagePartial d i zoom rot oc = .ok r) :
+    r.image.data.size = 4 * r.image.w * r.image.h := by
+  unfold renderPagePartial at h
+  split at h
+  · cases h
+  · rename_i p _
+    split at h
+    · cases h
+    · cases hr : Raster.Glyph.renderDocPagePartial d.limits d.doc p zoom rot
+          (Filter.Budget.init d.limits) (oc := oc) with
+      | mk r' b =>
+        rw [hr] at h
+        cases r' with
+        | error e => simp at h
+        | ok r'' =>
+          simp only [Except.ok.injEq] at h
+          subst h
+          exact Raster.Glyph.renderDocPagePartial_size _ _ _ _ _ _ _ _ _ _ _ hr
 
 /-! ## Optional content -/
 
@@ -556,14 +816,32 @@ structure OutlineItem where
 
 /-- **The document outline** in preorder with depths (`Core.Doc.Nav.outline`, rule N6):
 cycles and repeated items are cut, the walk visits each object at most once and at most
-`objectCount` items are returned (`outline_bounded`). Empty when there is none. -/
+`objectCount` items are returned (`outline_bounded`). Empty when there is none. Each item's
+target is the one the outline walk computed (`outline_eq`: the target of its dictionary;
+task 13.33, the walk shares one name-tree cache between all items). -/
 def outline (d : Document) : List OutlineItem :=
   (Doc.Nav.outline d.doc d.limits).items.map fun it =>
     { title := textString it.title, depth := it.depth
-      target := match Doc.Nav.fetchDict d.doc d.limits it.num it.gen with
-        | some nd => targetOfDict d nd
-        | Option.none => Target.ofCore it.target
+      target := Target.ofCore it.target
       count := it.count }
+
+/-- **`outline` refetches nothing**: it equals the outline whose targets are recomputed from
+each item's dictionary (`targetOfDict`), the definition before task 13.33. -/
+theorem outline_eq (d : Document) :
+    outline d = (Doc.Nav.outline d.doc d.limits).items.map fun it =>
+      { title := textString it.title, depth := it.depth
+        target := match Doc.Nav.fetchDict d.doc d.limits it.num it.gen with
+          | some nd => targetOfDict d nd
+          | Option.none => Target.ofCore it.target
+        count := it.count } := by
+  unfold outline
+  apply List.map_congr_left
+  intro it hit
+  have hok := Doc.Nav.outline_target d.doc d.limits it hit
+  cases hf : Doc.Nav.fetchDict d.doc d.limits it.num it.gen with
+  | none => rfl
+  | some nd =>
+    simp only [targetOfDict, hok nd hf]
 
 /-- **Outline work bound** (re-export of `Core.Doc.Nav.outline_items_le`). -/
 theorem outline_bounded (d : Document) : (outline d).length ≤ d.doc.file.objectCount := by
@@ -598,53 +876,125 @@ structure Annotation where
 
 /-- A string value as text. -/
 def strOf : SafePdf.PdfObject → Option String
-  | .string s => some (textString s)
+  | .string s => some (textStringOf s)
   | _ => none
 
 /-- A number as an exact rational. -/
 def ratOf (o : SafePdf.PdfObject) : Option Rat := (Doc.numOf o).map Raster.Geom.decimalToRat
 
 
+/-- The annotation of dictionary `ad` (the `/Annots` element `a`) with rectangle `r` and
+target `t`. -/
+def annotWith (d : Document) (a : SafePdf.PdfObject) (ad : SafePdf.Dict) (r : Doc.Rect)
+    (t : Target) : Annotation :=
+  let get := Doc.Nav.getL d.doc d.limits ad
+  { subtype := match get "Subtype" with
+      | .name s => String.fromUTF8? ⟨s.bytes.toArray⟩ |>.getD "?"
+      | _ => ""
+    rect := Raster.Geom.Box.ofRect r
+    contents := strOf (get "Contents")
+    name := strOf (get "NM")
+    author := strOf (get "T")
+    flags := match get "F" with
+      | .int f => f.toNat
+      | _ => 0
+    quadPoints := match get "QuadPoints" with
+      | .array xs => xs.filterMap ratOf
+      | _ => []
+    ref := match a with
+      | .ref n g => some (n, g)
+      | _ => none
+    target := t }
+
 /-- The annotation of one `/Annots` element; `none` when it is not a dictionary with a valid
 `/Rect`. -/
 def annotOf (d : Document) (a : SafePdf.PdfObject) : Option Annotation :=
-  let ref := match a with
-    | .ref n g => some (n, g)
-    | _ => none
   match Doc.Nav.res d.doc d.limits a with
   | .dict ad =>
-    let get := Doc.Nav.getL d.doc d.limits ad
-    (Doc.rectOf (get "Rect")).map fun r =>
-      { subtype := match get "Subtype" with
-          | .name s => String.fromUTF8? ⟨s.bytes.toArray⟩ |>.getD "?"
-          | _ => ""
-        rect := Raster.Geom.Box.ofRect r
-        contents := strOf (get "Contents")
-        name := strOf (get "NM")
-        author := strOf (get "T")
-        flags := match get "F" with
-          | .int f => f.toNat
-          | _ => 0
-        quadPoints := match get "QuadPoints" with
-          | .array xs => xs.filterMap ratOf
-          | _ => []
-        ref
-        target := targetOfDict d ad }
+    (Doc.rectOf (Doc.Nav.getL d.doc d.limits ad "Rect")).map fun r =>
+      annotWith d a ad r (targetOfDict d ad)
   | _ => none
 
-/-- **The annotations of page `i`** in `/Annots` order (at most `maxAnnots`): subtype,
-rectangle, contents, author, flags, quad points, object reference and link target. Lenient
-(rule N1): an entry that is not a dictionary with a valid `/Rect` is skipped. Fetches are
-bounded by `Limits`; nothing is followed or executed. For drawing them use `renderPage`
-(appearance streams). -/
-def pageAnnotations (d : Document) (i : Nat) : Except Error (List Annotation) := do
+/-- `annotOf` through the name-tree node cache `c` of the document (`annotOfC_eq`). -/
+def annotOfC (d : Document) (c : Doc.Nav.DestsCache d.doc d.limits) (a : SafePdf.PdfObject) :
+    Option Annotation × Doc.Nav.DestsCache d.doc d.limits :=
+  match Doc.Nav.res d.doc d.limits a with
+  | .dict ad =>
+    match Doc.rectOf (Doc.Nav.getL d.doc d.limits ad "Rect") with
+    | some r =>
+      match Doc.Nav.targetOfC d.doc d.limits c ad with
+      | (t, c) => (some (annotWith d a ad r (Target.ofCore t)), c)
+    | none => (none, c)
+  | _ => (none, c)
+
+/-- **`annotOfC` is `annotOf`**, for every cache. -/
+theorem annotOfC_eq (d : Document) (c : Doc.Nav.DestsCache d.doc d.limits)
+    (a : SafePdf.PdfObject) : (annotOfC d c a).1 = annotOf d a := by
+  unfold annotOfC annotOf
+  cases Doc.Nav.res d.doc d.limits a with
+  | dict ad =>
+    simp only []
+    cases Doc.rectOf (Doc.Nav.getL d.doc d.limits ad "Rect") with
+    | some r =>
+      have h := Doc.Nav.targetOfC_eq d.doc d.limits c ad
+      rcases hc : Doc.Nav.targetOfC d.doc d.limits c ad with ⟨t, c'⟩
+      rw [hc] at h
+      simp only [] at h
+      simp only [Option.map_some, targetOfDict, h]
+    | none => rfl
+  | _ => rfl
+
+/-- The document with a fresh object-stream window for one call (task 13.53,
+`Core.Doc.Doc.withWindow`): within the call, a container over its share of the document's
+cache is decoded once, not once per fetch. Equal to `d` (`Document.withWindow_eq`). -/
+def Document.withWindow (d : Document) : Document :=
+  ⟨d.limits, d.parsed, d.doc.withWindow, d.labels, by rw [Doc.Doc.withWindow_eq]; exact d.hlabels⟩
+
+/-- **A call window changes nothing** (task 13.53). -/
+theorem Document.withWindow_eq (d : Document) : d.withWindow = d := by
+  cases d
+  simp only [Document.withWindow]
+  congr 1
+  exact Doc.Doc.withWindow_eq _
+
+/-- `pageAnnotations` on a document as given (without a fresh call window). -/
+def pageAnnotationsW (d : Document) (i : Nat) : Except Error (List Annotation) := do
   let p ← d.page i
   match Doc.Nav.fetchDict d.doc d.limits p.num p.gen with
   | none => return []
   | some pd =>
     match Doc.Nav.getL d.doc d.limits pd "Annots" with
-    | .array xs => return (xs.take maxAnnots).filterMap (annotOf d)
+    | .array xs => return Doc.Nav.filterMapSt (annotOfC d) (xs.take maxAnnots) Doc.Nav.NameCache.empty []
     | _ => return []
+
+/-- **The annotations of page `i`** in `/Annots` order (at most `maxAnnots`): subtype,
+rectangle, contents, author, flags, quad points, object reference and link target. Lenient
+(rule N1): an entry that is not a dictionary with a valid `/Rect` is skipped. Fetches are
+bounded by `Limits`; nothing is followed or executed. For drawing them use `renderPage`
+(appearance streams). The targets of all annotations of the page share one name-tree node
+cache (task 13.33: `n` links to string-named destinations of a flat tree of `n` entries were
+quadratic); `pageAnnotations_eq`: the result is `filterMap annotOf`. The call runs on the
+document with a fresh object-stream window (`Document.withWindow`, task 13.53: annotations in
+containers over their share of the document's cache decoded their container once per fetch). -/
+def pageAnnotations (d : Document) (i : Nat) : Except Error (List Annotation) :=
+  pageAnnotationsW d.withWindow i
+
+/-- **`pageAnnotations` is `annotOf` on each `/Annots` element** (the definition before task
+13.33). -/
+theorem pageAnnotations_eq (d : Document) (i : Nat) :
+    pageAnnotations d i = (do
+      let p ← d.page i
+      match Doc.Nav.fetchDict d.doc d.limits p.num p.gen with
+      | none => return []
+      | some pd =>
+        match Doc.Nav.getL d.doc d.limits pd "Annots" with
+        | .array xs => return (xs.take maxAnnots).filterMap (annotOf d)
+        | _ => return []) := by
+  unfold pageAnnotations
+  rw [Document.withWindow_eq]
+  unfold pageAnnotationsW
+  simp only [Doc.Nav.filterMapSt_eq (annotOfC d) (annotOf d) (annotOfC_eq d), List.reverse_nil,
+    List.nil_append]
 
 /-- A link of a page. -/
 structure Link where
@@ -659,6 +1009,60 @@ URI actions carry their URI (shown, never followed). -/
 def pageLinks (d : Document) (i : Nat) : Except Error (List Link) := do
   let as ← pageAnnotations d i
   return (as.filter (·.subtype == "Link")).map fun a => ⟨a.rect, a.target⟩
+
+/-! ## Signatures (task 14.8) -/
+
+/-- A point in time (whole seconds since the Unix epoch, `Core.Sig.X509.Time.ofUnix`); the caller's clock
+reading for `verifySignatures`. -/
+abbrev Time := Core.Sig.X509.Time
+
+/-- The verdict for one signature field (`Core.Sig.Verify.SigVerdict`): ByteRange, coverage
+(revisions 0..i of n, the changes after signing), container, digest, signature, key match,
+chain (status, reason, path), revocation (always not checked), the claimed signing time,
+weak-algorithm warnings; `summary`/`headline`/`notes` give the honest statuses of
+`docs/signatures.md`. -/
+abbrev SigVerdict := Core.Sig.Verify.SigVerdict
+
+/-- **Verifies the signatures of a PDF** (`Core.Sig.Verify.verifySignatures`), purely:
+`anchors` are the trust-anchor certificates as DER, supplied by the shell from individual files
+or a user-set directory (task 14.22a builds the directory) and never read by the core
+(`docs/signatures.md` §Trust model), `now` is the
+time to judge certificate validity at. The file must open on the strict path (a repaired file
+has no trustworthy revision structure), else `Error.pdf`; then one verdict per signature
+field. Bounded by `limits` (field walk, DER sizes, chain length). A valid summary implies the
+ByteRange, coverage, digest, signature, key match and a trusted chain all hold
+(`verifySignatures_valid`). -/
+def verifySignatures (bytes : ByteArray) (anchors : List ByteArray) (now : Time)
+    (limits : Limits := {}) : Except Error (List SigVerdict) :=
+  (Core.Sig.Verify.verifySignatures limits bytes anchors now).mapError .pdf
+
+/-- The field name of a verdict, decoded as a PDF text string. -/
+def SigVerdict.fieldText (v : SigVerdict) : Option String := v.fieldName.map textStringOf
+
+/-- **A valid verdict, through the API**: every check passed, the coverage is that of the
+structural check `Core.Sig.Coverage.verifyCoverage` of the same bytes (theorems (1) and (2):
+`Spec.SigCoverage.verifyCoverage_sound`), and the chain is a trusted
+`Core.Sig.X509.buildChain` over the given anchors at `now` (`buildChain_trusted`). -/
+theorem verifySignatures_valid {bytes : ByteArray} {anchors : List ByteArray} {now : Time}
+    {limits : Limits} {vs : List SigVerdict} {v : SigVerdict}
+    (h : verifySignatures bytes anchors now limits = .ok vs) (hv : v ∈ vs)
+    (hval : v.summary.isValid = true) :
+    v.byteRange.isOk = true ∧ v.cms = .ok ∧ v.digest.isOk = true ∧ v.signature = .ok ∧
+      Core.Sig.Verify.essOk v.ess = true ∧ v.keyMatch = .same ∧
+      (∃ reps r cov, Core.Sig.Coverage.verifyCoverage limits bytes = .ok reps ∧ r ∈ reps ∧
+        r.result = .ok cov ∧ v.coverage = .ok cov.covered cov.sections cov.changes) ∧
+      ∃ bag signer,
+        v.chain = some (Core.Sig.X509.buildChain limits
+          (Core.Sig.X509.parseAll limits anchors) bag now signer) ∧
+        (Core.Sig.X509.buildChain limits (Core.Sig.X509.parseAll limits anchors) bag now
+          signer).status = .trusted := by
+  unfold verifySignatures at h
+  cases hc : Core.Sig.Verify.verifySignatures limits bytes anchors now with
+  | error e => rw [hc] at h; cases h
+  | ok vs' =>
+    rw [hc] at h
+    cases h
+    exact Core.Sig.Verify.verifySignatures_valid hc hv hval
 
 /-! ## Checks over a tiny embedded PDF -/
 
@@ -750,13 +1154,31 @@ private def tinyDoc (_ : Unit) : Except Error Document := openBytes (tiny ())
 #guard match tinyDoc () with
   | .ok d => match renderPage d 0 1, renderPage d 0 1 .r90 with
     | .ok a, .ok b => a.w == 200 && a.h == 100 && a.data.size == 80000 && b.w == 100 &&
-        b.h == 200 && a.data.toList.any (· < 128)
+        b.h == 200 && (byteList a.data).any (· < 128)
     | _, _ => false
   | .error _ => false
 #guard match tinyDoc () with
   | .ok d => match renderPage d 0 0 with
     | .error (.badZoom _) => true
     | _ => false
+  | .error _ => false
+-- Render work allowance (task 13.4b): with an allowance of 0 steps the page stops after its
+-- first painting item: `renderPage` is the error, `renderPagePartial` the incomplete image.
+#guard match openBytes (tiny ()) { limits := { renderStepFloor := 0, renderStepFactor := 0 } } with
+  | .ok d =>
+    (match renderPage d 0 1 with
+      | .error (.pdf (.limitExceeded .renderWork)) => true
+      | _ => false) &&
+    (match renderPagePartial d 0 1 with
+      | .ok r => !r.complete && r.image.w == 200 && r.image.h == 100 &&
+          r.image.data.size == 80000
+      | .error _ => false)
+  | .error _ => false
+-- With the default allowance the partial render is the complete one.
+#guard match tinyDoc () with
+  | .ok d => match renderPage d 0 1, renderPagePartial d 0 1 with
+    | .ok a, .ok r => r.complete && r.image.data == a.data
+    | _, _ => false
   | .error _ => false
 -- C2 on the API types: the page point (20, 50) is pixel (20, 50) at zoom 1, and back.
 #guard match tinyDoc () with
@@ -767,6 +1189,14 @@ private def tinyDoc (_ : Unit) : Except Error Document := openBytes (tiny ())
 -- Text strings.
 #guard textString [0xFE, 0xFF, 0, 0x41, 0x20, 0xAC] == "A€" && textString "abc".toUTF8.toList == "abc" &&
   textString [0xA0] == "€" && textString [0xEF, 0xBB, 0xBF, 0xC3, 0xA9] == "é"
+-- The compiled `textStringOf` agrees with `textString` (BOMs, surrogates, bad UTF-8).
+#guard textStringOfImpl ⟨#[0xFE, 0xFF, 0, 0x41, 0x20, 0xAC]⟩ == "A€"
+#guard textStringOfImpl "abc".toUTF8 == "abc"
+#guard textStringOfImpl ⟨#[0xA0]⟩ == "€"
+#guard textStringOfImpl ⟨#[0xEF, 0xBB, 0xBF, 0xC3, 0xA9]⟩ == "é"
+#guard textStringOfImpl ⟨#[0xEF, 0xBB, 0xBF, 0xFF, 0xA9]⟩ == textString [0xEF, 0xBB, 0xBF, 0xFF, 0xA9]
+#guard textStringOfImpl ⟨#[0xFE, 0xFF, 0xD8, 0x3D, 0xDE, 0x00, 0xD8, 0x00, 0x41]⟩ == textString [0xFE, 0xFF, 0xD8, 0x3D, 0xDE, 0x00, 0xD8, 0x00, 0x41]
+
 -- Strict mode refuses a damaged file (no xref at all) that the repair path opens.
 #guard match openBytes ("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" ++
     "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n").toUTF8,
@@ -775,5 +1205,13 @@ private def tinyDoc (_ : Unit) : Except Error Document := openBytes (tiny ())
     { allowRepair := false } with
   | .ok d, .error (.repairRefused _) => d.repaired
   | _, _ => false
+
+-- no signature fields: no verdicts; a file that does not open strictly: an error
+#guard match verifySignatures (tiny ()) [] (Core.Sig.X509.Time.ofUnix 0) with
+  | .ok [] => true
+  | _ => false
+#guard match verifySignatures "not a pdf".toUTF8 [] (Core.Sig.X509.Time.ofUnix 0) with
+  | .error (.pdf _) => true
+  | _ => false
 
 end SafePdf.Api

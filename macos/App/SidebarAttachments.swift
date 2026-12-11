@@ -1,6 +1,6 @@
 // SidebarAttachments.swift — the attachments panel (task 11.3d2; the Tk viewer's 9.r10 panel).
 // Plan.md §6 Phase 11 and §1 (embedded files are never executed); docs/viewer.md "Attachments
-// panel". The list comes from the in-process parse (safepdf_doc_attachments: listing decodes
+// panel". The list comes from the worker's open-time facts (safepdf_doc_attachments: listing decodes
 // nothing): name, the size known without decoding (Attach.sizeColumn) and a tooltip with the
 // description, type, dates, page and problem (Attach.tooltip). Save attachment as… (double-click,
 // Return, or the context menu) decodes the file first (safepdf_doc_attachment_bytes; an error is

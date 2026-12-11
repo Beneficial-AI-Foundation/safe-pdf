@@ -161,7 +161,7 @@ def run : IO Nat := do
   if grays i4 != [[128, 255, 0]] then
     failures := failures + 1; report s!"16-bit: {grays i4}"
   -- 5. Indexed (1-bit, lookup string red / green); index 1 then 0.
-  let idx := PdfObject.array [.name (nm "Indexed"), RGB, .int 1, .string [255, 0, 0, 0, 255, 0]]
+  let idx := PdfObject.array [.name (nm "Indexed"), RGB, .int 1, .string [255, 0, 0, 0, 255, 0].toByteArray]
   let i5 := renderImgs 2 1 {} [inlineItem (imgParams 2 1 1 idx) (bytes [0b10000000]) (mat 2 0 0 1 0 0)]
   if px i5 0 0 != (0, 255, 0) || px i5 1 0 != (255, 0, 0) then
     failures := failures + 1; report s!"indexed: {px i5 0 0} {px i5 1 0}"

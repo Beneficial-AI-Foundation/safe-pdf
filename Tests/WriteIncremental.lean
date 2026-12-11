@@ -91,7 +91,7 @@ def square (x y w h : Int) : Dict :=
     (nm "Rect", .array [.int x, .int y, .int (x + w), .int (y + h)]),
     (nm "C", .array [.int 0, .int 0, .int 1]),
     (nm "BS", .dict [(nm "W", .int 4)]),
-    (nm "Contents", .string "safe-pdf 9.5a".toUTF8.toList)]
+    (nm "Contents", .string "safe-pdf 9.5a".toUTF8)]
 
 /-- Same result: equal bodies, or an error in both. -/
 def sameResult (a b : Except Error IndirectBody) : Bool :=
@@ -274,7 +274,7 @@ def square2 (x y w h : Int) : Dict :=
   [(nm "Type", .name (nm "Annot")), (nm "Subtype", .name (nm "Square")),
     (nm "Rect", .array [.int x, .int y, .int (x + w), .int (y + h)]),
     (nm "C", .array [.int 1, .int 0, .int 0]),
-    (nm "Contents", .string "safe-pdf 9.5g".toUTF8.toList)]
+    (nm "Contents", .string "safe-pdf 9.5g".toUTF8)]
 
 /-- The page plan's annotation references after `n` old ones. -/
 def lastRefs (d : Open.OpenDoc) (lim : Limits) (pg : Doc.Page) (k : Nat) :

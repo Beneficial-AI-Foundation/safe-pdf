@@ -189,6 +189,25 @@ struct MenuStats {
         for m in menus {
             while let last = m.items.last, last.isSeparatorItem { m.removeItem(last) }
         }
+        // Task 14.10b (Signatures.swift): the signatures' details and the trust anchors, at the
+        // end of File. The anchors' items work without a document (target TrustAnchorsMenu);
+        // Signatures… goes up the responder chain to the document window.
+        if let file = menus.first(where: { $0.title == "File" }) ?? menus.first {
+            file.addItem(.separator())
+            let details = NSMenuItem(title: "Signatures…",
+                                     action: #selector(SignaturesCommandTarget.showSignatures(_:)),
+                                     keyEquivalent: "")
+            file.addItem(details)
+            let choose = NSMenuItem(title: "Trust Anchors…", action: #selector(TrustAnchorsMenu.chooseAnchors(_:)),
+                                    keyEquivalent: "")
+            choose.target = TrustAnchorsMenu.shared
+            file.addItem(choose)
+            let clear = NSMenuItem(title: "Clear Trust Anchors", action: #selector(TrustAnchorsMenu.clearAnchors(_:)),
+                                   keyEquivalent: "")
+            clear.target = TrustAnchorsMenu.shared
+            file.addItem(clear)
+            stats.items += 3
+        }
         // Native full screen (task 11.3d2; the standard ⌃⌘F entry at the end of View).
         if let view = menus.first(where: { $0.title == "View" }) {
             view.addItem(.separator())

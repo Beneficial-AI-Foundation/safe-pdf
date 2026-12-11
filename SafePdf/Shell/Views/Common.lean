@@ -34,6 +34,12 @@ structure Config where
   /-- Substitute fonts for non-embedded fonts, read once at startup for the views that ask
   (`View.fonts`; `Fonts.substFontsApp`). -/
   subst : SafePdf.Core.Raster.Subst.SubstFonts := {}
+  /-- Trust-anchor files for the `signatures` view (`--anchor=FILE`, repeatable, in order;
+  each read through its command-line grant, task 14.12b). -/
+  anchors : List String := []
+  /-- Trust-anchor folders for the `signatures` view (`--anchor-dir=DIR`, repeatable, in order;
+  the certificate files directly inside, task 14.22a, `Signatures.loadAnchors`). -/
+  anchorDirs : List String := []
 
 /-- Everything the inspector knows about one input file when it runs a view. -/
 structure Input where
@@ -77,6 +83,7 @@ def renderLimitKind : LimitKind → String
   | .fontGlyphs => "glyphs per font program"
   | .fontSubrs => "subroutine index per font program"
   | .fontDicts => "Font DICTs per CFF font program"
+  | .renderWork => "render work per page"
 
 /-- Human-readable rendering of a core `Error`. -/
 def renderError : Error → String

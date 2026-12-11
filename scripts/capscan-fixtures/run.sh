@@ -5,7 +5,7 @@
 #
 # Compiles the fixture modules under scripts/capscan-fixtures/CapscanFixture/ (they import only
 # Init/Std, a few seconds) into a temporary directory with `lean -o`, then runs the real scan
-# (scripts/capscan.lean: environment import, graph extraction, check) on them as executables of a
+# (scripts/envscan.lean --caps: environment import, graph extraction, check) on them as executables of a
 # fixture project whose interpreter is CapscanFixture.Run, and checks each verdict:
 #   clean     main reaches files/clock only through Run; refs and tasks  -> pass
 #   bad-fs    IO.FS.readFile in a partial def outside Run                 -> fail
@@ -37,7 +37,7 @@ status=0
 expect() {
   local name="$1" want="$2"; shift 2
   local got=0
-  out="$(lean --run scripts/capscan.lean "${common[@]}" "$@" 2>&1)" || got=$?
+  out="$(lean --run scripts/envscan.lean --caps "${common[@]}" "$@" 2>&1)" || got=$?
   if [ "$quiet" = 0 ] || [ "$got" != "$want" ]; then printf '%s\n' "$out" | sed 's/^/    /'; fi
   if [ "$got" = "$want" ]; then
     echo "[ok] $name: exit $got as expected"

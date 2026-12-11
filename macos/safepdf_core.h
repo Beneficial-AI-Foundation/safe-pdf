@@ -14,10 +14,17 @@
  * Documents
  *   safepdf_doc_open_file reads the file through the capped read (task 12.1: at most
  *   Limits.maxInputBytes + 1 bytes through a handle); safepdf_doc_open_bytes takes a caller
- *   buffer (copied; the caller keeps its buffer). Both parse the document in this process (page
- *   count and sizes are answered synchronously from that parse) and start the document's
- *   worker session: one confined `worker` process per document, spawned on the first request,
- *   sent the bytes (never the path).
+ *   buffer (copied; the caller keeps its buffer). Neither parses the document in this process
+ *   (task 13.15: one parse per open, in the worker). Both start the document's worker session —
+ *   one confined `worker` process per document, sent the bytes (never the path) — and BLOCK the
+ *   calling thread until the worker has answered `info` (page count, repaired, encrypted) and
+ *   `docFacts` (per page the CropBox, /Rotate and label; open settings; layers; attachments;
+ *   protection; the saved marks), each within the deadline: a document that does not open fails
+ *   with the worker's message, a stalled worker with "the document took too long (…)". Every
+ *   synchronous accessor (page count, sizes, geometry, flags, open settings, thumbnails, the
+ *   layers toggle) is answered from those open-time facts. safepdf_doc_open_file_async does the
+ *   same open on a global dispatch queue and calls back on the caller's queue (a GUI opens off
+ *   its main thread with it).
  *   safepdf_doc_page_geom gives each page's CropBox as exact rationals and its /Rotate, in the
  *   safepdf_page_geom of safepdf_view.h (included here), ready for safepdf_view_layout.
  *
@@ -29,7 +36,7 @@
  * Reference counting
  *   An open returns a document with one reference. safepdf_doc_retain adds one,
  *   safepdf_doc_release drops one. The LAST release closes the document: queued requests are
- *   cancelled, a request in flight is stopped (its worker is killed), in-process requests that
+ *   cancelled, a request in flight is stopped (its worker is killed), fact requests that
  *   have not started are cancelled — and release BLOCKS until every outstanding request's
  *   callback has been enqueued on its queue (it does not wait for the callbacks to run, so it
  *   may be called from a callback's own queue). Then the handle is freed. A callback never
@@ -46,10 +53,10 @@
  *   passed through untouched. A call with a NULL document, queue or callback returns 0 and
  *   never calls back.
  *
- *   Where they run: render, page index, links and outline go to the worker (priorities,
- *   cancel, deadline). The worker protocol has no request for page labels, attachments or the
- *   layers configuration, so those (and an attachment's bytes) are computed from the
- *   in-process parse on a Lean task, as the Tk viewer does; their priority is ignored.
+ *   Where they run: render, page index, links, outline, an attachment's bytes and the
+ *   signature verification go to the worker (priorities, cancel, deadline). Page labels, the attachments list and the layers
+ *   panel are answered from the open-time facts on a Lean task (task 13.15); their priority is
+ *   ignored.
  *
  * Priorities (worker requests): 0 most urgent (the current page or spread, the outline),
  *   1 other visible pages and the prefetch, 2 thumbnails; oldest first among equals.
@@ -87,8 +94,12 @@
  *   and may call the API again (e.g. submit the next request).
  *
  * Tests only
- *   safepdf_open_options.test_stall_ms and safepdf_test_render_sync exist for
- *   macos/tests/core_test.c; an application never calls them.
+ *   safepdf_open_options.test_stall_ms, .test_stall_on, .test_zero_render_work and
+ *   safepdf_test_render_sync exist for macos/tests; an application never sets or calls them.
+ *   An open with NULL options also reads SAFEPDF_TEST_WORKER_STALL_MS,
+ *   SAFEPDF_TEST_WORKER_STALL_ON, SAFEPDF_TEST_DEADLINE_MS and SAFEPDF_TEST_ZERO_RENDER_WORK from
+ *   the environment (scripts/macos-smoke.sh's stalled-open, stalled-save and stopped-page
+ *   sessions of the app); each only slows the worker down or stops it sooner.
  */
 #ifndef SAFEPDF_CORE_H
 #define SAFEPDF_CORE_H
@@ -106,12 +117,16 @@ extern "C" {
 /* ----------------------------------------------------------------- common */
 
 /** A rendered page: `height` rows of `stride` bytes, each pixel R, G, B, A (A = 255;
-    white background), rows from the top. */
+    white background), rows from the top. `partial` (task 13.32): the worker spent the render
+    work allowance and stopped the page — the pixels are those painted until then; show them
+    with "page drawn partly: render work limit reached" and do not render the same page at the
+    same zoom again. */
 typedef struct {
     uint8_t *rgba;
     size_t width;
     size_t height;
     size_t stride;
+    bool partial;
 } safepdf_image;
 
 /** Initialise the Lean runtime and the core's modules. 0 on success. Idempotent. */
@@ -153,8 +168,16 @@ typedef struct {
     uint32_t deadline_ms;
     /** Nonzero: strict mode, the repair path never runs (task 12.1). */
     int strict;
-    /** TESTS ONLY: the worker sleeps this many ms before each render (0: off). */
+    /** TESTS ONLY: the worker sleeps this many ms before each request named by
+        `test_stall_on` (0: off). */
     uint32_t test_stall_ms;
+    /** TESTS ONLY: the requests the stall applies to, comma-separated worker request names
+        (e.g. "openDoc", "docFacts", "saveBuild", "strictCheck", "preview"); NULL or "": the
+        worker hook's default (render). */
+    const char *test_stall_on;
+    /** TESTS ONLY: nonzero starts the worker with a render work allowance of zero, so every
+        page with content is drawn partly (safepdf_image.partial). */
+    int test_zero_render_work;
 } safepdf_open_options;
 
 /** Set the default worker executable for later opens (copied; NULL clears). 0 on success. */
@@ -167,6 +190,17 @@ safepdf_document *safepdf_doc_open_file(const char *path, const safepdf_open_opt
 /** Open a PDF from `len` bytes at `bytes` (copied). NULL on failure, `*error` set. */
 safepdf_document *safepdf_doc_open_bytes(const uint8_t *bytes, size_t len,
                                          const safepdf_open_options *opts, char **error);
+
+/** The callback of safepdf_doc_open_file_async: the document (one reference, owned by the
+    callback) or NULL with `error` (borrowed: valid only during the callback). */
+typedef void (*safepdf_open_fn)(void *context, safepdf_document *doc, const char *error);
+
+/** safepdf_doc_open_file on a global dispatch queue (task 13.15): returns at once and calls
+    `fn` EXACTLY ONCE on `queue` with the outcome. `path` and `opts` (and its strings) are
+    copied. 0 when submitted; -1 (and no callback) for a NULL path, queue or callback or when
+    out of memory. */
+int safepdf_doc_open_file_async(const char *path, const safepdf_open_options *opts,
+                                dispatch_queue_t queue, safepdf_open_fn fn, void *context);
 
 /** Add a reference; returns `doc`. NULL is allowed. */
 safepdf_document *safepdf_doc_retain(safepdf_document *doc);
@@ -233,8 +267,8 @@ typedef struct {
     size_t note_count;
 } safepdf_open_settings;
 
-/** The open settings of `doc` (synchronous, from the in-process parse; a few dictionary
-    lookups). 0 on success (free with safepdf_free_open_settings), -1 on failure (`*out`
+/** The open settings of `doc` (synchronous, from the open-time facts). 0 on success (free
+    with safepdf_free_open_settings), -1 on failure (`*out`
     zeroed). */
 int safepdf_doc_open_settings(const safepdf_document *doc, safepdf_open_settings *out);
 void safepdf_free_open_settings(safepdf_open_settings *s);
@@ -373,9 +407,14 @@ typedef struct {
 } safepdf_bytes;
 
 /** A copy of the bytes the document was opened from (the capped read's, or the buffer given to
-    safepdf_doc_open_bytes; task 11.3e1: the GUI creates the marks store from them, see
-    safepdf_marks.h). NULL when `doc` is NULL or out of memory; free with safepdf_free_bytes. */
+    safepdf_doc_open_bytes). NULL when `doc` is NULL or out of memory; free with
+    safepdf_free_bytes. (Task 13.15: the marks store is created from the document itself,
+    safepdf_marks_create_doc, not from a copy.) */
 safepdf_bytes *safepdf_doc_bytes(const safepdf_document *doc);
+
+/** The number of bytes the document was opened from (0 for NULL): the changed-on-disk check
+    reads at most one byte more. */
+size_t safepdf_doc_byte_count(const safepdf_document *doc);
 
 /** A row of the layers panel (the Tk viewer's `Sidebar.layerRows`). */
 typedef struct {
@@ -397,6 +436,92 @@ typedef struct {
     char *strings_;
 } safepdf_layers;
 
+/* ----------------------------------------------------------------- v2: signatures (14.10b) */
+
+/* The signature badge and details panel (task 14.10b; SafePdf/Shell/Ffi/Sigs.lean,
+ * docs/signatures.md). safepdf_doc_verify_sigs asks the document's worker to verify every
+ * signature field (the worker's `verifySigs`, task 14.9) with the trust anchors the user chose
+ * and the time the app passes (its clock, as data: the worker reads no store, environment or
+ * clock). Every text below is made in Lean from the worker's answer (the core's summary,
+ * headline and notes; the inspector's per-check words), so the app shows the Tk viewer's
+ * vocabulary; the app only lays the strings out.
+ *
+ * Outcome: the callback gets SAFEPDF_STATUS_OK with a safepdf_sig_list in every case but a
+ * closed document (CANCELLED) — a file that does not open strictly, anchors beyond the limits,
+ * a worker that stopped or missed the deadline all arrive as state NOT_VERIFIED / FAILED with
+ * badge NOT_VERIFIED and the reason in `why`: "not verified (why)", never an earlier verdict.
+ *
+ * Caps: at most SAFEPDF_SIGS_MAX signatures (`total` is the document's count; the badge is
+ * computed over all of them), at most SAFEPDF_SIG_LINES_MAX lines each, every string at most
+ * 2048 bytes (cut with "…"). */
+
+/** The badge (Sigs.Badge; the codes are also the severity — the ranking both shells share,
+    SafePdf/Shell/SigBadge.lean, task 14.21 — and the document's badge is the worst
+    signature's). */
+typedef enum {
+    SAFEPDF_SIG_BADGE_NONE = 0,         /**< no signature field: show no badge */
+    SAFEPDF_SIG_BADGE_VALID = 1,        /**< every signature valid, covering the whole document */
+    SAFEPDF_SIG_BADGE_CHANGED = 2,      /**< valid, but the document changed after signing
+                                             (objects, trailer entries, undisplayed bytes) */
+    SAFEPDF_SIG_BADGE_UNSUPPORTED = 3,  /**< a format, algorithm or limit not checked (the
+                                             headline says "unsupported: ...") */
+    SAFEPDF_SIG_BADGE_NOT_TRUSTED = 4,  /**< signer not trusted (no supplied anchor reached) */
+    SAFEPDF_SIG_BADGE_NOT_VERIFIED = 5, /**< not verified (no verdict, the request failed) */
+    SAFEPDF_SIG_BADGE_INVALID = 6       /**< a check failed */
+} safepdf_sig_badge;
+
+/** What the verification gave. */
+typedef enum {
+    SAFEPDF_SIGS_VERDICTS = 0,     /**< one verdict per signature field (possibly none) */
+    SAFEPDF_SIGS_NOT_VERIFIED = 1, /**< no verdict: the file does not open strictly (`why`) */
+    SAFEPDF_SIGS_FAILED = 2        /**< the request failed (`why`: deadline, stopped worker,
+                                        anchors beyond the limits) */
+} safepdf_sigs_state;
+
+enum {
+    SAFEPDF_SIGS_MAX = 64,       /**< signatures delivered at most */
+    SAFEPDF_SIG_LINES_MAX = 128  /**< detail lines per signature at most */
+};
+
+/** A detail line: a label ("coverage", "digest", "path", "note", ...) and its value. */
+typedef struct {
+    const char *label;
+    const char *value;
+} safepdf_sig_line;
+
+/** One signature field's verdict, as shown. */
+typedef struct {
+    safepdf_sig_badge badge;   /**< this signature's class */
+    int has_page;
+    size_t page;               /**< 0-based page of its widget */
+    const char *field;         /**< the field's name ("(no name)" without /T) */
+    const char *signer;        /**< display name (the certificate's CN, else its subject; "") */
+    const char *summary;       /**< the core's summary ("valid, covers the whole document") */
+    const char *headline;      /**< the summary and "; revocation not checked" */
+    const char *signing_time;  /**< the signer's claimed time, readable ("" when none; NOT
+                                    verified: say so wherever it is shown) */
+    const safepdf_sig_line *lines; /**< the details panel's lines, in order */
+    size_t line_count;
+} safepdf_sig;
+
+/** The outcome of a verification. */
+typedef struct {
+    safepdf_sigs_state state;
+    safepdf_sig_badge badge;   /**< the document's badge (NONE: show none) */
+    const char *badge_text;    /**< "signature valid", "valid, 2 objects changed after signing",
+                                    "signature unsupported", "2 signatures: signer not trusted",
+                                    "signatures not verified";
+                                    "" for NONE */
+    const char *why;           /**< NOT_VERIFIED / FAILED: the reason; "" otherwise */
+    const char *detail;        /**< the badge's tooltip: "not verified (why)", or one line per
+                                    signature "FIELD: HEADLINE" */
+    size_t total;              /**< signature fields in the document (count < total: capped) */
+    safepdf_sig *sigs;
+    size_t count;
+    safepdf_sig_line *lines_;  /**< internal: the line storage */
+    char *strings_;            /**< internal: the string storage */
+} safepdf_sig_list;
+
 /* ----------------------------------------------------------------- v2: callbacks */
 
 typedef void (*safepdf_render_fn)(void *context, safepdf_request_id id, safepdf_status status,
@@ -417,6 +542,8 @@ typedef void (*safepdf_bytes_fn)(void *context, safepdf_request_id id, safepdf_s
                                  const char *error, safepdf_bytes *bytes);
 typedef void (*safepdf_layers_fn)(void *context, safepdf_request_id id, safepdf_status status,
                                   const char *error, safepdf_layers *layers);
+typedef void (*safepdf_sigs_fn)(void *context, safepdf_request_id id, safepdf_status status,
+                                const char *error, safepdf_sig_list *sigs);
 
 /* ----------------------------------------------------------------- v2: requests */
 
@@ -444,23 +571,37 @@ safepdf_request_id safepdf_doc_outline(safepdf_document *doc, int priority,
                                        dispatch_queue_t queue, safepdf_outline_fn fn,
                                        void *context);
 
-/** The page labels. In process. */
+/** The page labels. From the open-time facts. */
 safepdf_request_id safepdf_doc_page_labels(safepdf_document *doc, dispatch_queue_t queue,
                                            safepdf_labels_fn fn, void *context);
 
-/** The attachments (listed, none decoded). In process. */
+/** The attachments (listed, none decoded). From the open-time facts. */
 safepdf_request_id safepdf_doc_attachments(safepdf_document *doc, dispatch_queue_t queue,
                                            safepdf_attachments_fn fn, void *context);
 
-/** The decoded bytes of attachment `index` (of safepdf_doc_attachments' list). In process
-    (the worker protocol has no such request). */
+/** The decoded bytes of attachment `index` (of safepdf_doc_attachments' list). Worker
+    (`attachment`, task 13.15). */
 safepdf_request_id safepdf_doc_attachment_bytes(safepdf_document *doc, size_t index,
                                                 dispatch_queue_t queue, safepdf_bytes_fn fn,
                                                 void *context);
 
-/** The layers panel (optional content groups) and the default layers state. In process. */
+/** The layers panel (optional content groups) and the default layers state. From the
+    open-time facts. */
 safepdf_request_id safepdf_doc_layers(safepdf_document *doc, dispatch_queue_t queue,
                                       safepdf_layers_fn fn, void *context);
+
+/** Verify the document's signatures in its worker (task 14.10b). `anchors` (`anchor_count`
+    buffers; NULL with 0: none) are the trust-anchor files the user chose, each DER or PEM (one
+    or more CERTIFICATE blocks), copied during the call; no bundled list, no system store.
+    `now` is the time to judge certificate validity at, in seconds since the Unix epoch (the
+    app's clock, passed as data). Worker, priority 1 (after the current page); cancel and the
+    deadline as for every worker request. The callback gets OK with the outcome (see
+    "v2: signatures" above: a failure is a NOT_VERIFIED badge with its reason), CANCELLED when
+    the document was closed, ERROR only for an internal error. */
+safepdf_request_id safepdf_doc_verify_sigs(safepdf_document *doc, const safepdf_bytes *anchors,
+                                           size_t anchor_count, int64_t now,
+                                           dispatch_queue_t queue, safepdf_sigs_fn fn,
+                                           void *context);
 
 /** Cancel request `id` (see the header comment). */
 void safepdf_doc_cancel(safepdf_document *doc, safepdf_request_id id);
@@ -578,12 +719,53 @@ char *safepdf_action_describe(const safepdf_action *a, const char *const *labels
     blanked; `path` NULL: no document. Never the document's /Title. malloc'd. */
 char *safepdf_identity_line(const char *path, bool in_memory);
 
+/* ----------------------------------------------------------------- trust anchors (14.22b) */
+
+/* The app reads its anchor files and folders itself (and records each read in Files Touched);
+   what it keeps follows the inspector's and the Tk viewer's rules (task 14.22a,
+   Views.Signatures.loadAnchors), decided in Lean (SafePdf/Shell/Ffi/Sigs.lean). */
+
+/** The entries of an anchor folder to read, in order (Sigs.anchorOrder = anchorNames): the
+    indices into `names` (`n` file names, as listed) of those named *.der, *.cer, *.crt or *.pem
+    (any case), sorted by name. `order` is caller storage for `n` indices; `*count` gets how
+    many were written. 0 on success. */
+int safepdf_anchor_names(const char *const *names, size_t n, size_t *order, size_t *count);
+
+/** A set of trust anchors being collected (Views.Signatures.AnchorSet): at most
+    `maxSigAnchors` certificates of at most `maxSigAnchorBytes` bytes in all (Sigs.anchorSet_ok:
+    a verification is never refused for them). Main thread only. */
+typedef struct safepdf_anchor_set safepdf_anchor_set;
+
+/** An empty set (NULL when the core is not initialised or out of memory). */
+safepdf_anchor_set *safepdf_anchor_set_new(void);
+/** Add the bytes of the anchor file `source` (a path, for the notes): its certificates (PEM
+    blocks, or the bytes as DER) as far as they fit; past the limit the set is full and a note
+    says so. 0 on success. */
+int safepdf_anchor_set_add(safepdf_anchor_set *s, const char *source, const uint8_t *bytes,
+                           size_t len);
+/** Note that `source` could not be read (`why`). 0 on success. */
+int safepdf_anchor_set_skip(safepdf_anchor_set *s, const char *source, const char *why);
+/** Whether the set is full: no further anchor file should be read. */
+bool safepdf_anchor_set_full(const safepdf_anchor_set *s);
+/** The set's certificates (DER), in order, for safepdf_doc_verify_sigs: `*certs` gets a
+    malloc'd array of `*count` buffers (NULL with 0 when empty), freed with
+    safepdf_free_anchor_certs. 0 on success. */
+int safepdf_anchor_set_certs(const safepdf_anchor_set *s, safepdf_bytes **certs, size_t *count);
+/** The set's notes ("SOURCE: why", one per line; "" when none). malloc'd. */
+char *safepdf_anchor_set_notes(const safepdf_anchor_set *s);
+/** Free a set. NULL is allowed. */
+void safepdf_free_anchor_set(safepdf_anchor_set *s);
+/** Free the certificates of safepdf_anchor_set_certs. NULL is allowed. */
+void safepdf_free_anchor_certs(safepdf_bytes *certs, size_t count);
+
 /* ----------------------------------------------------------------- tests only */
 
-/** TESTS ONLY (macos/tests/core_test.c): renders `page` IN THIS PROCESS, on the calling thread
-    (blocks), with the call the worker answers safepdf_doc_render with (same zoom, extra
-    rotation, default layers state, substitute fonts), so a test can compare the two byte for
-    byte. Returns an image to free with safepdf_free_image, or NULL with `*error` set. */
+/** TESTS ONLY (macos/tests/core_test.c): parses the document's bytes and renders `page` IN THIS
+    PROCESS, on the calling thread (blocks), with the call the worker answers safepdf_doc_render
+    with (same zoom, extra rotation, default layers state, substitute fonts), so a test can
+    compare the two byte for byte. The only in-process parse left (task 13.15); an application
+    never calls it. Returns an image to free with safepdf_free_image, or NULL with `*error`
+    set. */
 safepdf_image *safepdf_test_render_sync(safepdf_document *doc, size_t page, uint32_t zoom_num,
                                         uint32_t zoom_den, unsigned rotation, char **error);
 
@@ -598,6 +780,7 @@ void safepdf_free_labels(safepdf_label_list *labels);
 void safepdf_free_attachments(safepdf_attachment_list *attachments);
 void safepdf_free_bytes(safepdf_bytes *bytes);
 void safepdf_free_layers(safepdf_layers *layers);
+void safepdf_free_sigs(safepdf_sig_list *sigs);
 /** Free the arrays of a layers state in caller storage and zero it. NULL is allowed. */
 void safepdf_free_layers_state(safepdf_layers_state *state);
 

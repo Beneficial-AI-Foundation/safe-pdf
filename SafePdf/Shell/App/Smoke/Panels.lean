@@ -712,7 +712,7 @@ def smokeUndo (st : IO.Ref State) (dir : String) : IO Unit := do
   undoKey
   syncMenus st
   let s2 ← st.get
-  out := out.push s!"saved-undo: {← count} {s2.marks.dirty} {← k.star} {← shade} {← k.menuState .save} {(sid.bind s2.marks.find?).isSome} {s2.view.isNone}"
+  out := out.push s!"saved-undo: {← count} {s2.marks.dirty} {← k.star} {← shade} {← k.menuState .save} {(sid.bind s2.marks.find?).isSome} {!s2.previewing}"
   -- 7. Recoloured green and saved: the file holds both marks, the highlight green.
   clicks 1
   discard <| run [".menubar.edit.hl", "invoke", Marks.Color.green.label]
@@ -878,6 +878,22 @@ def smokeTint (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run ["set", "::safepdf::query", "safe"]
   sendEvent ".find.e" "<Key-Return>"
   discard <| run ["update"]
+  -- Task 13.68: wait by condition (at most 5 s times `SAFEPDF_TIME_SCALE`) until the search
+  -- status shows and no render, poll, deferred resize (the find bar's `<Configure>`, 100 ms
+  -- later) or redraw of the page is pending, three checks 10 ms apart in a row; a redraw that
+  -- lands meanwhile (late under load) must keep the search result in the status line.
+  let scale ← smokeTimeScale
+  let mut calm := 0
+  for _ in [0:500 * scale] do
+    discard <| run ["update"]
+    let s ← st.get
+    let shown := ((← run [".status", "cget", "-text"]).splitOn "hit ").length > 1
+    let resizing := (← Run.Tk.eval "expr {![catch {after info $::safepdf::resizeId}]}") == "1"
+    calm := if shown && !resizing && s.jobs.isEmpty && !s.renderQueued && !s.pollQueued
+      then calm + 1 else 0
+    if calm ≥ 3 then break
+    IO.sleep 10
+  out := out.push s!"hit-settled: {decide (calm ≥ 3)} canvas={(← st.get).canvasW}x{(← st.get).canvasH}"
   out := out.push s!"hit: kind={← kindOf "hit"} items={← tagCount "hit"} photos={← tintImages} status={← run [".status", "cget", "-text"]}"
   out := out.push s!"hit-ink: {← probe inkPt}"
   out := out.push s!"hit-paper: {← probe (centre other)}"

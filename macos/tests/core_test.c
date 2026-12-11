@@ -8,6 +8,17 @@
  * Headless: no window, no AppKit. Every callback runs on a private serial dispatch queue and
  * signals a semaphore the main thread waits on (with a timeout, so a lost callback fails the
  * test instead of hanging it). Exit status 0 iff every check passed.
+ *
+ * Task 13.15: an open parses only in the worker; test_stalled_open checks that a worker
+ * stalled in its open or its facts fails the open at the deadline (synchronously and through
+ * safepdf_doc_open_file_async, which returns at once). The stalls use the worker hook's request
+ * names (`--test-stall-ms` with the request kinds of task 13.14a: openDoc, docFacts). Task
+ * 13.32: test_partial renders with a zero render work allowance (safepdf_image.partial).
+ * Task 14.10b: test_sigs verifies the signature fixtures (Tests/golden/sig,
+ * Tests/fixtures-sig-verify, Tests/adversarial/sig-*, found next to GOLDEN_DIR) through
+ * safepdf_doc_verify_sigs: the badge, its text and the details for valid, changed, untrusted,
+ * invalid and unverifiable files, anchors as DER and as PEM, none, too many, and a release
+ * with the verification still queued; task 14.21 adds an unsupported signature (its own class).
  */
 #include "../safepdf_core.h"
 
@@ -88,6 +99,7 @@ static void on_labels(void *c, safepdf_request_id i, safepdf_status s, const cha
 static void on_atts(void *c, safepdf_request_id i, safepdf_status s, const char *e, safepdf_attachment_list *x) { got(c, i, s, e, x); }
 static void on_bytes(void *c, safepdf_request_id i, safepdf_status s, const char *e, safepdf_bytes *x) { got(c, i, s, e, x); }
 static void on_layers(void *c, safepdf_request_id i, safepdf_status s, const char *e, safepdf_layers *x) { got(c, i, s, e, x); }
+static void on_sigs(void *c, safepdf_request_id i, safepdf_status s, const char *e, safepdf_sig_list *x) { got(c, i, s, e, x); }
 
 /* Waits for the callback (at most `ms`); 0 when it came. */
 static int wait_for(reply *r, long ms) {
@@ -521,6 +533,87 @@ static void test_deadline(void) {
     safepdf_doc_release(d);
 }
 
+/* ---- task 13.15: a stalled open fails at the deadline; the asynchronous open returns at once ---- */
+typedef struct {
+    dispatch_semaphore_t done;
+    safepdf_document *doc;
+    char error[512];
+    int calls;
+} opened;
+
+static void on_open(void *ctx, safepdf_document *doc, const char *err) {
+    opened *o = ctx;
+    o->doc = doc;
+    o->calls++;
+    if (err) snprintf(o->error, sizeof o->error, "%s", err);
+    dispatch_semaphore_signal(o->done);
+}
+
+static void test_stalled_open(void) {
+    char *p = path_of("text/latin.pdf");
+    const char *kinds[] = { "openDoc", "docFacts" };
+    for (size_t k = 0; k < 2; k++) {
+        safepdf_open_options o = { .deadline_ms = 1000, .test_stall_ms = 6000,
+                                   .test_stall_on = kinds[k] };
+        char *err = NULL;
+        double t0 = now_ms();
+        safepdf_document *d = safepdf_doc_open_file(p, &o, &err);
+        double dt = now_ms() - t0;
+        CHECK(d == NULL && err && strstr(err, "too long"), "open stalled in %s -> error (%s)",
+              kinds[k], err ? err : "");
+        CHECK(dt < 5000, "the open stalled in %s ended at the deadline (%.0f ms)", kinds[k], dt);
+        printf("stalled open (%s): %.0f ms: \"%s\"\n", kinds[k], dt, err ? err : "");
+        safepdf_doc_release(d);
+        free(err);
+    }
+    /* The asynchronous open: returns at once, calls back exactly once with the error. */
+    safepdf_open_options o = { .deadline_ms = 1000, .test_stall_ms = 6000, .test_stall_on = "docFacts" };
+    opened a = { .done = dispatch_semaphore_create(0) };
+    double t0 = now_ms();
+    CHECK(safepdf_doc_open_file_async(p, &o, q, on_open, &a) == 0, "async open submitted");
+    double dt = now_ms() - t0;
+    CHECK(dt < 200, "the asynchronous open returned at once (%.0f ms)", dt);
+    CHECK(dispatch_semaphore_wait(a.done, dispatch_time(DISPATCH_TIME_NOW, 30000000000L)) == 0,
+          "async open called back");
+    CHECK(a.calls == 1 && a.doc == NULL && strstr(a.error, "too long"), "async stalled open -> error (%s)",
+          a.error);
+    /* ... and opens a good file. */
+    opened b = { .done = dispatch_semaphore_create(0) };
+    CHECK(safepdf_doc_open_file_async(p, NULL, q, on_open, &b) == 0, "async open submitted");
+    CHECK(dispatch_semaphore_wait(b.done, dispatch_time(DISPATCH_TIME_NOW, 30000000000L)) == 0 &&
+              b.doc != NULL && safepdf_doc_page_count(b.doc) >= 1,
+          "async open of latin.pdf (%s)", b.error);
+    safepdf_doc_release(b.doc);
+    CHECK(safepdf_doc_open_file_async(NULL, NULL, q, on_open, &b) == -1, "async open without a path");
+    free(p);
+}
+
+/* ---- task 13.32: a page stopped by the render work allowance is delivered as partial ---- */
+static void test_partial(void) {
+    safepdf_open_options zero = { .test_zero_render_work = 1 };
+    safepdf_document *d = open_golden("text/latin.pdf", &zero);
+    CHECK(d != NULL, "open with a zero render work allowance");
+    if (!d) return;
+    reply r;
+    reply_init(&r);
+    safepdf_doc_render(d, 0, 1, 2, 0, NULL, 0, q, on_image, &r);
+    CHECK(wait_for(&r, 30000) == 0 && r.status == SAFEPDF_STATUS_OK, "partial render delivered (%s)", r.error);
+    safepdf_image *img = r.result;
+    CHECK(img && img->partial, "the page is marked partial");
+    safepdf_free_image(img);
+    safepdf_doc_release(d);
+    d = open_golden("text/latin.pdf", NULL);
+    if (!d) { CHECK(0, "open"); return; }
+    reply_init(&r);
+    safepdf_doc_render(d, 0, 1, 2, 0, NULL, 0, q, on_image, &r);
+    CHECK(wait_for(&r, 30000) == 0 && r.status == SAFEPDF_STATUS_OK, "render delivered (%s)", r.error);
+    img = r.result;
+    CHECK(img && !img->partial, "a complete page is not marked partial");
+    safepdf_free_image(img);
+    printf("partial: a zero allowance stops latin.pdf page 1; the default allowance does not\n");
+    safepdf_doc_release(d);
+}
+
 /* ---- the API from a callback (a GCD thread the runtime has not seen) ---- */
 typedef struct { safepdf_document *d; reply inner; dispatch_semaphore_t done; } chain;
 
@@ -577,6 +670,7 @@ static void test_errors(void) {
     p = path_of("text/latin.pdf");
     d = safepdf_doc_open_file(p, NULL, &err);
     CHECK(d != NULL, "open_file latin.pdf (%s)", err ? err : "");
+    CHECK(d && safepdf_doc_byte_count(d) > 0, "byte count");
     safepdf_doc_release(d);
     free(err);
     err = NULL;
@@ -746,6 +840,314 @@ static void test_sidebar(void) {
     }
 }
 
+/* ---- signatures (task 14.10b): the badge and the details through the worker ---- */
+
+/* 2026-12-05 12:00:00Z: inside every fixture certificate's validity
+   (scripts/differential-signatures.sh). */
+static const int64_t sig_now = 1796472000;
+
+/* A PEM text (one CERTIFICATE block, 64-column base64) of `der`; malloc'd. */
+static char *pem_of(const uint8_t *der, size_t n) {
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t cap = 64 + (n / 3 + 1) * 4 + n / 48 + 64;
+    char *out = malloc(cap);
+    size_t o = (size_t)snprintf(out, cap, "-----BEGIN CERTIFICATE-----\n");
+    size_t col = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)der[i] << 16 | (i + 1 < n ? (uint32_t)der[i + 1] << 8 : 0) |
+                     (i + 2 < n ? der[i + 2] : 0);
+        out[o++] = b64[v >> 18 & 63];
+        out[o++] = b64[v >> 12 & 63];
+        out[o++] = i + 1 < n ? b64[v >> 6 & 63] : '=';
+        out[o++] = i + 2 < n ? b64[v & 63] : '=';
+        if ((col += 4) == 64) { out[o++] = '\n'; col = 0; }
+    }
+    snprintf(out + o, cap - o, "%s-----END CERTIFICATE-----\n", col ? "\n" : "");
+    return out;
+}
+
+/* Verifies `rel` (relative to GOLDEN_DIR) with `n` anchors; the list (NULL on a failed call). */
+static safepdf_sig_list *verify(const char *rel, const safepdf_bytes *anchors, size_t n) {
+    safepdf_document *d = open_golden(rel, NULL);
+    if (!d) { CHECK(0, "open %s", rel); return NULL; }
+    reply r;
+    reply_init(&r);
+    safepdf_request_id id = safepdf_doc_verify_sigs(d, anchors, n, sig_now, q, on_sigs, &r);
+    CHECK(id > 0, "verify %s: id", rel);
+    CHECK(wait_for(&r, 60000) == 0, "verify %s: callback", rel);
+    CHECK(r.status == SAFEPDF_STATUS_OK && r.id == id && r.calls == 1, "verify %s: status %d (%s)",
+          rel, r.status, r.error);
+    safepdf_doc_release(d);
+    safepdf_sig_list *x = r.result;
+    if (x) {
+        printf("verify %s (%zu anchors): state %d badge %d \"%s\"%s%s\n", rel, n, x->state, x->badge,
+               x->badge_text, x->why[0] ? " why: " : "", x->why);
+    }
+    return x;
+}
+
+/* The value of the first line labelled `label` of `g` (NULL when none). */
+static const char *line_of(const safepdf_sig *g, const char *label) {
+    for (size_t i = 0; i < g->line_count; i++)
+        if (strcmp(g->lines[i].label, label) == 0) return g->lines[i].value;
+    return NULL;
+}
+
+/* The number of lines labelled `label` of `g`. */
+static size_t lines_labelled(const safepdf_sig *g, const char *label) {
+    size_t k = 0;
+    for (size_t i = 0; i < g->line_count; i++) k += strcmp(g->lines[i].label, label) == 0;
+    return k;
+}
+
+static void test_sigs(void) {
+    size_t rlen = 0, vlen = 0;
+    char *rp = path_of("sig/root.der"), *vp = path_of("../fixtures-sig-verify/root.der");
+    uint8_t *root = read_all(rp, &rlen), *vroot = read_all(vp, &vlen);
+    free(rp);
+    free(vp);
+    if (!root || !vroot) {
+        CHECK(0, "read the fixtures' root certificates");
+        free(root);
+        free(vroot);
+        return;
+    }
+    safepdf_bytes der = { root, rlen };
+    char *pem = pem_of(root, rlen);
+    safepdf_bytes pemb = { (uint8_t *)pem, strlen(pem) };
+
+    /* Valid and covering the whole document, with the root as DER and as PEM. */
+    safepdf_bytes *ways[] = { &der, &pemb };
+    for (int k = 0; k < 2; k++) {
+        safepdf_sig_list *x = verify("sig/p256-sha512-detached.pdf", ways[k], 1);
+        if (!x) continue;
+        CHECK(x->state == SAFEPDF_SIGS_VERDICTS && x->badge == SAFEPDF_SIG_BADGE_VALID,
+              "%s anchor: valid (state %d badge %d)", k ? "PEM" : "DER", x->state, x->badge);
+        CHECK(strcmp(x->badge_text, "signature valid") == 0, "badge text \"%s\"", x->badge_text);
+        CHECK(x->count == 1 && x->total == 1, "one signature (%zu of %zu)", x->count, x->total);
+        if (x->count == 1) {
+            const safepdf_sig *g = &x->sigs[0];
+            CHECK(g->badge == SAFEPDF_SIG_BADGE_VALID, "signature class %d", g->badge);
+            CHECK(strcmp(g->summary, "valid, covers the whole document") == 0, "summary \"%s\"", g->summary);
+            CHECK(strstr(g->headline, "revocation not checked") != NULL, "headline \"%s\"", g->headline);
+            CHECK(strstr(x->detail, "revocation not checked") != NULL, "detail \"%s\"", x->detail);
+            const char *rev = line_of(g, "revocation");
+            CHECK(rev && strcmp(rev, "not checked") == 0, "revocation line");
+            const char *st = line_of(g, "signing time");
+            CHECK(st && strstr(st, "not verified") && strstr(st, "2026-12-11"),
+                  "signing time line \"%s\"", st ? st : "");
+            CHECK(strcmp(g->signing_time, "2026-12-11 20:35:23 UTC") == 0, "signing time \"%s\"",
+                  g->signing_time);
+            CHECK(lines_labelled(g, "path") == 3, "chain path signer, EC CA, root (%zu)", lines_labelled(g, "path"));
+            const char *ch = line_of(g, "chain");
+            CHECK(ch && strncmp(ch, "trusted", 7) == 0, "chain line \"%s\"", ch ? ch : "");
+            CHECK(g->signer[0] != 0, "a signer name");
+            if (k == 0)
+                for (size_t i = 0; i < g->line_count; i++)
+                    printf("    %s: %s\n", g->lines[i].label, g->lines[i].value);
+        }
+        safepdf_free_sigs(x);
+    }
+
+    /* No anchors: the cryptography holds, the signer is not trusted. */
+    safepdf_sig_list *x = verify("sig/p256-sha512-detached.pdf", NULL, 0);
+    if (x) {
+        CHECK(x->badge == SAFEPDF_SIG_BADGE_NOT_TRUSTED && strcmp(x->badge_text, "signer not trusted") == 0,
+              "no anchors: not trusted (%d \"%s\")", x->badge, x->badge_text);
+        CHECK(x->count == 1 && strncmp(x->sigs[0].summary, "signer not trusted", 18) == 0, "summary");
+        safepdf_free_sigs(x);
+    }
+
+    /* Changed after signing: the core's summary is the badge, the coverage is in the lines. */
+    x = verify("sig/annotated.pdf", &der, 1);
+    if (x) {
+        CHECK(x->badge == SAFEPDF_SIG_BADGE_CHANGED &&
+                  strcmp(x->badge_text, "valid, 2 objects changed after signing") == 0,
+              "annotated: changed (%d \"%s\")", x->badge, x->badge_text);
+        const char *cov = x->count ? line_of(&x->sigs[0], "coverage") : NULL;
+        CHECK(cov && strstr(cov, "revisions 1 of 2"), "coverage line \"%s\"", cov ? cov : "");
+        safepdf_free_sigs(x);
+    }
+
+    /* Invalid: the signed bytes were changed. */
+    safepdf_bytes vder = { vroot, vlen };
+    x = verify("../fixtures-sig-verify/tampered.pdf", &vder, 1);
+    if (x) {
+        CHECK(x->badge == SAFEPDF_SIG_BADGE_INVALID && strcmp(x->badge_text, "signature invalid") == 0,
+              "tampered: invalid (%d \"%s\")", x->badge, x->badge_text);
+        safepdf_free_sigs(x);
+    }
+
+    /* Unsupported (task 14.21): its own class, the core's "unsupported: ..." headline in the
+       details. */
+    x = verify("../fixtures-sig-verify/rfc3161.pdf", &vder, 1);
+    if (x) {
+        CHECK(x->state == SAFEPDF_SIGS_VERDICTS && x->badge == SAFEPDF_SIG_BADGE_UNSUPPORTED &&
+                  strcmp(x->badge_text, "signature unsupported") == 0,
+              "rfc3161: unsupported (%d \"%s\")", x->badge, x->badge_text);
+        CHECK(x->count == 1 && x->sigs[0].badge == SAFEPDF_SIG_BADGE_UNSUPPORTED &&
+                  strncmp(x->sigs[0].headline, "unsupported: ", 13) == 0,
+              "rfc3161: headline \"%s\"", x->count ? x->sigs[0].headline : "");
+        CHECK(strstr(x->detail, "unsupported: SubFilter ETSI.RFC3161") != NULL, "detail \"%s\"", x->detail);
+        safepdf_free_sigs(x);
+    }
+
+    /* No verdict: the file does not open strictly -> not verified, with the reason. */
+    x = verify("../adversarial/sig-br-trailing-junk.pdf", &der, 1);
+    if (x) {
+        CHECK(x->state == SAFEPDF_SIGS_NOT_VERIFIED && x->badge == SAFEPDF_SIG_BADGE_NOT_VERIFIED &&
+                  x->count == 0 && x->why[0] != 0,
+              "trailing junk: not verified (state %d badge %d)", x->state, x->badge);
+        CHECK(strncmp(x->detail, "not verified (", 14) == 0, "detail \"%s\"", x->detail);
+        CHECK(strcmp(x->badge_text, "signatures not verified") == 0, "badge text \"%s\"", x->badge_text);
+        safepdf_free_sigs(x);
+    }
+
+    /* No signature field: no badge. */
+    x = verify("text/latin.pdf", &der, 1);
+    if (x) {
+        CHECK(x->state == SAFEPDF_SIGS_VERDICTS && x->badge == SAFEPDF_SIG_BADGE_NONE && x->count == 0 &&
+                  x->badge_text[0] == 0,
+              "unsigned: no badge (state %d badge %d)", x->state, x->badge);
+        safepdf_free_sigs(x);
+    }
+
+    /* Anchors beyond the limits: not verified, without asking the worker. */
+    size_t many = 1025;
+    safepdf_bytes *lots = calloc(many, sizeof *lots);
+    for (size_t i = 0; lots && i < many; i++) lots[i] = der;
+    x = lots ? verify("sig/p256-sha512-detached.pdf", lots, many) : NULL;
+    if (x) {
+        CHECK(x->state == SAFEPDF_SIGS_FAILED && x->badge == SAFEPDF_SIG_BADGE_NOT_VERIFIED &&
+                  strstr(x->why, "exceed the limits"),
+              "too many anchors: failed (%d %d \"%s\")", x->state, x->badge, x->why);
+        safepdf_free_sigs(x);
+    }
+    free(lots);
+
+    /* Bad arguments: no request, no callback. */
+    reply r;
+    reply_init(&r);
+    CHECK(safepdf_doc_verify_sigs(NULL, NULL, 0, sig_now, q, on_sigs, &r) == 0, "NULL doc -> 0");
+    safepdf_document *d = open_golden("sig/annotated.pdf", NULL);
+    if (d) {
+        CHECK(safepdf_doc_verify_sigs(d, NULL, 2, sig_now, q, on_sigs, &r) == 0, "NULL anchors, count 2 -> 0");
+        CHECK(safepdf_doc_verify_sigs(d, NULL, 0, sig_now, q, NULL, &r) == 0, "NULL callback -> 0");
+        safepdf_doc_release(d);
+    }
+    CHECK(r.calls == 0, "no callback for a refused call");
+
+    /* Closed with the verification queued behind a stalled render: cancelled, exactly once. */
+    safepdf_open_options o = { .test_stall_ms = 5000 };
+    d = open_golden("sig/annotated.pdf", &o);
+    if (d) {
+        reply a, b;
+        reply_init(&a);
+        reply_init(&b);
+        safepdf_doc_render(d, 0, 1, 1, 0, NULL, 0, q, on_image, &a);
+        safepdf_doc_verify_sigs(d, &der, 1, sig_now, q, on_sigs, &b);
+        usleep(500 * 1000);
+        safepdf_doc_release(d);
+        CHECK(wait_for(&a, 5000) == 0 && wait_for(&b, 5000) == 0, "callbacks after release");
+        CHECK(b.status == SAFEPDF_STATUS_CANCELLED && b.calls == 1 && b.result == NULL,
+              "queued verification -> cancelled once (%d, %d calls)", b.status, b.calls);
+    } else {
+        CHECK(0, "open annotated.pdf with a stall");
+    }
+    free(pem);
+    free(root);
+    free(vroot);
+}
+
+/* Task 14.22b: the macOS app's anchor folder order and its bounded anchor set (the rules of
+   task 14.22a, decided in Lean: Sigs.anchorOrder, Views.Signatures.AnchorSet). */
+static void test_anchor_set(void) {
+    const char *names[] = { "b.pem", "notes.txt", "a.der", "A.der", "c.CRT", ".pem", "root.der.bak" };
+    size_t order[7], count = 99;
+    CHECK(safepdf_anchor_names(names, 7, order, &count) == 0 && count == 4 && order[0] == 3 &&
+              order[1] == 2 && order[2] == 0 && order[3] == 4,
+          "anchor names: A.der a.der b.pem c.CRT (count %zu)", count);
+    CHECK(safepdf_anchor_names(NULL, 0, NULL, &count) == 0 && count == 0, "no names");
+    CHECK(safepdf_anchor_names(NULL, 2, order, &count) != 0, "NULL names, count 2 -> error");
+
+    size_t rlen = 0;
+    char *rp = path_of("sig/root.der");
+    uint8_t *root = read_all(rp, &rlen);
+    free(rp);
+    if (!root) { CHECK(0, "read sig/root.der"); return; }
+    char *pem = pem_of(root, rlen);
+    size_t plen = strlen(pem);
+    char *two = malloc(2 * plen + 1);
+    if (!two) { CHECK(0, "malloc"); free(pem); free(root); return; }
+    memcpy(two, pem, plen);
+    memcpy(two + plen, pem, plen + 1);
+
+    /* DER, a PEM file with two blocks, a file that could not be read. */
+    safepdf_anchor_set *s = safepdf_anchor_set_new();
+    CHECK(s != NULL, "new anchor set");
+    if (s) {
+        CHECK(safepdf_anchor_set_add(s, "/d/root.der", root, rlen) == 0, "add DER");
+        CHECK(safepdf_anchor_set_add(s, "/d/two.pem", (const uint8_t *)two, 2 * plen) == 0, "add PEM");
+        CHECK(safepdf_anchor_set_skip(s, "/d/x.cer", "cannot read") == 0, "skip");
+        CHECK(!safepdf_anchor_set_full(s), "not full");
+        safepdf_bytes *certs = NULL;
+        size_t n = 0;
+        CHECK(safepdf_anchor_set_certs(s, &certs, &n) == 0 && n == 3, "three certificates (%zu)", n);
+        for (size_t i = 0; certs && i < n; i++)
+            CHECK(certs[i].len == rlen && memcmp(certs[i].data, root, rlen) == 0, "certificate %zu is the root", i);
+        char *notes = safepdf_anchor_set_notes(s);
+        CHECK(notes && strcmp(notes, "/d/x.cer: cannot read") == 0, "notes \"%s\"", notes ? notes : "");
+        free(notes);
+        safepdf_sig_list *x = n ? verify("sig/p256-sha512-detached.pdf", certs, n) : NULL;
+        if (x) {
+            CHECK(x->badge == SAFEPDF_SIG_BADGE_VALID, "the set's certificates: valid (%d)", x->badge);
+            safepdf_free_sigs(x);
+        }
+        safepdf_free_anchor_certs(certs, n);
+        safepdf_free_anchor_set(s);
+    }
+
+    /* Past the limit (1024 certificates): the first ones are kept, a note says so, no further
+       file is wanted, and a verification with them is not refused. */
+    s = safepdf_anchor_set_new();
+    if (s) {
+        safepdf_anchor_set_add(s, "/d/0-root.der", root, rlen);
+        uint8_t junk = 0x5a;
+        size_t added = 1;
+        while (!safepdf_anchor_set_full(s) && added < 2000) {
+            safepdf_anchor_set_add(s, "/d/junk.der", &junk, 1);
+            added++;
+        }
+        CHECK(safepdf_anchor_set_full(s) && added == 1025, "full after 1025 files (%zu)", added);
+        safepdf_bytes *certs = NULL;
+        size_t n = 0;
+        CHECK(safepdf_anchor_set_certs(s, &certs, &n) == 0 && n == 1024, "1024 kept (%zu)", n);
+        CHECK(n && certs[0].len == rlen, "the first file's certificate is kept");
+        char *notes = safepdf_anchor_set_notes(s);
+        CHECK(notes && strstr(notes, "/d/junk.der: over the anchor limit (1024 certificates"),
+              "limit note \"%s\"", notes ? notes : "");
+        free(notes);
+        safepdf_sig_list *x = n ? verify("sig/p256-sha512-detached.pdf", certs, n) : NULL;
+        if (x) {
+            CHECK(x->state == SAFEPDF_SIGS_VERDICTS && x->badge == SAFEPDF_SIG_BADGE_VALID,
+                  "1024 anchors, the root first: valid, not refused (%d %d \"%s\")", x->state, x->badge,
+                  x->why);
+            safepdf_free_sigs(x);
+        }
+        safepdf_free_anchor_certs(certs, n);
+        safepdf_free_anchor_set(s);
+    }
+    char *none = safepdf_anchor_set_notes(NULL);
+    CHECK(safepdf_anchor_set_add(NULL, "x", root, rlen) != 0 && !safepdf_anchor_set_full(NULL) && none == NULL,
+          "NULL set -> error");
+    free(none);
+    safepdf_free_anchor_set(NULL);
+    safepdf_free_anchor_certs(NULL, 0);
+    free(two);
+    free(pem);
+    free(root);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s WORKER GOLDEN_DIR\n", argv[0]);
@@ -765,9 +1167,13 @@ int main(int argc, char **argv) {
     test_cancel();
     test_release_pending();
     test_deadline();
+    test_stalled_open();
+    test_partial();
     test_chain();
     test_errors();
     test_sidebar();
+    test_sigs();
+    test_anchor_set();
     printf("core_test: %d checks, %d failures (%.0f ms)\n", checks, failures, now_ms() - t0);
     return failures ? 1 : 0;
 }

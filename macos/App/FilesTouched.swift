@@ -12,8 +12,13 @@
 //   * exported — the same write for Export Annotations… (XFDF);
 //   * imported — SaveController.importXfdf's read of the chosen XFDF file;
 //   * attachment saved — AttachmentsPanel.write (Save attachment as…).
-// The self-test (SelfTestSave.swift) checks the log after an open and a save; the App Sandbox
-// (kernel-contained) and the binary scan (scripts/capability-scan.py, CI) are the enforcement.
+//   * trust anchor — TrustAnchors' read of a certificate file chosen with File → Trust
+//                Anchors… or found in a chosen folder (tasks 14.10b, 14.22b, Signatures.swift);
+//   * anchor folder — TrustAnchors' listing of a chosen anchor folder (task 14.22b: at the
+//                choice, at launch and at every document open).
+// The self-test (SelfTestSave.swift) checks the log after an open and a save; the binary scan
+// (scripts/capability-scan.py, CI) is the enforcement. The app is not built with App Sandbox
+// (build.sh signs ad hoc, no entitlements): the GUI process is not kernel-contained (docs/safety.md).
 
 import AppKit
 
@@ -26,6 +31,8 @@ import AppKit
         case exported = "exported"
         case imported = "imported"
         case attachmentSaved = "attachment saved"
+        case anchorRead = "trust anchor"
+        case anchorFolder = "anchor folder"
     }
 
     /// One access.
