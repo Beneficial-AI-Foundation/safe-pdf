@@ -3239,6 +3239,12 @@ else
     ( export "${envs[@]}"
       run_viewer "$work/out-fb-$variant" "$work/two.pdf" >/dev/null 2>&1 ) || true
   done
+  # The real `viewer-dev` (no smoke hooks) is run from outside: with SAFEPDF_VIEWER_WORKER=0 it
+  # must start and keep running (6 s), as the shipped viewer is checked in case 17.4a.
+  rc=0
+  "${wrap[@]}" timeout 6 env SAFEPDF_VIEWER_WORKER=0 "$viewer_dev" "$work/two.pdf" >/dev/null 2>&1 || rc=$?
+  echo "fallback: viewer-dev with SAFEPDF_VIEWER_WORKER=0: exit $rc"
+  [ "$rc" = 124 ] || { echo "FAIL: fallback: viewer-dev did not keep running (exit $rc)" >&2; fail=1; }
   python3 -I -c '
 import sys
 errs = []
@@ -3270,7 +3276,9 @@ case_begin "17.4a shipped viewer"
 #     Task 17.6: nor the C shim's macOS background-mode variables (`viewer-test` sets the
 #     shim's options through `safepdf_tk_test_options`; the shim reads no environment).
 for v in SAFEPDF_VIEWER_SMOKE SAFEPDF_VIEWER_DRIVE SAFEPDF_VIEWER_SHOT SAFEPDF_VIEWER_PLATFORM \
-    SAFEPDF_WORKER_DEADLINE_MS SAFEPDF_SMOKE_FOREGROUND SAFEPDF_SMOKE_TRACE_ACTIVATION; do
+    SAFEPDF_WORKER_DEADLINE_MS SAFEPDF_SMOKE_FOREGROUND SAFEPDF_SMOKE_TRACE_ACTIVATION \
+    SAFEPDF_VIEWER_WORKER_EXE SAFEPDF_WORKER_ABORT_FIRST_MS SAFEPDF_VIEWER_TEST_FALLBACK \
+    SAFEPDF_TIME_SCALE; do
   n="$(LC_ALL=C grep -a -c "$v" "$shipped" || true)"
   echo "shipped viewer: $v: $n"
   [ "$n" = 0 ] || { echo "FAIL: the shipped viewer contains $v" >&2; fail=1; }

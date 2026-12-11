@@ -5,7 +5,7 @@
 #
 # Compiles c/worker_sandbox.c (twice: production and -DSAFEPDF_WORKER_PROBE) and c/tk_shim.c
 # with -fsanitize=address,undefined into DIR (default .lake/sanitize), and re-links `worker`,
-# `worker-probe`, `viewer` and `viewer-dev` there from the object files of the normal build
+# `worker-probe`, `viewer`, `viewer-dev` and `viewer-test` there from the object files of the normal build
 # (the `.rsp` link lists Lake leaves in .lake/build/bin), with the sanitizer runtime. Only our
 # C objects are instrumented: the Lean-generated C, the Lean runtime and Tcl/Tk are not
 # (docs/sanitizers.md says what that can and cannot see). The normal build is never changed:
@@ -114,7 +114,7 @@ if [ "$viewer" = 1 ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --ex
   have_tk=1
 fi
 exes=(worker worker-probe)
-if [ "$have_tk" = 1 ]; then exes+=(viewer viewer-dev); fi
+if [ "$have_tk" = 1 ]; then exes+=(viewer viewer-dev viewer-test); fi
 
 # 1. The normal build (it writes the .rsp link lists the re-link below reads).
 if [ "$build" = 1 ]; then
@@ -299,6 +299,9 @@ link worker-probe "$bin/worker-probe" "$obj/worker_sandbox_probe.o" "$obj/san_op
 if [ "$have_tk" = 1 ]; then
   link viewer "$bin/viewer" "$obj/tk_shim.o" "$obj/san_options_viewer.o" -- "${tklibs[@]}"
   link viewer-dev "$bin/viewer-dev" "$obj/tk_shim.o" "$obj/san_options_viewer-dev.o" -- "${tklibs[@]}"
+  # Since the Phase 17 merge the smoke steps (and the 13.c7 diagnostics of a stopped worker)
+  # live in the test executable `viewer-test`, which scripts/viewer-smoke.sh drives.
+  link viewer-test "$bin/viewer-test" "$obj/tk_shim.o" "$obj/san_options_viewer-test.o" -- "${tklibs[@]}"
 fi
 # The self-test workers: the production worker plus, right after confinement, a heap overflow
 # (asan) or an oversized shift (ubsan).
@@ -371,7 +374,7 @@ done
 for e in inspect extract tests; do
   [ -x "$repo/.lake/build/bin/$e" ] && ln -s "$repo/.lake/build/bin/$e" "$bin/$e"
 done
-echo "sanitize.sh: built $(cd "$bin" && ls -d worker worker-probe viewer viewer-dev 2>/dev/null | tr '\n' ' ')in $bin"
+echo "sanitize.sh: built $(cd "$bin" && ls -d worker worker-probe viewer viewer-dev viewer-test 2>/dev/null | tr '\n' ' ')in $bin"
 
 failed=()
 step() { # step NAME CMD...: runs CMD with its output in $logs/NAME.log

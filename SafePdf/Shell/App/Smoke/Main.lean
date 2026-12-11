@@ -395,6 +395,11 @@ def backend (st : IO.Ref State) (smokeRun : Bool := false) (workerExe : Option S
     stopOverdue := fun w what ms => stopOverdue abortFirstMs smokeRun w what ms
     setEmitHandler := fun h => base.setEmitHandler fun args => do
       if args == #["smoke"] then
+        -- Task 13.14b: while the window waits for a worker (`State.busy`, a save's `awaitUi`)
+        -- the step is put off, as the viewer's `safeHandle` does for its own events.
+        if (← st.get).busy.isSome then
+          try discard <| Run.Tk.cmd ["after", "100", "::safepdf::emit smoke"] catch _ => pure ()
+          return
         try smoke st
         catch e =>
           try inViewer (setStatus s!"error: {e}") catch _ => IO.eprintln s!"viewer: {e}"
