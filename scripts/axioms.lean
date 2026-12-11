@@ -39,6 +39,8 @@ import SafePdf.Core.Sig.Cms
 import SafePdf.Shell.Effect
 import SafePdf.Shell.App.Menu
 import SafePdf.Shell.Worker.Startup
+-- Task 14.10a (built by `lake build viewer`; lib `SafePdfApp` once it lists it as a root)
+import SafePdf.Shell.App.Sigs
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -2389,3 +2391,12 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Shell.Worker.Serve.sigAnswerOf_notVerified
 #print axioms SafePdf.Shell.Worker.Serve.sigAnswerOf_sigVerdicts
 #print axioms SafePdf.Shell.Worker.Serve.answer_verifySigs
+-- Task 14.10a: the signature badge is never optimistic
+#print axioms SafePdf.Shell.App.Sigs.worst_mem
+#print axioms SafePdf.Shell.App.Sigs.worst_isSome
+#print axioms SafePdf.Shell.App.Sigs.worst_max
+#print axioms SafePdf.Shell.App.Sigs.badge_not_optimistic
+#print axioms SafePdf.Shell.App.Sigs.badge_valid
+#print axioms SafePdf.Shell.App.Sigs.badge_none_iff
+#print axioms SafePdf.Shell.App.Sigs.ofOutcome_failed
+#print axioms SafePdf.Shell.App.Sigs.ofOutcome_notVerified

@@ -231,6 +231,13 @@ def runChecks : IO Nat := do
     catch _ => perf (.modifyGetRef r fun l => ((), l ++ ["caught"]))
     perf (.getRef r)
   f := f + (← check "try/finally" ((← ctx.run fin) == ["finally", "caught"]))
+  -- Task 14.10a: the wall clock (`Op.wallSeconds`, capability `clock`, passive): after
+  -- 2026-01-01 and within a second of the system's clock.
+  let wall ← ctx.run (perf .wallSeconds)
+  let sys := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+  f := f + (← check s!"wallSeconds {wall}" (wall > 1767225600 && (sys - wall).natAbs ≤ 1))
+  f := f + (← check "wallSeconds: clock, passive"
+    ((Op.wallSeconds).cap == .clock && (Op.wallSeconds).passive))
   f := f + (← check "one refusal counted" ((← ctx.state.get).mon.refusals == 1))
   f := f + (← check "nothing recorded without record" ((← ctx.state.get).trace.isEmpty))
   return f

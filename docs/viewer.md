@@ -13,6 +13,7 @@ bib-lean is out of scope); the viewer opens no network connection.
     .lake/build/bin/viewer FILE.pdf   # or `lake exe viewer FILE.pdf`
     .lake/build/bin/viewer            # asks for a file (tk_getOpenFile)
     lake build viewer-dev             # the development/test build (in-process fallback)
+    .lake/build/bin/viewer --anchor=ROOT.der FILE.pdf   # trust anchors for signatures (14.10a)
 
 Since task 13.14a the viewer opens documents **only through the document worker** (`worker`,
 next to `viewer`; see "The document worker" below): without it every open is refused with
@@ -407,6 +408,54 @@ viewer's state only.
 * **Revision-retention notice.** A Save that deletes saved marks appends `; note: the N
   deleted mark(s) are still in the file's earlier revision (Save only appends an update) and
   can be recovered from it` to its status (`retentionNote`; Save, Save As…).
+
+## Signatures (14.10a)
+
+Plan.md §6 Phase 14, `docs/signatures.md` (trust model, the honest-status vocabulary). The
+viewer shows the signature status of a signed document in a **bar under the toolbar** and a
+**details panel**; it never verifies anything itself (the reach guard keeps
+`verifySignatures` out of the release viewer): after an open succeeds (the `docFacts` answer)
+it asks the document worker right away for `verifySigs anchors now` (task 14.9, priority 1:
+after the current page, before thumbnails; `Viewer.askSigs`) and shows the answer when it
+arrives (`checkOpen`, `syncSigBar`). The pure model is `SafePdf/Shell/App/Sigs.lean`.
+
+* **Trust anchors**: `--anchor=CERT` (repeatable), DER or PEM certificate files, read once at
+  startup through each option's command-line read grant (`Op.cliGrant CERT false`) and the
+  capped read (`Limits.maxDerBytes`), as the inspector's `signatures` view (14.12b,
+  `Views.Signatures.readAnchorFile`); a file that cannot be read is skipped, said on stderr and
+  in the panel. Without anchors every chain is "signer not trusted" (no bundled list, no TLS
+  roots; Decisions 14.11). The files appear in Help → Files touched….
+* **The time**: the wall clock, `Op.wallSeconds` (capability `clock`, added by task 14.10a and
+  interpreted only in `Shell/Run.lean`; the worker has no such op, S4). The test executable can
+  fix it (`SAFEPDF_VIEWER_TEST_NOW`, smoke runs only), so the smoke verdicts do not age.
+* **The badge** (`Sigs.badge`): the projected verdict's own headline (`WireVerdict.headline`,
+  equal to the core's `SigVerdict.headline`: the summary, then "; revocation not checked"),
+  e.g. `valid, covers the whole document; revocation not checked`, `valid, 2 objects changed
+  after signing; …`, `invalid: digest mismatch: …; …`, `signer not trusted: …; …`; for several
+  signatures the weakest one's headline after `N signatures: ` (all of that kind) or `K of N
+  signatures: `. Colours by kind (green valid, yellow changed, orange not trusted or
+  unsupported, red invalid, grey not verified). **No bar** for a document without signature
+  fields, and none while the worker has not answered (never a stale or optimistic badge: the
+  bar goes at every open and Close). Proved in `Sigs`: `badge_not_optimistic` (the badge's kind
+  ranks at least as bad as every verdict's), `badge_valid` (a valid badge means every signature
+  covers the whole document), `badge_none_iff`, `ofOutcome_failed`, `ofOutcome_notVerified`.
+* **Not verified**: a file that does not open strictly has no verdict (`sigNotVerified`, e.g.
+  data after `%%EOF`): `not verified (WHY)` with the open error, when the worker's facts of the
+  leniently opened document say it is signed (`Protocol.SigFacts`); an unsigned file that does
+  not open strictly shows nothing. A worker that fails or stalls past the deadline (the worker
+  is then stopped) shows `not verified (the document took too long …)` or the failure, for any
+  document; so do anchors beyond the limits (`Protocol.anchorsOk`). The development build
+  without a worker says that signatures are verified only by the document worker.
+* **Signature details…** (the bar's button) opens the window `.sigs` (read-only text,
+  `Sigs.detailLines`): the time and the number of anchors used, then per signature its field and
+  page, the headline, the signer (common name and subject), the claimed signing time and `/M`
+  each marked "claimed by the signer, not verified", the coverage statement (revisions covered,
+  objects changed after signing, trailer changes, bytes after the covered end that are not
+  displayed), the ByteRange, container, digest, signature, ESS and key checks with their
+  reasons (the inspector's words, `Views.Signatures`), the chain status and reason with the path
+  (signer first), "revocation: not checked", the SubFilter and the verdict's notes
+  (`WireVerdict.notes`). Text goes to Tcl only through variables (`::safepdf::sigBadge`,
+  `::safepdf::sigText`; the bar and the window are the constant `Sigs.barScript`).
 
 ## Attachments panel (9.r10)
 
@@ -1539,6 +1588,7 @@ links. Continuous scrolling: see *View modes (9.3)*.
 | `SafePdf/Shell/App/Toolbar.lean` | Tk-free toolbar model after PDF.js with `#guard` checks: layout of the three groups, buttons and their enabled/visible rules, tools, overflow menu, all enabled-state targets, page-field text and parsing, zoom choices (labels, keys, Automatic Zoom rule) (task 9.7), the view-mode drop-down's choices (`ViewChoice`, theorems `ofModes_modes`, `modes_ofModes`; task 9.r4). |
 | `SafePdf/Core/Doc/OpenSettings.lean` | The document's open settings (task 9.r8; pure, total, verified-core rules): `/PageLayout`, `/PageMode`, `/OpenAction` as a destination or GoTo only, `/ViewerPreferences`, `/Info /Title`; the zoom of a fit, the outline rule; theorems `read_dest_page`, `titleOf_le`, `zoomOf_percent_bounds`; | `SafePdf/Core/Doc/Attachments.lean` | Embedded files (task 9.r10; pure, total, bounded): the `/EmbeddedFiles` tree and `/FileAttachment` annotations, sanitized names and default file names, sizes, MIME types, dates, decoding under the limits; theorems `list_entries_le`, `clean_safe`, `clean_length_le`, `fileNameOf_noSlash`, `decode_size_le`; tests `Tests/Attachments.lean`. |
 | `SafePdf/Shell/App/Attach.lean` | Tk-free attachments-panel model with `#guard` checks: size column, tooltip, status text, refused save targets, the icon under a click (task 9.r10). |
+| `SafePdf/Shell/App/Sigs.lean` | Tk-free signature-status model (task 14.10a): what the worker answered (`Known`), the badge (`badge`, theorems `badge_not_optimistic`, `badge_valid`, `badge_none_iff`, `ofOutcome_failed`, `ofOutcome_notVerified`), the details panel's text (`detailLines`), the bar's constant Tcl (`barScript`). |
 | `SafePdf/Shell/App/Sidebar.lean` | Tk-free sidebar model with `#guard` checks: the panel list and switcher buttons per content, the panel opened by page mode and by the toggle (9.r8, 9.r9), thumbnail sizes, layout, lazy band, eviction and keyboard steps (9.r9), the layers tree from `/Order`, checkbox states, locked rows and toggling (9.r11b), tree rows (parents, ancestors, children), open/closed state, visible rows, triangles, indentation (task 9.7). |
 | `SafePdf/Shell/App/Viewer.lean` | State, menubar, toolbar and sidebar (built from the models), page layout on the canvas (9.3: slots, per-page photos, deferred rendering), scrolling/zoom/rotation/view-mode handlers, prefetch, selection/copy/search handlers and highlights, outline panel, link hover/activation, history, go-to bar; the test-hook seam `Viewer.Hooks` (task 17.4a), empty in the shipped viewer. Since task 17.4b an `App` program (`Viewer.program`). |
 | `SafePdf/Shell/App/Main.lean` | The `viewer` executable's program; `apps/SafePdfViewer.lean`'s `main` runs it with `Run.run Run.Tk.backend {args}` (task 17.4b). |
@@ -1639,7 +1689,8 @@ the constant proc `::safepdf::setCodes` (`Viewer.setVar`). A data word equal to 
 monitor: the event's handler shows the refusal in the status line. Outline titles are not
 affected: they are sent with a trailing newline, so the word is `open\n`. Clock, randomness (the IV seed: `randomBytes`), environment (the fixed `EnvKey` set),
 tasks (`fork`/`await`/`poll`) and promises (`newPromise`/`resolve`, added for the worker
-session) are ops too; the PDF date of a save comes from Tcl's `clock seconds`.
+session) are ops too; the PDF date of a save comes from Tcl's `clock seconds`, the time of a
+signature verification from `Op.wallSeconds` (task 14.10a).
 
 **Files touched** (task 17.8, Plan.md §6 "Phase 17 — Capability theorems"). Help → Files
 touched… opens the window `.files`: every file the viewer has read, written or asked about since
@@ -1742,6 +1793,21 @@ fallback switch` (`SAFEPDF_VIEWER_SMOKE_MODE=fallback`): the release `viewer` ig
 `SAFEPDF_VIEWER_WORKER=0` and refuses the open without a worker executable; `viewer-dev`
 renders in-process in both cases and says so; release opens make no parse here
 (`parsed false`).
+
+Signatures (14.10a) have the case `14.10a signatures` (`SAFEPDF_VIEWER_SMOKE_MODE=sigs`,
+`Viewer.Smoke.smokeSigs`, deadline 4 s, `SAFEPDF_VIEWER_TEST_NOW=1796472000`, the fixtures'
+time): run A with `--anchor=` the two test roots walks through `Tests/fixtures-sig-verify/`'s
+`rsa.pdf` (green: `valid, covers the whole document; revocation not checked`), `annotated.pdf`
+(`valid, 2 objects changed after signing`), `tampered.pdf` (`invalid: digest mismatch …`),
+`Tests/golden/sig/two-sigs.pdf` (`1 of 2 signatures: valid, N objects changed after signing`),
+`Tests/adversarial/sig-isa-no-xref.pdf` (`not verified (… data after %%EOF)`), the generated
+two-page PDF (no bar) and `rsa.pdf` with workers that sleep ten minutes before `verifySigs` (no
+bar while it runs, then `not verified (the document took too long …)` after the deadline, the
+10 ms heartbeat's largest gap under 250 ms); run B without anchors: `signer not trusted: …`. For
+each file with a bar the button opens the details panel, whose text is checked (field and page,
+anchors, time, claimed times unverified, coverage and changes, each check, chain and path,
+revocation not checked). Smoke case `17.4a shipped viewer` also checks that the shipped `viewer`
+does not contain `SAFEPDF_VIEWER_TEST_NOW`.
 
 Save and the preview through the worker (13.14b) have the case `13.14b save`
 (`SAFEPDF_VIEWER_SMOKE_MODE=savewk`, `Viewer.smokeSaveWk`, deadline 4 s) on a copy of the

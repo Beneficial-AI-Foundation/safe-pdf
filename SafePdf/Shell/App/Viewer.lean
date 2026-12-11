@@ -19,6 +19,7 @@ import SafePdf.Shell.Views.Common
 import SafePdf.Shell.Fonts
 import SafePdf.Shell.Worker.ClientApp
 import SafePdf.Shell.App.Fallback
+import SafePdf.Shell.App.Sigs
 
 /-!
 # Native viewer (tasks 8.2a–8.2d, 9.1–9.4, 9.5c, 9.7, 9.8; Plan.md §6 Phases 8–9, §8 native app, §10 `SafePdf/Shell/`)
@@ -131,6 +132,12 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   `tk_getSaveFile`, the opened PDF, read-only files and folders refused, `Save.writeAtomic`)
   and the tooltip's probe (at most 16 MB, `attProbe`). An attachment is never opened or run.
   A click on a file attachment annotation's icon selects its row.
+* **Signatures** (task 14.10a, Plan.md §6 Phase 14, pure model in `Sigs`): after an open the
+  document worker is asked for the verdicts (`askSigs`: `verifySigs` with the `--anchor=CERT`
+  certificates, `readAnchors`, and the wall clock `Op.wallSeconds`); a bar under the toolbar
+  shows the badge (`syncSigBar`, `Sigs.badge`: the verdict's headline, "not verified (…)" without
+  one, nothing for an unsigned document or while waiting) and Signature details… the panel
+  `.sigs` (`Sigs.detailLines`). Nothing is verified in this process.
 * **Marks** (task 9.4, pure model in `Marks`): highlights of the selection in PDF.js's five
   colours (toolbar Highlight button, `h`, Edit menu, context-menu colour cascade) and notes
   (Add note… on the selection or at the right-clicked point; a popup edits the text), kept in
@@ -830,6 +837,22 @@ structure State where
   workerTexts : Nat := 0
   /-- See `workerTexts`. -/
   workerLinks : Nat := 0
+  /-- Task 14.10a: the trust anchors (DER certificates) read at startup from the `--anchor=FILE`
+  options (`readAnchors`), sent with every `verifySigs`. -/
+  anchors : List ByteArray := []
+  /-- Task 14.10a: the anchor files that could not be read (`FILE: why`; the details panel). -/
+  anchorSkips : List String := []
+  /-- Task 14.10a: the time to verify at instead of the wall clock (`Hooks.sigNow`: the test
+  executable only); `none`: `Op.wallSeconds`. -/
+  sigNowFixed : Option Int := none
+  /-- Task 14.10a: the `verifySigs` reply still awaited: the document (`srcSerial`) it is for,
+  the reply, and whether the worker's facts say the document is signed (`Sigs.Known.ofOutcome`). -/
+  sigTask : Option (Nat × Task Worker.Reply × Bool) := none
+  /-- Task 14.10a: the signature status of the open document (the bar and the details panel,
+  `syncSigBar`). -/
+  sigs : Sigs.Known := .idle
+  /-- Task 14.10a: the time the last verification was asked about (seconds since the epoch). -/
+  sigAt : Option Int := none
 
 /-- The limits the viewer parses and renders with. -/
 def limits : Limits := Limits.default
@@ -4508,12 +4531,66 @@ def entryOfItem (it : Worker.Protocol.OutlineItem) : Links.Entry :=
     isOpen := match it.count with | some c => decide (0 < c) | none => false,
     action := actionOfTarget it.target }
 
-/-- No document any more (a failed open, Close): the worker is stopped, and an open or outline
-still awaited is dropped. -/
+/-- **Shows the signature status** (task 14.10a, `Sigs`): the bar `.sigbar` under the toolbar
+with the badge (`Sigs.badge`: text through `Sigs.badgeVar`, colours by its kind) while there is
+one, else no bar; the details panel's text (`Sigs.detailLines`, through `Sigs.textVar`) is kept
+current, also in an open `.sigs` window. -/
+def syncSigBar (st : IO.Ref State) : App Unit := do
+  let s ← App.getRef st
+  let packed := (← run ["winfo", "manager", ".sigbar"]) == "pack"
+  match Sigs.badge s.sigs with
+  | some b =>
+    let (bg, fg) := b.kind.colors
+    setVar Sigs.badgeVar b.text
+    discard <| run [".sigbar", "configure", "-background", bg]
+    discard <| run [".sigbar.t", "configure", "-background", bg, "-foreground", fg]
+    if !packed then
+      discard <| run ["pack", ".sigbar", "-side", "top", "-fill", "x", "-after", ".barline"]
+      discard <| run ["pack", ".sigline", "-side", "top", "-fill", "x", "-after", ".sigbar"]
+      discard <| run ["::safepdf::resizeSoon"]
+  | none =>
+    setVar Sigs.badgeVar ""
+    if packed then
+      discard <| run ["pack", "forget", ".sigbar", ".sigline"]
+      discard <| run ["::safepdf::resizeSoon"]
+  setVar Sigs.textVar ("\n".intercalate
+    (Sigs.detailLines s.sigs s.sigAt s.anchors.length s.anchorSkips))
+  discard <| run ["::safepdf::sigFill"]
+
+/-- Sets the signature status and shows it (`syncSigBar`). -/
+def setSigs (st : IO.Ref State) (k : Sigs.Known) : App Unit := do
+  App.modifyRef st ({ · with sigs := k })
+  syncSigBar st
+
+/-- **Asks the document worker for the signature verdicts** of the document just opened (task
+14.10a; right after its `docFacts` answer, in `checkOpen`): `verifySigs` with the anchors of the
+command line and the time — the wall clock (`Op.wallSeconds`; the test hooks may fix it) — at
+priority 1 (after the current page, before thumbnails), awaited by `checkOpen` like the outline;
+meanwhile no badge. Anchors beyond the limits are refused without asking (`Protocol.anchorsOk`,
+as `Worker.Session.verifySigs`): "not verified" with the reason. `signed`: the worker's facts
+say the document is signed (`Sigs.Known.ofOutcome`). Nothing is verified in this process. -/
+def askSigs (st : IO.Ref State) (ses : Worker.ClientApp.Session) (serial : Nat) (signed : Bool) :
+    App Unit := do
+  let s ← App.getRef st
+  let now ← match s.sigNowFixed with
+    | some t => pure t
+    | none => App.perform .wallSeconds
+  App.modifyRef st ({ · with sigAt := some now })
+  if !Worker.Protocol.anchorsOk ses.cfg.limits s.anchors then
+    setSigs st (Sigs.Known.ofOutcome signed
+      (.failed (Worker.Protocol.anchorsRefusal ses.cfg.limits s.anchors)))
+    return
+  let (_, t) ← ses.submit serial (.verifySigs s.anchors now) 1
+  App.modifyRef st ({ · with sigTask := some (serial, t, signed) })
+  setSigs st .pending
+
+/-- No document any more (a failed open, Close): the worker is stopped, and an open, outline or
+signature verification still awaited is dropped (task 14.10a: the signature bar goes). -/
 def workerStop (st : IO.Ref State) : App Unit := do
   previewStop st
   App.modifyRef st fun s => { s with srcSerial := s.srcSerial + 1, workerSrc := none, opening := none,
-                                     outlineTask := none }
+                                     outlineTask := none, sigTask := none }
+  setSigs st .idle
   if let some ses := (← App.getRef st).worker then ses.setDoc none
 
 /-- The deadline as text (`20 s`, or milliseconds when not whole seconds). -/
@@ -4557,11 +4634,12 @@ def waitTask {α : Type} (t : Task α) (ms : Option Nat) : App Unit := do
     let deadline := (← App.monoMsNow) + ms
     while !(← App.hasFinished t) && (← App.monoMsNow) < deadline do App.sleep 1
 
-/-- Schedules an `openPoll` event (`checkOpen`) while an open, an outline or a preview (task
-13.14b) is awaited. -/
+/-- Schedules an `openPoll` event (`checkOpen`) while an open, an outline, a preview (task
+13.14b) or the signature verdicts (task 14.10a) are awaited. -/
 def ensureOpenPoll (st : IO.Ref State) : App Unit := do
   let s ← App.getRef st
-  if (s.opening.isSome || s.outlineTask.isSome || s.previewAsk.isSome) && !s.openPollQueued then
+  if (s.opening.isSome || s.outlineTask.isSome || s.previewAsk.isSome || s.sigTask.isSome) &&
+      !s.openPollQueued then
     App.modifyRef st ({ · with openPollQueued := true })
     discard <| run ["after", toString pollMs, "::safepdf::emit openPoll"]
 
@@ -4721,7 +4799,9 @@ def checkPreview (st : IO.Ref State) : App Bool := do
     return false
 
 /-- **Takes the answers of an open and of the outline** (task 13.14a; the `openPoll` event and
-`openWith`): a `docFacts` answer fills the window (`finishOpen`) and asks for the outline
+`openWith`): a `docFacts` answer fills the window (`finishOpen`), asks for the signature verdicts
+(task 14.10a, `askSigs`; shown when they arrive, `syncSigBar`, only for the document still open)
+and for the outline
 (only now: a request queued behind a failed open would start another worker for the dead
 document), waited for at most `outlineWait` (`none`: until it is there; the `openPoll` event
 waits not at all); any other end of the open — the deadline (`cannot open: the document took
@@ -4747,6 +4827,9 @@ def checkOpen (st : IO.Ref State) (outlineWait : Option Nat := some 0) : App Uni
               waitTask t outlineWait
               if ← App.hasFinished t then pure (outlineOfReply (← App.wait t)) else pure none
             | none => pure none
+          -- Task 14.10a: the signature verdicts, asked right away (no badge until they come).
+          if let some ses := s.worker then
+            askSigs st ses po.serial (f.protection.sig != .unsigned)
           finishOpen st po.path po.grant (Opened.ofFacts po.bytes f) po.keepView po.prevOC
             po.wasShown outline outlineT po.after
         | r =>
@@ -4760,6 +4843,18 @@ def checkOpen (st : IO.Ref State) (outlineWait : Option Nat := some 0) : App Uni
       App.modifyRef st ({ · with outlineTask := none })
       if g == s.gen then
         if let some r := outlineOfReply (← App.wait t) then applyOutline st r mode
+  -- Task 14.10a: the signature verdicts that arrived (for this document only).
+  let s ← App.getRef st
+  if let some (serial, t, signed) := s.sigTask then
+    if ← App.hasFinished t then
+      App.modifyRef st ({ · with sigTask := none })
+      let reply ← App.wait t
+      if serial == s.srcSerial then
+        match reply with
+        | .cancelled => setSigs st .idle
+        | r =>
+          let deadline := (s.worker.map (·.cfg.deadlineMs)).getD workerDeadlineMs
+          setSigs st (Sigs.Known.ofOutcome signed (Worker.SigOutcome.ofReply deadline r))
   -- Task 13.14b: a preview of edited saved marks that arrived.
   discard <| checkPreview st
   ensureOpenPoll st
@@ -4801,7 +4896,9 @@ def openWith (st : IO.Ref State) (g : Grant) (load : App (Except String ByteArra
   previewStop st
   App.modifyRef st fun s => { s with path := some path, grant := none, doc := none, parsed := none,
                                      view := none, page := 0, shown := none, opening := none,
-                                     outlineTask := none }
+                                     outlineTask := none, sigTask := none }
+  -- Task 14.10a: no badge of the previous document.
+  setSigs st .idle
   App.modifyRef st fun s => { s with gen := s.gen + 1, cache := ({ budget := Budget.ceilings.cacheBytes } : View.Cache), pending := some .top,
                                      texts := #[], sel := none, pressPt := none, hit := none,
                                      labels := #[], outline := #[], links := #[], hover := none,
@@ -4837,6 +4934,10 @@ def openWith (st : IO.Ref State) (g : Grant) (load : App (Except String ByteArra
       | .error m => fail s!"cannot open: {m}"
       | .ok (d, facts) =>
         App.modifyRef st ({ · with parsed := some d })
+        -- Task 14.10a: signatures are verified only by the document worker.
+        if facts.protection.sig != .unsigned then
+          setSigs st (.notVerified "signatures are verified only by the document worker; \
+            this development build runs without one")
         let outline ← App.lazy fun _ => ops.outline limits d
         finishOpen st path g (Opened.ofFacts bytes facts) keepView prevOC wasShown
           (some (.ok outline)) none after
@@ -7150,6 +7251,10 @@ shipped viewer makes its own (`Op.newRef`). -/
   passes none, so its program does not reach the parser, interpreter, renderer or writer (the
   reach guard, `scripts/envscan.lean --reach`). -/
   fallback : Option Fallback.Ops := none
+  /-- Task 14.10a: the time (seconds since the Unix epoch) signatures are verified at instead of
+  the wall clock (`viewer-test`'s `SAFEPDF_VIEWER_TEST_NOW`, so the smoke verdicts do not age);
+  the shipped viewer uses `Op.wallSeconds`. -/
+  sigNow : Option Int := none
 
 /-! ## The files-touched panel (task 17.8) -/
 
@@ -7265,6 +7370,7 @@ def handle (hooks : Hooks) (st : IO.Ref State) (args : Array String) : App Unit 
   | ["saveAs"] => discard <| commitFt st; discard <| saveAs st
   | ["importXfdf"] => importXfdf st
   | ["filesTouched"] => showFilesTouched
+  | ["sigDetails"] => syncSigBar st; discard <| run ["::safepdf::sigPanel"]
   | ["exportXfdf"] => exportXfdf st
   | ["quit"] =>
     discard <| commitFt st
@@ -7377,6 +7483,8 @@ def startupOpenCmd : List String := ["after", "idle", "::safepdf::emit openFile"
 -- `open`, `exec`, `file` or `send` as a Tcl word, no numeric escape. (The menubar, context menu,
 -- key bindings and `Menu.platformScript` are checked in `Menu`.)
 #guard Menu.scriptPasses resourceGuardScript && Menu.scriptPasses setupScript
+#guard Menu.scriptPasses Sigs.barScript && Menu.wordsPass ["::safepdf::sigPanel"] &&
+  Menu.wordsPass ["::safepdf::sigFill"] && Menu.wordsPass ["pack", "forget", ".sigbar", ".sigline"]
 #guard Menu.wordsPass startupOpenCmd && Menu.wordsPass ["after", "300", "::safepdf::emit smoke"] &&
   Menu.wordsPass ["after", "0", "destroy ."] && Menu.wordsPass ["after", "1", "::safepdf::emit renderMore"] &&
   Menu.wordsPass ["after", "idle", "::safepdf::emit thView"] &&
@@ -7415,10 +7523,37 @@ def startupOpenCmd : List String := ["after", "idle", "::safepdf::emit openFile"
   (b.cmd?.all fun c => Menu.wordsPass ["after", "idle", c.script]) &&
   Menu.wordsPass [".c", "bind", s!"b:{b.name}", "<Enter>", s!"::safepdf::bubTip b:{b.name} \{{b.tip}}"]
 
+/-- **Reads the trust anchors** named by `--anchor=FILE` options (task 14.10a, as the
+inspector's `signatures` view, task 14.12b): each file through its command-line read grant
+(`Op.cliGrant FILE false`) and the capped read (`Limits.maxDerBytes`,
+`Views.Signatures.readAnchorFile`), DER or PEM (`certsOfFile`). Returns the certificates and the
+files that could not be read (`FILE: why`, also on stderr). -/
+def readAnchors (files : List String) : App (List ByteArray × List String) := do
+  let mut out : List ByteArray := []
+  let mut skips : List String := []
+  for f in files do
+    match ← Views.Signatures.readAnchorFile limits f with
+    | .ok (.ok b) => out := out ++ Views.Signatures.certsOfFile b
+    | .ok (.error e) => skips := skips ++ [s!"{f}: {renderError e}"]
+    | .error e => skips := skips ++ [s!"{f}: {e}"]
+  for k in skips do App.eprintln s!"viewer: anchor {k} (skipped)"
+  return (out, skips)
+
+/-- The files of the `--anchor=FILE` options (task 14.10a) and the other arguments. -/
+def anchorArgs (args : List String) : List String × List String :=
+  (args.filterMap fun a => (a.dropPrefix? "--anchor=").map (·.toString),
+   args.filter fun a => !a.startsWith "--anchor=")
+
+#guard anchorArgs ["--anchor=a.der", "x.pdf", "--anchor=b.pem"] == (["a.der", "b.pem"], ["x.pdf"])
+
 /-- Usage text. -/
 def usage : String :=
-  "usage: viewer [FILE.pdf]
+  "usage: viewer [--anchor=CERT]... [FILE.pdf]
 Opens FILE (or asks for one) in a window.
+--anchor=CERT (repeatable): a trust anchor for signature verification, a DER or PEM
+certificate file; signatures whose chain reaches none are shown as signer not trusted. Signed
+documents show a bar under the toolbar with the verdict (Signature details... for each check);
+revocation is never checked.
 Keys: Next/space, Prior/BackSpace scroll by a window (then next/previous page);
 Down/Up/Right/Left scroll; Home/End first/last page; + - zoom in/out; 0 actual size;
 f fit page; w fit width; r/R rotate right/left; Ctrl+wheel zoom; Ctrl+O open; Ctrl+W close;
@@ -7453,6 +7588,8 @@ def buildWindow (st : IO.Ref State) (hooks : Hooks) (smoke : Bool) : App Unit :=
   discard <| script setupScript
   -- Task 17.8: the files-touched panel's procedure (Help → Files touched…).
   discard <| script Menu.filesPanelScript
+  -- Task 14.10a: the signature bar (unpacked until a badge) and its details panel.
+  discard <| script Sigs.barScript
   -- Task 9.r3: keys and labels for the platform (Command on macOS), then the icon. A
   -- smoke run can ask for the aqua mapping on X11 (`Hooks.forceAqua`).
   let ws ← script "tk windowingsystem"
@@ -7495,6 +7632,7 @@ for a file (the open dialog, not in a smoke run). `hooks` are the test hooks (`H
 the shipped `viewer`. Exit codes: 0 after the window closes; 2 usage error; 3 Tk failed to start
 (no display, missing Tk). -/
 def program (args : List String) (hooks : Hooks := {}) : App UInt32 := do
+  let (anchorFiles, args) := anchorArgs args
   let file ← match args with
     | [] => pure none
     | ["--help"] | ["-h"] => App.println (usage ++ hooks.usage); return 0
@@ -7521,6 +7659,9 @@ def program (args : List String) (hooks : Hooks := {}) : App UInt32 := do
   let st ← match hooks.state with
     | some r => do App.setRef r init; pure r
     | none => App.mkRef init
+  -- Task 14.10a: the trust anchors of the command line, read once.
+  let (anchors, anchorSkips) ← readAnchors anchorFiles
+  App.modifyRef st ({ · with anchors, anchorSkips, sigNowFixed := hooks.sigNow })
   App.perform (.uiSetHandler (safeHandle hooks st))
   let built ← App.tryCatch (do buildWindow st hooks smokeDir.isSome; pure none)
     fun e => pure (some e)

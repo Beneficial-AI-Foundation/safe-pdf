@@ -57,7 +57,7 @@ inductive Capability where
   | worker
   /-- The process's standard streams. -/
   | stdio
-  /-- Monotonic time and sleeping. -/
+  /-- Monotonic time, sleeping and (task 14.10a) the wall-clock time. -/
   | clock
   /-- Randomness from the operating system. -/
   | random
@@ -375,6 +375,10 @@ inductive Op : Type → Type 1 where
   | writeStderr (bytes : ByteArray) (flush : Bool) : Op Unit
   /-- Monotonic time in nanoseconds. -/
   | monoNanos : Op Nat
+  /-- Wall-clock time: whole seconds since the Unix epoch, UTC (task 14.10a: the time the
+  viewer asks the document worker to judge certificate validity at; the worker itself has no
+  clock of this kind, S4). -/
+  | wallSeconds : Op Int
   /-- Sleep `ms` milliseconds. -/
   | sleep (ms : UInt32) : Op Unit
   /-- Operating-system randomness: `n` bytes of `/dev/urandom` followed by `n` bytes of
@@ -476,7 +480,7 @@ def Op.cap {α : Type} : Op α → Capability
   | .workerSpawn _ | .workerSend .. | .workerRecv .. | .workerPoll _ | .workerKill _
   | .workerStopOverdue .. | .workerFound => .worker
   | .readStdin _ | .writeStdout .. | .writeStderr .. => .stdio
-  | .monoNanos | .sleep _ => .clock
+  | .monoNanos | .wallSeconds | .sleep _ => .clock
   | .randomBytes _ => .random
   | .getEnv _ | .cliGrant .. => .env
   | .exit _ | .endStartup | .filesTouched | .selfEnvCount | .selfFence .. | .selfConfine
@@ -704,6 +708,7 @@ def Op.label {α : Type} : Op α → String
   | .writeStdout b _ => s!"writeStdout {b.size}"
   | .writeStderr b _ => s!"writeStderr {b.size}"
   | .monoNanos => "monoNanos"
+  | .wallSeconds => "wallSeconds"
   | .sleep ms => s!"sleep {ms}"
   | .randomBytes n => s!"randomBytes {n}"
   | .getEnv k => s!"getEnv {k.name}"
@@ -854,7 +859,8 @@ def Op.passive {α : Type} : Op α → Bool
   | .uiInit | .photoPut .. | .uiMainLoop | .uiQuit | .workerSpawn _ | .workerSend ..
   | .workerRecv .. | .workerPoll _ | .workerKill _ | .workerStopOverdue .. | .workerFound
   | .readStdin _ | .writeStdout ..
-  | .writeStderr .. | .monoNanos | .sleep _ | .randomBytes _ | .exit _ | .filesTouched
+  | .writeStderr .. | .monoNanos | .wallSeconds | .sleep _ | .randomBytes _ | .exit _
+  | .filesTouched
   | .selfEnvCount
   | .selfFence .. | .selfArmCpu | .newRef _ | .getRef _ | .setRef .. | .modifyGetRef ..
   | .fork .. | .await _ | .awaitAny .. | .poll _ | .cancel _ | @Op.newPromise _ _ | .resolve .. => true

@@ -1,4 +1,4 @@
-import SafePdf.Shell.App.Smoke.Panels
+import SafePdf.Shell.App.Smoke.Sigs
 import SafePdf.Shell.Run.Tk
 
 /-!
@@ -216,6 +216,12 @@ def smoke (st : IO.Ref State) : IO Unit := do
       IO.FS.writeFile ((dir : System.FilePath) / name) s!"error: {e}\n"
       discard <| run ["destroy", "."]
     return
+  if s.smokeMode == "sigs" then
+    try smokeSigs st dir
+    catch e =>
+      IO.FS.writeFile ((dir : System.FilePath) / "sigs.txt") s!"error: {e}\n"
+      discard <| run ["destroy", "."]
+    return
   if s.smokeMode == "marks" then
     try smokeMarks st dir
     catch e =>
@@ -307,13 +313,17 @@ the viewer through it); without it other X clients cannot send Tcl to the viewer
 SAFEPDF_VIEWER_SMOKE_MODE=opensettings: the document open settings steps (task 9.r8).
 SAFEPDF_VIEWER_PLATFORM=aqua (smoke runs only): the aqua key mapping on X11.
 SAFEPDF_WORKER_DEADLINE_MS=N (smoke runs only): the worker request deadline.
+SAFEPDF_VIEWER_SMOKE_MODE=sigs: the signature bar and details panel on the files of order.txt
+(task 14.10a); SAFEPDF_VIEWER_TEST_NOW=SECONDS (smoke runs only): verify signatures at this
+time instead of the wall clock.
 macOS: a smoke run stays in the background (never activated, windows transparent and off
 screen) unless SAFEPDF_SMOKE_FOREGROUND=1; SAFEPDF_SMOKE_TRACE_ACTIVATION=1 logs each blocked
 activation call."
 
 /-- The test hooks from this process's environment: a smoke run under `SAFEPDF_VIEWER_SMOKE=DIR`
 (mode `SAFEPDF_VIEWER_SMOKE_MODE`, the aqua mapping under `SAFEPDF_VIEWER_PLATFORM=aqua`, the
-worker deadline `SAFEPDF_WORKER_DEADLINE_MS`), and the in-process fallback of the development
+worker deadline `SAFEPDF_WORKER_DEADLINE_MS`, the signature time `SAFEPDF_VIEWER_TEST_NOW`, task
+14.10a), and the in-process fallback of the development
 build under `SAFEPDF_VIEWER_TEST_FALLBACK=1` (task 13.14a's smoke case). -/
 def hooksOfEnv : IO Hooks := do
   let smokeDir ← IO.getEnv "SAFEPDF_VIEWER_SMOKE"
@@ -327,7 +337,12 @@ def hooksOfEnv : IO Hooks := do
   -- `viewer-dev` (`Hooks.fallback`) under `SAFEPDF_VIEWER_TEST_FALLBACK=1`.
   let fallback := if (← IO.getEnv "SAFEPDF_VIEWER_TEST_FALLBACK") == some "1" then
       some Fallback.InProcess.ops else none
-  return { smoke := smk, forceAqua, workerDeadlineMs := deadline, usage := testUsage, fallback }
+  -- Task 14.10a: the time the signatures are verified at (the fixtures' certificates expire).
+  let sigNow ← if smk.isSome then
+      pure ((← IO.getEnv "SAFEPDF_VIEWER_TEST_NOW").bind String.toInt?)
+    else pure none
+  return { smoke := smk, forceAqua, workerDeadlineMs := deadline, usage := testUsage, fallback,
+           sigNow }
 
 /-- The shim's test options from this process's environment (task 17.6; before task 17.4a/17.6
 `c/tk_shim.c` read them itself, so the shipped viewer did): Tk's `send` kept under
@@ -445,7 +460,9 @@ def main (args : List String) : IO UInt32 := do
   let ctx ← Run.Ctx.new (backend st smokeRun workerExe abortFirstMs) { args } record
   liveCtx.set (some ctx)
   let code ← ctx.run (Viewer.program args { hooks with state := some st })
-  if args.length ≤ 1 && args != ["--help"] && args != ["-h"] then refusalReport ctx args
+  -- Task 14.10a: `--anchor=FILE` options do not count (their reads are checked as well).
+  let rest := (Viewer.anchorArgs args).2
+  if rest.length ≤ 1 && rest != ["--help"] && rest != ["-h"] then refusalReport ctx args
   IO.Process.exit (if code > 255 then 1 else code.toUInt8)
 
 end SafePdf.Shell.App.Viewer.Smoke

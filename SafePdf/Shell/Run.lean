@@ -2,6 +2,7 @@ import SafePdf.Shell.Effect
 import SafePdf.Shell.Run.Read
 import SafePdf.Shell.Run.Fonts
 import SafePdf.Shell.App.Tcl
+import Std.Time.DateTime.Timestamp
 
 /-!
 # The interpreter of `App` programs (task 17.3)
@@ -324,6 +325,7 @@ partial def runPrim {α : Type} (c : Ctx) : Op α → IO α
     s.write b
     if fl then s.flush
   | .monoNanos => IO.monoNanosNow
+  | .wallSeconds => return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
   | .sleep ms => IO.sleep ms
   | .randomBytes n => freshBytes n
   | .getEnv k => IO.getEnv k.name
