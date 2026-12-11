@@ -36,6 +36,10 @@ with the command line and `cliOutputs` (`Shell.inspectMain`). Its grant flow:
 * the output paths come from the output variables `SAFEPDF_RASTER_DIR`, `SAFEPDF_SVG_DIR`
   and `SAFEPDF_STREAM_OUT`: the value read by `Op.getEnv` is the only path `Op.cliGrant p true`
   may name, and writes go only to that file or directly inside that folder (`Cli.childGrant`);
+* the `signatures` view's trust-anchor files come from the input-list variable
+  `SAFEPDF_ANCHORS`: each component of the value read by `Op.getEnv` may become a read-only
+  grant `Op.cliGrant f false` (never a writable one), read by the capped `Op.readFile`
+  (task 14.12b);
 * the substitute fonts (the `raster` view, `View.fonts`) are read once, by the startup
   exception `Op.startupFonts`, before any input; then `Op.endStartup`.
 Everything else is stdout/stderr, the fixed environment variables and the clock.

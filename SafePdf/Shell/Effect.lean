@@ -184,6 +184,12 @@ inductive EnvKey where
   | viewerView
   /-- `SAFEPDF_VIEWER_WORKER`. -/
   | viewerWorker
+  /-- `SAFEPDF_ANCHORS` (the inspector's `signatures` view: trust-anchor files, a
+  colon-separated input list, `EnvKey.isInputList`). -/
+  | anchors
+  /-- `SAFEPDF_NOW` (the inspector's `signatures` view: the time, in seconds since the Unix
+  epoch). -/
+  | now
   deriving DecidableEq, Repr
 
 /-- The variable's name. -/
@@ -203,12 +209,27 @@ def EnvKey.name : EnvKey → String
   | .viewerGeometry => "SAFEPDF_VIEWER_GEOMETRY"
   | .viewerView => "SAFEPDF_VIEWER_VIEW"
   | .viewerWorker => "SAFEPDF_VIEWER_WORKER"
+  | .anchors => "SAFEPDF_ANCHORS"
+  | .now => "SAFEPDF_NOW"
 
 /-- Whether the variable names an inspector output path (its value may become a writable
 command-line grant, `Op.cliGrant`). -/
 def EnvKey.isOutput : EnvKey → Bool
   | .rasterDir | .streamOut | .svgDir => true
   | _ => false
+
+/-- Whether the variable names inspector input files, colon-separated (`SAFEPDF_ANCHORS`): each
+component of its value (`inputPaths`) may become a read-only command-line grant
+(`Op.cliGrant p false`), never a writable one (task 14.12b). -/
+def EnvKey.isInputList : EnvKey → Bool
+  | .anchors => true
+  | _ => false
+
+/-- The paths of an input-list value: its colon-separated components, empty ones left out. -/
+def inputPaths (v : String) : List String := (v.splitOn ":").filter (!·.isEmpty)
+
+#guard inputPaths "a.der::b/c.pem:" == ["a.der", "b/c.pem"]
+#guard inputPaths "" == []
 
 /-- A file dialog (`tk_getOpenFile` / `tk_getSaveFile`, rendered by the interpreter's
 backend). -/
@@ -320,8 +341,9 @@ inductive Op : Type → Type 1 where
   | query (q : MetaQuery) (path : String) : Op q.Result
   /-- Find and read the substitute fonts (`Fonts.findFacesIn`); only during startup. -/
   | startupFonts (req : FontReq) : Op (List FontFace)
-  /-- The grant of a path named on the command line (or by an inspector output variable);
-  `output`: writable (allowed only when the monitor is configured with `cliOutputs`). -/
+  /-- The grant of a path named on the command line (or by an inspector output variable, or,
+  read-only, by an inspector input-list variable); `output`: writable (allowed only when the
+  monitor is configured with `cliOutputs`). -/
   | cliGrant (path : String) (output : Bool) : Op Grant
   /-- The open dialog: the grant of the chosen file, `none` when cancelled. -/
   | askOpen (spec : DialogSpec) : Op (Option Grant)
@@ -670,6 +692,19 @@ def Event.envOutputs : Event → List String
   | .ret o r => o.retEnv r
   | _ => []
 
+/-- Input paths read from the environment: the components (`inputPaths`) of an input-list
+variable's value (`EnvKey.isInputList`). -/
+def Op.retEnvInputs : {α : Type} → Op α → α → List String
+  | _, .getEnv k => fun r => match r with
+    | some v => if k.isInputList then inputPaths v else []
+    | none => []
+  | _, _ => fun _ => []
+
+/-- The input paths an event reads from the environment. -/
+def Event.envInputs : Event → List String
+  | .ret o r => o.retEnvInputs r
+  | _ => []
+
 /-- A short printable name of an operation and its data (traces in tests and logs). -/
 def Op.label {α : Type} : Op α → String
   | .readFile g cap _ => s!"readFile {g.path} {cap}"
@@ -772,6 +807,8 @@ structure Monitor where
   metaPaths : List String := []
   /-- Output paths read from the environment. -/
   envOutputs : List String := []
+  /-- Input paths read from the environment (read-only; `Event.envInputs`). -/
+  envInputs : List String := []
   /-- Whether the startup phase lasts. -/
   startup : Bool := true
   /-- The files-touched log, in order. -/
@@ -787,6 +824,7 @@ def Monitor.after (s : Monitor) (e : Event) : Monitor :=
   { s with grants := s.grants ++ e.mints
            metaPaths := s.metaPaths ++ e.metaNames
            envOutputs := s.envOutputs ++ e.envOutputs
+           envInputs := s.envInputs ++ e.envInputs
            startup := s.startup && !e.endsStartup
            log := s.log ++ e.files
            refusals := s.refusals + e.refusals }
@@ -822,6 +860,12 @@ by an inspector output variable read earlier. -/
 def Monitor.cliNamed (s : Monitor) (p : String) : Bool :=
   s.cfg.args.any (fun a => a == p || a.endsWith ("=" ++ p)) || s.envOutputs.contains p
 
+/-- Whether `p` may become a command-line grant: named by the command line or an output
+variable (`cliNamed`), or, for a read-only grant (`!out`), a component of an input-list
+variable read earlier (`envInputs`, task 14.12b). -/
+def Monitor.cliAllowed (s : Monitor) (p : String) (out : Bool) : Bool :=
+  s.cliNamed p || (!out && s.envInputs.contains p)
+
 /-- **The reference monitor.** -/
 def Policy.check (s : Monitor) : {α : Type} → Op α → Decision
   | _, .readFile g .. => .need (s.canRead g) s!"read of {g.path}: no grant"
@@ -830,7 +874,7 @@ def Policy.check (s : Monitor) : {α : Type} → Op α → Decision
   | _, .query _ p => .need (s.metaPaths.contains p) s!"query of {p}: not a granted path"
   | _, .startupFonts _ => .need s.startup "font read after startup"
   | _, .cliGrant p out =>
-    .need (s.cliNamed p && (!out || s.cfg.cliOutputs)) s!"{p} is not a command-line path"
+    .need (s.cliAllowed p out && (!out || s.cfg.cliOutputs)) s!"{p} is not a command-line path"
   | _, .askChoice _ (some t) => .need (s.grants.contains t) s!"confirm of {t.path}: no grant"
   | _, .tcl ws =>
     .need (!(Op.tcl ws).tclTokens.any (Tcl.forbidden.contains ·) &&
@@ -860,8 +904,8 @@ def Op.passive {α : Type} : Op α → Bool
 theorem passive_transparent {α : Type} (o : Op α) (h : o.passive = true) (s : Monitor) :
     Policy.check s o = .allow ∧ s.after (.issue o) = s ∧ ∀ r, s.after (.ret o r) = s := by
   cases o <;> simp_all [Op.passive, Policy.check, Monitor.after, Event.mints, Event.metaNames,
-    Event.envOutputs, Event.endsStartup, Event.files, Event.refusals, Op.issueMints,
-    Op.retMints, Op.retResolved, Op.retEnv, Op.issueFiles, Op.retFiles, Op.endsStartup]
+    Event.envOutputs, Event.envInputs, Event.endsStartup, Event.files, Event.refusals,
+    Op.issueMints, Op.retMints, Op.retResolved, Op.retEnv, Op.retEnvInputs, Op.issueFiles, Op.retFiles, Op.endsStartup]
 
 /-! ## The model semantics -/
 
@@ -1088,6 +1132,13 @@ theorem foldl_after (s : Monitor) (l : List Event) :
       by rw [h4]; simp [Monitor.after], by rw [h5]; simp [Monitor.after, Bool.and_assoc],
       by rw [h6]; simp [Monitor.after]⟩
 
+/-- The monitor's environment input paths after a list of events (task 14.12b). -/
+theorem foldl_after_envInputs (s : Monitor) (l : List Event) :
+    (l.foldl Monitor.after s).envInputs = s.envInputs ++ l.flatMap Event.envInputs := by
+  induction l generalizing s with
+  | nil => simp
+  | cons e es ih => simp [ih, Monitor.after]
+
 /-- **The invariant of reachable configurations.** -/
 theorem reach_inv {α : Type} {mc : MonitorConfig} {p : App α} {c : Config}
     (h : App.Reach mc p c) :
@@ -1131,7 +1182,7 @@ inductive UserMint : Event → Grant → Prop
   | confirmed (spec : ChoiceSpec) (t : Grant) :
       UserMint (.ret (.askChoice spec (some t)) spec.grantKey) ⟨t.path, .confirmed⟩
   /-- A command-line path (`cliGrant`, allowed only for a path named by the command line or
-  an inspector output variable). -/
+  an inspector output variable, or read-only by an inspector input-list variable). -/
   | cli (p : String) (out : Bool) :
       UserMint (.issue (.cliGrant p out)) ⟨p, if out then .cliOutput else .cli⟩
 
@@ -1315,33 +1366,78 @@ theorem mem_envOutputs {path : String} {e : Event} (h : path ∈ e.envOutputs) :
         · simp [hk] at h
   | _ => simp [Event.envOutputs] at h
 
-/-- **Command-line grants name only command-line paths** (the rule `Monitor.cliNamed` that
+/-- An environment value's component enters `envInputs` only as the answer to a `getEnv` of an
+input-list variable (task 14.12b). -/
+theorem mem_envInputs {path : String} {e : Event} (h : path ∈ e.envInputs) :
+    ∃ k v, k.isInputList = true ∧ e = .ret (.getEnv k) (some v) ∧ path ∈ inputPaths v := by
+  cases e with
+  | ret o r =>
+    cases o <;> simp [Event.envInputs, Op.retEnvInputs] at h
+    case getEnv k =>
+      cases r with
+      | none => simp at h
+      | some v =>
+        by_cases hk : k.isInputList = true
+        · simp only [hk, ite_true] at h; exact ⟨k, v, hk, rfl, h⟩
+        · simp [hk] at h
+  | _ => simp [Event.envInputs] at h
+
+/-- **Command-line grants name only command-line paths** (the rule `Monitor.cliAllowed` that
 `fs_ops_user_justified`'s `UserMint.cli` leaves to the monitor). In every reachable trace of
 every program, an issued `cliGrant path out` names a command-line argument (`path` itself or
 an argument ending in `=path`), or a value that an earlier `getEnv` of an output variable
-returned; and a writable one (`out`) needs a monitor configured for outputs (the
-inspector). -/
+returned, or — a read-only grant only (`out = false`) — a component of the value that an
+earlier `getEnv` of an input-list variable returned (`SAFEPDF_ANCHORS`, task 14.12b); and a
+writable one (`out`) needs a monitor configured for outputs (the inspector).
+`cliGrant_output_named` states the writable case without the input-list disjunct. -/
 theorem cliGrant_named {α : Type} (mc : MonitorConfig) (p : App α) (c : Config)
     (hr : App.Reach mc p c) (pre post : List Event) (path : String) (out : Bool)
     (he : c.trace = pre ++ Event.issue (Op.cliGrant path out) :: post) :
     ((∃ a ∈ mc.args, a = path ∨ a.endsWith ("=" ++ path) = true) ∨
-      ∃ e' ∈ pre, ∃ k, k.isOutput = true ∧ e' = .ret (.getEnv k) (some path)) ∧
+      (∃ e' ∈ pre, ∃ k, k.isOutput = true ∧ e' = .ret (.getEnv k) (some path)) ∨
+      (out = false ∧ ∃ e' ∈ pre, ∃ k v, k.isInputList = true ∧
+        e' = .ret (.getEnv k) (some v) ∧ path ∈ inputPaths v)) ∧
     (out = true → mc.cliOutputs = true) := by
   have hc := Decision.need_allow (reach_issue_checked hr he)
   obtain ⟨hcfg, -, -, henv, -, -⟩ := foldl_after (Monitor.init mc) pre
-  simp only [Monitor.cliNamed, hcfg, henv, Bool.and_eq_true, Bool.or_eq_true,
-    List.any_eq_true, beq_iff_eq] at hc
+  have hin := foldl_after_envInputs (Monitor.init mc) pre
+  simp only [Monitor.cliAllowed, Monitor.cliNamed, hcfg, henv, hin, Bool.and_eq_true,
+    Bool.or_eq_true, List.any_eq_true, beq_iff_eq, Bool.not_eq_true'] at hc
   obtain ⟨hn, ho⟩ := hc
   refine ⟨?_, fun hout => ?_⟩
-  · rcases hn with ⟨a, ha, h⟩ | h
+  · rcases hn with (⟨a, ha, h⟩ | h) | ⟨hout, h⟩
     · exact .inl ⟨a, ha, h⟩
-    · right
+    · right; left
       have h' : path ∈ (Monitor.init mc).envOutputs ++ pre.flatMap Event.envOutputs :=
         List.contains_iff_mem.1 h
       simp only [Monitor.init, List.nil_append, List.mem_flatMap] at h'
       obtain ⟨e', he', hm⟩ := h'
       exact ⟨e', he', mem_envOutputs hm⟩
+    · right; right
+      have h' : path ∈ (Monitor.init mc).envInputs ++ pre.flatMap Event.envInputs :=
+        List.contains_iff_mem.1 h
+      simp only [Monitor.init, List.nil_append, List.mem_flatMap] at h'
+      obtain ⟨e', he', hm⟩ := h'
+      exact ⟨hout, e', he', mem_envInputs hm⟩
   · simp [hout] at ho; simpa [Monitor.init] using ho
+
+/-- **Writable command-line grants name only command-line outputs**: in every reachable trace
+of every program, an issued writable `cliGrant path true` names a command-line argument (`path`
+itself or an argument ending in `=path`) or a value that an earlier `getEnv` of an output
+variable returned, and the monitor is configured for outputs (the inspector). An input-list
+variable (`SAFEPDF_ANCHORS`) never names a writable grant. -/
+theorem cliGrant_output_named {α : Type} (mc : MonitorConfig) (p : App α) (c : Config)
+    (hr : App.Reach mc p c) (pre post : List Event) (path : String)
+    (he : c.trace = pre ++ Event.issue (Op.cliGrant path true) :: post) :
+    ((∃ a ∈ mc.args, a = path ∨ a.endsWith ("=" ++ path) = true) ∨
+      ∃ e' ∈ pre, ∃ k, k.isOutput = true ∧ e' = .ret (.getEnv k) (some path)) ∧
+    mc.cliOutputs = true := by
+  obtain ⟨hn, ho⟩ := cliGrant_named mc p c hr pre post path true he
+  refine ⟨?_, ho rfl⟩
+  rcases hn with h | h | ⟨h, -⟩
+  · exact .inl h
+  · exact .inr h
+  · exact absurd h (by decide)
 
 /-- **The Tcl stream is safe**: in every reachable trace of every program, no issued `tcl` or
 `tclScript` operation contains `socket`, `open`, `exec`, `file` or `send` among its Tcl words
