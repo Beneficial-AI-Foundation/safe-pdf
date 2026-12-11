@@ -553,9 +553,14 @@ for f in "${stops[@]}"; do
   # The smoke's deliberate stalls (cases 12.2c, 13.14a, 13.14b) sleep in the stall hook: one
   # line each. Any other stack is printed: the marker lines and the frames below the hook (its
   # own 3-4 frames left out), module paths and build ids shortened.
-  if grep -q 'Worker_TestHooks_beforeRequest' "$f.sym"; then
+  # Since Phase 17 the hook is an `App` program whose `Op.sleep` runs in the interpreter
+  # (`Shell.Run.runPrim` → `lean_dbg_sleep`), so `TestHooks.beforeRequest` is no longer a frame;
+  # in the worker process that sleep is the stall hook's only one.
+  if grep -q 'Worker_TestHooks_beforeRequest' "$f.sym" \
+     || { grep -q 'lean_dbg_sleep' "$f.sym" && grep -q 'Shell_Run_runPrim' "$f.sym" \
+          && grep -q 'Shell_Worker_main' "$f.sym"; }; then
     stalled=$((stalled + 1))
-    echo "   $(basename "$f"): the smoke's stall hook (TestHooks.beforeRequest, sleeping), as intended"
+    echo "   $(basename "$f"): the smoke's stall hook (TestHooks.beforeRequest's Op.sleep, sleeping), as intended"
     continue
   fi
   echo "   $f(.sym):"
