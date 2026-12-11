@@ -1540,3 +1540,13 @@ import SafePdf.Shell.Worker.ClientApp
 #print axioms SafePdf.Core.Raster.Tiling.layerBox_none
 #print axioms SafePdf.Core.Raster.Tiling.layerBox_self
 #print axioms SafePdf.Core.Raster.Glyph.runMasks_page_none
+-- Phase 16, task 16.12: tiles of a view (Tk viewer)
+#print axioms SafePdf.Shell.App.View.takeFit_sum_le
+#print axioms SafePdf.Shell.App.View.takeFit_prefix
+#print axioms SafePdf.Shell.App.View.takeFit_append
+#print axioms SafePdf.Shell.App.View.takeFit_all
+#print axioms SafePdf.Shell.App.View.viewTiles_fit
+#print axioms SafePdf.Shell.App.View.viewTiles_prefix
+#print axioms SafePdf.Shell.App.View.viewTiles_visible
+#print axioms SafePdf.Shell.App.View.viewTiles_mem
+#print axioms SafePdf.Shell.App.View.viewTiles_one_page

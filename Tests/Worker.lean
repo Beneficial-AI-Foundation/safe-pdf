@@ -679,16 +679,20 @@ def regionsPure : IO Nat := do
   let (st, r) := Serve.answer st (.renderRegion 0 2 1 none 600 300 512 400) limits
   f := f + (← check s!"a rotated tile equals the crop ({describeR r})" (isCrop WR fullR 600 300 512 400 r))
   f := f + (← check s!"another key prepares again ({st.prepares})" (st.prepares == 2))
-  -- `openDoc` of another document drops the cache: the same key now renders unicode.pdf.
-  let ob ← IO.FS.readBinFile "Tests/golden/text/unicode.pdf"
+  -- `openDoc` of another document drops the cache: the same key now renders svg/shapes.pdf
+  -- (vector paths only: it paints the same with or without substitute fonts, so it differs
+  -- from latin.pdf even on CI, where latin.pdf's non-embedded text paints nothing).
+  let ob ← IO.FS.readBinFile "Tests/golden/svg/shapes.pdf"
   let (st, _) := Serve.answer st (.openDoc ob true) limits
   f := f + (← check "openDoc drops the prepared page" st.prepared.isNone)
   let (st, wholeO) := Serve.answer st (.render 0 2 1 none) limits
-  let .image WO _ fullO := wholeO | return f + (← check "unicode.pdf whole render" false)
+  let .image WO _ fullO := wholeO | return f + (← check "shapes.pdf whole render" false)
   let (st, r) := Serve.answer st (.renderRegion 0 2 1 none 0 0 1024 1024) limits
   f := f + (← check s!"after openDoc the tile is the new document's crop ({describeR r})"
     (isCrop WO fullO 0 0 1024 1024 r))
   f := f + (← check "… and not the previous document's" (!isCrop WR fullR 0 0 1024 1024 r))
+  f := f + (← check "… and it has ink (so it cannot match a blank page)"
+    (match r with | .image _ _ d => d.toList.any (· < 128) | _ => false))
   f := f + (← check s!"after openDoc the page is prepared again ({st.prepares})" (st.prepares == 3))
   -- A layers state reaches the preparation: each state's tile is its own render's crop.
   let ocBytes := OptionalContent.fixture
@@ -737,17 +741,22 @@ def regionsWorker (exe : System.FilePath) : IO Nat := do
   let r ← c.request (.renderRegion 0 2 0 none 100 100 64 64)
   f := f + (← check s!"worker serves after refusals ({describe r})"
     (match r with | .ok r => isCrop W full 100 100 64 64 r | .error _ => false))
-  -- Another document: its crop, not the cached page's.
-  let ob ← IO.FS.readBinFile "Tests/golden/text/unicode.pdf"
+  -- Another document: its crop, not the cached page's (svg/shapes.pdf: paths only, so it
+  -- differs from latin.pdf with or without substitute fonts).
+  let ob ← IO.FS.readBinFile "Tests/golden/svg/shapes.pdf"
   discard <| c.request (.openDoc ob true)
   let wholeO ← c.request (.render 0 2 0 none)
-  let .ok (.image WO _ fullO) := wholeO
-    | c.close; return f + (← check s!"worker unicode.pdf render ({describe wholeO})" false)
-  let r ← c.request (.renderRegion 0 2 0 none 0 0 1024 1024)
+  let .ok (.image WO HO fullO) := wholeO
+    | c.close; return f + (← check s!"worker shapes.pdf render ({describe wholeO})" false)
+  -- The bottom-left 1024² window: shapes.pdf draws near the bottom of its page.
+  let y0 := HO - 1024
+  let r ← c.request (.renderRegion 0 2 0 none 0 y0 1024 1024)
   f := f + (← check s!"worker: after openDoc a region is the new document's crop ({describe r})"
     (match r with
-     | .ok r => isCrop WO fullO 0 0 1024 1024 r && !isCrop W full 0 0 1024 1024 r
+     | .ok r => isCrop WO fullO 0 y0 1024 1024 r && !isCrop W full 0 y0 1024 1024 r
      | .error _ => false))
+  f := f + (← check "worker: that region has ink (so it cannot match a blank page)"
+    (match r with | .ok (.image _ _ d) => d.toList.any (· < 128) | _ => false))
   -- The clients refuse what the protocol bounds.
   f := f + (← check "Request.region? refuses 2048 × 2048 and an empty window"
     ((Request.region? 0 2 0 none 0 0 2048 2048).isNone && (Request.region? 0 2 0 none 0 0 0 9).isNone))
