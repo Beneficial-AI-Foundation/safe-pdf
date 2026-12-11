@@ -25,7 +25,11 @@ program**, whatever its event order or nesting:
   inside an output directory); every metadata query names a granted path, its folder, or a
   resolved name of an allowed query; the startup font read happens only before the first
   event handler is installed (or confinement, or `endStartup`). `fs_ops_covered`: every
-  operation with a file-system capability is one of these, so there is no delete.
+  operation with a file-system capability is one of these, so there is no delete. A folder
+  listing (`Op.listDir`) and a read of a file directly inside a folder (`Op.readChild`, task
+  14.22a: the trust-anchor folder) count as reads of the folder's grant: `listDir_justified`
+  and `readChild_justified` add that the name read is a plain file name, so the file lies
+  directly inside the granted folder, and that the log records it.
 * `tclStream_safe`: no `tcl`/`tclScript` operation in any trace contains `socket`, `open`,
   `exec`, `file` or `send` as a Tcl word (`Tcl.forbidden`, conservative tokenizer
   `Tcl.scriptTokens`).
@@ -122,6 +126,14 @@ def isChildPath (dir p : String) : Bool :=
 
 #guard isChildPath "out" "out/page-1.svg" && !isChildPath "out" "out/a/b" &&
   !isChildPath "out" "out/.." && !isChildPath "out" "out/" && !isChildPath "out" "outx/a"
+
+/-- The path of the entry `name` of the folder `dir`: `dir/name` (task 14.22a; `Op.readChild`
+reads it only when `isChildPath dir (childPath dir name)`, i.e. `name` is a plain file name). -/
+def childPath (dir name : String) : String := dir ++ "/" ++ name
+
+#guard isChildPath "d" (childPath "d" "a.pem") && !isChildPath "d" (childPath "d" "../x") &&
+  !isChildPath "d" (childPath "d" "a/b") && !isChildPath "d" (childPath "d" "") &&
+  !isChildPath "d" (childPath "d" "..")
 
 /-- `name` with the extension `ext` added unless it already ends in `.ext` (ignoring case);
 `Save.withExt`. -/
@@ -311,6 +323,15 @@ or deleting a file. -/
 inductive Op : Type → Type 1 where
   /-- Capped read of the grant's file (`Read.readFile`). -/
   | readFile (g : Grant) (cap : Nat) (kind : LimitKind) : Op (Except Error ByteArray)
+  /-- The names of the regular files (symbolic links followed) directly inside the grant's
+  folder, in the file system's order (task 14.22a: a trust-anchor folder). Throws when the
+  folder cannot be listed. -/
+  | listDir (g : Grant) : Op (List String)
+  /-- Capped read (`Read.readFile`) of the file `name` directly inside the grant's folder
+  (`childPath g.path name`; task 14.22a). The monitor allows it only for a plain file name
+  (`isChildPath`): no `/`, not `.` or `..`. -/
+  | readChild (g : Grant) (name : String) (cap : Nat) (kind : LimitKind) :
+      Op (Except Error ByteArray)
   /-- Write the grant's file in place (`IO.FS.writeBinFile`; the inspector's outputs). -/
   | writeFile (g : Grant) (bytes : ByteArray) : Op Unit
   /-- Atomic write (`Save.writeAtomic`): temporary sibling, read back, rename; the temporary
@@ -472,7 +493,7 @@ def App.exit {α : Type} (code : UInt8) : App α :=
 
 /-- **The capability of each operation.** -/
 def Op.cap {α : Type} : Op α → Capability
-  | .readFile .. | .startupFonts _ => .fsRead
+  | .readFile .. | .listDir _ | .readChild .. | .startupFonts _ => .fsRead
   | .writeFile .. | .writeFileAtomic .. | .createDirAll _ => .fsWrite
   | .query .. => .fsMeta
   | .askOpen _ | .askSave _ | .askChoice .. | .uiInit | .tcl _ | .tclScript _ | .photoPut ..
@@ -640,6 +661,8 @@ def Event.metaNames (e : Event) : List String :=
 /-- The files-touched entries of an issued operation. -/
 def Op.issueFiles {α : Type} : Op α → List FileEntry
   | .readFile g .. => [⟨.read, g.path⟩]
+  | .listDir g => [⟨.read, g.path⟩]
+  | .readChild g name .. => [⟨.read, childPath g.path name⟩]
   | .writeFile g _ | .writeFileAtomic g .. => [⟨.write, g.path⟩]
   | .createDirAll g => [⟨.mkdir, g.path⟩]
   | .query _ p => [⟨.query, p⟩]
@@ -681,6 +704,8 @@ def Event.envOutputs : Event → List String
 /-- A short printable name of an operation and its data (traces in tests and logs). -/
 def Op.label {α : Type} : Op α → String
   | .readFile g cap _ => s!"readFile {g.path} {cap}"
+  | .listDir g => s!"listDir {g.path}"
+  | .readChild g name cap _ => s!"readChild {g.path} {name} {cap}"
   | .writeFile g b => s!"writeFile {g.path} {b.size}"
   | .writeFileAtomic g b _ _ => s!"writeFileAtomic {g.path} {b.size}"
   | .createDirAll g => s!"createDirAll {g.path}"
@@ -733,9 +758,10 @@ def Op.label {α : Type} : Op α → String
 
 /-- A printable form of a result (`_` where it is not data worth comparing). -/
 def Op.retLabel : {α : Type} → Op α → α → String
-  | _, .readFile .. => fun r => match r with
+  | _, .readFile .. | _, .readChild .. => fun r => match r with
     | .ok b => s!"ok {b.size}"
     | .error e => s!"error {reprStr e}"
+  | _, .listDir _ => fun r => s!"{r.length} files"
   | _, .query q _ => match q with
     | .realPath => fun r => r
     | .pathExists | .isDir | .writable => fun (r : Bool) => toString r
@@ -834,6 +860,10 @@ def Monitor.cliNamed (s : Monitor) (p : String) : Bool :=
 /-- **The reference monitor.** -/
 def Policy.check (s : Monitor) : {α : Type} → Op α → Decision
   | _, .readFile g .. => .need (s.canRead g) s!"read of {g.path}: no grant"
+  | _, .listDir g => .need (s.canRead g) s!"listing of {g.path}: no grant"
+  | _, .readChild g name .. =>
+    .need (s.canRead g && isChildPath g.path (childPath g.path name))
+      s!"read of {childPath g.path name}: not a file directly inside a granted folder"
   | _, .writeFile g _ | _, .writeFileAtomic g .. | _, .createDirAll g =>
     .need (s.canWrite g) s!"write of {g.path}: no writable grant"
   | _, .query _ p => .need (s.metaPaths.contains p) s!"query of {p}: not a granted path"
@@ -1180,9 +1210,13 @@ theorem mints_user (e : Event) (g : Grant) (h : g ∈ e.mints) : UserMint e g :=
   | ret o r => exact retMints_user o r g h
   | _ => simp [Event.mints] at h
 
-/-- The grant an issued read uses. -/
+/-- The grant an issued read uses: the file's (`readFile`), or the folder's for a listing
+(`listDir`) or a read of a file directly inside it (`readChild`, task 14.22a; the file itself
+is `childPath g.path name`, `readChild_justified`). -/
 def Event.readTarget : Event → Option Grant
   | .issue (.readFile g ..) => some g
+  | .issue (.listDir g) => some g
+  | .issue (.readChild g ..) => some g
   | _ => none
 
 /-- The grant an issued write uses. -/
@@ -1249,9 +1283,12 @@ theorem fs_ops_user_justified {α : Type} (mc : MonitorConfig) (p : App α) (c :
   · intro g hg'
     cases e with
     | issue o =>
-      cases o <;> simp [Event.readTarget] at hg'
-      subst hg'
-      exact minted _ (List.contains_iff_mem.1 (Decision.need_allow (reach_issue_checked hr he)))
+      cases o <;> simp [Event.readTarget] at hg' <;> subst hg'
+      · exact minted _ (List.contains_iff_mem.1 (Decision.need_allow (reach_issue_checked hr he)))
+      · exact minted _ (List.contains_iff_mem.1 (Decision.need_allow (reach_issue_checked hr he)))
+      · have hc := Decision.need_allow (reach_issue_checked hr he)
+        rw [Bool.and_eq_true] at hc
+        exact minted _ (List.contains_iff_mem.1 hc.1)
     | _ => simp [Event.readTarget] at hg'
   · intro g hg'
     have go : (pre.foldl Monitor.after (Monitor.init mc)).canWrite g = true →
@@ -1352,6 +1389,55 @@ theorem cliGrant_named {α : Type} (mc : MonitorConfig) (p : App α) (c : Config
       obtain ⟨e', he', hm⟩ := h'
       exact ⟨e', he', mem_envOutputs hm⟩
   · simp [hout] at ho; simpa [Monitor.init] using ho
+
+/-- A grant the monitor holds after the events `pre` was minted by one of them (`UserMint`). -/
+theorem grants_user (mc : MonitorConfig) (pre : List Event) (g : Grant)
+    (h : g ∈ (pre.foldl Monitor.after (Monitor.init mc)).grants) : ∃ e' ∈ pre, UserMint e' g := by
+  obtain ⟨-, hg, -⟩ := foldl_after (Monitor.init mc) pre
+  rw [hg] at h
+  simp only [Monitor.init, List.nil_append, List.mem_flatMap] at h
+  obtain ⟨e', he', hm⟩ := h
+  exact ⟨e', he', mints_user e' g hm⟩
+
+/-- `childPath d n` lies directly inside `d` exactly when `n` is a plain file name: not empty,
+without `/`, neither `.` nor `..`. -/
+theorem isChildPath_childPath (d n : String) :
+    isChildPath d (childPath d n) = true ↔
+      (n.toList ≠ [] ∧ '/' ∉ n.toList ∧ n.toList ≠ ['.'] ∧ n.toList ≠ ['.', '.']) := by
+  have hp : (d ++ "/").toList.isPrefixOf (childPath d n).toList = true := by
+    simp [childPath, String.toList_append, List.isPrefixOf_iff_prefix]
+  have hd : ((childPath d n).toList.drop (d ++ "/").toList.length) = n.toList := by
+    simp [childPath, String.toList_append]
+  simp only [isChildPath, hp, ite_true, hd]
+  simp [and_assoc]
+
+/-- **A folder listing happens only at the user's request** (task 14.22a). In every reachable
+trace of every program, an issued `listDir g` names a grant minted earlier by a `UserMint` (for
+the anchor folder: the command line, `cliGrant_named`), and it is logged as a read of the
+folder. -/
+theorem listDir_justified {α : Type} (mc : MonitorConfig) (p : App α) (c : Config)
+    (hr : App.Reach mc p c) (pre post : List Event) (g : Grant)
+    (he : c.trace = pre ++ Event.issue (Op.listDir g) :: post) :
+    (∃ e' ∈ pre, UserMint e' g) ∧ (Event.issue (Op.listDir g)).files = [⟨.read, g.path⟩] :=
+  ⟨grants_user mc pre g (List.contains_iff_mem.1 (Decision.need_allow (reach_issue_checked hr he))),
+    rfl⟩
+
+/-- **A read inside a folder happens only at the user's request** (task 14.22a). In every
+reachable trace of every program, an issued `readChild g name` names a folder grant `g` minted
+earlier by a `UserMint`, and a plain file name (`isChildPath_childPath`: no `/`, not `.` or
+`..`), so the file read, `childPath g.path name`, lies directly inside the granted folder; the
+log records exactly that file. -/
+theorem readChild_justified {α : Type} (mc : MonitorConfig) (p : App α) (c : Config)
+    (hr : App.Reach mc p c) (pre post : List Event) (g : Grant) (name : String) (cap : Nat)
+    (kind : LimitKind)
+    (he : c.trace = pre ++ Event.issue (Op.readChild g name cap kind) :: post) :
+    (∃ e' ∈ pre, UserMint e' g) ∧ isChildPath g.path (childPath g.path name) = true ∧
+    (name.toList ≠ [] ∧ '/' ∉ name.toList ∧ name.toList ≠ ['.'] ∧ name.toList ≠ ['.', '.']) ∧
+    (Event.issue (Op.readChild g name cap kind)).files = [⟨.read, childPath g.path name⟩] := by
+  have hc := Decision.need_allow (reach_issue_checked hr he)
+  rw [Bool.and_eq_true] at hc
+  exact ⟨grants_user mc pre g (List.contains_iff_mem.1 hc.1), hc.2,
+    (isChildPath_childPath _ _).1 hc.2, rfl⟩
 
 /-- **The Tcl stream is safe**: in every reachable trace of every program, no issued `tcl` or
 `tclScript` operation contains `socket`, `open`, `exec`, `file` or `send` among its Tcl words

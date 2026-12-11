@@ -37,6 +37,9 @@ structure Config where
   /-- Trust-anchor files for the `signatures` view (`--anchor=FILE`, repeatable, in order;
   each read through its command-line grant, task 14.12b). -/
   anchors : List String := []
+  /-- Trust-anchor folders for the `signatures` view (`--anchor-dir=DIR`, repeatable, in order;
+  the certificate files directly inside, task 14.22a, `Signatures.loadAnchors`). -/
+  anchorDirs : List String := []
 
 /-- Everything the inspector knows about one input file when it runs a view. -/
 structure Input where

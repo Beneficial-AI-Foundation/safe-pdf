@@ -259,6 +259,15 @@ partial def perform {α : Type} (c : Ctx) (o : Op α) : IO α := do
 /-- **The primitives**: one `IO` primitive per operation. -/
 partial def runPrim {α : Type} (c : Ctx) : Op α → IO α
   | .readFile g cap kind => Shell.Read.readFile g.path cap kind
+  | .listDir g => do
+    -- Task 14.22a: the regular files directly inside (`metadata` follows symbolic links; an
+    -- entry whose metadata cannot be read is left out).
+    let mut names : List String := []
+    for e in ← System.FilePath.readDir g.path do
+      let file ← try pure ((← e.path.metadata).type == .file) catch _ => pure false
+      if file then names := e.fileName :: names
+    return names.reverse
+  | .readChild g name cap kind => Shell.Read.readFile (childPath g.path name) cap kind
   | .writeFile g b => IO.FS.writeBinFile g.path b
   | .writeFileAtomic g b keepMode resolve => do
     let path ← if resolve then

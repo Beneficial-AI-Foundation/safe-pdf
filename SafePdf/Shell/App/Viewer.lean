@@ -134,7 +134,7 @@ Ledger Decisions 8.1 chose Tcl/Tk through the C shim `c/tk_shim.c`.
   A click on a file attachment annotation's icon selects its row.
 * **Signatures** (task 14.10a, Plan.md §6 Phase 14, pure model in `Sigs`): after an open the
   document worker is asked for the verdicts (`askSigs`: `verifySigs` with the `--anchor=CERT`
-  certificates, `readAnchors`, and the wall clock `Op.wallSeconds`); a bar under the toolbar
+  certificates and those of the `--anchor-dir=DIR` folders (task 14.22a), `readAnchors`, and the wall clock `Op.wallSeconds`); a bar under the toolbar
   shows the badge (`syncSigBar`, `Sigs.badge`: the verdict's headline, "not verified (…)" without
   one, nothing for an unsigned document or while waiting) and Signature details… the panel
   `.sigs` (`Sigs.detailLines`). Nothing is verified in this process.
@@ -838,9 +838,10 @@ structure State where
   /-- See `workerTexts`. -/
   workerLinks : Nat := 0
   /-- Task 14.10a: the trust anchors (DER certificates) read at startup from the `--anchor=FILE`
-  options (`readAnchors`), sent with every `verifySigs`. -/
+  and (task 14.22a) `--anchor-dir=DIR` options (`readAnchors`), sent with every `verifySigs`. -/
   anchors : List ByteArray := []
-  /-- Task 14.10a: the anchor files that could not be read (`FILE: why`; the details panel). -/
+  /-- Task 14.10a: the anchor files that could not be read (`FILE: why`; the details panel); task
+  14.22a: also the anchor limit reached. -/
   anchorSkips : List String := []
   /-- Task 14.10a: the time to verify at instead of the wall clock (`Hooks.sigNow`: the test
   executable only); `none`: `Op.wallSeconds`. -/
@@ -7523,35 +7524,43 @@ def startupOpenCmd : List String := ["after", "idle", "::safepdf::emit openFile"
   (b.cmd?.all fun c => Menu.wordsPass ["after", "idle", c.script]) &&
   Menu.wordsPass [".c", "bind", s!"b:{b.name}", "<Enter>", s!"::safepdf::bubTip b:{b.name} \{{b.tip}}"]
 
-/-- **Reads the trust anchors** named by `--anchor=FILE` options (task 14.10a, as the
-inspector's `signatures` view, task 14.12b): each file through its command-line read grant
-(`Op.cliGrant FILE false`) and the capped read (`Limits.maxDerBytes`,
-`Views.Signatures.readAnchorFile`), DER or PEM (`certsOfFile`). Returns the certificates and the
-files that could not be read (`FILE: why`, also on stderr). -/
-def readAnchors (files : List String) : App (List ByteArray × List String) := do
-  let mut out : List ByteArray := []
-  let mut skips : List String := []
-  for f in files do
-    match ← Views.Signatures.readAnchorFile limits f with
-    | .ok (.ok b) => out := out ++ Views.Signatures.certsOfFile b
-    | .ok (.error e) => skips := skips ++ [s!"{f}: {renderError e}"]
-    | .error e => skips := skips ++ [s!"{f}: {e}"]
+/-- **Reads the trust anchors** named by `--anchor=FILE` and `--anchor-dir=DIR` options (task
+14.10a, task 14.22a; the inspector's `signatures` view's `Views.Signatures.loadAnchors`): each
+file through its command-line read grant (`Op.cliGrant FILE false`) and the capped read
+(`Limits.maxDerBytes`); each folder through its command-line read grant, the listing
+`Op.listDir` and `Op.readChild` of its `*.der`/`*.cer`/`*.crt`/`*.pem` files sorted by name;
+DER or PEM (`certsOfFile`); at most `Limits.maxSigAnchors` certificates of
+`Limits.maxSigAnchorBytes` bytes (the first ones; `AnchorSet.add_bounded`). Returns the
+certificates and the notes (`SOURCE: why`: a file that could not be read, the limit reached),
+which go to stderr and the details panel. -/
+def readAnchors (files dirs : List String) : App (List ByteArray × List String) := do
+  let (out, skips) ← Views.Signatures.loadAnchors limits files dirs
   for k in skips do App.eprintln s!"viewer: anchor {k} (skipped)"
   return (out, skips)
 
-/-- The files of the `--anchor=FILE` options (task 14.10a) and the other arguments. -/
+/-- The files of the `--anchor=FILE` options (task 14.10a) and the arguments that are neither
+those nor `--anchor-dir=DIR` options (task 14.22a, `anchorDirArgs`). -/
 def anchorArgs (args : List String) : List String × List String :=
   (args.filterMap fun a => (a.dropPrefix? "--anchor=").map (·.toString),
-   args.filter fun a => !a.startsWith "--anchor=")
+   args.filter fun a => !a.startsWith "--anchor=" && !a.startsWith "--anchor-dir=")
 
-#guard anchorArgs ["--anchor=a.der", "x.pdf", "--anchor=b.pem"] == (["a.der", "b.pem"], ["x.pdf"])
+/-- The folders of the `--anchor-dir=DIR` options (task 14.22a). -/
+def anchorDirArgs (args : List String) : List String :=
+  args.filterMap fun a => (a.dropPrefix? "--anchor-dir=").map (·.toString)
+
+#guard anchorArgs ["--anchor=a.der", "x.pdf", "--anchor-dir=certs", "--anchor=b.pem"] ==
+  (["a.der", "b.pem"], ["x.pdf"]) &&
+  anchorDirArgs ["--anchor=a.der", "x.pdf", "--anchor-dir=certs", "--anchor-dir=d2"] ==
+  ["certs", "d2"]
 
 /-- Usage text. -/
 def usage : String :=
-  "usage: viewer [--anchor=CERT]... [FILE.pdf]
+  "usage: viewer [--anchor=CERT]... [--anchor-dir=DIR]... [FILE.pdf]
 Opens FILE (or asks for one) in a window.
 --anchor=CERT (repeatable): a trust anchor for signature verification, a DER or PEM
-certificate file; signatures whose chain reaches none are shown as signer not trusted. Signed
+certificate file; signatures whose chain reaches none are shown as signer not trusted.
+--anchor-dir=DIR (repeatable): every *.der, *.cer, *.crt, *.pem file directly in DIR is a
+trust anchor (sorted by name; at most 1024 certificates, 8 MiB in all with --anchor). Signed
 documents show a bar under the toolbar with the verdict (Signature details... for each check);
 revocation is never checked.
 Keys: Next/space, Prior/BackSpace scroll by a window (then next/previous page);
@@ -7632,6 +7641,7 @@ for a file (the open dialog, not in a smoke run). `hooks` are the test hooks (`H
 the shipped `viewer`. Exit codes: 0 after the window closes; 2 usage error; 3 Tk failed to start
 (no display, missing Tk). -/
 def program (args : List String) (hooks : Hooks := {}) : App UInt32 := do
+  let anchorDirs := anchorDirArgs args
   let (anchorFiles, args) := anchorArgs args
   let file ← match args with
     | [] => pure none
@@ -7659,8 +7669,9 @@ def program (args : List String) (hooks : Hooks := {}) : App UInt32 := do
   let st ← match hooks.state with
     | some r => do App.setRef r init; pure r
     | none => App.mkRef init
-  -- Task 14.10a: the trust anchors of the command line, read once.
-  let (anchors, anchorSkips) ← readAnchors anchorFiles
+  -- Task 14.10a: the trust anchors of the command line, read once (task 14.22a: and the
+  -- anchor folders').
+  let (anchors, anchorSkips) ← readAnchors anchorFiles anchorDirs
   App.modifyRef st ({ · with anchors, anchorSkips, sigNowFixed := hooks.sigNow })
   App.perform (.uiSetHandler (safeHandle hooks st))
   let built ← App.tryCatch (do buildWindow st hooks smokeDir.isSome; pure none)

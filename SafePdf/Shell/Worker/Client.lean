@@ -796,7 +796,7 @@ def Session.saveBytes (s : Session) (doc : Nat) (bytes : ByteArray) (store : App
 /-! ## Signature verification through the worker (task 14.9)
 
 The shells verify the signatures of the open document in its worker (`verifySigs`): the anchors
-(the user's anchor directory or Keychain export, read by the shell) and the time (the shell's
+(certificate files or a folder the user chose, read by the shell) and the time (the shell's
 clock) go with the request, and the answer is the projected verdicts (`Protocol.WireVerdict`) or
 "not verified". The release GUIs never call `Api.verifySignatures` themselves (the reach guard:
 it opens the document). -/

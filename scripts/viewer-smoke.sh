@@ -134,6 +134,8 @@
 #      invalid, two signatures, a file that does not open strictly ("not verified" with the
 #      reason), an unsigned file (no bar), a stalled `verifySigs` ("not verified" after the
 #      deadline, no bar meanwhile, the window responsive); without anchors: signer not trusted.
+#   14.22a. trust anchors from a folder (`--anchor-dir=DIR`: a DER and a PEM root, a text file and
+#      a sub-folder ignored): valid, 2 anchors, nothing skipped.
 #   13.14b. Save and the preview through the worker (SAFEPDF_VIEWER_SMOKE_MODE=savewk): a save
 #      stalled in `saveBuild` and one stalled in the fresh worker's `strictCheck` end after the
 #      deadline with a message while the window stays responsive and the file stays untouched;
@@ -3220,6 +3222,54 @@ need("Trust anchors: 0 certificates" in v.get("untrusted-text", "") and re.searc
 for e in errs: print("FAIL: sigs: " + e, file=sys.stderr)
 sys.exit(1 if errs else 0)
 ' "$sgA/sigs.txt" "$sgB/sigs.txt" || fail=1
+fi
+
+case_begin "14.22a anchor folder"
+# 14.22a. Trust anchors from a folder (`--anchor-dir=DIR`, SAFEPDF_VIEWER_SMOKE_MODE=sigs,
+#     SAFEPDF_VIEWER_TEST_NOW=1796472000): DIR holds the two test roots, one DER (`fixtures.der`)
+#     and one PEM (`golden.PEM`, upper-case extension), a text file and a sub-folder named
+#     `sub.pem` (both ignored); `rsa.pdf` opened with only that option shows the green bar
+#     (`valid, covers the whole document`), and the details panel counts 2 anchors and skips
+#     nothing.
+sgD="$work/out-sigs-dir"; sgDir="$work/anchors-dir"
+mkdir -p "$sgD" "$sgDir/sub.pem"
+cp "$repo/Tests/fixtures-sig-verify/root.der" "$sgDir/fixtures.der"
+python3 -I -c '
+import base64, sys
+der = open(sys.argv[1], "rb").read()
+b = base64.b64encode(der).decode()
+open(sys.argv[2], "w").write("-----BEGIN CERTIFICATE-----\n" +
+    "\n".join(b[i:i + 64] for i in range(0, len(b), 64)) + "\n-----END CERTIFICATE-----\n")
+' "$repo/Tests/golden/sig/root.der" "$sgDir/golden.PEM"
+printf 'not a certificate\n' > "$sgDir/readme.txt"
+cp "$repo/Tests/fixtures-sig-verify/rsa.pdf" "$sgD/valid.pdf"; printf 'valid\n' > "$sgD/order.txt"
+if [ ! -x "$repo/.lake/build/bin/worker" ]; then
+  echo "FAIL: anchor folder: no worker executable" >&2; fail=1
+else
+  SAFEPDF_VIEWER_SMOKE_MODE=sigs SAFEPDF_VIEWER_TEST_NOW=1796472000 \
+    run_viewer "$sgD" "$sgD/valid.pdf" "--anchor-dir=$sgDir" \
+    || { echo "FAIL: anchor folder run failed" >&2; fail=1; }
+  grep -v -- '-text: ' "$sgD/sigs.txt" 2>/dev/null || true
+  python3 -I -c '
+import sys
+v, errs = {}, []
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: lines = []; errs.append("no %s" % sys.argv[1])
+if lines and "done" not in lines: errs.append("the run did not finish")
+for l in lines:
+    k, _, x = l.partition(": ")
+    if k == "error": errs.append("smoke step failed: %s" % x)
+    v[k] = x
+if not v.get("valid", "").startswith("packed true kind valid "): errs.append("valid: %r" % v.get("valid"))
+if v.get("valid-badge") != "valid, covers the whole document; revocation not checked":
+    errs.append("badge: %r" % v.get("valid-badge"))
+t = v.get("valid-text", "")
+for w in ["Trust anchors: 2 certificates", "chain:         trusted", "CN=safe-pdf verify test root"]:
+    if w not in t: errs.append("details lack %r" % w)
+if "skipped:" in t: errs.append("details skip a file: %r" % t)
+for e in errs: print("FAIL: anchor folder: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$sgD/sigs.txt" || fail=1
 fi
 
 case_begin "13.14b save"

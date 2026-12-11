@@ -281,7 +281,7 @@ def detailLines (k : Known) (now : Option Int) (anchors : Nat) (skipped : List S
   let head :=
     [ "Signatures are checked by the document worker; revocation (CRL, OCSP) is never checked."
     , s!"Time for certificate validity: {(now.map fun t => (Core.Sig.X509.Time.ofUnix t).render).getD "-"}"
-    , s!"Trust anchors: {anchors} certificate{if anchors == 1 then "" else "s"} (--anchor files)" ] ++
+    , s!"Trust anchors: {anchors} certificate{if anchors == 1 then "" else "s"} (--anchor files and --anchor-dir folders)" ] ++
     skipped.map (s!"  skipped: " ++ ·)
   match k with
   | .idle => head ++ ["", "No signature status."]
