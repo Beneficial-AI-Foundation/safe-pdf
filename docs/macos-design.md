@@ -204,8 +204,8 @@ reopen's layout, as specified.
 the Swift shell itself (`macos/App/FilesTouched.swift`): each open (`Document.init`, every way
 in), save, XFDF export and import and attachment save records its path, and Window → Files
 Touched shows the list. This is a Swift-side log, **CI-enforced, not proven** (the self-test
-checks it after an open and a save; the App Sandbox and `scripts/capability-scan.py` enforce
-what the app can reach); the Tk viewer's panel is the proven one, the Lean reference monitor's
+checks it after an open and a save; `scripts/capability-scan.py` enforces what the app can
+reach — the app is not built with App Sandbox, so nothing contains it at the kernel level); the Tk viewer's panel is the proven one, the Lean reference monitor's
 log (`Effect.filesTouched_eq_fsOps`). The window is not a `Menu.Cmd`, so the C API's command
 table is unchanged.
 

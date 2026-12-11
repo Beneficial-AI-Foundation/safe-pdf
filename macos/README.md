@@ -585,8 +585,10 @@ folder: at the choice, at launch and at every document open, task 14.22b). It is
 viewer's Files touched… panel shows the Lean reference monitor's log, proven equal to the
 trace's file operations (`Effect.filesTouched_eq_fsOps`); AppKit's file I/O is not Lean code, so
 here the shell records each access itself at those sites, the self-test (`SelfTestSave.swift`)
-checks the log after an open, a save, an XFDF export and import, and the App Sandbox and the
-binary scan (`scripts/capability-scan.py`) are what enforce it.
+checks the log after an open, a save, an XFDF export and import, and the binary scan
+(`scripts/capability-scan.py`) is what enforces it. The app is **not** built with App Sandbox
+(`build.sh` signs ad hoc, with no entitlements), so the GUI process is not kernel-contained
+(`docs/safety.md` §5); only the worker confines itself.
 
 ## Signatures (14.10b)
 
