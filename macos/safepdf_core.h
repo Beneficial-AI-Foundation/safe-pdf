@@ -53,8 +53,8 @@
  *   passed through untouched. A call with a NULL document, queue or callback returns 0 and
  *   never calls back.
  *
- *   Where they run: render, page index, links, outline and an attachment's bytes go to the
- *   worker (priorities, cancel, deadline). Page labels, the attachments list and the layers
+ *   Where they run: render, page index, links, outline, an attachment's bytes and the
+ *   signature verification go to the worker (priorities, cancel, deadline). Page labels, the attachments list and the layers
  *   panel are answered from the open-time facts on a Lean task (task 13.15); their priority is
  *   ignored.
  *
@@ -436,6 +436,88 @@ typedef struct {
     char *strings_;
 } safepdf_layers;
 
+/* ----------------------------------------------------------------- v2: signatures (14.10b) */
+
+/* The signature badge and details panel (task 14.10b; SafePdf/Shell/Ffi/Sigs.lean,
+ * docs/signatures.md). safepdf_doc_verify_sigs asks the document's worker to verify every
+ * signature field (the worker's `verifySigs`, task 14.9) with the trust anchors the user chose
+ * and the time the app passes (its clock, as data: the worker reads no store, environment or
+ * clock). Every text below is made in Lean from the worker's answer (the core's summary,
+ * headline and notes; the inspector's per-check words), so the app shows the Tk viewer's
+ * vocabulary; the app only lays the strings out.
+ *
+ * Outcome: the callback gets SAFEPDF_STATUS_OK with a safepdf_sig_list in every case but a
+ * closed document (CANCELLED) — a file that does not open strictly, anchors beyond the limits,
+ * a worker that stopped or missed the deadline all arrive as state NOT_VERIFIED / FAILED with
+ * badge NOT_VERIFIED and the reason in `why`: "not verified (why)", never an earlier verdict.
+ *
+ * Caps: at most SAFEPDF_SIGS_MAX signatures (`total` is the document's count; the badge is
+ * computed over all of them), at most SAFEPDF_SIG_LINES_MAX lines each, every string at most
+ * 2048 bytes (cut with "…"). */
+
+/** The badge (Sigs.Badge; the codes are also the severity, the document's badge is the worst
+    signature's). */
+typedef enum {
+    SAFEPDF_SIG_BADGE_NONE = 0,         /**< no signature field: show no badge */
+    SAFEPDF_SIG_BADGE_VALID = 1,        /**< every signature valid, covering the whole document */
+    SAFEPDF_SIG_BADGE_CHANGED = 2,      /**< valid, but the document changed after signing
+                                             (objects, trailer entries, undisplayed bytes) */
+    SAFEPDF_SIG_BADGE_NOT_TRUSTED = 3,  /**< signer not trusted (no supplied anchor reached) */
+    SAFEPDF_SIG_BADGE_NOT_VERIFIED = 4, /**< not verified (unsupported, no verdict, failed) */
+    SAFEPDF_SIG_BADGE_INVALID = 5       /**< a check failed */
+} safepdf_sig_badge;
+
+/** What the verification gave. */
+typedef enum {
+    SAFEPDF_SIGS_VERDICTS = 0,     /**< one verdict per signature field (possibly none) */
+    SAFEPDF_SIGS_NOT_VERIFIED = 1, /**< no verdict: the file does not open strictly (`why`) */
+    SAFEPDF_SIGS_FAILED = 2        /**< the request failed (`why`: deadline, stopped worker,
+                                        anchors beyond the limits) */
+} safepdf_sigs_state;
+
+enum {
+    SAFEPDF_SIGS_MAX = 64,       /**< signatures delivered at most */
+    SAFEPDF_SIG_LINES_MAX = 128  /**< detail lines per signature at most */
+};
+
+/** A detail line: a label ("coverage", "digest", "path", "note", ...) and its value. */
+typedef struct {
+    const char *label;
+    const char *value;
+} safepdf_sig_line;
+
+/** One signature field's verdict, as shown. */
+typedef struct {
+    safepdf_sig_badge badge;   /**< this signature's class */
+    int has_page;
+    size_t page;               /**< 0-based page of its widget */
+    const char *field;         /**< the field's name ("(no name)" without /T) */
+    const char *signer;        /**< display name (the certificate's CN, else its subject; "") */
+    const char *summary;       /**< the core's summary ("valid, covers the whole document") */
+    const char *headline;      /**< the summary and "; revocation not checked" */
+    const char *signing_time;  /**< the signer's claimed time, readable ("" when none; NOT
+                                    verified: say so wherever it is shown) */
+    const safepdf_sig_line *lines; /**< the details panel's lines, in order */
+    size_t line_count;
+} safepdf_sig;
+
+/** The outcome of a verification. */
+typedef struct {
+    safepdf_sigs_state state;
+    safepdf_sig_badge badge;   /**< the document's badge (NONE: show none) */
+    const char *badge_text;    /**< "signature valid", "valid, 2 objects changed after signing",
+                                    "2 signatures: signer not trusted", "signatures not verified";
+                                    "" for NONE */
+    const char *why;           /**< NOT_VERIFIED / FAILED: the reason; "" otherwise */
+    const char *detail;        /**< the badge's tooltip: "not verified (why)", or one line per
+                                    signature "FIELD: HEADLINE" */
+    size_t total;              /**< signature fields in the document (count < total: capped) */
+    safepdf_sig *sigs;
+    size_t count;
+    safepdf_sig_line *lines_;  /**< internal: the line storage */
+    char *strings_;            /**< internal: the string storage */
+} safepdf_sig_list;
+
 /* ----------------------------------------------------------------- v2: callbacks */
 
 typedef void (*safepdf_render_fn)(void *context, safepdf_request_id id, safepdf_status status,
@@ -456,6 +538,8 @@ typedef void (*safepdf_bytes_fn)(void *context, safepdf_request_id id, safepdf_s
                                  const char *error, safepdf_bytes *bytes);
 typedef void (*safepdf_layers_fn)(void *context, safepdf_request_id id, safepdf_status status,
                                   const char *error, safepdf_layers *layers);
+typedef void (*safepdf_sigs_fn)(void *context, safepdf_request_id id, safepdf_status status,
+                                const char *error, safepdf_sig_list *sigs);
 
 /* ----------------------------------------------------------------- v2: requests */
 
@@ -501,6 +585,19 @@ safepdf_request_id safepdf_doc_attachment_bytes(safepdf_document *doc, size_t in
     open-time facts. */
 safepdf_request_id safepdf_doc_layers(safepdf_document *doc, dispatch_queue_t queue,
                                       safepdf_layers_fn fn, void *context);
+
+/** Verify the document's signatures in its worker (task 14.10b). `anchors` (`anchor_count`
+    buffers; NULL with 0: none) are the trust-anchor files the user chose, each DER or PEM (one
+    or more CERTIFICATE blocks), copied during the call; no bundled list, no system store.
+    `now` is the time to judge certificate validity at, in seconds since the Unix epoch (the
+    app's clock, passed as data). Worker, priority 1 (after the current page); cancel and the
+    deadline as for every worker request. The callback gets OK with the outcome (see
+    "v2: signatures" above: a failure is a NOT_VERIFIED badge with its reason), CANCELLED when
+    the document was closed, ERROR only for an internal error. */
+safepdf_request_id safepdf_doc_verify_sigs(safepdf_document *doc, const safepdf_bytes *anchors,
+                                           size_t anchor_count, int64_t now,
+                                           dispatch_queue_t queue, safepdf_sigs_fn fn,
+                                           void *context);
 
 /** Cancel request `id` (see the header comment). */
 void safepdf_doc_cancel(safepdf_document *doc, safepdf_request_id id);
@@ -640,6 +737,7 @@ void safepdf_free_labels(safepdf_label_list *labels);
 void safepdf_free_attachments(safepdf_attachment_list *attachments);
 void safepdf_free_bytes(safepdf_bytes *bytes);
 void safepdf_free_layers(safepdf_layers *layers);
+void safepdf_free_sigs(safepdf_sig_list *sigs);
 /** Free the arrays of a layers state in caller storage and zero it. NULL is allowed. */
 void safepdf_free_layers_state(safepdf_layers_state *state);
 

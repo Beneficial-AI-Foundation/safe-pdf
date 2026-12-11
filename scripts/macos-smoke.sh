@@ -1295,6 +1295,72 @@ run_session c1332 "$work/c1332.txt"
 session_env=()
 fi
 
+# 14.10b (Tk 14.10a's signature cases): the titlebar badge and the details panel over the
+# signature fixtures, through the worker's verifySigs. The anchors are set as File → Trust
+# Anchors… sets them (the session's `anchors`: the files, without the panel; DER, then the same
+# root as PEM); the time is fixed inside the fixtures' validity (`sig-now`, as
+# scripts/differential-signatures.sh), not the clock. No anchors: "signer not trusted"; the root:
+# valid; changed after signing; invalid; a file that does not open strictly: "not verified" with
+# the reason; an unsigned file: no badge.
+if wanted "14.10b sigs"; then
+case_begin "14.10b signatures"
+mkdir -p "$work/sig"
+cp Tests/golden/sig/p256-sha512-detached.pdf "$work/sig/whole.pdf"
+cp Tests/golden/sig/annotated.pdf Tests/golden/sig/root.der "$work/sig/"
+cp Tests/fixtures-sig-verify/tampered.pdf "$work/sig/tampered.pdf"
+cp Tests/fixtures-sig-verify/root.der "$work/sig/verify-root.der"
+cp Tests/adversarial/sig-br-trailing-junk.pdf "$work/sig/junk.pdf"
+python3 -I -c 'import base64, sys, textwrap
+d = open(sys.argv[1], "rb").read()
+b = "\n".join(textwrap.wrap(base64.b64encode(d).decode(), 64))
+open(sys.argv[2], "w").write("-----BEGIN CERTIFICATE-----\n" + b + "\n-----END CERTIFICATE-----\n")' \
+  "$work/sig/root.der" "$work/sig/root.pem"
+cat > "$work/c1410b.txt" <<'EOF'
+sig-now 1796472000
+open $IN/sig/whole.pdf
+expect anchors = 0
+expect sig-badge = not-trusted
+expect sig-shown = 1
+expect sig-text = signer not trusted
+expect sig-count = 1
+anchors $IN/sig/root.der
+expect anchors = 1
+expect sig-badge = valid
+expect sig-text = signature valid
+expect sig-details ~ valid, covers the whole document; revocation not checked
+expect sig-details ~ revocation: not checked
+expect sig-details ~ signing time: 2026-12-11 20:35:23 UTC (claimed by the signer, not verified)
+expect sig-details ~ coverage: revisions 1 of 1; changed after signing: none
+expect sig-details ~ path: O=safe-pdf tests, CN=safe-pdf matrix root
+expect sig-details ~ digest: ok
+expect sig-details ~ Trust anchors: 1 certificate file(s)
+anchors $IN/sig/root.pem
+expect anchors = 1
+expect sig-badge = valid
+open $IN/sig/annotated.pdf
+expect sig-badge = changed
+expect sig-text = valid, 2 objects changed after signing
+expect sig-details ~ coverage: revisions 1 of 2
+anchors $IN/sig/verify-root.der
+open $IN/sig/tampered.pdf
+expect sig-badge = invalid
+expect sig-text = signature invalid
+open $IN/sig/junk.pdf
+expect sig-badge = not-verified
+expect sig-text = signatures not verified
+expect sig-why ~ data after %%EOF
+expect sig-details ~ not verified (
+expect sig-count = 0
+open $IN/latin.pdf
+expect sig-badge = none
+expect sig-shown = 0
+anchors-clear
+expect anchors = 0
+expect errors = 0
+EOF
+run_session c1410b "$work/c1410b.txt"
+fi
+
 # Not applicable to the native app (docs/macos-smoke.md says why).
 if [ "${#only[@]}" = 0 ]; then
   skip_case "1l lockdown" "Tk send / X resources: the native app has no Tcl interpreter"

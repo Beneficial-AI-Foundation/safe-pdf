@@ -13,7 +13,7 @@ a header is silent the text says so. When this text and a header differ, the hea
 
 | Header | Implementation | Role | Test program |
 |---|---|---|---|
-| `safepdf_core.h` | `safepdf_core.c` | Document layer over the confined worker: open, reference counting, page geometry, open settings, asynchronous requests (render, page index, links, outline, labels, attachments, attachment bytes, layers), cancel; the sidebar's rules (11.3d2); the test-only in-process render; opens through the worker's facts and the asynchronous open (13.15); partial pages (13.32) | `tests/core_test.c` (161 checks) |
+| `safepdf_core.h` | `safepdf_core.c` | Document layer over the confined worker: open, reference counting, page geometry, open settings, asynchronous requests (render, page index, links, outline, labels, attachments, attachment bytes, layers), cancel; the sidebar's rules (11.3d2); the test-only in-process render; opens through the worker's facts and the asynchronous open (13.15); partial pages (13.32); the signature verification, badge and details (14.10b) | `tests/core_test.c` (227 checks) |
 | `safepdf_view.h` | `safepdf_view.c` | View and chrome logic: zoom, rotation, re-anchoring, spreads and layout, zoom and view-mode drop-downs, page field, commands, menus, key table, toolbar, enabled states, cursor; wheel step, page text, history, page → screen (11.3c2) | `tests/view_test.c` (314) |
 | `safepdf_marks.h` | `safepdf_marks.c` | Marks store (highlight, note, free text, ink) with undo/redo, Save (incremental update bytes), XFDF import and export, dialog texts; tool, bubble and pop-over rules (11.3e1); the preview, status texts and dialog helpers (11.3e2); stores from open documents, Save and preview through the workers (13.15) | `tests/marks_test.c` (173) |
 | `safepdf_select.h` | `safepdf_select.c` | Text selection, copy and search over a page's index; pointer, links and the search allowance (11.3d1) | `tests/select_test.c` (70) |
@@ -124,7 +124,7 @@ out of Lean objects; nothing with a theorem or `#guard` is reimplemented in C.
   results are UTF-8 and NUL-terminated (a NUL in document text becomes U+FFFD) and live as long as
   the struct. Input pointers are borrowed for the duration of the call.
 * Core: `safepdf_free_image`, `_page_index`, `_links`, `_outline`, `_labels`, `_attachments`,
-  `_bytes` (frees the data and the struct), `_layers`, `_open_settings`.
+  `_bytes` (frees the data and the struct), `_layers`, `_open_settings`, `_sigs`.
   `safepdf_free_layers_state` frees the arrays of a `safepdf_layers_state` in caller storage
   (written by `safepdf_layers_toggle`) and zeroes it. The sidebar's `char *` results and the
   arrays of `safepdf_sidebar_thumbs_wanted` / `_thumb_evict` are `free()`d.
@@ -204,6 +204,7 @@ a line says otherwise.
 | `safepdf_doc_attachments` | The attachments, listed (nothing decoded), with their annotations' icons. In process |
 | `safepdf_doc_attachment_bytes` | The decoded bytes of attachment `index` (under the viewer's limits). In process |
 | `safepdf_doc_layers` | The layers panel rows and the default layers state. In process |
+| `safepdf_doc_verify_sigs` / `safepdf_free_sigs` | Verify every signature field (task 14.10b) with the trust-anchor buffers the user chose (DER or PEM, copied) at a time given as `int64` Unix seconds (the app's clock, as data). Worker (`verifySigs`), priority 1. Delivers OK with a `safepdf_sig_list` — the document's badge and its text, why there is no verdict, the tooltip, and per signature (at most `SAFEPDF_SIGS_MAX`) its class, field, signer, summary, headline, claimed signing time and detail lines (at most `SAFEPDF_SIG_LINES_MAX`) — in every case but a closed document (CANCELLED): a file that does not open strictly, anchors beyond the limits, a stopped worker or the deadline arrive as badge `NOT_VERIFIED` with the reason |
 | `safepdf_doc_cancel` | Cancel a request (queued: dropped; in flight over 250 ms: its worker killed) |
 | `safepdf_doc_raise` | Make a queued worker request more urgent |
 | `safepdf_layers_toggle` | Toggle a layers-panel row in a state (radio groups, locked groups, inert headings); the new state into caller storage; synchronous |
@@ -412,6 +413,7 @@ none pending since 11.3e2).
 | `SelfTestSidebar.swift` | The self-test's checks of 11.3d2 and 11.3f (thumbnails, outline, attachments with the size probe and the icon click, layers, page modes, identity line) |
 | `SelfTestMarks.swift` | The self-test's checks of 11.3e1 (marks on the page) |
 | `SelfTestSave.swift` | The self-test's checks of 11.3e2 and 11.3f (Save, XFDF, the preview and the thumbnails following it) |
+| `Signatures.swift` | The signature badge in the titlebar, the details panel (File → Signatures…), the trust anchors of the session (File → Trust Anchors…, Clear Trust Anchors) and the `safepdf_doc_verify_sigs` call (task 14.10b) |
 | `SelfTestCutPaste.swift` | The self-test's checks of 11.6a (page field width, ⌘X / ⌘V of marks, the highlighter cursor, sliding jumps) |
 | `Sheets.swift` | Open and save panels and alerts as document-modal sheets |
 | `SidebarViewController.swift` | The sidebar item with its four panels and the switcher; wires them to the page view |
@@ -574,13 +576,54 @@ Window → Files Touched lists every file the app touched since it started, in o
 and what was done: **opened** (recorded in `Document.init(url:)`, which every way of opening goes
 through: the open panel, drag and drop, Open Recent, the command line, the reopen after a save),
 **saved** (`SaveController.writeAtomic`: Save, Save As…), **exported** (the same write for Export
-Annotations…), **imported** (the read of an XFDF file) and **attachment saved** (Save attachment
-as…). It is a **Swift-side log: CI-enforced, not proven** (ledger Decisions 17.1 §9). The Tk
+Annotations…), **imported** (the read of an XFDF file), **attachment saved** (Save attachment
+as…) and **trust anchor** (the read of a certificate file chosen with File → Trust Anchors…, task
+14.10b). It is a **Swift-side log: CI-enforced, not proven** (ledger Decisions 17.1 §9). The Tk
 viewer's Files touched… panel shows the Lean reference monitor's log, proven equal to the
 trace's file operations (`Effect.filesTouched_eq_fsOps`); AppKit's file I/O is not Lean code, so
 here the shell records each access itself at those sites, the self-test (`SelfTestSave.swift`)
 checks the log after an open, a save, an XFDF export and import, and the App Sandbox and the
 binary scan (`scripts/capability-scan.py`) are what enforce it.
+
+## Signatures (14.10b)
+
+Every document is verified when it opens (and again when it is reopened after a save, and in
+every window when the trust anchors change) by `safepdf_doc_verify_sigs`: the worker's
+`verifySigs` (task 14.9) with the session's trust anchors and `Date()` as Unix seconds, passed as
+data. The texts are made in Lean (`SafePdf/Shell/Ffi/Sigs.lean`) from the worker's verdicts — the
+core's summary, headline and notes and the inspector's per-check words — so the app shows the Tk
+viewer's vocabulary and only lays the strings out.
+
+* **Badge** (a titlebar accessory on the right, `SigBadge`): **valid** only when every signature
+  covers the whole document (`Sigs.docBadge_valid`); **changed** with the core's summary ("valid,
+  2 objects changed after signing", a trailer change, undisplayed bytes); **signer not trusted**;
+  **invalid**; **not verified** for an unsupported signature, a file that does not open strictly
+  (no verdict at all, `docs/signatures.md`), anchors beyond the limits, a stopped worker or the
+  deadline — with the reason in the tooltip and the panel, never an earlier verdict. No badge
+  for a document without signature fields (`Sigs.docBadge_eq_none_iff`). With several
+  signatures the worst one is named ("2 signatures: signer not trusted"). While the worker runs
+  the badge says "checking signatures…"; a new verification first drops the old report, and an
+  answer for an older request or another document is ignored.
+* **Details** (File → Signatures…, or a click on the badge; `SignaturesWindow`): the badge, the
+  anchors in use, the time checked at, then per signature its field and page, headline, signer,
+  the claimed signing time and `/M` marked "claimed by the signer, not verified", the coverage
+  (revisions, objects changed after signing, trailer changes, bytes after the signed revision
+  not displayed), ByteRange, container, digest, signature, ESS, key, the chain and its path
+  (signer first), "revocation: not checked", warnings and the notes every verdict carries.
+* **Trust anchors** (File → Trust Anchors…, an `NSOpenPanel` with multiple selection; File →
+  Clear Trust Anchors): the certificate files the user chooses, DER or PEM (a PEM file may hold
+  several `CERTIFICATE` blocks; split into DER in pure Lean, `Views.Signatures.certsOfFile`),
+  each read once through the capped read (at most 4 MiB, recorded in Files Touched) and kept
+  **for the session only**: not persisted (no security-scoped bookmark, nothing in the
+  defaults), so every launch starts without anchors. There is no bundled list and the system's
+  stores are never read (ledger Decisions 14.11); without anchors every chain is "signer not
+  trusted".
+
+Tests: `tests/core_test.c` (`test_sigs`: valid with the root as DER and as PEM, no anchors,
+changed, invalid, no verdict, unsigned, too many anchors, bad arguments, a release with the
+verification queued; also run on Linux by `scripts/sanitize.sh`'s glue step), the self-test (the
+CI file's verification answers), and `scripts/macos-smoke.sh 14.10b` (the badge and the panel on
+the signature fixtures, anchors as DER and PEM, through the app's own window controller).
 
 ## Preview of edited saved marks (11.3e2, 11.3f)
 

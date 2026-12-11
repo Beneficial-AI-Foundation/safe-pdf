@@ -66,6 +66,8 @@ extern lean_object *safepdf_lean_doc_shutdown(lean_object *d);
 extern lean_object *safepdf_lean_doc_layers_toggle(lean_object *d, lean_object *state,
                                                    size_t row);
 extern lean_object *safepdf_lean_doc_open_settings(lean_object *d);
+extern lean_object *safepdf_lean_doc_verify_sigs(lean_object *d, size_t token, uint64_t cid,
+                                                 lean_object *anchors, uint64_t now);
 
 /* Lean exports (SafePdf/Shell/Ffi/Sidebar.lean, task 11.3d2). */
 extern uint32_t safepdf_lean_sidebar_on_load(uint32_t mode, uint32_t c);
@@ -794,6 +796,60 @@ static safepdf_layers *build_layers(const uint8_t *p, size_t n) {
     return x;
 }
 
+/* Task 14.10b: the outcome of a signature verification (Sigs.blob: a header row, one row per
+   signature, the detail lines). Every count is checked against the caps and every signature's
+   lines against the line table before anything is handed out; codes out of range read as
+   NOT_VERIFIED / FAILED, never as a better state. */
+static safepdf_sig_badge sig_badge_of(uint64_t v) {
+    return v <= SAFEPDF_SIG_BADGE_INVALID ? (safepdf_sig_badge)v : SAFEPDF_SIG_BADGE_NOT_VERIFIED;
+}
+
+static safepdf_sig_list *build_sigs(const uint8_t *p, size_t n) {
+    static const size_t cols[] = { 6, 10, 2 };
+    fblob b;
+    if (fblob_parse(p, n, 3, cols, &b) || b.t[0].rows != 1 || b.t[1].rows > SAFEPDF_SIGS_MAX ||
+        b.t[2].rows > (size_t)SAFEPDF_SIGS_MAX * SAFEPDF_SIG_LINES_MAX)
+        return NULL;
+    const ftab *h = &b.t[0], *t = &b.t[1], *l = &b.t[2];
+    for (size_t r = 0; r < t->rows; r++) {
+        uint64_t first = fu(t, r, 7), count = fu(t, r, 8);
+        if (count > SAFEPDF_SIG_LINES_MAX || first > l->rows || count > l->rows - first) return NULL;
+    }
+    safepdf_sig_list *x = calloc(1, sizeof *x);
+    if (!x) return NULL;
+    x->strings_ = pool_copy(&b);
+    x->sigs = alloc_n(t->rows, sizeof *x->sigs);
+    x->lines_ = alloc_n(l->rows, sizeof *x->lines_);
+    if (!x->strings_ || !x->sigs || !x->lines_) { safepdf_free_sigs(x); return NULL; }
+    uint64_t st = fu(h, 0, 0);
+    x->state = st <= SAFEPDF_SIGS_FAILED ? (safepdf_sigs_state)st : SAFEPDF_SIGS_FAILED;
+    x->badge = sig_badge_of(fu(h, 0, 1));
+    x->total = (size_t)fu(h, 0, 2);
+    x->badge_text = fs(&b, x->strings_, h, 0, 3);
+    x->why = fs(&b, x->strings_, h, 0, 4);
+    x->detail = fs(&b, x->strings_, h, 0, 5);
+    for (size_t r = 0; r < l->rows; r++) {
+        x->lines_[r].label = fs(&b, x->strings_, l, r, 0);
+        x->lines_[r].value = fs(&b, x->strings_, l, r, 1);
+    }
+    x->count = t->rows;
+    for (size_t r = 0; r < x->count; r++) {
+        safepdf_sig *g = &x->sigs[r];
+        g->badge = sig_badge_of(fu(t, r, 0));
+        g->has_page = fu(t, r, 1) != 0;
+        g->page = (size_t)fu(t, r, 2);
+        g->field = fs(&b, x->strings_, t, r, 3);
+        g->signer = fs(&b, x->strings_, t, r, 4);
+        g->summary = fs(&b, x->strings_, t, r, 5);
+        g->headline = fs(&b, x->strings_, t, r, 6);
+        g->lines = x->lines_ + fu(t, r, 7);
+        g->line_count = (size_t)fu(t, r, 8);
+        g->signing_time = fs(&b, x->strings_, t, r, 9);
+    }
+    if (x->total < x->count) x->total = x->count;
+    return x;
+}
+
 static void *copy_bytes(const uint8_t *p, size_t n) {
     safepdf_bytes *x = calloc(1, sizeof *x);
     if (!x) return NULL;
@@ -838,7 +894,8 @@ static lean_object *encode_state(const safepdf_layers_state *st) {
 
 enum {
     K_RENDER = 0, K_PAGE_INDEX = 1, K_LINKS = 2, K_OUTLINE = 3, K_LABELS = 4,
-    K_ATTACHMENTS = 5, K_ATTACHMENT_BYTES = 6, K_LAYERS = 7
+    K_ATTACHMENTS = 5, K_ATTACHMENT_BYTES = 6, K_LAYERS = 7,
+    K_VERIFY_SIGS = 8 /* task 14.10b: submitted by safepdf_doc_verify_sigs, not by submit() */
 };
 
 /* One submitted request, from submit until its callback has run. */
@@ -856,6 +913,7 @@ typedef struct {
         safepdf_attachments_fn attachments;
         safepdf_bytes_fn bytes;
         safepdf_layers_fn layers;
+        safepdf_sigs_fn sigs;
     } fn;
     void *context;
     safepdf_status status;
@@ -876,6 +934,7 @@ static void trampoline(void *p) {
     case K_ATTACHMENTS: r->fn.attachments(r->context, r->id, r->status, e, r->result); break;
     case K_ATTACHMENT_BYTES: r->fn.bytes(r->context, r->id, r->status, e, r->result); break;
     case K_LAYERS: r->fn.layers(r->context, r->id, r->status, e, r->result); break;
+    case K_VERIFY_SIGS: r->fn.sigs(r->context, r->id, r->status, e, r->result); break;
     }
     free(r->error);
     dispatch_release(r->queue);
@@ -907,6 +966,7 @@ static void *build(int k, const uint8_t *p, size_t n, size_t w, size_t h, uint8_
     case K_ATTACHMENTS: return build_attachments(p, n);
     case K_ATTACHMENT_BYTES: return copy_bytes(p, n);
     case K_LAYERS: return build_layers(p, n);
+    case K_VERIFY_SIGS: return build_sigs(p, n);
     }
     return NULL;
 }
@@ -1021,6 +1081,64 @@ safepdf_request_id safepdf_doc_attachment_bytes(safepdf_document *doc, size_t in
 safepdf_request_id safepdf_doc_layers(safepdf_document *doc, dispatch_queue_t queue,
                                       safepdf_layers_fn fn, void *context) {
     return submit(doc, K_LAYERS, 0, 0, 0, 0, NULL, 0, queue, (generic_fn)fn, context);
+}
+
+/* The anchors as the Lean side reads them (Sigs.decodeAnchors): their number, then each one's
+   length and bytes (64-bit little-endian). NULL when the total does not fit. */
+static lean_object *encode_anchors(const safepdf_bytes *anchors, size_t count) {
+    size_t n = 8;
+    for (size_t i = 0; i < count; i++) {
+        size_t len = anchors[i].data ? anchors[i].len : 0;
+        if (len > SIZE_MAX - n - 8) return NULL;
+        n += 8 + len;
+    }
+    lean_object *a = lean_alloc_sarray(1, n, n);
+    uint8_t *q = lean_sarray_cptr(a);
+    size_t off = 0;
+#define PUT(v) do { uint64_t v_ = (uint64_t)(v); for (int i_ = 0; i_ < 8; i_++) q[off++] = (uint8_t)(v_ >> (8 * i_)); } while (0)
+    PUT(count);
+    for (size_t i = 0; i < count; i++) {
+        size_t len = anchors[i].data ? anchors[i].len : 0;
+        PUT(len);
+        if (len) memcpy(q + off, anchors[i].data, len);
+        off += len;
+    }
+#undef PUT
+    return a;
+}
+
+safepdf_request_id safepdf_doc_verify_sigs(safepdf_document *doc, const safepdf_bytes *anchors,
+                                           size_t anchor_count, int64_t now,
+                                           dispatch_queue_t queue, safepdf_sigs_fn fn,
+                                           void *context) {
+    if (!doc || !queue || !fn || (!anchors && anchor_count)) return 0;
+    ensure_thread();
+    lean_object *enc = encode_anchors(anchors, anchor_count);
+    if (!enc) return 0;
+    request *r = calloc(1, sizeof *r);
+    if (!r) { lean_dec(enc); return 0; }
+    safepdf_request_id id = atomic_fetch_add(&next_request_id, 1);
+    r->doc = doc;
+    r->id = id;
+    r->kind = K_VERIFY_SIGS;
+    r->queue = queue;
+    dispatch_retain(queue);
+    r->fn.sigs = fn;
+    r->context = context;
+    pthread_mutex_lock(&doc->mu);
+    doc->outstanding++;
+    pthread_mutex_unlock(&doc->mu);
+    lean_inc(doc->handle);
+    lean_object *res = safepdf_lean_doc_verify_sigs(doc->handle, (size_t)r, id, enc, (uint64_t)now);
+    /* `r` may already be delivered (and freed) here: only `id` is used below. */
+    if (!lean_io_result_is_ok(res)) {
+        /* Unreachable (verifySigs never throws); delivered here so the count drains. */
+        r->status = SAFEPDF_STATUS_ERROR;
+        r->error = error_of(res);
+        finish(r);
+    }
+    lean_dec(res);
+    return id;
 }
 
 void safepdf_doc_cancel(safepdf_document *doc, safepdf_request_id id) {
@@ -1348,6 +1466,14 @@ void safepdf_free_layers(safepdf_layers *x) {
     if (!x) return;
     free(x->rows);
     safepdf_free_layers_state(&x->initial);
+    free(x->strings_);
+    free(x);
+}
+
+void safepdf_free_sigs(safepdf_sig_list *x) {
+    if (!x) return;
+    free(x->sigs);
+    free(x->lines_);
     free(x->strings_);
     free(x);
 }
