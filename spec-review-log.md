@@ -128,3 +128,47 @@ checked). Test suites not run, by agreement: no running code changed.
 **Left open:** the hypothesis `Open.openFile limits doc.file.bytes = .ok doc.file` of the
 value-level theorems is proved for `Doc.openDoc` (`openFile_self`), not for the budgeted open
 the viewer uses. Same gap as group 2.
+
+## Group 4: size and work limits (2026-12-11)
+
+`decodeStream_size_le`, `Pool.used_le_ceiling`, `flateDecodeW_steps_le`.
+
+**Review verdict:** `decodeStream_size_le` CHANGE LEAN SPEC (the listed theorem is about the
+unbudgeted decoder; page content, fonts and images use `decodeStreamB`);
+`Pool.used_le_ceiling` CHANGE LEAN SPEC (the theorem is the structure's own field and nothing
+says the ceiling stays fixed); `flateDecodeW_steps_le` ACCEPT WITH MINOR CHANGES (the row does
+not say the predictor pass is outside the count, or that table building is a modelled cost).
+
+**Assessment:** all three accepted; none serious.
+
+* Decode size: a listing fix, not a proof gap. The budgeted decoder already has its own
+  theorem, `Filter.decodeStreamB_size_le`, already in `scripts/axioms.lean`. The plain decoder
+  is still called in two places (`Core/Raster/Image.lean:1787`, `Shell/Views/Svg.lean:701`).
+* Pool: every operation keeps the ceiling in the code (`reserve` and `release` copy
+  `p.ceiling`), and the viewer sets its two pools only from `Pool.empty` in its initial state
+  and from the results of `release` and `admit`. Stated lemmas exist for `release` and
+  `makeRoom` only. Shell code could still build a new pool, whatever is proved.
+* Flate: confirmed from the cost-model notes in `Spec/FlateWork.lean`.
+
+**Decision (human):** wording only. No new pool theorem.
+
+**Fixes:**
+
+* `specs.csv`: the decode-size row now names `decodeStreamB_size_le` and says the plain
+  decoder has the same bound by `decodeStream_size_le`. The Flate row says the count covers
+  the unpacking pass only, that table building is charged by a formula, and names the bridge
+  theorems (`flateDecodeW_fst`, `flateDecode_cap`). The pool row says the theorem does not
+  state that the ceiling stays the same, and which operations have that stated.
+* `docs/safety.md` (S3 row), `docs/comparison.md`, `docs/safedocs-comparison.md`: name
+  `decodeStreamB_size_le` next to `decodeStream_size_le`; the safety row adds that the Flate
+  work bound does not count the predictor pass.
+* `docs/viewer.md` (budget table): the pool row says ceiling-fixedness is not part of
+  `Pool.used_le_ceiling`.
+
+**Not changed:** any Lean file, `scripts/axioms.lean`, `Plan.md`, `progress.md`.
+
+**Checks:** `specs.csv` re-parsed (4 columns per row; the other rows are byte-identical). No
+build or gate run: documentation and the csv only.
+
+**Left open:** no theorem says that `reserve`, `admit` and `admitPhoto` keep the ceiling
+(the review's `Pool.used_le_fixed_ceiling`). No work bound covers the predictor pass.
