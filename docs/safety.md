@@ -46,7 +46,7 @@ no panics, no `sorry` — and the properties are machine-checked theorems, not g
 | S7 local, visible failure | holds | structured `Error` values; page-local failure; `repaired` flag |
 | S8 never modify in place | holds | explicit save emits `bytes ++ update` to a new file (or atomic temp+rename after the user confirms); the original bytes are a prefix |
 | C2/C3/C6 text & geometry | **proven**, scoped | coordinate round-trips, glyph provenance; C6 (`pageText_glyphs`, stated for page content with annotations off) ties extracted glyphs to the same interpreter pass that renders — a *provenance* theorem: invisible text (`Tr 3`, OCR layers) is kept by default (`includeInvisible`), so search and copy can surface text not visible on the page |
-| C5 spec ↔ implementation | **proven** | lexer, object parser (round-trip `parseObject_print`), interpreter (`step_iff_exec`) each proven ≡ their denotational spec |
+| C5 spec ↔ implementation | **proven**, the object parser under a condition | lexer (`next_eq`: every input, every position), object parser (`parseObj_ok_iff`, round-trip `parseObject_print`), interpreter (`step_iff_exec`) each proven ≡ their denotational spec. The object parser's equivalence needs the whole rest of the buffer to tokenize, so it does not cover an object in a file with binary stream data after it (§5 proof gap 6) |
 | C7 conservative writes | **proven**, per rule | `writeAnnots doc marks = bytes ++ update`; for the add-only writer the strict re-parse yields every original object unchanged (xref-entry *and* value level: `c7`, `c7Value'`); a rewritten page is the page at the edited index and keeps every entry except `/Annots` (`writeUpdate_page_kept`); edit/delete (`c7Update`, the writer the viewer's Save calls) supersedes objects by design, and the preserved prefix means a deleted note's text stays recoverable in the file (§4); validated by re-opening before anything is written |
 | Raster faithfulness | tested, not proven (by design) | pixel differential vs MuPDF: 2,435/2,450 corpus pages within threshold (99.39%, M7) |
 
@@ -362,6 +362,15 @@ security review; those items protect the user even if every current theorem is c
    adversarial fixtures. Closing the gap needs a one-way bridge (a budgeted success is the
    unbudgeted result), which in turn needs, for each byte filter, that lowering the output
    cap never changes a successful result.
+6. **Object-parser equivalence at file offsets** — `parseObj_ok_iff` relates the fast object
+   reader to the reference grammar only when everything from the object's start to the end
+   of the buffer tokenizes (`LexFrom`). The viewer reads an object at an offset in the whole
+   file, and binary stream data later in the file rarely tokenizes, so for most objects of a
+   real file the theorem does not apply; it does apply inside a decoded object stream. On
+   the viewer's path the equivalence therefore rests on the code and on the differential
+   tests. Closing the gap needs a statement that asks only for the tokens up to just past the
+   object (the `n g R` lookahead included) to tokenize; the prefix-stability lemmas
+   (`Spec.PrefixStable.parseObj_ext`) are a starting point.
 
 ### Shrink the trusted computing base
 5. **External proof checking in CI**: re-check the whole development with an independent

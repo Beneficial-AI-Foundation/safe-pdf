@@ -172,3 +172,49 @@ build or gate run: documentation and the csv only.
 
 **Left open:** no theorem says that `reserve`, `admit` and `admitPhoto` keep the ceiling
 (the review's `Pool.used_le_fixed_ceiling`). No work bound covers the predictor pass.
+
+## Group 5: the lexer and the object reader (2026-12-11)
+
+`lexAll_eq`, `parseObj_ok_iff`, `parseObject_print`.
+
+**Review verdict:** `lexAll_eq` CHANGE LEAN SPEC (the viewer never calls `lexAll`; it calls
+`Lex.next` at file offsets, and the existing `next_eq` covers every position);
+`parseObj_ok_iff` ACCEPT WITH MINOR CHANGES ("to the end" means the end of the whole buffer,
+so an object followed by binary stream data is outside the theorem); `parseObject_print`
+ACCEPT WITH MINOR CHANGES (the docstring claims only white space follows the returned
+position, which `∃ r` does not give).
+
+**Assessment:** all three accepted.
+
+* `lexAll_eq`: `Core.Lex.lexAll` is called only by two test helpers (`Core/Lex.lean:452`,
+  `:458`). A listing fix: `Spec.LexEquiv.next_eq` is proved and in `scripts/axioms.lean`.
+* `parseObj_ok_iff`: rated more serious here than in the review. The hypothesis `LexFrom`
+  needs lexing to reach the end of input, the lexer returns errors on stray bytes, and the
+  viewer reads objects at offsets in the whole file (`parseIndirectBodyWith`). So the theorem
+  applies to few objects of a real file. It does apply inside a decoded object stream
+  (`Core/Xref/ObjStmDecode.lean:244`). No existing theorem closes this.
+* `parseObject_print`: the csv row was already right; only the docstring overstated.
+
+**Decision (human):** listing and wording fixes; no new proof.
+
+**Fixes:**
+
+* `specs.csv`: the lexer row names `SafePdf.Spec.LexEquiv.next_eq` (fully qualified: there
+  is also `Spec.PrefixStable.next_eq`) and says "at every position"; `lexAll_eq` is mentioned
+  as a consequence. The object-reader row says an object with binary stream data after it is
+  outside the theorem and that this is the usual case in real files.
+* `docs/safety.md`: the C5 row says the object parser's equivalence is conditional; new item 6
+  under "Close the stated proof gaps" (object-parser equivalence at file offsets).
+* `docs/comparison.md`, `docs/safedocs-comparison.md`: the C5 rows carry the same condition.
+* `SafePdf/Spec/RoundTripCore.lean` (docstring only): `parseObject_print` no longer claims
+  anything about the returned position.
+
+**Not changed:** theorem statements, `scripts/axioms.lean`, `Plan.md`, `progress.md`.
+
+**Checks:** `specs.csv` re-parsed (4 columns per row; the other rows are byte-identical).
+`lake env lean SafePdf/Spec/RoundTripCore.lean` passes. No build or gate run, by the standing
+agreement: one docstring is the only Lean change.
+
+**Left open:** a theorem relating the fast object reader to the grammar that asks only for
+the tokens up to just past the object to tokenize (safety.md proof gap 6).
+`Spec.PrefixStable.parseObj_ext` is a possible starting point.
