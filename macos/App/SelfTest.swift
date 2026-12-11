@@ -135,6 +135,23 @@ import SafePdfC
         check(n > 0, "no pages")
         guard n > 0 else { return 1 }
 
+        // Task 14.10b: the signature verification through the worker answers (the CI file is
+        // unsigned: no badge); a failed request would be a "not verified" report.
+        var sig: SigReport? = nil
+        var sigDone = false
+        let sigT0 = Core.nowMs()
+        let sigId = SigVerify.submit(handle: doc.handle, anchors: [], now: Date()) { r in
+            sig = r
+            sigDone = true
+        }
+        check(sigId != 0, "signature verification not submitted")
+        if sigId != 0 { pump(limit: 60) { sigDone } }
+        check(sig != nil && sig?.state != Int(SAFEPDF_SIGS_FAILED.rawValue),
+              "signature verification: \(sig.map { "\($0.badgeText) \($0.detail)" } ?? "no report")")
+        say(String(format: "signatures: %@ (badge %d, %d signature(s)), %.1f ms",
+                   sig.map { $0.badgeText.isEmpty ? "no signature fields" : $0.badgeText } ?? "none",
+                   sig?.badge ?? -1, sig?.total ?? 0, Core.nowMs() - sigT0))
+
         // 3. The C API v2 render path: page 1 at 1x and 2x, pages 1-10 at 2x.
         let size = doc.pageSizes[0]
         for s in 1...2 {

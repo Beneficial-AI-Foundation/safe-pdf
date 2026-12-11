@@ -39,8 +39,10 @@ import SafePdf.Core.Sig.Cms
 import SafePdf.Shell.Effect
 import SafePdf.Shell.App.Menu
 import SafePdf.Shell.Worker.Startup
--- Task 14.10a (built by `lake build viewer`; lib `SafePdfApp` once it lists it as a root)
+-- Task 14.10a (lib `SafePdfApp`)
 import SafePdf.Shell.App.Sigs
+-- Task 14.10b (the macOS signature badge; a Shell module, outside `SafePdf.lean`)
+import SafePdf.Shell.Ffi.Sigs
 
 -- Smoke check on a definition that exists today; replace/extend as theorems land.
 #print axioms SafePdf.Limits.default
@@ -2400,3 +2402,12 @@ import SafePdf.Shell.App.Sigs
 #print axioms SafePdf.Shell.App.Sigs.badge_none_iff
 #print axioms SafePdf.Shell.App.Sigs.ofOutcome_failed
 #print axioms SafePdf.Shell.App.Sigs.ofOutcome_notVerified
+#print axioms SafePdf.Shell.Ffi.Sigs.code_foldl_worse
+#print axioms SafePdf.Shell.Ffi.Sigs.foldl_worse_mem
+#print axioms SafePdf.Shell.Ffi.Sigs.classOf_ne_none
+#print axioms SafePdf.Shell.Ffi.Sigs.classOf_valid
+#print axioms SafePdf.Shell.Ffi.Sigs.docBadge_valid
+#print axioms SafePdf.Shell.Ffi.Sigs.docBadge_eq_none_iff
+#print axioms SafePdf.Shell.Ffi.Sigs.docBadge_notVerified
+#print axioms SafePdf.Shell.Ffi.Sigs.docBadge_failed
+#print axioms SafePdf.Shell.Ffi.Sigs.docBadge_mem

@@ -89,6 +89,7 @@ check failed.
 | `measure`, `measure-ink`, `measure-paper`, `measure-mark`, `measure-selection`, `snapshot NAME`, `list-keys`, `remember NAME KEY` | measurements into keys |
 | `expect KEY OP VALUE` | `=` `!=` `~` `!~` `^` `<` `>` `<=` `>=`, `near VALUE TOL`; `@NAME` a remembered value |
 | `async on\|off`, `corpus-pass`, `skip REASON`, `stop` | no waiting; the M8 pass; a skipped step |
+| `anchors PATH…`, `anchors-clear`, `sig-now SECONDS`, `verify` | task 14.10b: set or clear the session's trust anchors (as File ▸ Trust Anchors…), fix the verification time, verify the open document's signatures again and wait |
 
 Keys `expect` reads: `page pages doc zoom choice scroll spread rtl rotation title subtitle pill
 pills edited dirty marks saved undo-depth last-mark kinds mark-selected note-open tool selection
@@ -97,7 +98,7 @@ history-back errors key backing encrypted repaired orient top centre-x centre-y 
 viewchoice page-w page-h page1-x page2-x laid-out visible-pages asked asked-count maxblock
 last_ms policy visible-windows cursor doc-title`, `enabled:CMD`, `radio:CMD`, `layer:I`,
 `size:PATH`, `file:PATH`, and whatever a command stored (`ink`, `paper.lum`, `mark.g`, `wheel_pages`,
-`wheel_monotonic`, `via`, `ran`, `closed`, `quit`, `error`, `attach`, …).
+`wheel_monotonic`, `via`, `ran`, `closed`, `quit`, `error`, `attach`, …). Task 14.10b adds `sig-badge` (`checking` while a verification runs), `sig-text`, `sig-shown`, `sig-count`, `sig-why`, `sig-details`, `anchors`.
 
 ## The cases (every Tk smoke case, one by one)
 

@@ -164,9 +164,10 @@ import UniformTypeIdentifiers
 
     /// Everything the last step started has finished: renders, the sidebar's panels, text
     /// indexes, a search, the marks preview, an open or a save (task 13.49: both run off the main
-    /// thread).
+    /// thread), the signature verification (task 14.10b).
     private var idle: Bool {
-        !wc.busy && canvas.pendingCount == 0 && wc.sidebar.pending == 0 && !pages.text.find.searching
+        !wc.busy && !wc.sigChecking && canvas.pendingCount == 0 && wc.sidebar.pending == 0
+            && !pages.text.find.searching
             && pages.text.store.pendingCount == 0
             && (pages.marks.model.map { pages.marks.preview.isCurrent($0) && !pages.marks.preview.busy } ?? true)
     }
@@ -411,6 +412,12 @@ import UniformTypeIdentifiers
         case "open-start": openStart(rest(line, after: 1))
         case "heartbeat": heartbeatCommand(a.first == "on")
         case "skip": skips.append(rest(line, after: 1)); say("  SKIP: \(rest(line, after: 1))")
+        // Task 14.10b: the trust anchors as File → Trust Anchors… sets them (the files given,
+        // without the panel), the time verifications use, and a verification of the document.
+        case "anchors": say("  " + TrustAnchors.set(a.map { URL(fileURLWithPath: $0) })); waitIdle()
+        case "anchors-clear": TrustAnchors.clear(); waitIdle()
+        case "sig-now": TrustAnchors.fixedNow = Date(timeIntervalSince1970: Double(a.first ?? "") ?? 0)
+        case "verify": timed("verify") { wc.verifySignatures() }; waitIdle()
         default: check(false, "unknown command \(op)")
         }
     }
@@ -1291,6 +1298,14 @@ import UniformTypeIdentifiers
         case "visible-windows": return String(NSApp.windows.filter(\.isVisible).count)
         case "cursor": return String(pages.text.cursor)
         case "doc-title": return doc?.settings.title ?? "-"
+        // Task 14.10b: the signature badge and the details panel.
+        case "sig-badge": return wc.sigChecking ? "checking" : SigBadge.word(wc.sigReport?.badge ?? SigReport.badgeNone)
+        case "sig-text": return wc.sigReport?.badgeText ?? ""
+        case "sig-shown": return wc.sigBadgeShown ? "1" : "0"
+        case "sig-count": return String(wc.sigReport?.entries.count ?? 0)
+        case "sig-why": return wc.sigReport?.why ?? ""
+        case "sig-details": return wc.sigWindow.text
+        case "anchors": return String(TrustAnchors.anchors.count)
         default: return "<unknown key \(key)>"
         }
     }

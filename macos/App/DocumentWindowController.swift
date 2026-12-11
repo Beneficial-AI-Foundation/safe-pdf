@@ -7,7 +7,8 @@
 // sidebar's panels, the page mode's panel, native full screen with the identity line (task
 // 11.3d2, SidebarViewController, FullScreen.swift); Save, Save As…, XFDF import / export, the
 // unsaved-marks question on close and on opening another file, the reopen after Save keeping
-// the view (task 11.3e2, SaveController).
+// the view (task 11.3e2, SaveController); the signature badge in the titlebar, the details
+// panel and the verification again when the trust anchors change (task 14.10b, Signatures.swift).
 // Plan.md §6 Phase 11; docs/macos-design.md §2 (window with full-size content view, unified
 // toolbar, title = document name with proxy icon; NSSplitViewController sidebar) and §3
 // decision 1 (enabled rules from the exported Menu.Ctx table).
@@ -17,7 +18,7 @@ import SafePdfC
 
 final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation,
     NSToolbarItemValidation, SafePdfCommandTarget, ZoomPresetTarget, ViewChoiceTarget, MarksCommandTarget,
-    SaveHost
+    SaveHost, SignaturesCommandTarget
 {
     let pages = PageViewController()
     let sidebar = SidebarViewController()
@@ -45,6 +46,16 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
     /// Where an open's error goes instead of the sheet (the smoke session; nil in the app):
     /// title and detail.
     var onOpenError: ((String, String) -> Void)?
+    /// Task 14.10b: the open document's signature report (nil: none yet), whether a verification
+    /// is running, its request, a counter that drops superseded answers (never stale data), the
+    /// titlebar badge and the details panel.
+    private(set) var sigReport: SigReport?
+    private(set) var sigChecking = false
+    private var sigRequest: safepdf_request_id = 0
+    private var sigGeneration = 0
+    private var sigCheckedAt = Date()
+    private var sigAccessory: NSTitlebarAccessoryViewController?
+    let sigWindow = SignaturesWindow()
 
     /// An open or a save is in flight (task 13.49): Open, Save, Save As… and the XFDF commands
     /// are disabled meanwhile (`isEnabled`); a close or quit during a save is refused with a
@@ -102,6 +113,9 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         wireSidebar()
         saver = SaveController(dialogs: SheetDialogs(window: { [weak self] in self?.window }))
         saver.host = self
+        // Task 14.10b: new trust anchors → verify the open document again.
+        NotificationCenter.default.addObserver(self, selector: #selector(anchorsChanged(_:)),
+                                               name: TrustAnchors.changed, object: nil)
         window.center()
         window.setFrameAutosaveName("SafePDFDocumentWindow")
         updateChrome()
@@ -190,6 +204,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         }
         updateChrome()
         if keep == nil { applyFullScreenSetting(doc) }
+        verifySignatures()
     }
 
     /// Task 11.3d1: the search field runs Find; the selection's changes update Copy's state;
@@ -305,6 +320,75 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
         stack.frame = NSRect(origin: .zero, size: stack.fittingSize)
         return stack
+    }
+
+    // MARK: signatures (task 14.10b)
+
+    /// Verifies the open document's signatures with the session's trust anchors at the clock's
+    /// time (TrustAnchors), in its worker. Until the answer arrives the badge says "checking
+    /// signatures…"; the previous report is dropped first and an answer for an older request
+    /// or another document is ignored, so the badge never shows a stale verdict. A failure
+    /// arrives as a "not verified (why)" report. Without a document: no badge.
+    func verifySignatures() {
+        if sigRequest != 0, let doc = pdf { safepdf_doc_cancel(doc.handle, sigRequest) }
+        sigRequest = 0
+        sigGeneration += 1
+        sigReport = nil
+        sigChecking = false
+        guard let doc = pdf else {
+            updateSigBadge()
+            return
+        }
+        let gen = sigGeneration
+        sigChecking = true
+        sigCheckedAt = TrustAnchors.now
+        let id = SigVerify.submit(handle: doc.handle, anchors: TrustAnchors.data, now: sigCheckedAt) {
+            [weak self, weak doc] report in
+            guard let self, gen == self.sigGeneration, let doc, self.pdf === doc else { return }
+            self.sigRequest = 0
+            self.sigChecking = false
+            self.sigReport = report ?? SigReport(error: "the verification was cancelled")
+            self.updateSigBadge()
+        }
+        if id == 0 {
+            sigChecking = false
+            sigReport = SigReport(error: "the verification could not be started")
+        }
+        sigRequest = id
+        updateSigBadge()
+    }
+
+    /// The titlebar badge and the details panel for the current state.
+    private func updateSigBadge() {
+        if let old = sigAccessory, let i = window?.titlebarAccessoryViewControllers.firstIndex(of: old) {
+            window?.removeTitlebarAccessoryViewController(at: i)
+        }
+        sigAccessory = nil
+        sigWindow.update(report: sigReport, checking: sigChecking, document: pdf?.url.lastPathComponent,
+                         checkedAt: sigCheckedAt)
+        guard let window,
+              let view = SigBadge.view(report: sigReport, checking: sigChecking, target: self,
+                                       action: #selector(showSignatures(_:)))
+        else { return }
+        let acc = NSTitlebarAccessoryViewController()
+        acc.view = view
+        acc.layoutAttribute = .trailing
+        window.addTitlebarAccessoryViewController(acc)
+        sigAccessory = acc
+    }
+
+    /// Whether the titlebar shows a signature badge (the smoke session reads it).
+    var sigBadgeShown: Bool { sigAccessory != nil }
+
+    /// File → Signatures…, or a click on the badge: the details panel.
+    @objc func showSignatures(_ sender: Any?) {
+        guard pdf != nil else { return }
+        sigWindow.show(sender)
+    }
+
+    /// TrustAnchors.changed: verify again with the new anchors.
+    @objc private func anchorsChanged(_ n: Notification) {
+        if pdf != nil { verifySignatures() }
     }
 
     // MARK: chrome states
@@ -609,6 +693,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         if item.action == DocumentToolbar.zoomSelector || item.action == DocumentToolbar.viewSelector {
             return pdf != nil
         }
+        if item.action == #selector(showSignatures(_:)) { return pdf != nil }
         return true
     }
 
@@ -656,6 +741,8 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate, NSMe
         sidebar.show(nil, pages: pages)
         pdf = nil
         setFlags(repaired: false, encrypted: false)
+        verifySignatures() // no document: drops a running verification, removes the badge
+        sigWindow.close()
     }
 
     // MARK: sidebar (task 11.3d2)

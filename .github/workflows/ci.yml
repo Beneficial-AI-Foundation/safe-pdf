@@ -253,7 +253,7 @@ jobs:
       # Task 13.49: open and Save off the main thread — the stalled-worker heartbeat checks
       # (13.15) and the async open/save cases (13.49) of the native smoke, plus 1j.
       - name: Native smoke (async open and save)
-        run: scripts/macos-smoke.sh --no-build 1j 13.15 13.49
+        run: scripts/macos-smoke.sh --no-build 1j 13.15 13.49 14.10b
 
       - name: Verify the bundle's ad-hoc signature
         run: |

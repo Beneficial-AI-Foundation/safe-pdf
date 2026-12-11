@@ -3,6 +3,7 @@ import SafePdf.Shell.Read
 import SafePdf.Shell.Fonts
 import SafePdf.Shell.Worker.Client
 import SafePdf.Shell.Ffi.Flat
+import SafePdf.Shell.Ffi.Sigs
 import SafePdf.Shell.Views.Common
 import SafePdf.Shell.App.Toolbar
 
@@ -50,6 +51,12 @@ the handle before each call.
   document's session (`ask`, waiting on the calling thread) and `strictCheck` to a **fresh**
   worker spawned for that one request (`fresh`) with the same executable, limits and test
   settings.
+* **Signatures** (task 14.10b, `verifySigs`): the worker's `verifySigs` with the trust anchors
+  and the time the app passes as data, submitted to the document's session (priority 1, cancel
+  and the deadline as for every worker request) and delivered as the blob of `Ffi.Sigs.blob`:
+  the verdicts, or "not verified" with the reason when the file does not open strictly, the
+  anchors exceed the limits or the request fails — never an error that leaves an old verdict
+  on screen.
 * **Close.** `shutdown` closes the session (queued requests are dropped as cancelled, a request
   in flight is killed) and marks fact requests that have not started as cancelled; the C side
   then waits until every outstanding request has been delivered.
@@ -401,6 +408,44 @@ The C side waits for every delivery afterwards. -/
 def shutdown (d : Handle) : IO Unit := do
   d.closed.set true
   d.session.shutdown
+
+/-! ## Signatures (task 14.10b) -/
+
+/-- The outcome of a `verifySigs` request that does not reach the worker: "not verified" with
+`why`, as a delivery. -/
+def sigsFailed (why : String) : Out := .ok (Sigs.blob (.failed why))
+
+/-- **Verifies the document's signatures** in its worker (task 14.10b; the worker's
+`verifySigs`, task 14.9), delivered to the C record `token` (C id `cid`, cancellable with
+`cancel`). `anchors` holds the trust-anchor buffers the user chose (`Sigs.decodeAnchors`: DER,
+or PEM split by `Sigs.anchorsOf`); `now` is the bits of the app's clock as signed seconds since
+the Unix epoch (`Sigs.intOfBits`). Anchors that do not decode or exceed the session's limits
+(`Protocol.anchorsOk`) are delivered as "not verified" without asking the worker; a reply is
+delivered as `Sigs.replyBlob` (a cancelled one as cancelled). Never throws: every call delivers
+exactly once. -/
+@[export safepdf_lean_doc_verify_sigs]
+def verifySigs (d : Handle) (token : USize) (cid : UInt64) (anchors : ByteArray) (now : UInt64) :
+    IO Unit := do
+  if ← d.closed.get then
+    deliverOut token .cancelled
+    return
+  let some bufs := Sigs.decodeAnchors anchors
+    | deliverOut token (sigsFailed "the trust anchors are malformed")
+  let as := Sigs.anchorsOf bufs
+  if !Worker.Protocol.anchorsOk d.cfg.limits as then
+    deliverOut token (sigsFailed (Worker.Protocol.anchorsRefusal d.cfg.limits as))
+    return
+  try
+    let (sid, t) ← d.session.submit docId (.verifySigs as (Sigs.intOfBits now.toNat)) 1
+    d.pending.modify (⟨cid, some sid, false⟩ :: ·)
+    let dl := d.deadlineMs
+    let t2 ← IO.mapTask (fun r => do
+      d.forget cid
+      deliverOut token (match Sigs.replyBlob dl r with
+        | some b => .ok b
+        | none => .cancelled)) t
+    d.keep t2
+  catch e => deliverOut token (sigsFailed s!"cannot submit the request: {e}")
 
 /-! ## Save, preview and the strict check (task 13.15) -/
 
