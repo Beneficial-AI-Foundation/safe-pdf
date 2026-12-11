@@ -267,8 +267,9 @@ theorem toScreen_toPage (info : PageInfo) {zoom : Rat} (hz : 0 < zoom) (rot : Ro
     toScreen info zoom rot (toPage info zoom rot q) = q :=
   Raster.Geom.toScreenView_toPageView hz _ _ _ q
 
-/-- `toScreen` is the renderer's view matrix (`Core.Raster.Geom.viewMatrix`) of the combined
-rotation on the CropBox. -/
+/-- `toScreen` is the view matrix `Core.Raster.Geom.viewMatrix` of the combined rotation on the
+CropBox. True by definition. `Core.Raster.Glyph.renderDocPage` builds its image with the same
+matrix, which is read from its code: this theorem does not mention the renderer. -/
 theorem toScreen_eq (info : PageInfo) (zoom : Rat) (rot : Rotation) (p : Pt) :
     toScreen info zoom rot p =
       (Raster.Geom.viewMatrix zoom (Raster.Geom.rotAdd info.rotation rot) info.cropBox).apply p :=

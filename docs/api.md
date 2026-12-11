@@ -103,8 +103,9 @@ failed with the non-final error `e`; the repair path was not run), `pageOutOfRan
 **Anchoring recipe (C2).** Store an annotation or a selection in page space. To draw it on a
 rendered image use `toScreen info zoom rot`; to turn a click on the image into page space use
 `toPage info zoom rot`. The two are exact inverses for every positive zoom and every rotation
-(theorems below), and `toScreen` is the very matrix the renderer draws with
-(`toScreen_eq`), so anchors survive any zoom or rotation change without drift.
+(theorems below), and `toScreen` is `Core.Raster.Geom.viewMatrix` (`toScreen_eq`, true by
+definition), the matrix `renderDocPage` builds its image with (read from its code, not a
+theorem), so anchors survive any zoom or rotation change without drift.
 
 **Indexing recipe (C3/C6).** `pageText` returns the text the page *displays* — the glyphs
 are read from the display list of the same interpreter pass that renders it — with a box
@@ -121,12 +122,12 @@ stated over the API's own types or re-exported from the core:
 | S1/S3: every function is total and bounded by `Limits` | by construction: no `partial`, no `IO` but `openFile`; the core's work bounds (`Limits`, fuel proofs) |
 | S7: strict mode never yields a repaired document | `SafePdf.Api.openBytes_strict` |
 | C2: `toPage ∘ toScreen = id`, `toScreen ∘ toPage = id` (zoom > 0, every rotation) | `SafePdf.Api.toPage_toScreen`, `SafePdf.Api.toScreen_toPage` |
-| C2: `toScreen` is the renderer's view matrix | `SafePdf.Api.toScreen_eq` |
+| C2: `toScreen` is `Geom.viewMatrix` (by definition; that the renderer uses it is not a theorem) | `SafePdf.Api.toScreen_eq` |
 | C6: extracted = displayed (page content) | `SafePdf.Api.pageText_glyphs` (glyphs = extraction of the page's own display list) |
 | C3: glyph ↔ display-list provenance | `SafePdf.Api.glyph_provenance` (`Core.Text.extract_from_items`) |
 | C3: code bytes neither dropped nor invented | `SafePdf.Api.glyph_codes` (`Core.Text.runGlyphs_codes`) |
 | API glyphs are the core glyphs, one to one | `SafePdf.Api.pageText_glyphs_ofCore` |
-| Rendered buffer shape `4·w·h` | `SafePdf.Api.renderPage_size` (`Core.Raster.Glyph.renderPage_size`) |
+| Rendered buffer shape `4·w·h` (the width and height themselves are not pinned by a theorem) | `SafePdf.Api.renderPage_size` (`Core.Raster.Glyph.renderPage_size`) |
 | Outline walk bounded, cycle-safe | `SafePdf.Api.outline_bounded` (`Core.Doc.Nav.outline_items_le`) |
 
 **Not proved** (tested): the reading order and line grouping of `pageText` (a heuristic

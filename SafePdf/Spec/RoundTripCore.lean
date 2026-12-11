@@ -30,8 +30,9 @@ theorem print_data_toList (o : PdfObject) : (print o).data.toList = printObj o :
   simp [print]
 
 /-- **Round trip (M1).** The efficient parser reads the printed bytes of a canonical object
-back to the same object: `parseObject (print o) = o`. The returned position is followed only
-by whitespace and comments (in fact the printer emits none, so it is the end of input). -/
+back to the same object: `parseObject (print o) = o`. The statement fixes the object only, not
+the returned position `r`. That only whitespace and comments follow `r` is part of
+`Spec.ObjEquiv.parseObj_of_spec_full`, which the proof uses, but it is not stated here. -/
 theorem parseObject_print (limits : Limits) (o : PdfObject) (hc : o.Canonical)
     (hr : RefsInRange o) (hd : o.depth ≤ limits.maxObjectDepth) :
     ∃ r, Core.ObjParse.parseObject limits (print o) 0 = .ok (o, r) := by

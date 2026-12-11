@@ -750,7 +750,7 @@ process: the `worker` executable (`SafePdf/Shell/Worker/`, task 12.2a; OS confin
 
 | What | Ceiling | Enforced by |
 |---|---|---|
-| Reserved for work in flight (page renders, thumbnails, text and links requests; since 12.3b Save and XFDF export) | **192 MiB** (`poolBytes`; 512 MiB in 12.3), of which images leave **32 MiB** to text (`textReserve`) | `Budget.Pool`: the invariant `used ≤ ceiling` is a field of the structure (`Pool.used_le_ceiling`) |
+| Reserved for work in flight (page renders, thumbnails, text and links requests; since 12.3b Save and XFDF export) | **192 MiB** (`poolBytes`; 512 MiB in 12.3), of which images leave **32 MiB** to text (`textReserve`) | `Budget.Pool`: the invariant `used ≤ ceiling` is a field of the structure (`Pool.used_le_ceiling`). That the ceiling itself never changes is not part of that statement: every operation keeps it in the code, stated only for `release` and `makeRoom` (`Pool.release_ceiling`, `Pool.makeRoom_ceiling`) |
 | Estimate of one image in flight | `8·w·h` bytes (`workBytes`: the reply frame and the decoded image; `4·w·h` in 12.3; the largest page is 80 MiB and always fits: `page_fits_pool`) | `Pool.admit` |
 | Estimate of one text or links request | **2 MiB** (`textBytes`) | `Pool.admit` |
 | Estimate of one Save / XFDF export | the original bytes plus a bound on the update (`Save.outputEstimate`) / twice a bound on the XFDF text (`Xfdf.exportEstimate`, `#guard`ed against `toXfdf`) | `Pool.admit` (`Op.output`; room: the whole pool) |

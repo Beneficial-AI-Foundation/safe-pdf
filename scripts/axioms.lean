@@ -1138,6 +1138,7 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Core.Content.runPageUncached_items_le
 -- Phase 9, task 9.5g: edits and removals of saved marks (writer rule W11)
 #print axioms SafePdf.Spec.Write.c7Update
+#print axioms SafePdf.Spec.Write.writeUpdate_page_kept
 #print axioms SafePdf.Spec.Write.writeUpdate_prefix
 #print axioms SafePdf.Spec.Write.writeUpdate_chain
 #print axioms SafePdf.Spec.Write.writeUpdate_untouched

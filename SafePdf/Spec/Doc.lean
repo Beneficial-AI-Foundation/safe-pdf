@@ -1273,8 +1273,10 @@ theorem walk_cycle_error {d : OpenDoc} {limits : Limits} {n g : Nat}
   · exact h
 
 /-- **A shared node is `Error.cycle`**: in a well-formed tree, a live node reached from the
-root along two different `Descends` paths (two parents, or one parent listing it twice)
-makes the walk fail with `Error.cycle`. -/
+root along two `Descends` paths with different chains of ancestors (`anc1 ≠ anc2`, for
+example two parents) makes the walk fail with `Error.cycle`. One parent listing the same kid
+twice gives equal chains and is not covered by this theorem. The statement is about `walk`;
+the viewer runs the budgeted `walkB` (`Core.Doc.ofSession`), see `ofSession_eq`. -/
 theorem walk_shared_error {d : OpenDoc} {limits : Limits} {n g : Nat}
     (hwf : WellFormedTree d limits (n, g)) {anc1 anc2 : List ((Nat × Nat) × Attrs)}
     {x : Nat × Nat} (h1 : Descends d limits (n, g) anc1 x) (h2 : Descends d limits (n, g) anc2 x)

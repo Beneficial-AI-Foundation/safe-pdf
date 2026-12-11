@@ -1545,7 +1545,12 @@ theorem ofSession_le (s : Session) (limits : Limits) :
   ⟨(ofOpenB_sim limits s.doc (s.budget, s.cache)).1, rfl⟩
 
 /-- **A session walk is `ofOpen`** (a-posteriori): an exact session whose walk ends with at
-least `s.doc.allowance limits` left returns exactly `ofOpen limits s.doc`, and stays exact. -/
+least `s.doc.allowance limits` left returns exactly `ofOpen limits s.doc`, and stays exact.
+
+**Not at the default limits.** With `Limits.default` one allowance is at least
+`9 · 256 MiB` (about 2.25 GiB), more than the whole budget of a session
+(`maxDecodedTotalBytes`, 1 GiB), so the hypothesis holds for no session there and the
+theorems of `Spec.Doc` about `ofOpen`/`openDoc` do not carry over to `ofSession` by it. -/
 theorem ofSession_eq {s : Session} {limits : Limits} (hx : s.Exact limits)
     (h : s.doc.allowance limits ≤ (ofSession s limits).2.budget.remaining) :
     (ofSession s limits).1 = ofOpen limits s.doc ∧ (ofSession s limits).2.Exact limits :=

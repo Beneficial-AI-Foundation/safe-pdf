@@ -820,7 +820,12 @@ theorem loadChainB_le (limits : Limits) (budget : Budget) (bytes : ByteArray) :
 /-- **Budget large enough ⇒ same chain** (task 3.13): with at least
 `maxRevisions · decodeAllowance limits bytes` left, `loadChainB` returns exactly what
 `loadChain` returns, so every theorem about `loadChain` (`Spec.XrefTerm`,
-`Spec.Unambiguous`, `Spec.PrefixStable`) applies to its result. -/
+`Spec.Unambiguous`, `Spec.PrefixStable`) applies to its result.
+
+**Not at the default limits.** With `Limits.default` the hypothesis asks for at least
+`4096 · 9 · 256 MiB` (about 9 TiB), while `Budget.init` gives `maxDecodedTotalBytes` (1 GiB),
+so it holds for no input there. On the default path nothing proved relates `loadChainB` to
+`loadChain`; `stepB` makes the same checks as `step`, by inspection. -/
 theorem loadChainB_eq {limits : Limits} {budget : Budget} {bytes : ByteArray}
     (h : limits.maxRevisions * decodeAllowance limits bytes ≤ budget.remaining) :
     (loadChainB limits budget bytes).1 = loadChain limits bytes := by

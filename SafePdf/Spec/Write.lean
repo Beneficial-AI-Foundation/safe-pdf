@@ -1076,8 +1076,9 @@ theorem writeAnnots_value' {limits : Limits} {doc : Doc.Doc} {marks : Marks}
 * `out`'s chain is the original chain with one new section (`/Prev` = old `startxref`)
   whose object numbers are exactly the plan's keys, and every other object number resolves
   to the same cross-reference entry as in the original;
-* `out` opens strictly, and for each page of `marks` its annotation list is the original
-  list followed by fresh references that fetch exactly the given annotation dictionaries.
+* `out` opens strictly, and for each page of `marks` (the planned object is the page of `doc`
+  at that index) its annotation list is the original list followed by fresh references that
+  fetch exactly the given annotation dictionaries.
 
 (The object-value form of "every other object unchanged" is `c7ValueAnnots`,
 `writeAnnots_value`.) -/
@@ -1095,6 +1096,7 @@ theorem c7 {limits : Limits} {doc : Doc.Doc} {marks : Marks} {aux : List AuxStre
       Open.openFile limits out = .ok d' ∧ d'.repaired = false ∧
       p.pages.map (fun pp => (pp.index, pp.annots.map Prod.snd)) = marks ∧
       ∀ pp ∈ p.pages,
+        (∃ pg, doc.pages[pp.index]? = some pg ∧ pg.num = pp.num ∧ pg.gen = pp.gen) ∧
         annotsOf doc.file limits pp.num pp.gen = .ok pp.old ∧
         annotsOf d' limits pp.num pp.gen = .ok (pp.old ++ pp.refs) ∧
         ∀ a ∈ pp.annots, d'.getObject limits a.1 0 = .ok (.obj (.dict a.2)) ∧
@@ -1107,7 +1109,8 @@ theorem c7 {limits : Limits} {doc : Doc.Doc} {marks : Marks} {aux : List AuxStre
   cases hp'
   exact ⟨p, revs, sec', tr', off', d', hp, hnew, hold, hprev, hstart, hkeys,
     fun n hn => writeAnnots_untouched h hp hn, hd, hr, hm,
-    fun pp hpp => ⟨(hall pp hpp).1, (hall pp hpp).2.1, (hall pp hpp).2.2.2.1⟩⟩
+    fun pp hpp => ⟨(plan_page hp hpp).page, (hall pp hpp).1, (hall pp hpp).2.1,
+      (hall pp hpp).2.2.2.1⟩⟩
 
 /-- **C7 for the generalized update** (Plan.md §4 C7, rule W11, task 9.5g). For every
 successful `writeUpdate limits doc edits sups aux ivSeed = .ok out`:
@@ -1117,8 +1120,8 @@ successful `writeUpdate limits doc edits sups aux ivSeed = .ok out`:
   whose object numbers are exactly the plan's keys, and every other object number resolves
   to the same cross-reference entry as in the original (untouched numbers keep their xref
   entries);
-* `out` opens strictly; the plan covers exactly `edits`; for each edited page its
-  annotation list on `out` is the original list without the removed references (which were
+* `out` opens strictly; the plan covers exactly `edits`; for each edited page (the planned
+  object is the page of `doc` at that index) its annotation list on `out` is the original list without the removed references (which were
   on it), the other references unchanged in order (superseded ones included, `mem_kept`),
   followed by fresh references that fetch exactly the added dictionaries;
 * every superseded object existed as a dictionary under its number and generation, and
@@ -1138,6 +1141,7 @@ theorem c7Update {limits : Limits} {doc : Doc.Doc} {edits : Edits} {sups : List 
       p.pages.map (fun pp => (pp.index, pp.removed, pp.annots.map Prod.snd)) =
         edits.map (fun e => (e.index, refObjs e.remove, e.add)) ∧
       (∀ pp ∈ p.pages,
+        (∃ pg, doc.pages[pp.index]? = some pg ∧ pg.num = pp.num ∧ pg.gen = pp.gen) ∧
         annotsOf doc.file limits pp.num pp.gen = .ok pp.old ∧
         (∀ r ∈ pp.removed, r ∈ pp.old) ∧
         annotsOf d' limits pp.num pp.gen =
@@ -1159,9 +1163,37 @@ theorem c7Update {limits : Limits} {doc : Doc.Doc} {edits : Edits} {sups : List 
   cases hd'
   exact ⟨p, revs, sec', tr', off', d', hp, hnew, hold, hprev, hstart, hkeys,
     fun n hn => writeUpdate_untouched h hp hn, hd, hr, hm,
-    fun pp hpp => ⟨(hall pp hpp).1, (hall pp hpp).2.1, (hall pp hpp).2.2.1,
-      (hall pp hpp).2.2.2.2.1⟩,
+    fun pp hpp => ⟨(planUpdate_page hp hpp).1.page, (hall pp hpp).1, (hall pp hpp).2.1,
+      (hall pp hpp).2.2.1, (hall pp hpp).2.2.2.2.1⟩,
     fun s hs => ⟨(hsups s hs).2.2.1, (hsups s hs).2.2.2⟩⟩
+
+/-- **C7, the rewritten page is kept** (general writer; the viewer's Save calls it through
+`Annots.writeEdits`). For every successful `writeUpdate limits doc edits sups aux ivSeed = .ok out`,
+with `p` the plan and `d'` the strict open of `out` (those of `c7Update`), each planned page
+
+* is the page of `doc` at its index,
+* was a dictionary `pd` in the original and is a dictionary `pd'` on the result, and
+* `pd'` agrees with `pd` on every key except `/Annots`.
+
+So a save cannot drop or change `/Contents`, `/MediaBox`, `/Resources`, `/Parent` or any other
+entry of a page it rewrites; `c7Update` says what its `/Annots` becomes. `Dict.lookup` is the
+raw first-entry lookup, so the same holds for `Dict.get?`. It covers `writeAnnots` too, which
+is `writeUpdate` with add-only edits. -/
+theorem writeUpdate_page_kept {limits : Limits} {doc : Doc.Doc} {edits : Edits}
+    {sups : List Supersede} {aux : List AuxStream} {out : ByteArray}
+    (h : writeUpdate limits doc edits sups aux ivSeed = .ok out) :
+    ∃ p d', planUpdate limits doc edits sups aux ivSeed = .ok p ∧
+      Open.openFile limits out = .ok d' ∧
+      ∀ pp ∈ p.pages,
+        (∃ pg, doc.pages[pp.index]? = some pg ∧ pg.num = pp.num ∧ pg.gen = pp.gen) ∧
+        ∃ pd pd', doc.file.getObject limits pp.num pp.gen = .ok (.obj (.dict pd)) ∧
+          d'.getObject limits pp.num pp.gen = .ok (.obj (.dict pd')) ∧
+          ∀ k, k ≠ nameAnnots → Dict.lookup pd' k = Dict.lookup pd k := by
+  obtain ⟨p, d', hp, hd, -, -, hall⟩ := writeUpdate_annots h
+  refine ⟨p, d', hp, hd, fun pp hpp => ?_⟩
+  have hok := (planUpdate_page hp hpp).1
+  exact ⟨hok.page, pp.dict, pp.newDict, hok.dict, (hall pp hpp).2.2.2.2.2,
+    fun k hk => newDict_lookup_ne pp hk⟩
 
 /-- A document opened by `Doc.openDoc` strictly (the writer refuses repaired documents) is
 the strict open of its own bytes: the hypothesis `hd0` of `writeUpdate_value`. -/
