@@ -356,6 +356,11 @@ inductive Op : Type → Type 1 where
   | workerPoll (w : WorkerId) : Op (Option UInt32)
   /-- Kill (unless exited) and reap the worker; its exit status. -/
   | workerKill (w : WorkerId) : Op (Option UInt32)
+  /-- Stop a worker that missed its deadline after `waitedMs` ms on `what` (a description of the
+  request, never document content) and reap it; its exit status (task 13.c7). The shipped
+  backends kill it as `workerKill` does; the test executable's backend may first send `SIGABRT`
+  and log the stop (`Run.Backend.stopOverdue`). -/
+  | workerStopOverdue (w : WorkerId) (what : String) (waitedMs : Nat) : Op (Option UInt32)
   /-- Where our worker executable is and whether it exists (nothing else is asked about it). -/
   | workerFound : Op (String × Bool)
   /-- One read of at most `n` bytes from stdin (empty at end of input). -/
@@ -465,7 +470,7 @@ def Op.cap {α : Type} : Op α → Capability
   | .askOpen _ | .askSave _ | .askChoice .. | .uiInit | .tcl _ | .tclScript _ | .photoPut ..
   | .uiSetHandler _ | .uiMainLoop | .uiQuit => .ui
   | .workerSpawn _ | .workerSend .. | .workerRecv .. | .workerPoll _ | .workerKill _
-  | .workerFound => .worker
+  | .workerStopOverdue .. | .workerFound => .worker
   | .readStdin _ | .writeStdout .. | .writeStderr .. => .stdio
   | .monoNanos | .sleep _ => .clock
   | .randomBytes _ => .random
@@ -689,6 +694,7 @@ def Op.label {α : Type} : Op α → String
   | .workerRecv w n _ => s!"workerRecv {w.id} {n}"
   | .workerPoll w => s!"workerPoll {w.id}"
   | .workerKill w => s!"workerKill {w.id}"
+  | .workerStopOverdue w _ ms => s!"workerStopOverdue {w.id} {ms}"
   | .workerFound => "workerFound"
   | .readStdin n => s!"readStdin {n}"
   | .writeStdout b _ => s!"writeStdout {b.size}"
@@ -842,7 +848,8 @@ def Policy.refusalError (why : String) : IO.Error :=
 skip the monitor for them when it does not record (`passive_transparent`). -/
 def Op.passive {α : Type} : Op α → Bool
   | .uiInit | .photoPut .. | .uiMainLoop | .uiQuit | .workerSpawn _ | .workerSend ..
-  | .workerRecv .. | .workerPoll _ | .workerKill _ | .workerFound | .readStdin _ | .writeStdout ..
+  | .workerRecv .. | .workerPoll _ | .workerKill _ | .workerStopOverdue .. | .workerFound
+  | .readStdin _ | .writeStdout ..
   | .writeStderr .. | .monoNanos | .sleep _ | .randomBytes _ | .exit _ | .filesTouched
   | .selfEnvCount
   | .selfFence .. | .selfArmCpu | .newRef _ | .getRef _ | .setRef .. | .modifyGetRef ..

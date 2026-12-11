@@ -92,7 +92,10 @@ def startup (start : Protocol.StartConfig) (confined : Bool := true) :
 on failure), report the confinement on stderr, then serve requests on stdin/stdout until end
 of input, `quit` or an oversized frame, and exit with the loop's status. -/
 def program (args : List String) : App Empty :=
-  match Protocol.StartConfig.ofArgs args with
+  -- Tasks 13.14a/13.15, test hook: `--test-stall-on=NAMES` picks the requests the stall applies
+  -- to (`TestHooks.stalls`, kept in `Serve.State.stallOn`); the startup configuration never
+  -- sees the flag.
+  match Protocol.StartConfig.ofArgs (TestHooks.withoutStallOn args) with
   | .error m => App.bind (stderrLine s!"safe-pdf worker: {m}") fun _ => App.exit 5
   | .ok start =>
     App.bind (startup start) fun
@@ -103,7 +106,7 @@ def program (args : List String) : App Empty :=
       App.bind (stderrLine s!"safe-pdf worker: confined ({p.mechanism.getD "none"}); \
           fences: {p.fences.getD "none"}") fun _ =>
         Serve.serve start.limits (min start.stallMs TestHooks.maxStallMs) start.spinMs
-          Serve.serveFuel { subst := p.subst }
+          Serve.serveFuel { subst := p.subst, stallOn := TestHooks.stallOnOfArgs args }
 
 /-- The startup operations: the environment check, the font read, the fences, confinement. -/
 def Op.startupOp : {β : Type} → Op β → Bool

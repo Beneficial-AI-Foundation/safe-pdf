@@ -18,9 +18,16 @@ import SafePdf.Shell.App.Bubble
 import SafePdf.Shell.App.Select
 import SafePdf.Shell.App.Links
 import SafePdf.Shell.App.Toolbar
+import SafePdf.Shell.Views.Objects
 import SafePdf.Shell.App.Budget
 import SafePdf.Shell.Worker.Serve
 import SafePdf.Shell.Worker.Protocol
+-- Task 13.19 (until `SafePdf.lean` imports it; harmless afterwards)
+import SafePdf.Spec.FixedFast
+-- Task 13.34 (until `SafePdf.lean` imports it; harmless afterwards)
+import SafePdf.Spec.ContentTokenize
+-- Task 13.42 (until `SafePdf.lean` imports it; harmless afterwards)
+import SafePdf.Spec.WriteCap
 import SafePdf.Shell.Effect
 import SafePdf.Shell.App.Menu
 import SafePdf.Shell.Worker.Startup
@@ -503,6 +510,9 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Core.Xref.ObjStm.cacheExact_nil
 #print axioms SafePdf.Core.Xref.ObjStm.fetchCompressedB_eq
 #print axioms SafePdf.Core.Xref.ObjStm.fetchCompressedB_depth
+-- task 13.37: the budgeted cache is an ordered map of indexed decodes (ObjStm.lean)
+#print axioms SafePdf.Core.Xref.ObjStm.Cache.find?_empty
+#print axioms SafePdf.Core.Xref.ObjStm.Cache.find?_insert
 #print axioms SafePdf.Core.Open.getObjectB_le
 #print axioms SafePdf.Core.Open.getObjectB_cost
 #print axioms SafePdf.Core.Open.getObjectB_eq
@@ -726,6 +736,23 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Core.Font.CMap.tokenize_length_le
 #print axioms SafePdf.Core.Font.CMap.CMap.codes_flatten
 #print axioms SafePdf.Core.Font.CMap.CMap.decode_flatten
+-- Task 13.39: linear CMap parsing, range and codespace indexes equal to the list definitions
+#print axioms SafePdf.Core.Font.CMap.parseTokens_eq
+#print axioms SafePdf.Core.Font.CMap.parse_indexed
+#print axioms SafePdf.Core.Font.CMap.foldl_acc
+#print axioms SafePdf.Core.Font.CMap.STree.build_query
+#print axioms SafePdf.Core.Font.CMap.lookup_isSome_iff
+#print axioms SafePdf.Core.Font.CMap.cell_covers
+#print axioms SafePdf.Core.Font.CMap.RangeIndex.find_build
+#print axioms SafePdf.Core.Font.CMap.CsIndex.has_build
+#print axioms SafePdf.Core.Font.CMap.CodeRange.matchesF_eq
+#print axioms SafePdf.Core.Font.CMap.CMap.lookup_eq_list
+#print axioms SafePdf.Core.Font.CMap.CMap.codeLen_eq_list
+#print axioms SafePdf.Core.Font.CMap.CMap.codes_eq_list
+#print axioms SafePdf.Core.Font.CMap.CMap.decode_eq_list
+#print axioms SafePdf.Core.Font.CMap.parse_lookup
+#print axioms SafePdf.Core.Font.CMap.parse_codeLen
+#print axioms SafePdf.Core.Font.CMap.parse_decode
 #print axioms SafePdf.Core.Text.SplitKind.codes_flatten
 #print axioms SafePdf.Core.Text.extract_from_items
 #print axioms SafePdf.Core.Text.runGlyphs_codes
@@ -800,9 +827,20 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Core.Raster.Clip.covAt_le_mask
 #print axioms SafePdf.Core.Raster.Clip.covAt_le_clip
 #print axioms SafePdf.Core.Raster.Clip.covAt_le_255
+#print axioms SafePdf.Core.Raster.Clip.clipEq_eq
 #print axioms SafePdf.Core.Raster.Clip.ClipCache.insert_length_le
 #print axioms SafePdf.Core.Raster.Clip.clipMaskC_steps_le
 #print axioms SafePdf.Core.Raster.Clip.renderItemsCounted_steps_le
+#print axioms SafePdf.Core.Raster.Clip.clipMaskC_steps_le_room
+#print axioms SafePdf.Core.Raster.Clip.clipMaskC_empty_of_over
+#print axioms SafePdf.Core.Raster.Clip.clipMaskC_room_eq
+#print axioms SafePdf.Core.Raster.Clip.clipMaskK_steps_le
+#print axioms SafePdf.Core.Raster.Clip.clipMaskK_steps_le_room
+#print axioms SafePdf.Core.Raster.Clip.clipMaskK_empty_of_over
+#print axioms SafePdf.Core.Raster.Clip.clipMaskK_room_eq
+#print axioms SafePdf.Core.Raster.Clip.renderItem_steps_le_room
+#print axioms SafePdf.Core.Raster.Clip.renderItemsCountedAt_steps_le_limit
+#print axioms SafePdf.Core.Raster.Clip.renderItemsCountedAt_eq_of_le
 #print axioms SafePdf.Core.Raster.Clip.renderItems_size
 #print axioms SafePdf.Core.Raster.Clip.renderPaths_size
 #print axioms SafePdf.Core.Raster.Clip.pageSize_le
@@ -842,6 +880,9 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Core.Raster.Glyph.paintAll_size
 #print axioms SafePdf.Core.Raster.Glyph.renderItemG_size
 #print axioms SafePdf.Core.Raster.Glyph.renderPage_size
+#print axioms SafePdf.Core.Raster.Glyph.renderPageR_size
+#print axioms SafePdf.Core.Raster.Glyph.renderDocPagePartial_size
+#print axioms SafePdf.Core.Raster.Glyph.renderDocPage_size
 
 -- Phase 7, task 7.2e: fast compositor (SafePdf/Core/Raster/Clip.lean)
 #print axioms SafePdf.Core.Raster.Clip.composite_size
@@ -1035,6 +1076,7 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Api.glyph_provenance
 #print axioms SafePdf.Api.glyph_codes
 #print axioms SafePdf.Api.renderPage_size
+#print axioms SafePdf.Api.renderPagePartial_size
 #print axioms SafePdf.Api.outline_bounded
 
 -- Phase 8, task 8.3d: NoRotate
@@ -1195,6 +1237,18 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Spec.Write.writeAnnots_value'
 #print axioms SafePdf.Spec.Write.c7Value'
 #print axioms SafePdf.Spec.Write.c7ValueAnnots'
+-- Phase 13, task 13.44: new object numbers above every defined or referenced number
+#print axioms SafePdf.Core.Write.Incremental.lt_bodyRefMax
+#print axioms SafePdf.Core.Write.Incremental.size_le_firstNew
+#print axioms SafePdf.Core.Write.Incremental.trailer_lt_firstNew
+#print axioms SafePdf.Spec.Write.firstNew_entries
+#print axioms SafePdf.Spec.Write.firstNew_container
+#print axioms SafePdf.Spec.Write.firstNew_getObject
+#print axioms SafePdf.Spec.Write.not_refOrDef
+#print axioms SafePdf.Spec.Write.writeUpdate_fresh
+#print axioms SafePdf.Spec.Write.writeAnnots_fresh
+#print axioms SafePdf.Spec.Write.planUpdate_ok
+#print axioms SafePdf.Spec.Write.plan_ok
 -- Phase 8, task 8.6: image memory bounds
 #print axioms SafePdf.Core.Raster.Image.rowRGBA_size
 #print axioms SafePdf.Core.Raster.Image.Src.row_size
@@ -1432,6 +1486,570 @@ import SafePdf.Shell.Worker.Startup
 #print axioms SafePdf.Shell.Worker.Serve.answerDocB_init
 #print axioms SafePdf.Shell.Worker.Serve.pageTextB_init
 #print axioms SafePdf.Shell.Worker.Serve.pageIndexB_init
+-- Task 13.31: indexed font/source tables, Annot font table, cached name-tree lookups.
+#print axioms SafePdf.Core.Text.loadTable_eq
+#print axioms SafePdf.Core.Text.FontTable.get_eq
+#print axioms SafePdf.Core.Text.KeyTable.find?_eq
+#print axioms SafePdf.Core.Annot.loadAnnotFonts_eq
+#print axioms SafePdf.Core.Raster.Glyph.loadSources_eq
+#print axioms SafePdf.Core.Doc.Nav.popFreshV_eq
+#print axioms SafePdf.Core.Doc.Nav.treeLookupC_eq
+#print axioms SafePdf.Core.Doc.Nav.targetOfC_eq
+#print axioms SafePdf.Core.Doc.Nav.pageLinks_eq
+-- Task 13.29: content tokenizer resumes after the depth limit.
+#print axioms SafePdf.Core.Content.Ops.runK_ops_le
+#print axioms SafePdf.Core.Content.Ops.runK_ops_le_max
+-- Task 13.33: remaining per-call lookups (resource categories given by reference, name-tree
+-- caches in the API and the viewer, page-label index).
+#print axioms SafePdf.Core.Content.Run.resEntryF_eq
+#print axioms SafePdf.Core.Content.Run.dictOf_pure
+#print axioms SafePdf.Core.Content.CatCache.build_valid
+#print axioms SafePdf.Core.Content.CatCache.empty_valid
+#print axioms SafePdf.Core.Content.Frame.mkC_valid
+#print axioms SafePdf.Core.Content.Run.FormCache.source_pureFetch
+#print axioms SafePdf.Api.docSource_pureFetch
+#print axioms SafePdf.Core.Doc.Nav.outlineLoopC_eq
+#print axioms SafePdf.Core.Doc.Nav.outline_target
+#print axioms SafePdf.Core.Doc.Nav.filterMapSt_eq
+#print axioms SafePdf.Core.Doc.Nav.rangeFor_zero
+#print axioms SafePdf.Core.Doc.Nav.rangeFor_succ
+#print axioms SafePdf.Core.Doc.Nav.startsArr_get
+#print axioms SafePdf.Core.Doc.Nav.sweep_spec
+#print axioms SafePdf.Core.Doc.Nav.LabelIdx.label_eq
+#print axioms SafePdf.Core.Doc.Nav.pageLabels_eq
+#print axioms SafePdf.Api.Document.pageLabel_eq
+#print axioms SafePdf.Api.outline_eq
+#print axioms SafePdf.Api.annotOfC_eq
+#print axioms SafePdf.Api.pageAnnotations_eq
+#print axioms SafePdf.Shell.App.Links.linkOfC_eq
+
+-- Task 13.19: 64-bit fixed-point paths equal the exact definitions (`@[csimp]`).
+#print axioms SafePdf.Core.Content.fdivW_toInt
+#print axioms SafePdf.Core.Content.rd2W_toInt
+#print axioms SafePdf.Core.Content.rd2W_toInt0
+#print axioms SafePdf.Core.Content.Fixed.clamp_eq_clampW
+#print axioms SafePdf.Core.Content.Fixed.pow10I_eq
+#print axioms SafePdf.Core.Content.Fixed.ofDecimal_eq_ofDecimalW
+#print axioms SafePdf.Core.Content.Fixed.ofW_eq
+#print axioms SafePdf.Core.Content.Fixed.ofW_rd2W
+#print axioms SafePdf.Core.Content.Fixed.mul_eq_mulW
+#print axioms SafePdf.Core.Content.Fixed.rdivW_toInt
+#print axioms SafePdf.Core.Content.Fixed.div_eq_divW
+#print axioms SafePdf.Core.Content.Matrix.apply_eq_applyW
+#print axioms SafePdf.Core.Content.Matrix.mul_eq_mulW
+#print axioms SafePdf.Core.Raster.Fill.gcdW_eq
+#print axioms SafePdf.Core.Raster.Fill.lcmW_eq
+#print axioms SafePdf.Core.Raster.Fill.ofAff?_eq_ofAffW?
+#print axioms SafePdf.Core.Raster.Fill.roundDivW_toInt
+#print axioms SafePdf.Core.Raster.Fill.bezNumW_ofInt
+#print axioms SafePdf.Core.Raster.Fill.bezNum_bound
+#print axioms SafePdf.Core.Raster.Fill.toSub_eq_toSubW
+#print axioms SafePdf.Core.Raster.Fill.bezCoordW_eq
+#print axioms SafePdf.Core.Raster.Fill.bezAt_eq_bezAtW
+#print axioms SafePdf.Core.Raster.Fill.cubicLoopFDW_eq
+#print axioms SafePdf.Core.Raster.Fill.cubicFD_eq_cubicFDW
+#print axioms SafePdf.Spec.FixedFast.compiled_eq_exact
+#print axioms SafePdf.Spec.FixedFast.mul_fast
+#print axioms SafePdf.Spec.FixedFast.apply_fast
+#print axioms SafePdf.Spec.FixedFast.toSub_fast
+#print axioms SafePdf.Spec.FixedFast.bezAt_fast
+#print axioms SafePdf.Spec.FixedFast.apply_guard_of_small
+-- Task 13.20: 64-bit rationals in `Geom.Aff.mul` (`@[csimp]`), rounded division by a product in `Stroke.mkSegW`.
+#print axioms SafePdf.Core.Raster.Geom.gcdQ_eq
+#print axioms SafePdf.Core.Raster.Geom.ratQ_eq
+#print axioms SafePdf.Core.Raster.Geom.sratQ_eq
+#print axioms SafePdf.Core.Raster.Geom.absQ64_toNat
+#print axioms SafePdf.Core.Raster.Geom.sratQ_abs
+#print axioms SafePdf.Core.Raster.Geom.small31_num
+#print axioms SafePdf.Core.Raster.Geom.small31_den
+#print axioms SafePdf.Core.Raster.Geom.qmulW_eq
+#print axioms SafePdf.Core.Raster.Geom.qaddW_eq
+#print axioms SafePdf.Core.Raster.Geom.Aff.mul_eq_mulW
+#print axioms SafePdf.Core.Raster.Stroke.rdivFin2_eq
+#print axioms SafePdf.Core.Raster.Stroke.shLoop2_eq
+#print axioms SafePdf.Core.Raster.Stroke.rdiv36f_eq
+#print axioms SafePdf.Spec.FixedFast.aff_compiled_eq_exact
+#print axioms SafePdf.Spec.FixedFast.qmulW_fast
+#print axioms SafePdf.Spec.FixedFast.qaddW_fast
+#print axioms SafePdf.Spec.FixedFast.rdiv36f_exact
+-- Task 13.13a: worker protocol, document facts and attachments (Shell/Worker/Protocol.lean, Serve.lean)
+#print axioms SafePdf.Shell.Worker.Protocol.encNat_size_le
+#print axioms SafePdf.Shell.Worker.Protocol.nat_size_le
+#print axioms SafePdf.Shell.Worker.Protocol.requestCap_ge
+#print axioms SafePdf.Shell.Worker.Protocol.docFacts_request_valid
+#print axioms SafePdf.Shell.Worker.Protocol.attachment_request_valid
+#print axioms SafePdf.Shell.Worker.Protocol.docFacts_request_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.attachment_request_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.facts_request_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.facts_request_stream
+#print axioms SafePdf.Shell.Worker.Protocol.docFacts_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.docFacts_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.docFacts_prefix
+#print axioms SafePdf.Shell.Worker.Protocol.frameResponse_fits
+#print axioms SafePdf.Shell.Worker.Protocol.attachment_size
+#print axioms SafePdf.Shell.Worker.Protocol.attachment_fits
+#print axioms SafePdf.Shell.Worker.Protocol.default_attachments_fit
+#print axioms SafePdf.Shell.Worker.Protocol.attachment_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.attachment_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.attachment_prefix
+#print axioms SafePdf.Shell.Worker.Protocol.facts_stream
+#print axioms SafePdf.Shell.Worker.Protocol.list_ne
+#print axioms SafePdf.Shell.Worker.Protocol.DestFacts.toDest_ofDest
+#print axioms SafePdf.Shell.Worker.Protocol.OpenFacts.toSettings_ofSettings
+#print axioms SafePdf.Shell.Worker.Protocol.parseN_flatOne
+#print axioms SafePdf.Shell.Worker.Protocol.parseN_flatList
+#print axioms SafePdf.Shell.Worker.Protocol.unflatten_flatten
+#print axioms SafePdf.Shell.Worker.Protocol.LayersFacts.toConfig_ofConfig
+#print axioms SafePdf.Shell.Worker.Serve.entryOfSaved_savedOf
+#print axioms SafePdf.Shell.Worker.Serve.toProtection_protectionOf
+#print axioms SafePdf.Shell.Worker.Serve.factsOf_marks
+#print axioms SafePdf.Shell.Worker.Serve.factsOf_pages_length
+#print axioms SafePdf.Shell.Worker.Serve.attachmentOf_size
+
+-- Task 13.13b: worker protocol, save, strict check and preview (Shell/Worker/Protocol.lean, Serve.lean)
+#print axioms SafePdf.Shell.Worker.Protocol.saveBuild_request_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.strictCheck_request_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.preview_request_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.saveBuild_request_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.strictCheck_request_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.preview_request_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.strictCheck_request_prefix
+#print axioms SafePdf.Shell.Worker.Protocol.save_request_stream
+#print axioms SafePdf.Shell.Worker.Protocol.frameRequest_fits
+#print axioms SafePdf.Shell.Worker.Protocol.saveUpdate_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.saveUpdate_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.saveUpdate_prefix
+#print axioms SafePdf.Shell.Worker.Protocol.checked_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.checked_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.checked_prefix
+#print axioms SafePdf.Shell.Worker.Protocol.preview_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.preview_frame_roundtrip
+#print axioms SafePdf.Shell.Worker.Protocol.preview_prefix
+#print axioms SafePdf.Shell.Worker.Protocol.save_stream
+#print axioms SafePdf.Shell.Worker.Protocol.encItems_nat_size_le
+#print axioms SafePdf.Shell.Worker.Protocol.ids_size_le
+#print axioms SafePdf.Shell.Worker.Protocol.bytes_valid_of_le
+#print axioms SafePdf.Shell.Worker.Protocol.saveUpdate_fits
+#print axioms SafePdf.Shell.Worker.Protocol.default_saveUpdate_room
+#print axioms SafePdf.Shell.Worker.Protocol.preview_fits
+#print axioms SafePdf.Shell.Worker.Serve.append_extract_of_isPrefix
+#print axioms SafePdf.Shell.Worker.Serve.saveBuildOf_update
+#print axioms SafePdf.Shell.Worker.Serve.saveBuildOf_error
+#print axioms SafePdf.Shell.Worker.Serve.strictCheckOf_eq
+#print axioms SafePdf.Shell.Worker.Serve.previewOf_update
+#print axioms SafePdf.Shell.Worker.Serve.previewOf_none
+
+
+-- Task 13.36: radix fallback of the crossing sort; fills within the render work allowance.
+#print axioms SafePdf.Core.Raster.Fill.radixAct_size
+#print axioms SafePdf.Core.Raster.Fill.fastSteps_le
+#print axioms SafePdf.Core.Raster.Fill.fillRowsR_spec
+#print axioms SafePdf.Core.Raster.Fill.fillRowsR_eq
+#print axioms SafePdf.Core.Raster.Fill.fillEdgesCountedR_rect
+#print axioms SafePdf.Core.Raster.Fill.fillEdgesCountedR_size
+#print axioms SafePdf.Core.Raster.Fill.fillEdgesCountedR_steps_le
+#print axioms SafePdf.Core.Raster.Fill.fillEdgesCountedR_eq
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_rect
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_steps_le
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_w_le
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_h_le
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_eq
+#print axioms SafePdf.Core.Raster.Clip.level_cost_leR
+#print axioms SafePdf.Core.Raster.Clip.fillCountedR_eq_of_pathCost
+-- Phase 13, task 13.46: stroke outline fill charged to the render work allowance (SafePdf/Core/Raster/Clip.lean)
+#print axioms SafePdf.Core.Raster.Clip.defaultStroke_size_le
+#print axioms SafePdf.Core.Raster.Clip.strokeFill_steps_le
+#print axioms SafePdf.Core.Raster.Clip.strokeFill_room_eq
+#print axioms SafePdf.Core.Raster.Clip.strokeFill_default_eq
+#print axioms SafePdf.Core.Raster.Clip.strokeMask_steps_le
+#print axioms SafePdf.Core.Raster.Clip.strokeMask_room_eq
+-- Phase 13, task 13.51: glyph-run strokes charged to the render work allowance (SafePdf/Core/Raster/Clip.lean, SafePdf/Core/Raster/Glyph.lean)
+#print axioms SafePdf.Core.Raster.Clip.strokeFillN_steps_le
+#print axioms SafePdf.Core.Raster.Clip.strokeFillN_room_eq
+#print axioms SafePdf.Core.Raster.Clip.strokeFillN_eq_fillEdges
+#print axioms SafePdf.Core.Raster.Glyph.runStrokeEdges_size_le
+#print axioms SafePdf.Core.Raster.Glyph.runStrokeCap_le
+#print axioms SafePdf.Core.Raster.Glyph.runStroke_steps_le
+#print axioms SafePdf.Core.Raster.Glyph.runStroke_room_eq
+#print axioms SafePdf.Core.Raster.Glyph.runStroke_eq
+#print axioms SafePdf.Core.Raster.Clip.renderItem_steps_le
+-- Phase 13, task 13.54: stroke outlines built against the render work allowance (SafePdf/Core/Raster/Stroke.lean, Clip.lean, Glyph.lean)
+#print axioms SafePdf.Core.Raster.Stroke.Budget.step_ok
+#print axioms SafePdf.Core.Raster.Stroke.solidStep_size
+#print axioms SafePdf.Core.Raster.Stroke.solidEnd_size
+#print axioms SafePdf.Core.Raster.Stroke.solidSub_eq_end
+#print axioms SafePdf.Core.Raster.Stroke.solidFoldC_eq
+#print axioms SafePdf.Core.Raster.Stroke.solidFoldC_ok
+#print axioms SafePdf.Core.Raster.Stroke.solidSubC_eq
+#print axioms SafePdf.Core.Raster.Stroke.solidSubC_ok
+#print axioms SafePdf.Core.Raster.Stroke.dashLoopC_eq
+#print axioms SafePdf.Core.Raster.Stroke.dashLoopC_ok
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubC_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubC_ok
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_ok
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_append
+#print axioms SafePdf.Core.Raster.Stroke.pSeg_done
+#print axioms SafePdf.Core.Raster.Stroke.foldl_pSeg_done
+#print axioms SafePdf.Core.Raster.Stroke.streamC_eq
+#print axioms SafePdf.Core.Raster.Stroke.streamC_subpaths
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathC_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathC_ok
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathC_held_le
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathC_held_le'
+#print axioms SafePdf.Core.Raster.Stroke.samples_pos
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathR_some
+#print axioms SafePdf.Core.Raster.Stroke.strokeEdgesR_some
+#print axioms SafePdf.Core.Raster.Clip.strokeFillR_steps_le
+#print axioms SafePdf.Core.Raster.Clip.strokeFillR_eq_of_le
+#print axioms SafePdf.Core.Raster.Glyph.runStrokeEdgesR_some
+
+
+-- Task 13.47: literal-end table (SafePdf/Core/Lex.lean) and the lexer callers that resume
+-- after an error (CMap.tokenize, the object parser with the table, inline image dictionaries)
+#print axioms SafePdf.Core.Lex.litStr_map_snd
+#print axioms SafePdf.Core.Lex.litEnd_add
+#print axioms SafePdf.Core.Lex.litEntry_eq
+#print axioms SafePdf.Core.Lex.litBuild_inv
+#print axioms SafePdf.Core.Lex.LitTable.look_eq
+#print axioms SafePdf.Core.Lex.nextT_eq
+#print axioms SafePdf.Core.Lex.nextA_eq
+#print axioms SafePdf.Core.Font.CMap.tokenizeAuxT_eq
+#print axioms SafePdf.Core.Font.CMap.tokenize_eq_aux
+#print axioms SafePdf.Core.ObjParse.parseIntTailT_eq
+#print axioms SafePdf.Core.ObjParse.parseObjTokT_eq
+#print axioms SafePdf.Core.ObjParse.parseArrayT_eq
+#print axioms SafePdf.Core.ObjParse.parseDictT_eq
+-- Task 13.52: packed literal-end table, `nextU`, `tokenAtT`, malformed-number runs (`badEnd`),
+-- the CMap tokenizer's jump, the indirect-object parse with the table, the `objects` view scan
+#print axioms SafePdf.Core.Lex.rd32_wr32_eq
+#print axioms SafePdf.Core.Lex.rd32_wr32_lt
+#print axioms SafePdf.Core.Lex.nextU_eq
+#print axioms SafePdf.Core.Lex.tokenAtT_eq
+#print axioms SafePdf.Core.Lex.parseNumber_none
+#print axioms SafePdf.Core.Lex.classifyRun_of_headOk
+#print axioms SafePdf.Core.Lex.readRun_eq
+#print axioms SafePdf.Core.Lex.next_of_regular
+#print axioms SafePdf.Core.Lex.badLoop_bad
+#print axioms SafePdf.Core.Lex.badEnd_bad
+#print axioms SafePdf.Core.Lex.next_ge
+#print axioms SafePdf.Core.Font.CMap.tokenizeAux_skip
+#print axioms SafePdf.Core.ObjParse.parseObjT_eq
+#print axioms SafePdf.Core.ObjParse.parseObjectT_eq
+#print axioms SafePdf.Core.ObjParse.expectKeywordT_eq
+#print axioms SafePdf.Core.ObjParse.parseStreamBodyWithT_eq
+#print axioms SafePdf.Core.ObjParse.parseIndirectBodyWithT_eq
+#print axioms SafePdf.Core.ObjParse.parseHeaderT_eq
+#print axioms SafePdf.Core.ObjParse.parseIndirectT_eq
+#print axioms SafePdf.Shell.Views.Objects.scanRef_skip
+#print axioms SafePdf.Shell.Views.Objects.scan_eq
+#print axioms SafePdf.Core.Content.Ops.inlineDictT_eq
+#print axioms SafePdf.Core.Content.Ops.inlineImageT_eq
+#print axioms SafePdf.Core.Content.Ops.stepTokT_eq
+#print axioms SafePdf.Core.Content.Ops.stepKT_eq
+#print axioms SafePdf.Core.Content.Ops.runKT_eq
+#print axioms SafePdf.Core.Content.Ops.run_eq_runK
+-- Phase 13, task 13.43: the bounded object-stream container cache (SafePdf/Core/Doc.lean)
+#print axioms SafePdf.Core.Doc.slotCost_admitSlot_le
+#print axioms SafePdf.Core.Doc.slotDec_admitSlot
+#print axioms SafePdf.Core.Doc.objStmTable_held_le
+#print axioms SafePdf.Core.Doc.objStmTable_get
+#print axioms SafePdf.Core.Doc.Doc.objs_held_le
+#print axioms SafePdf.Core.Doc.Doc.getObjectC_eq
+#print axioms SafePdf.Core.Doc.Doc.resolveC_eq
+
+
+-- Task 13.48: duplicate CMap codes, the last bfchar entry in file order wins
+#print axioms SafePdf.Core.Font.CMap.keyOf_inj
+#print axioms SafePdf.Core.Font.CMap.binSearch_some
+#print axioms SafePdf.Core.Font.CMap.binSearch_isSome
+#print axioms SafePdf.Core.Font.CMap.mem_buildTable
+#print axioms SafePdf.Core.Font.CMap.buildTable_sorted
+#print axioms SafePdf.Core.Font.CMap.binSearch_buildTable
+#print axioms SafePdf.Core.Font.CMap.CMap.lookupList_eq_spec
+#print axioms SafePdf.Core.Font.CMap.CMap.lookup_eq_spec
+#print axioms SafePdf.Core.Font.CMap.parse_lookup_spec
+
+
+-- Task 13.34: the resumable content tokenizer is the reference tokenizer
+#print axioms SafePdf.Core.Content.Ops.go_sim
+#print axioms SafePdf.Core.Content.Ops.operand_sim
+#print axioms SafePdf.Core.Content.Ops.stepK_sim
+#print axioms SafePdf.Core.Content.Ops.runK_eq_runRef
+#print axioms SafePdf.Core.Content.Ops.run_eq_runRef
+#print axioms SafePdf.Core.Content.Ops.tokenize_eq_tokenizeRef
+-- Task 13.56: every compiled caller of `next`/`tokenAt` runs the allocation-free `nextU`/`tokenAtU` (`@[csimp]`)
+#print axioms SafePdf.Core.Lex.tokenAtU_eq
+#print axioms SafePdf.Core.Lex.tokenAt_eq_tokenAtU
+#print axioms SafePdf.Core.Lex.next_eq_nextU
+-- Task 13.56: solid strokes streamed chord by chord (`@[csimp]` strokeDPathC = strokeDPathS)
+#print axioms SafePdf.Core.Raster.Stroke.mkSegs_eq_segAcc
+#print axioms SafePdf.Core.Raster.Stroke.segAcc_push
+#print axioms SafePdf.Core.Raster.Stroke.solidFoldC_append
+#print axioms SafePdf.Core.Raster.Stroke.solidFoldC_single
+#print axioms SafePdf.Core.Raster.Stroke.solidFoldC_snd
+#print axioms SafePdf.Core.Raster.Stroke.SolidS.push_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.SolidS.cubic_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.degenSub_eq_degenAt
+#print axioms SafePdf.Core.Raster.Stroke.SolidS.finish_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_single
+#print axioms SafePdf.Core.Raster.Stroke.streamS_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathS_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeDPathC_eq_strokeDPathS
+-- Task 13.53: the call window of over-share object-stream containers (SafePdf/Core/Doc.lean,
+-- SafePdf/Core/Doc/Nav.lean, SafePdf/Api.lean)
+#print axioms SafePdf.Core.Doc.windowTable_held_le
+#print axioms SafePdf.Core.Doc.windowTable_get
+#print axioms SafePdf.Core.Doc.ObjStmWin.over_held_le
+#print axioms SafePdf.Core.Doc.ObjStmWin.dec_eq
+#print axioms SafePdf.Core.Doc.ObjStmIdx.winDec_eq
+#print axioms SafePdf.Core.Doc.ObjStmIdx.withWindow_eq
+#print axioms SafePdf.Core.Doc.Doc.withWindow_eq
+#print axioms SafePdf.Core.Doc.Doc.withWindow_held_le
+#print axioms SafePdf.Core.Doc.Nav.pageLinksW_withWindow
+#print axioms SafePdf.Core.Doc.Nav.outlineW_withWindow
+#print axioms SafePdf.Core.Doc.Nav.outline_eq_outlineW
+#print axioms SafePdf.Api.Document.withWindow_eq
+#print axioms SafePdf.Core.Write.Incremental.firstNew_eq_W
+-- Task 13.35: cached frames for annotation appearances, pattern cells and Type 3 charprocs
+-- (SafePdf/Core/Annot.lean, SafePdf/Core/Raster/Tiling.lean, SafePdf/Core/Raster/Type3.lean)
+#print axioms SafePdf.Core.Annot.pageFrame_valid
+#print axioms SafePdf.Core.Raster.Tiling.cellFrame_valid
+#print axioms SafePdf.Core.Raster.Type3.glyphFrame_valid
+-- Task 13.42: writer and readers share one annotation cap (rule A16, fuzz finding F5)
+#print axioms SafePdf.Core.Write.Annots.fitsCap_iff
+#print axioms SafePdf.Core.Write.Annots.capProblem_eq
+#print axioms SafePdf.Spec.WriteCap.take_cap
+#print axioms SafePdf.Spec.WriteCap.planned_page_cap
+#print axioms SafePdf.Spec.WriteCap.writeUpdate_capped
+#print axioms SafePdf.Spec.WriteCap.writeMarks_cap
+#print axioms SafePdf.Spec.WriteCap.writeMarks_refused
+#print axioms SafePdf.Spec.WriteCap.writeEdits_cap
+#print axioms SafePdf.Spec.WriteCap.writeEdits_refused
+-- Task 13.59: the page facts carry the /Annots count; the writer's cap arithmetic on the facts
+-- (SafePdf/Shell/Worker/Protocol.lean, SafePdf/Shell/Worker/Serve.lean)
+#print axioms SafePdf.Shell.Worker.Protocol.pageFacts_rt
+#print axioms SafePdf.Shell.Worker.Protocol.pageFacts_size
+#print axioms SafePdf.Shell.Worker.Protocol.pageFacts_valid
+#print axioms SafePdf.Shell.Worker.Protocol.pageFacts_annots_size_le
+#print axioms SafePdf.Shell.Worker.Protocol.DocFacts.othersOn_of_saved_nil
+#print axioms SafePdf.Shell.Worker.Protocol.DocFacts.othersOn_le
+#print axioms SafePdf.Shell.Worker.Serve.editCount_add
+#print axioms SafePdf.Shell.Worker.Serve.capStep_add
+#print axioms SafePdf.Shell.Worker.Serve.factsOf_annots
+-- Task 13.57: object streams in the viewer paths decoded under their share of a call's decode
+-- budget; one call window per page call (SafePdf/Core/Doc.lean, SafePdf/Core/Doc/Nav.lean,
+-- SafePdf/Core/Text.lean)
+#print axioms SafePdf.Core.Doc.shareLimits_mul_le
+#print axioms SafePdf.Core.Doc.decodeObjStm_data_le
+#print axioms SafePdf.Core.Doc.containerOf_le
+#print axioms SafePdf.Core.Doc.objStmCost_le_share
+#print axioms SafePdf.Core.Doc.objStmTableS_held_le
+#print axioms SafePdf.Core.Doc.objStmTableS_get
+#print axioms SafePdf.Core.Doc.objStmTableS_size
+#print axioms SafePdf.Core.Doc.windowTableS_held_le
+#print axioms SafePdf.Core.Doc.windowTableS_get
+#print axioms SafePdf.Core.Doc.windowTableS_kept
+#print axioms SafePdf.Core.Doc.ObjStmWin.decS_eq
+#print axioms SafePdf.Core.Doc.ObjStmWin.over_decodes
+#print axioms SafePdf.Core.Doc.ObjStmWin.over_heldS_le
+#print axioms SafePdf.Core.Doc.ObjStmIdx.winDecS_eq
+#print axioms SafePdf.Core.Doc.ObjStmIdx.renew_eq
+#print axioms SafePdf.Core.Doc.Doc.getObjectV_eq
+#print axioms SafePdf.Core.Doc.Doc.resolveV_eq
+#print axioms SafePdf.Core.Doc.Doc.objsS_held_le
+#print axioms SafePdf.Core.Doc.Doc.withWindow_decodes
+#print axioms SafePdf.Core.Doc.Nav.labelTable_eq_W
+#print axioms SafePdf.Core.Text.extractDocPage_eq_W
+#print axioms SafePdf.Decimal.normalizeAux_le
+#print axioms SafePdf.Decimal.normalize_le
+#print axioms SafePdf.Core.Lex.parseNumber_long
+#print axioms SafePdf.Core.Lex.numSt_len
+#print axioms SafePdf.Core.Lex.le_runList_length_of_regularFor
+#print axioms SafePdf.Core.Lex.numStart_facts
+#print axioms SafePdf.Core.Lex.tokenOfF_eq
+#print axioms SafePdf.Core.Lex.tokenOf_eq_tokenOfF
+#print axioms SafePdf.Core.Lex.digit_val_le
+#print axioms SafePdf.Core.Lex.readDigits_lt
+#print axioms SafePdf.Core.Lex.splitSign_length
+#print axioms SafePdf.Core.Lex.applySign_natAbs
+#print axioms SafePdf.Core.Lex.takeWhile_dropWhile_length
+#print axioms SafePdf.Core.Lex.parseNumber_bounds
+#print axioms SafePdf.Core.Lex.classifyRun_bounds
+#print axioms SafePdf.Core.Lex.tokenOf_bounds
+#print axioms SafePdf.Core.Lex.tokenAt_bounds
+#print axioms SafePdf.Core.Lex.next_bounds
+#print axioms SafePdf.Core.Lex.nextT_bounds
+#print axioms SafePdf.Core.Lex.nextA_bounds
+#print axioms SafePdf.Core.Lex.tokenAtT_bounds
+#print axioms SafePdf.Core.Lex.lexAll_bounds
+#print axioms SafePdf.Spec.LexEquiv.lexNumber_bounds
+#print axioms SafePdf.Spec.LexEquiv.spec_next_bounds
+#print axioms SafePdf.Spec.LexEquiv.spec_lexAll_bounds
+-- Task 13.58: dashed strokes streamed chord by chord (first pass `lenScan`, walk `streamD`)
+#print axioms SafePdf.Core.Raster.Stroke.dashThrough_eq_N
+#print axioms SafePdf.Core.Raster.Stroke.Budget.step_es
+#print axioms SafePdf.Core.Raster.Stroke.dashLoopC_some
+#print axioms SafePdf.Core.Raster.Stroke.dashOne_end
+#print axioms SafePdf.Core.Raster.Stroke.walkL_stop
+#print axioms SafePdf.Core.Raster.Stroke.walkL_fuel
+#print axioms SafePdf.Core.Raster.Stroke.dashLoopC_walk
+#print axioms SafePdf.Core.Raster.Stroke.foldl_chordD_stop
+#print axioms SafePdf.Core.Raster.Stroke.walkL_chords
+#print axioms SafePdf.Core.Raster.Stroke.foldl_chordD_none
+#print axioms SafePdf.Core.Raster.Stroke.DashS.push_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.DashS.cubic_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.DashS.finish_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.totalLen_push
+#print axioms SafePdf.Core.Raster.Stroke.LenS.push_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.LenS.cubic_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.LenS.est_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.LenS.fuel_ofPts
+#print axioms SafePdf.Core.Raster.Stroke.lenScan_eq
+#print axioms SafePdf.Core.Raster.Stroke.streamD_eq
+#print axioms SafePdf.Core.Raster.Stroke.strokeSubsC_map
+-- task 13.63: the repair scan's object-stream decode budget
+#print axioms SafePdf.Repair.r6Container_spec
+#print axioms SafePdf.Repair.r6Dec1_spec
+#print axioms SafePdf.Repair.r6Round1_spec
+#print axioms SafePdf.Repair.r6Round2_spec
+#print axioms SafePdf.Repair.r6Raw_decoded
+#print axioms SafePdf.Repair.r6Charge_le
+#print axioms SafePdf.Core.Open.repairOpen_decodes
+-- Task 13.60: the writer's per-page and per-object loops through the cached, windowed fetch;
+-- one container decode per container in `firstNew`; the cap check before `firstNew`; linear
+-- grouping and repetition checks (SafePdf/Core/Write/Incremental.lean, Annots.lean)
+#print axioms SafePdf.Core.Write.Incremental.annotItemsC_eq
+#print axioms SafePdf.Core.Write.Incremental.containerDec_eq
+#print axioms SafePdf.Core.Write.Incremental.CSlot.dec_eq
+#print axioms SafePdf.Core.Write.Incremental.CSlot.fetch_eq
+#print axioms SafePdf.Core.Write.Incremental.scanStep_fst
+#print axioms SafePdf.Core.Write.Incremental.foldl_scanStep
+#print axioms SafePdf.Core.Write.Incremental.foldl_byContainer
+#print axioms SafePdf.Core.Write.Incremental.nodupAux_iff
+#print axioms SafePdf.Core.Write.Incremental.nodupNat_eq
+#print axioms SafePdf.Core.Write.Incremental.planUpdateAt_eq
+#print axioms SafePdf.Core.Write.Incremental.planUpdate_eq
+#print axioms SafePdf.Core.Write.Incremental.writeUpdateAt_eq
+#print axioms SafePdf.Core.Write.Annots.dedupTR_eq
+#print axioms SafePdf.Core.Write.Annots.dedup_eq_dedupFast
+#print axioms SafePdf.Core.Write.Annots.pageOrder_eq_dedup
+#print axioms SafePdf.Core.Write.Annots.pageOrder_eq_pageOrderFast
+#print axioms SafePdf.Core.Write.Annots.foldl_buckets_getD
+#print axioms SafePdf.Core.Write.Annots.buckets_getD
+#print axioms SafePdf.Core.Write.Annots.grouped_eq_groupedFast
+#print axioms SafePdf.Core.Write.Annots.capStep_congr
+#print axioms SafePdf.Core.Write.Annots.capProblem_congr
+#print axioms SafePdf.Core.Write.Annots.map_ofMarks_editShape
+#print axioms SafePdf.Core.Write.Annots.buildPages_shape
+#print axioms SafePdf.Core.Write.Annots.buildAt_shape
+#print axioms SafePdf.Core.Write.Annots.buildPages_shapePages
+#print axioms SafePdf.Core.Write.Annots.buildAt_buildShape
+#print axioms SafePdf.Core.Write.Annots.shapeEdits_editShape
+#print axioms SafePdf.Core.Write.Annots.writeMarks_eq
+#print axioms SafePdf.Core.Write.Annots.numbered_length
+#print axioms SafePdf.Core.Write.Annots.supDicts_shape
+#print axioms SafePdf.Core.Write.Annots.allSups_shape
+#print axioms SafePdf.Core.Write.Annots.editPages_shape
+#print axioms SafePdf.Core.Write.Annots.buildEditsAt_shape
+#print axioms SafePdf.Core.Write.Annots.editCapProblem_eq
+#print axioms SafePdf.Core.Write.Annots.writeEdits_eq
+#print axioms SafePdf.Core.Lex.regularFor_eq
+#print axioms SafePdf.Core.Lex.kwStart_facts
+#print axioms SafePdf.Core.Lex.isRegular_of_hexVal?
+#print axioms SafePdf.Core.Lex.regular_of_bind_hexVal?
+#print axioms SafePdf.Core.Lex.runList_length_of_regular
+#print axioms SafePdf.Core.Lex.nameRun_length
+#print axioms SafePdf.Core.Lex.parseNumber_num
+#print axioms SafePdf.Core.Lex.classifyRun_len
+#print axioms SafePdf.Core.Lex.tokenOf_len
+#print axioms SafePdf.Core.Lex.next_len
+#print axioms SafePdf.Core.Lex.lexAll_len
+#print axioms SafePdf.Spec.LexEquiv.runList_eq
+#print axioms SafePdf.Spec.LexEquiv.regularFor_spec
+#print axioms SafePdf.Spec.PrefixStable.nameRun_stop
+#print axioms SafePdf.Spec.PrefixStable.regularFor_false_ext
+#print axioms SafePdf.Core.Write.Annots.foldl_bucketsBy_getD
+#print axioms SafePdf.Core.Write.Annots.bucketsBy_getD
+#print axioms SafePdf.Core.Write.Annots.filter_page_freshPopup
+#print axioms SafePdf.Core.Write.Annots.editPagesB_eq
+#print axioms SafePdf.Core.Write.Annots.allSupsL_lookup
+#print axioms SafePdf.Core.Write.Annots.lookup_filter_num
+#print axioms SafePdf.Core.Write.Annots.lookupB_eq
+#print axioms SafePdf.Core.Write.Annots.buildEditsAt_eq_fast
+#print axioms SafePdf.Core.Doc.ObjStmIdx.overDec_eq
+#print axioms SafePdf.byteListGo_eq
+#print axioms SafePdf.byteList_eq_impl
+#print axioms SafePdf.toByteArray_data_toList
+#print axioms SafePdf.data_toList_push
+#print axioms SafePdf.byteList_toByteArray
+#print axioms SafePdf.toByteArray_byteList
+#print axioms SafePdf.length_byteList
+#print axioms SafePdf.Core.Lex.pushOptB_rev
+#print axioms SafePdf.Core.Lex.litStrB_eq
+#print axioms SafePdf.Core.Lex.hexStrB_eq
+#print axioms SafePdf.Core.Lex.tokenOfS_eq
+#print axioms SafePdf.byteList_drop
+#print axioms SafePdf.byteList_take_succ
+#print axioms SafePdf.Core.Text.onesGo_eq
+#print axioms SafePdf.Core.Text.pairs_append_two
+#print axioms SafePdf.Core.Text.pairs_append_one
+#print axioms SafePdf.Core.Text.twosGo_eq
+#print axioms SafePdf.Core.Text.SplitKind.codesOf_eq_impl
+#print axioms SafePdf.Core.Text.advOnes_eq
+#print axioms SafePdf.Core.Text.advTwos_eq
+#print axioms SafePdf.Core.Text.advanceFn_eq_impl
+#print axioms SafePdf.Core.Print.hexGo_eq
+#print axioms SafePdf.Core.Print.hexTok_eq
+#print axioms SafePdf.Core.Print.tokBytes_eq_fast
+#print axioms SafePdf.Api.pdfDocGo_eq
+#print axioms SafePdf.Api.byteList_drop_two
+#print axioms SafePdf.Api.utf16_pair
+#print axioms SafePdf.Api.utf16_high_bad
+#print axioms SafePdf.Api.utf16_high_end
+#print axioms SafePdf.Api.utf16_unit
+#print axioms SafePdf.Api.utf16Go_eq
+#print axioms SafePdf.Api.byteIs_eq
+#print axioms SafePdf.Api.extract_eq_drop
+#print axioms SafePdf.Api.textStringOf_eq_impl
+#print axioms SafePdf.Core.Font.CMap.CodeRange.matches_take
+#print axioms SafePdf.Core.Font.CMap.CodeRange.matchesF_take
+#print axioms SafePdf.Core.Font.CMap.CsIndex.has_take
+#print axioms SafePdf.Core.Font.CMap.CMap.codeLen_take
+#print axioms SafePdf.Core.Font.CMap.sliceList_eq
+#print axioms SafePdf.Core.Font.CMap.CMap.codes_drop
+#print axioms SafePdf.Core.Font.CMap.CMap.codesGo_eq
+#print axioms SafePdf.Core.Font.CMap.CMap.codesOf_eq_impl
+#print axioms SafePdf.Core.Text.advCMap_eq
+#print axioms SafePdf.Core.Text.viewU_two
+#print axioms SafePdf.Core.Text.viewU_one
+#print axioms SafePdf.Core.Text.viewU_nil
+#print axioms SafePdf.Core.Text.ActSrc.left_step
+#print axioms SafePdf.Core.Text.ActSrc.all_step
+#print axioms SafePdf.Core.Text.ActCur.chars_next?
+#print axioms SafePdf.Core.Text.actualSrc_chars
+#print axioms SafePdf.Core.Text.actGlyphI_spec
+#print axioms SafePdf.Core.Text.actGlyphsI_spec
+#print axioms SafePdf.Core.Text.flushCur_eq
+#print axioms SafePdf.Core.Text.actItemI_spec
+#print axioms SafePdf.Core.Text.actualAuxI_spec
+#print axioms SafePdf.Core.Text.closeAllI_eq
+#print axioms SafePdf.Core.Text.shownAux_eq_impl
+#print axioms SafePdf.Core.Text.shownItems_eq_impl
+
+-- Task 13.c6: slice back-reference copy and block Adler-32 (SafePdf/Core/Filter/Flate.lean)
+#print axioms SafePdf.Core.Filter.Flate.getElem_push_lt'
+#print axioms SafePdf.Core.Filter.Flate.getElem_push_eq'
+#print axioms SafePdf.Core.Filter.Flate.copyBack_getElem
+#print axioms SafePdf.Core.Filter.Flate.repeatTo_spec
+#print axioms SafePdf.Core.Filter.Flate.copyBack_eq_fast
+#print axioms SafePdf.Core.Filter.Flate.adlerU_eq
+#print axioms SafePdf.Core.Filter.Flate.toUSize_toNat_le
+#print axioms SafePdf.Core.Filter.Flate.adlerGo_end
+#print axioms SafePdf.Core.Filter.Flate.adlerGo_plain
+#print axioms SafePdf.Core.Filter.Flate.adlerU_block
+#print axioms SafePdf.Core.Filter.Flate.adlerBlocks_eq
+#print axioms SafePdf.Core.Filter.Flate.adler32_eq_fast
 #print axioms SafePdf.Shell.Effect.no_camera
 #print axioms SafePdf.Shell.Effect.no_microphone
 #print axioms SafePdf.Shell.Effect.no_network

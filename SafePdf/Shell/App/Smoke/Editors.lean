@@ -169,7 +169,7 @@ def smokeEditors (st : IO.Ref State) (dir : String) : IO Unit := do
       let w := (toString (r.x0 + (x0 + x1) / 2 - vx).floor, toString ((r.y0 + r.y1) / 2 - vy).floor)
       press w; release w
       discard <| run ["update"]
-  out := out.push s!"deleted: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {(← st.get).view.isSome}"
+  out := out.push s!"deleted: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {(← st.get).previewing}"
   sendEvent ".c" "<Control-Key-s>"
   out := out.push s!"deleted-saved: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {← fileMarks path}"
   out := out.push s!"after-delete-pixels: {← inked tb2} {← k.px mid}"
@@ -527,16 +527,48 @@ def smokeM9 (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run [".menubar.file", "invoke", Menu.Cmd.exportXfdf.label]
   discard <| run ["set", "::safepdf::autoPath", ""]
   out := out.push s!"export: {← k.status}"
+  let d0 ← IO.monoMsNow
   for m in saved do deleteMark st m.id
   settle st
   out := out.push s!"removed: {(← st.get).marks.marks.size} {← m9Pixels st saved}"
+  -- Task 13.c7: no pixels left can also mean no page at all; what the page shows, and how long
+  -- the four deletions (each a new preview, rendered by a fresh preview worker) took.
+  out := out.push s!"removed-page: {(← IO.monoMsNow) - d0} ms; page {photoKind (← st.get) (← st.get).page}; \
+    previewing {(← st.get).previewing}"
+  let i0 ← IO.monoMsNow
   discard <| run ["set", "::safepdf::autoPath", file "m9.xfdf"]
   discard <| run [".menubar.file", "invoke", Menu.Cmd.importXfdf.label]
   discard <| run ["set", "::safepdf::autoPath", ""]
   settle st
+  let importMs := (← IO.monoMsNow) - i0
   out := out.push s!"import: {← k.status}"
   out := out.push s!"marks-imported: {← m9Marks st}"
-  out := out.push s!"imported-hl: {← m9Pixels st ((← st.get).marks.marks.toList.filter (!·.isNote))}"
+  -- Task 13.c5: the imported highlight is sampled once the page shows it, waited for by
+  -- condition (each round settles the renders again and lets Tk run), at most 10 s × the
+  -- time scale; the wait and what the page shows are reported.
+  let hlOf (r : String) : Nat :=
+    ((r.splitOn " ").findSome? (fun t => (t.dropPrefix? "hl=").bind (·.toString.toNat?))).getD 0
+  let importedMarks := (← st.get).marks.marks.toList.filter (!·.isNote)
+  let imported : IO String := m9Pixels st importedMarks
+  let w0 ← IO.monoMsNow
+  let wEnd := w0 + 10000 * (← smokeTimeScale)
+  let mut hl ← imported
+  while hlOf hl < 5 && (← IO.monoMsNow) < wEnd do
+    IO.sleep 50
+    discard <| run ["update"]
+    settle st
+    hl ← imported
+  out := out.push s!"imported-hl: {hl}"
+  out := out.push s!"imported-wait: {(← IO.monoMsNow) - w0} ms; page {photoKind (← st.get) (← st.get).page}; \
+    status {← k.status}"
+  -- Task 13.c7: which session renders the page, and each session's worker history.
+  let sesDesc (o : Option Worker.ClientApp.Session) : IO String := do
+    let some x := o | return "none"
+    let ss ← x.state.get
+    return s!"{ss.spawns} spawns, {ss.timeouts} timeouts, {ss.kills} kills, doc {ss.doc.map (·.1)}"
+  out := out.push s!"imported-sessions: import and settle {importMs} ms; previewing \
+    {(← st.get).previewing}; document session \
+    {← sesDesc (← st.get).worker}; preview session {← sesDesc (← st.get).previewWorker}"
   out := out.push s!"imported-canvas: {← tagCount "note"} {← tagCount "ft"} {← tagCount "ink"}"
   IO.FS.writeFile (file "m9.txt") ("\n".intercalate out.toList ++ "\n")
   discard <| run ["destroy", "."]

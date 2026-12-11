@@ -48,6 +48,11 @@ jobs:
       - name: Build library and inspector
         run: lake build
 
+      # Task 13.18: no bignum literal parsed per call (lean_cstr_to_nat outside _init_ in the
+      # generated C of Core/Raster and Core/Content). Reads the C the build above left.
+      - name: Codegen guard
+        run: scripts/check-codegen.sh
+
       - name: Build the C API's Lean modules (runs their #guards)
         # Non-default target (task 11.3a5): SafePdf/Shell/Ffi*.lean and Ffi/Flat.lean hold
         # #guards that only run when this builds. Lean code only (no macOS code).
@@ -62,11 +67,24 @@ jobs:
       - name: Proof hygiene guard
         run: scripts/check-hygiene.sh
 
+      - name: Hygiene guard self-test (planted violations)
+        run: scripts/test-hygiene.sh
+
       - name: Adversarial corpus is up to date
         run: python3 -I Tests/adversarial/generate.py --check
 
+      # Tasks 0.6, 13.7: every fuzz target (parser, content, filters, fonts, repair, xfdf,
+      # worker, writer; docs/oss-fuzz.md), short inputs, about a minute.
       - name: Fuzz smoke
         run: scripts/fuzz.sh
+        timeout-minutes: 10
+
+      # Tasks 13.6, 13.7: long inputs up to 4 MiB, every call held to a linear budget; a call
+      # over its budget or a property violation fails the step. Bounded to 240 s for the
+      # parser and 45 s for each other target, plus the last iteration of each.
+      - name: Fuzz long inputs
+        run: scripts/fuzz.sh long
+        timeout-minutes: 20
 
   # Task 8.2a: the native viewer (Tcl/Tk shim, `lake build viewer`) builds and
   # passes its headless smoke test (scripts/viewer-smoke.sh under xvfb-run).
@@ -110,9 +128,10 @@ jobs:
 
       # The smoke test's 1d case compares against the inspector's text. Task 17.4a: the smoke,
       # interleave and corpus scripts drive `viewer-test` (the viewer plus its test hooks, never
-      # shipped); the smoke test checks the shipped `viewer` from outside.
-      - name: Build viewer, viewer-test and inspector
-        run: lake build viewer viewer-test inspect worker
+      # shipped); the smoke test checks the shipped `viewer` from outside. Task 13.14a: the
+      # fallback case compares the release `viewer` with `viewer-dev` (in-process fallback).
+      - name: Build viewer, viewer-dev, viewer-test and inspector
+        run: lake build viewer viewer-dev viewer-test inspect worker
 
       # Task 17.7: no camera, microphone or network symbol referenced by our code in the
       # built viewer and worker (object and call-site level; the static Lean runtime's own
@@ -231,10 +250,25 @@ jobs:
       - name: Headless self-test of the app
         run: macos/selftest.sh Tests/golden/text/latin.pdf "$RUNNER_TEMP/selftest"
 
+      # Task 13.49: open and Save off the main thread — the stalled-worker heartbeat checks
+      # (13.15) and the async open/save cases (13.49) of the native smoke, plus 1j.
+      - name: Native smoke (async open and save)
+        run: scripts/macos-smoke.sh --no-build 1j 13.15 13.49
+
       - name: Verify the bundle's ad-hoc signature
         run: |
           codesign -v --strict --verbose=2 macos/build/SafePdf.app
           codesign -v --verbose=2 macos/build/SafePdf.app/Contents/Helpers/worker
+
+      # Task 13.11 (docs/sanitizers.md; last, so a sanitizer failure does not hide the app
+      # checks above — row 13.c1): the same suites with the C API glue and the C test
+      # programs built with AddressSanitizer + UBSan (halt on the first report) into separate
+      # directories; the worker they start is the normal build (scripts/sanitize.sh covers
+      # c/worker_sandbox.c on Linux). Only our C is instrumented, not the Lean heap.
+      - name: C API suites under ASan and UBSan (headless)
+        env:
+          SAFEPDF_SANITIZE: "1"
+        run: macos/tests/run_all.sh
 
       # actions/upload-artifact v4.6.2
       - name: Upload the link log and self-test output
@@ -245,6 +279,65 @@ jobs:
           path: |
             macos/build/swift-link.log
             ${{ runner.temp }}/selftest/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Task 13.11 (docs/sanitizers.md): the hand-written C (c/worker_sandbox.c, c/tk_shim.c and,
+  # through a pthread stand-in for libdispatch, the macOS C API glue with its C tests) built
+  # with AddressSanitizer + UBSan and run: canary, a report from inside the confined worker,
+  # the worker confinement test, every test suite, the viewer smoke test (Xvfb) and the glue
+  # tests. Fails on any sanitizer report. Only our C objects are instrumented; the Lean heap
+  # (mimalloc) is invisible to ASan by construction (the canary pins that down).
+  sanitizers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # Pinned: leanprover/elan tag v4.4.0 (commit 3cc76985a1becb3c03cd65c1c5007e6f186ae474).
+      ELAN_INIT_REF: 3cc76985a1becb3c03cd65c1c5007e6f186ae474
+    steps:
+      # actions/checkout v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # actions/cache v4.2.0
+      - name: Cache the Lean toolchain
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57
+        with:
+          path: ~/.elan/toolchains
+          key: toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}
+
+      - name: Install elan and the pinned toolchain
+        run: |
+          curl -sSfL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_INIT_REF}/elan-init.sh" -o "$RUNNER_TEMP/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+
+      # gcc's libasan/libubsan come with Ubuntu's gcc. Tk, Xvfb and the fonts as in the viewer
+      # job (the smoke test runs inside scripts/sanitize.sh).
+      - name: Install Tk, Xvfb and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tk-dev tk xvfb xauth x11-xserver-utils \
+            fonts-urw-base35
+          gcc --version | head -n1
+
+      - name: Build library and inspector
+        run: lake build
+
+      # ASan's shadow layout breaks with 32 bits of mmap randomisation (kernels >= 6.5, gcc
+      # < 13.3 / LLVM < 18 runtimes); the runner images set 28, this makes sure.
+      - name: Sanitizer build and runs (scripts/sanitize.sh)
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          env -u DISPLAY scripts/sanitize.sh --tests --out "$RUNNER_TEMP/sanitize"
+
+      # actions/upload-artifact v4.6.2
+      - name: Upload the sanitizer logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sanitizers
+          path: ${{ runner.temp }}/sanitize/logs/
           if-no-files-found: warn
           retention-days: 30
 
@@ -520,5 +613,62 @@ jobs:
             differential-positions.log
             differential-pixels.json
             differential-pixels.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Task 13.10 (M13 part 3): the assertions build. Lake's release build passes -DNDEBUG, which
+  # compiles out the assert(i < lean_array_size(o)) behind every proof-carrying index. This job
+  # builds tests, fuzz, inspect and worker without NDEBUG in a separate workspace and runs the
+  # suites, the fuzz smoke and (capped) long profiles, the adversarial files and the pinned
+  # corpus through text and raster; the rig self-test must abort. The job's summary
+  # (summary.txt, also in the step summary) is the evidence. Only generated C and lean.h inline
+  # functions are covered (the prebuilt runtime stays a release build). A cold build of
+  # everything is the bulk of the time.
+  asserts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      FUZZ_LONG_SECONDS: 90
+      # Pinned: leanprover/elan tag v4.4.0 (commit 3cc76985a1becb3c03cd65c1c5007e6f186ae474).
+      ELAN_INIT_REF: 3cc76985a1becb3c03cd65c1c5007e6f186ae474
+    steps:
+      # actions/checkout v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # actions/cache v4.2.0
+      - name: Cache the Lean toolchain
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57
+        with:
+          path: ~/.elan/toolchains
+          key: toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}
+
+      - name: Install elan and the pinned toolchain
+        run: |
+          curl -sSfL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_INIT_REF}/elan-init.sh" -o "$RUNNER_TEMP/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+
+      # actions/cache v4.2.0
+      - name: Cache pinned corpus files
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57
+        with:
+          path: corpus/files
+          key: corpus-pinned-${{ hashFiles('corpus/manifest.json', 'scripts/corpus/pinned.txt') }}
+
+      - name: Assertions build, suites, fuzz, adversarial files and pinned corpus
+        run: scripts/asserts.sh --work "$RUNNER_TEMP/asserts-ws"
+
+      # actions/upload-artifact v4.6.2
+      - name: Upload the summary and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: asserts
+          path: |
+            ${{ runner.temp }}/asserts-ws/summary.txt
+            ${{ runner.temp }}/asserts-ws/logs/rig-*.log
+            ${{ runner.temp }}/asserts-ws/logs/tests.log
+            ${{ runner.temp }}/asserts-ws/logs/fuzz-*.log
           if-no-files-found: warn
           retention-days: 30

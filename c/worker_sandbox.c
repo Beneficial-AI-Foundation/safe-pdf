@@ -37,6 +37,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+/* Before lean.h: a failed assert (lean.h's inline functions) aborts instead of asking for
+ * (C)ontinue on stdin, which is the request pipe here (task 13.62, docs/sanitizers.md §6). */
+#include "safepdf_assert.h"
 #include <lean/lean.h>
 #include <errno.h>
 #include <pthread.h>
@@ -400,18 +403,33 @@ lean_obj_res safepdf_worker_confine(void) {
  * failure inside the runtime ends in abort) leave one line on stderr, then end the process
  * with the same signal (SA_RESETHAND: the default action; the re-raised signal stays pending
  * while the handler runs and is delivered when it returns). write, rt_sigprocmask and
- * tgkill-to-self are in the allowlist. */
-static void safepdf_fatal_signal(int sig) {
+ * tgkill-to-self are in the allowlist.
+ *
+ * Task 13.c7, sanitizer builds only: `scripts/sanitize.sh` links a definition of the weak
+ * `safepdf_san_abort_hook`, which writes the stack of the thread that serves the requests into
+ * the worker's sanitizer log before the process ends (the viewer's smoke mode stops an overdue
+ * worker with SIGABRT first there). That thread is the one that called `confine`: Lean's
+ * `main` runs on a thread of its own (`lean_run_main`), while the process's first thread,
+ * which the kernel prefers for a signal sent to the process, only waits for it. Release builds
+ * define no hook: the symbol is null and the handler does exactly what it did before. */
+void safepdf_san_abort_hook(int sig, siginfo_t *info, void *uctx, long serving_tid)
+  __attribute__((weak));
+static volatile long safepdf_serving_tid = 0;
+
+static void safepdf_fatal_signal(int sig, siginfo_t *info, void *uctx) {
   safepdf_say(sig == SIGXCPU ? "safe-pdf worker: SIGXCPU: the CPU time fence ended the request\n"
                              : "safe-pdf worker: SIGABRT: the runtime aborted\n");
+  if (sig == SIGABRT && safepdf_san_abort_hook != NULL)
+    safepdf_san_abort_hook(sig, info, uctx, safepdf_serving_tid);
   raise(sig);
 }
 
 static int safepdf_install_fatal_handlers(void) {
+  safepdf_serving_tid = (long)syscall(__NR_gettid);
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
-  sa.sa_handler = safepdf_fatal_signal;
-  sa.sa_flags = SA_RESETHAND;
+  sa.sa_sigaction = safepdf_fatal_signal;
+  sa.sa_flags = SA_RESETHAND | SA_SIGINFO;
   sigemptyset(&sa.sa_mask);
   if (sigaction(SIGXCPU, &sa, NULL) != 0) return -1;
   if (sigaction(SIGABRT, &sa, NULL) != 0) return -1;
@@ -436,7 +454,8 @@ lean_obj_res safepdf_worker_confine(void) {
   size_t n = 0;
 #define EMIT(...) do { struct sock_filter t_[] = { __VA_ARGS__ }; \
     for (size_t i_ = 0; i_ < sizeof t_ / sizeof t_[0]; i_++) { \
-      if (n >= SP_MAX) return safepdf_io_fail("seccomp filter too long"); f[n++] = t_[i_]; } } while (0)
+      if (n >= SP_MAX) { return safepdf_io_fail("seccomp filter too long"); } \
+      f[n++] = t_[i_]; } } while (0)
 
   /* Architecture check: anything but the native ABI is killed. */
   EMIT(SP_LD(offsetof(struct seccomp_data, arch)));

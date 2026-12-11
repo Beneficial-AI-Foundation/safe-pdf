@@ -32,6 +32,9 @@
  *
  * Builds against Tcl/Tk 9.0 (Debian, Homebrew) and 8.6 (Ubuntu's `tk-dev`).
  */
+/* Before lean.h: a failed assert (lean.h's inline functions) aborts instead of asking for
+ * (C)ontinue on stdin (task 13.62, docs/sanitizers.md §6). */
+#include "safepdf_assert.h"
 #include <lean/lean.h>
 #include <tcl.h>
 #include <tk.h>
