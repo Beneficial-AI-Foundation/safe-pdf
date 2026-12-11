@@ -46,7 +46,7 @@ no panics, no `sorry` — and the properties are machine-checked theorems, not g
 | S7 local, visible failure | holds | structured `Error` values; page-local failure; `repaired` flag |
 | S8 never modify in place | holds | explicit save emits `bytes ++ update` to a new file (or atomic temp+rename after the user confirms); the original bytes are a prefix |
 | C2/C3/C6 text & geometry | **proven**, scoped | coordinate round-trips, glyph provenance; C6 (`pageText_glyphs`, stated for page content with annotations off) ties extracted glyphs to the same interpreter pass that renders — a *provenance* theorem: invisible text (`Tr 3`, OCR layers) is kept by default (`includeInvisible`), so search and copy can surface text not visible on the page |
-| C5 spec ↔ implementation | **proven**, the object parser under a condition | lexer (`next_eq`: every input, every position), object parser (`parseObj_ok_iff`, round-trip `parseObject_print`), interpreter (`step_iff_exec`) each proven ≡ their denotational spec. The object parser's equivalence needs the whole rest of the buffer to tokenize, so it does not cover an object in a file with binary stream data after it (§5 proof gap 6) |
+| C5 spec ↔ implementation | **proven**, the object parser under a condition | lexer (`next_eq`: every input, every position), object parser (`parseObj_ok_iff`, round-trip `parseObject_print`), interpreter kernel (`step_iff_exec`) each proven ≡ their denotational spec. The interpreter theorem is about the operator kernel, not the page runner around it (§5 proof gap 7). The object parser's equivalence needs the whole rest of the buffer to tokenize, so it does not cover an object in a file with binary stream data after it (§5 proof gap 6) |
 | C7 conservative writes | **proven**, per rule | `writeAnnots doc marks = bytes ++ update`; for the add-only writer the strict re-parse yields every original object unchanged (xref-entry *and* value level: `c7`, `c7Value'`); a rewritten page is the page at the edited index and keeps every entry except `/Annots` (`writeUpdate_page_kept`); edit/delete (`c7Update`, the writer the viewer's Save calls) supersedes objects by design, and the preserved prefix means a deleted note's text stays recoverable in the file (§4); validated by re-opening before anything is written |
 | Raster faithfulness | tested, not proven (by design) | pixel differential vs MuPDF: 2,435/2,450 corpus pages within threshold (99.39%, M7) |
 
@@ -371,6 +371,20 @@ security review; those items protect the user even if every current theorem is c
    tests. Closing the gap needs a statement that asks only for the tokens up to just past the
    object (the `n g R` lookahead included) to tokenize; the prefix-stability lemmas
    (`Spec.PrefixStable.parseObj_ext`) are a starting point.
+7. **The page runner** — `step_iff_exec` relates the operator kernel (`Interp.exec`) to the
+   formal rule. Pages run through `Content.Run.stepR`, which calls the kernel for 61 of the
+   71 operators and handles ten itself (`Do`, `gs`, `Tf`, `CS`, `cs`, `SC`, `SCN`, `sc`,
+   `scn`, `BDC`); it also expands forms, stops at the operator cap, drops items hidden by
+   optional content and adds pattern information to items. No theorem ties `stepR` to the
+   kernel. A first step is a bridge for the 61 operators (same `core`, `stack` and `pending`
+   as `exec`); the ten, form expansion and the cap need rules of their own.
+8. **Render size and orientation** — `renderPage_size` gives the buffer length from the
+   image's own width and height, not what they are; the coordinate round trips do not fix
+   which way a rotation turns; `toScreen_eq` holds by definition and does not mention the
+   renderer. Missing: that a rendered page has the size `Clip.pageSize` of its CropBox at
+   that zoom and rotation, stated on `renderDocPage` (the call the viewer makes); and a
+   listed form of the corner lemmas `Geom.toScreen_corner_r0` … `r270`, which are proved and
+   do fix the orientation.
 
 ### Shrink the trusted computing base
 5. **External proof checking in CI**: re-check the whole development with an independent

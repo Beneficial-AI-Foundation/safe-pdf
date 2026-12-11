@@ -218,3 +218,57 @@ agreement: one docstring is the only Lean change.
 **Left open:** a theorem relating the fast object reader to the grammar that asks only for
 the tokens up to just past the object to tokenize (safety.md proof gap 6).
 `Spec.PrefixStable.parseObj_ext` is a possible starting point.
+
+## Group 6: the page runner and render geometry (2026-12-11)
+
+`step_iff_exec`, `toScreen_eq`, and the gaps "the page runner is unspecified" and "render size
+and orientation are unpinned".
+
+**Review verdict:** `step_iff_exec` CHANGE LEAN SPEC (it is about the kernel `Interp.exec`;
+the page runner `Run.stepR` overrides ten operators and expands forms, and nothing ties the
+runner to the kernel); `toScreen_eq` CHANGE LEAN SPEC (proved by `rfl`, never mentions
+`renderPage`). Gaps: `stepR` is unspecified; a 0×0 image satisfies `renderPage_size`, and a
+view matrix with 90° and 270° swapped satisfies both round trips and `toScreen_eq`.
+
+**Assessment:** all four findings accepted.
+
+* Runner: `stepR` (`Core/Content/Run.lean:1341`) handles `Do` and `gs` itself, sends `Tf`,
+  `CS`, `cs`, `SC`, `SCN`, `sc`, `scn`, `BDC` to its own steps (`localStep`), and calls the
+  kernel (`viaExec`) for the rest. Its only theorems are `stepR_good` and `stepR_oc_visible`.
+  The kernel and the formal rule treat `gs` and `Do` as "change nothing".
+* The review's bridge `stepR_eq_exec` is a real but partial tie (state exact for 61
+  operators; for items only their number). Its proof is not in this repository.
+* The review's `toScreen_eq_render` is **not** accepted: it leaves the display list
+  existential, so almost any image satisfies the second conjunct.
+* The review's `renderPage_dims` is sound. Beyond the review: the viewer calls
+  `Glyph.renderDocPage` directly (`Shell/App/Viewer.lean:2871`), not `Api.renderPage`, so
+  the statement belongs on `renderDocPage`.
+* The corner lemmas `Geom.toScreen_corner_r0` … `r270` exist and fix the orientation, but
+  are neither in `specs.csv` nor in `scripts/axioms.lean`.
+
+**Decision (human):** wording only. No new proofs.
+
+**Fixes:**
+
+* `specs.csv`: the `step_iff_exec` row says "the operator kernel", names the ten operators
+  the page runner handles itself and says no theorem ties the runner to the kernel. The
+  `toScreen_eq` row says the theorem unfolds a definition and that the renderer's use of the
+  matrix is not a theorem. The `renderPage_size` row says an empty image would satisfy it and
+  that the viewer calls the renderer underneath. The `toPage_toScreen` row says the round trip
+  does not fix which way a rotation turns.
+* `docs/safety.md`: the C5 row says "interpreter kernel"; new proof gaps 7 (the page runner)
+  and 8 (render size and orientation).
+* `docs/comparison.md`, `docs/safedocs-comparison.md`: "interpreter kernel", with the caveat.
+* `docs/api.md`: the anchoring recipe and the two table rows no longer say that a theorem
+  ties `toScreen` to the renderer or pins the image size.
+* `SafePdf/Api.lean` (docstring only): `toScreen_eq`.
+
+**Not changed:** theorem statements, `scripts/axioms.lean`, `Plan.md`, `progress.md`.
+
+**Checks:** `specs.csv` re-parsed (4 columns per row; the other rows are byte-identical).
+`lake env lean SafePdf/Api.lean` passes. No build or gate run, by the standing agreement: one
+docstring is the only Lean change.
+
+**Left open:** safety.md proof gaps 7 and 8: a runner-to-kernel bridge, rules for the ten
+intercepted operators and for forms, the rendered image's size on `renderDocPage`, and a
+listed orientation theorem.
