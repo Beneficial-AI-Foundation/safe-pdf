@@ -2411,3 +2411,11 @@ import SafePdf.Shell.Ffi.Sigs
 #print axioms SafePdf.Shell.Ffi.Sigs.docBadge_notVerified
 #print axioms SafePdf.Shell.Ffi.Sigs.docBadge_failed
 #print axioms SafePdf.Shell.Ffi.Sigs.docBadge_mem
+-- Task 14.22a: anchor folders (listing and reads inside a granted folder), the bounded anchor set
+#print axioms SafePdf.Shell.Effect.grants_user
+#print axioms SafePdf.Shell.Effect.isChildPath_childPath
+#print axioms SafePdf.Shell.Effect.listDir_justified
+#print axioms SafePdf.Shell.Effect.readChild_justified
+#print axioms SafePdf.Shell.Views.Signatures.takeFit_fits
+#print axioms SafePdf.Shell.Views.Signatures.AnchorSet.add_bounded
+#print axioms SafePdf.Shell.Views.Signatures.AnchorSet.empty_bounded

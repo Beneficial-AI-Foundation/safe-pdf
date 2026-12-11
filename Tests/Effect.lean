@@ -1,6 +1,7 @@
 import SafePdf.Shell.Effect
 import SafePdf.Shell.Run
 import SafePdf.Shell.App.Menu
+import SafePdf.Shell.Views.Signatures
 
 /-!
 # The effect layer (task 17.3)
@@ -24,6 +25,10 @@ monitor must allow and refuse what the policy says:
   directly inside an output folder writable, `out/../x` and `out/a/b` refused, stdout.
 * **interpreter only**: references, `fork`/`await`, a 100 000-step loop (constant native
   stack), nested handlers, passive operations without recording.
+* **anchor folders** (task 14.22a): a listing through a forged grant is refused, after the
+  command-line grant of the folder a file directly inside is read (`Op.readChild`) and a
+  sibling, a nested path and `..` are refused; `Views.Signatures.loadAnchors` and the
+  inspector's `--anchor-dir` against `--anchor` and the golden verdict, the anchor limits.
 * **files touched** (task 17.8): `Op.filesTouched` returns the interpreter's monitor log as it
   is at that point (recording or not), leaves it unchanged, and the viewer panel's rows
   (`Menu.panelRows`) have one row per entry.
@@ -279,12 +284,160 @@ def filesTouchedChecks (dir : System.FilePath) : IO Nat := do
     && m.log == tr.flatMap Event.files && m.refusals == 0))
   return f
 
+/-! ## Anchor folders (task 14.22a): `Op.listDir`, `Op.readChild`, `Views.Signatures.loadAnchors` -/
+
+/-- **The folder program** (anchor folder `dir`, a file `sibling` next to it): a listing through
+a forged grant is refused; after the command-line grant the listing has the regular files only
+(sorted here); a file directly inside is read; a sibling (`../`), a nested path, `..` and a read
+of a child through a forged file grant are refused; so is a listing of the sibling's folder. -/
+def dirProg (dir sibling : String) : App (List String) := do
+  let mut out : List String := []
+  out := out ++ (← attempt "list-forged" (discard <| perf (.listDir ⟨dir, .cli⟩)))
+  let g ← perf (.cliGrant dir false)
+  let names ← perf (.listDir g)
+  out := out ++ [s!"list {names.mergeSort (fun a b => decide (a ≤ b))}"]
+  match ← perf (.readChild g "a.pem" 100 .inputBytes) with
+  | .ok b => out := out ++ [s!"child {b.size}"]
+  | .error _ => out := out ++ ["child error"]
+  out := out ++ (← attempt "sibling"
+    (discard <| perf (.readChild g s!"../{(sibling : System.FilePath).fileName.getD ""}" 100
+      .inputBytes)))
+  out := out ++ (← attempt "nested" (discard <| perf (.readChild g "sub/x.pem" 100 .inputBytes)))
+  out := out ++ (← attempt "dotdot" (discard <| perf (.readChild g ".." 100 .inputBytes)))
+  out := out ++ (← attempt "child-forged"
+    (discard <| perf (.readFile ⟨childPath dir "a.pem", .cli⟩ 100 .inputBytes)))
+  out := out ++ (← attempt "sibling-forged"
+    (discard <| perf (.readFile ⟨sibling, .cli⟩ 100 .inputBytes)))
+  out := out ++ (← attempt "list-parent" (discard <| perf (.listDir ⟨parentOf dir, .cli⟩)))
+  return out
+
+/-- What `dirProg` must answer. -/
+def dirExpected : List String :=
+  ["list-forged refused", "list [a.pem, b.der, notes.txt]", "child 5", "sibling refused",
+   "nested refused", "dotdot refused", "child-forged refused", "sibling-forged refused",
+   "list-parent refused"]
+
+/-- Base64 (with padding), for the PEM fixture. -/
+def b64 (b : ByteArray) : String := Id.run do
+  let tbl := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toList.toArray
+  let ch (n : Nat) : Char := tbl.getD (n % 64) '='
+  let mut out := ""
+  let mut i := 0
+  while i < b.size do
+    let x0 := (b.get! i).toNat
+    let x1 := if i + 1 < b.size then (b.get! (i + 1)).toNat else 0
+    let x2 := if i + 2 < b.size then (b.get! (i + 2)).toNat else 0
+    let n := x0 * 65536 + x1 * 256 + x2
+    out := out.push (ch (n / 262144)) |>.push (ch (n / 4096))
+    out := out.push (if i + 1 < b.size then ch (n / 64) else '=')
+    out := out.push (if i + 2 < b.size then ch n else '=')
+    i := i + 3
+  return out
+
+#guard b64 "Man".toUTF8 == "TWFu" && b64 "Ma".toUTF8 == "TWE=" && b64 "M".toUTF8 == "TQ=="
+
+/-- A PEM certificate file of `der`, 64 characters a line. -/
+def pemOf (der : ByteArray) : String :=
+  let s := b64 der
+  let lines := (List.range ((s.length + 63) / 64)).map fun k => (s.drop (64 * k)).take 64
+  "-----BEGIN CERTIFICATE-----\n" ++ "\n".intercalate (lines.map (·.toString)) ++
+    "\n-----END CERTIFICATE-----\n"
+
+/-- The golden signature fixture the inspector runs on. -/
+def sigFixture : String := "Tests/golden/sig/rsa2048-pkcs1-sha256-cades.pdf"
+
+/-- Runs the built inspector with `SAFEPDF_NOW` (the golden time); exit code, stdout, stderr. -/
+def inspectBin (args : List String) : IO (UInt32 × String × String) := do
+  let r ← IO.Process.output { cmd := ".lake/build/bin/inspect", args := args.toArray,
+                              env := #[("SAFEPDF_NOW", some "1796472000")] }
+  return (r.exitCode, r.stdout, r.stderr)
+
+/-- Anchor folders: the monitor rules on `listDir`/`readChild` (interpreter and model agree);
+`loadAnchors` on a folder with the golden root as DER and PEM, a text file and a folder named
+like a certificate (both ignored) gives the same certificates as the two files named with
+`--anchor`, logs the folder and the two files in name order, refuses nothing; over the
+certificate or byte limit it keeps the first and says so; the inspector's `signatures` view
+with `--anchor-dir` prints what it prints with the two files, which is the golden verdict with
+two anchors instead of one. -/
+def dirChecks (dir : System.FilePath) : IO Nat := do
+  let mut f := 0
+  -- The monitor rules.
+  let ad := (dir / "anchors").toString
+  IO.FS.createDirAll (ad ++ "/sub")
+  IO.FS.writeFile (ad ++ "/a.pem") "hello"
+  IO.FS.writeFile (ad ++ "/b.der") "x"
+  IO.FS.writeFile (ad ++ "/notes.txt") "notes"
+  let sibling := (dir / "secret.pem").toString
+  IO.FS.writeFile sibling "secret"
+  let o : Oracle := { answer := fun {β} (op : Op β) => match op with
+    | .cliGrant p out => .ok ⟨p, if out then .cliOutput else .cli⟩
+    | .listDir _ => .ok ["a.pem", "b.der", "notes.txt"]
+    | .readChild .. => .ok (.ok "hello".toUTF8)
+    | _ => .error (IO.userError "oracle: no answer") }
+  let buf ← IO.mkRef {}
+  f := f + (← compare "anchor-dir" { args := [s!"--anchor-dir={ad}"] } (backend "" "" buf) o
+    (dirProg ad sibling) dirExpected)
+  f := f + (← check "listDir, readChild: fsRead, not passive"
+    ((Op.listDir ⟨ad, .cli⟩).cap == .fsRead && !(Op.listDir ⟨ad, .cli⟩).passive &&
+      (Op.readChild ⟨ad, .cli⟩ "a" 1 .inputBytes).cap == .fsRead))
+  -- `loadAnchors` on a real folder.
+  let root ← IO.FS.readBinFile "Tests/golden/sig/root.der"
+  let cd := (dir / "certs").toString
+  IO.FS.createDirAll (cd ++ "/sub.pem")
+  IO.FS.writeBinFile (cd ++ "/root.der") root
+  IO.FS.writeFile (cd ++ "/root.PEM") (pemOf root)
+  IO.FS.writeFile (cd ++ "/readme.txt") "not a certificate"
+  let load (lim : Limits) (files dirs : List String) :
+      IO (List ByteArray × List String × Run.RunState) := do
+    let args := files.map (s!"--anchor={·}") ++ dirs.map (s!"--anchor-dir={·}")
+    let ctx ← Run.Ctx.new Run.Backend.default { args } (record := true)
+    let (cs, notes) ← ctx.run (Views.Signatures.loadAnchors lim files dirs)
+    return (cs, notes, ← ctx.state.get)
+  let same (a b : List ByteArray) : Bool := a.map (·.data) == b.map (·.data)
+  let (cs, notes, st) ← load Limits.default [] [cd]
+  f := f + (← check s!"loadAnchors dir: two certificates ({cs.length}), no note {notes}"
+    (same cs [root, root] && notes.isEmpty && st.mon.refusals == 0))
+  f := f + (← check s!"loadAnchors dir: log {reprStr st.mon.log}"
+    (st.mon.log == [⟨.read, cd⟩, ⟨.read, cd ++ "/root.PEM"⟩, ⟨.read, cd ++ "/root.der"⟩]))
+  let (cs2, notes2, _) ← load Limits.default [cd ++ "/root.PEM", cd ++ "/root.der"] []
+  f := f + (← check "loadAnchors: the folder = its files with --anchor"
+    (same cs cs2 && notes2.isEmpty))
+  let (cs3, notes3, _) ← load { Limits.default with maxSigAnchors := 1 } [] [cd]
+  f := f + (← check s!"loadAnchors: over the count limit keeps the first ({notes3})"
+    (same cs3 [root] && notes3.length == 1 && notes3.all (·.contains "over the anchor limit")))
+  let (cs4, notes4, st4) ← load { Limits.default with maxSigAnchorBytes := root.size + 1 }
+    [(dir / "nofile.der").toString] [cd, ad]
+  f := f + (← check s!"loadAnchors: over the byte limit keeps the first ({notes4})"
+    (same cs4 [root] && notes4.length == 2 &&
+      (notes4.headD "").startsWith (dir / "nofile.der").toString &&
+      ((notes4.getD 1 "").contains "over the anchor limit")))
+  f := f + (← check s!"loadAnchors: nothing read after the limit {reprStr st4.mon.log}"
+    (!(st4.mon.log.any (·.path.startsWith ad)) && st4.mon.refusals == 0))
+  let (cs5, notes5, _) ← load Limits.default [] [(dir / "missing").toString]
+  f := f + (← check s!"loadAnchors: a missing folder is a note ({notes5})"
+    (cs5.isEmpty && notes5.length == 1))
+  -- The inspector, `--anchor-dir` against `--anchor` and the golden verdict.
+  if !(← System.FilePath.pathExists ".lake/build/bin/inspect") then
+    f := f + (← check "inspector executable at .lake/build/bin/inspect (run `lake build`)" false)
+    return f
+  let (c1, o1, e1) ← inspectBin [s!"--anchor-dir={cd}", "--view", "signatures", sigFixture]
+  let (c2, o2, e2) ← inspectBin [s!"--anchor={cd}/root.PEM", s!"--anchor={cd}/root.der",
+    "--view", "signatures", sigFixture]
+  let golden ← IO.FS.readFile (sigFixture ++ ".expected")
+  f := f + (← check s!"inspect --anchor-dir: exit {c1}, stderr {e1}" (c1 == 0 && e1.isEmpty))
+  f := f + (← check s!"inspect --anchor-dir = two --anchor files (exit {c2}, {e2})"
+    (c2 == 0 && o1 == o2))
+  f := f + (← check "inspect --anchor-dir: the golden verdict with 2 anchors"
+    (o1 == golden.replace "anchors:    1\n" "anchors:    2\n" && (o1.splitOn "anchors:    2\n").length == 2 &&
+      o1.contains "chain:        trusted"))
+  return f
+
 /-- The suite. -/
 def run : IO Nat := do
   let dir ← IO.FS.createTempDir
   try
     return (← viewerChecks dir) + (← inspectorChecks dir) + (← runChecks) +
-      (← filesTouchedChecks dir)
+      (← filesTouchedChecks dir) + (← dirChecks dir)
   finally
     try IO.FS.removeDirAll dir catch _ => pure ()
 

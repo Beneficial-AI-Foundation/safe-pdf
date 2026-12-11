@@ -17,6 +17,13 @@ The verdict is pure and takes the trust anchors and the time as data (`docs/sign
   (every chain is "signer not trusted"). A file that cannot be read (or is larger than `Limits.maxDerBytes`) is reported on
   stderr and skipped; certificates that do not parse are dropped by the verdict itself
   (`X509.parseAll`).
+* `--anchor-dir=DIR` (repeatable; task 14.22a, Plan.md §6 Phase 14 "a user-set directory") —
+  the regular files directly inside DIR (not recursive, symbolic links followed) named `*.der`,
+  `*.cer`, `*.crt` or `*.pem` (any case), sorted by name, each read as an `--anchor` file; other
+  files are ignored. The `--anchor` files come first, then the folders in order.
+* The whole set is bounded by `Limits.maxSigAnchors` certificates and `maxSigAnchorBytes` bytes
+  (`loadAnchors`, `AnchorSet.add_bounded`): past the limit the first certificates in that order
+  are used and a note on stderr says so; the view still runs.
 * `SAFEPDF_NOW=SECONDS` — the time to judge certificate validity at, in seconds since the Unix
   epoch (may be negative). **Required** (task 14.12b): unset or not an integer, the view prints
   a message on stderr and nothing else. The effect layer has no wall-clock operation (only the
@@ -43,7 +50,10 @@ the strict path, which `verifySignatures` requires). Per signature: `index` (1-b
 `Effect.App` program. Each anchor file is a command-line argument (`--anchor=FILE`), so its
 read grant is `Op.cliGrant FILE false`, allowed by the monitor exactly as for the input files
 (`Effect.cliGrant_named`: an argument ends in `=FILE`), and it is read once by the capped
-`Op.readFile` (`Limits.maxDerBytes`). `SAFEPDF_NOW` is read with `Op.getEnv` (`EnvKey.now`, a
+`Op.readFile` (`Limits.maxDerBytes`). An anchor folder is a command-line argument too
+(`--anchor-dir=DIR`): its grant is `Op.cliGrant DIR false`, the listing `Op.listDir` and each
+certificate file the capped `Op.readChild` of a plain name under that grant (task 14.22a;
+`Effect.listDir_justified`, `Effect.readChild_justified`). `SAFEPDF_NOW` is read with `Op.getEnv` (`EnvKey.now`, a
 number, never a path). Output goes to stdout/stderr only.
 -/
 
@@ -122,17 +132,165 @@ def readAnchorFile (lim : Limits) (f : String) :
       pure (.ok r))
     fun e => pure (.error e)
 
+/-! ## The anchor set: files and folders, bounded (task 14.22a) -/
+
+/-- The extensions of the certificate files taken from an anchor folder (compared ignoring
+case). -/
+def anchorExts : List String := [".der", ".cer", ".crt", ".pem"]
+
+/-- Whether a folder entry named `name` is taken as an anchor file: it ends in one of
+`anchorExts` (ignoring case) after at least one other character. -/
+def isAnchorName (name : String) : Bool :=
+  anchorExts.any fun e => name.length > e.length && name.toLower.endsWith e
+
+#guard isAnchorName "root.der" && isAnchorName "CA.PEM" && isAnchorName "a.Crt" &&
+  isAnchorName "b.cer" && !isAnchorName "notes.txt" && !isAnchorName ".pem" &&
+  !isAnchorName "root.der.bak" && !isAnchorName "pem"
+
+/-- The anchor files of a folder listing: the names `isAnchorName` keeps, sorted by name. -/
+def anchorNames (names : List String) : List String :=
+  (names.filter isAnchorName).mergeSort (fun a b => decide (a ≤ b))
+
+#guard anchorNames ["b.pem", "notes.txt", "a.der", "A.der", "c.CRT"] ==
+  ["A.der", "a.der", "b.pem", "c.CRT"]
+
+/-- The certificates collected so far, their total size, the notes for the user (files that
+could not be read, the limit reached), and whether the limit was reached. -/
+structure AnchorSet where
+  /-- The certificates, in order. -/
+  certs : List ByteArray := []
+  /-- Their total size in bytes. -/
+  bytes : Nat := 0
+  /-- `SOURCE: why` notes, in order. -/
+  notes : List String := []
+  /-- The limit was reached: nothing more is read. -/
+  full : Bool := false
+
+/-- The first certificates of `cs` that fit in `n` more certificates and `budget` more bytes,
+and whether all of them did. -/
+def takeFit : Nat → Nat → List ByteArray → List ByteArray × Bool
+  | _, _, [] => ([], true)
+  | 0, _, _ :: _ => ([], false)
+  | n + 1, budget, c :: cs =>
+    if c.size ≤ budget then
+      let r := takeFit n (budget - c.size) cs
+      (c :: r.1, r.2)
+    else ([], false)
+
+/-- What `takeFit` keeps fits: at most `n` certificates of at most `budget` bytes in all. -/
+theorem takeFit_fits (n budget : Nat) (cs : List ByteArray) :
+    (takeFit n budget cs).1.length ≤ n ∧ ((takeFit n budget cs).1.map (·.size)).sum ≤ budget := by
+  induction n, budget, cs using takeFit.induct with
+  | case1 => simp [takeFit]
+  | case2 => simp [takeFit]
+  | case3 n budget c cs h ih =>
+    simp only [takeFit, h, ite_true, List.length_cons, List.map_cons, List.sum_cons]
+    omega
+  | case4 n budget c cs h => simp [takeFit, h]
+
+/-- Adds the certificates `cs` of the anchor source `src` (a file) to the set: those that still
+fit under `Limits.maxSigAnchors` and `Limits.maxSigAnchorBytes`, in order; when one does not
+fit, the set is full and a note says so. Nothing is added to a full set. -/
+def AnchorSet.add (lim : Limits) (a : AnchorSet) (src : String) (cs : List ByteArray) :
+    AnchorSet :=
+  if a.full then a else
+    let r := takeFit (lim.maxSigAnchors - a.certs.length) (lim.maxSigAnchorBytes - a.bytes) cs
+    let b : AnchorSet :=
+      { a with certs := a.certs ++ r.1, bytes := a.bytes + (r.1.map (·.size)).sum }
+    if r.2 then b else
+      { b with full := true,
+               notes := b.notes ++ [s!"{src}: over the anchor limit ({lim.maxSigAnchors} certificates, {lim.maxSigAnchorBytes} bytes); its further certificates and every later anchor file are not used"] }
+
+/-- The bound of an anchor set: at most `Limits.maxSigAnchors` certificates of at most
+`Limits.maxSigAnchorBytes` bytes in all, and `bytes` is their total size. -/
+def AnchorSet.Bounded (lim : Limits) (a : AnchorSet) : Prop :=
+  a.certs.length ≤ lim.maxSigAnchors ∧ a.bytes ≤ lim.maxSigAnchorBytes ∧
+    a.bytes = (a.certs.map (·.size)).sum
+
+/-- **Adding keeps the anchor set within the limits** (so the viewer's `verifySigs` request is
+never refused for its anchors, `Protocol.anchorsOk`). -/
+theorem AnchorSet.add_bounded (lim : Limits) (a : AnchorSet) (src : String)
+    (cs : List ByteArray) (h : a.Bounded lim) : (a.add lim src cs).Bounded lim := by
+  obtain ⟨h1, h2, h3⟩ := h
+  have ⟨k1, k2⟩ := takeFit_fits (lim.maxSigAnchors - a.certs.length)
+    (lim.maxSigAnchorBytes - a.bytes) cs
+  unfold AnchorSet.add
+  by_cases hf : a.full = true
+  · simp only [hf, ite_true]; exact ⟨h1, h2, h3⟩
+  · simp only [hf, Bool.false_eq_true, ite_false]
+    by_cases hr : (takeFit (lim.maxSigAnchors - a.certs.length)
+        (lim.maxSigAnchorBytes - a.bytes) cs).2 = true <;>
+      simp only [hr, ite_true, Bool.false_eq_true, ite_false] <;>
+      refine ⟨?_, ?_, ?_⟩ <;>
+      simp only [List.length_append, List.map_append, List.sum_append] <;> omega
+
+/-- The empty set is within the limits. -/
+theorem AnchorSet.empty_bounded (lim : Limits) : AnchorSet.Bounded lim {} := by
+  simp [AnchorSet.Bounded]
+
+/-- A source that could not be read: a note. -/
+def AnchorSet.skip (a : AnchorSet) (src why : String) : AnchorSet :=
+  { a with notes := a.notes ++ [s!"{src}: {why}"] }
+
+open SafePdf.Shell.Effect (App Grant) in
+/-- List an anchor folder: its read grant (`Op.cliGrant d false`, allowed because `d` came from
+an `--anchor-dir=d` argument), then `Op.listDir` (the regular files directly inside), keeping
+the certificate files (`anchorNames`, sorted by name). -/
+def listAnchorDir (d : String) : App (Except IO.Error (Grant × List String)) :=
+  App.tryCatch
+    (do
+      let g ← App.perform (.cliGrant d false)
+      let names ← App.perform (.listDir g)
+      pure (.ok (g, anchorNames names)))
+    fun e => pure (.error e)
+
+open SafePdf.Shell.Effect (App Grant) in
+/-- Read the file `name` of an anchor folder (granted by `g`): `Op.readChild`, the capped read
+(`Limits.maxDerBytes`). -/
+def readAnchorChild (lim : Limits) (g : Grant) (name : String) :
+    App (Except IO.Error (Except Error ByteArray)) :=
+  App.tryCatch (do pure (.ok (← App.perform (.readChild g name lim.maxDerBytes .inputBytes))))
+    fun e => pure (.error e)
+
 open SafePdf.Shell.Effect (App) in
-/-- Read the anchor files given with `--anchor=FILE` (`Config.anchors`, in order); a file that
-cannot be read is reported on stderr and skipped. -/
+/-- **The trust anchors** of the command line (shared by the inspector and the viewer): the
+`--anchor=FILE` files in order, then each `--anchor-dir=DIR` folder in order — the regular files
+directly inside named `*.der`, `*.cer`, `*.crt`, `*.pem` (any case), sorted by name — each file
+DER or PEM (`certsOfFile`). Bounded by `Limits.maxSigAnchors` / `maxSigAnchorBytes`
+(`AnchorSet.add_bounded`): past the limit the first certificates in this order are used, a note
+says so and no further file is read. A file or folder that cannot be read is a note, never a
+failure. Returns the certificates and the notes (`SOURCE: why`). -/
+def loadAnchors (lim : Limits) (files dirs : List String) :
+    App (List ByteArray × List String) := do
+  let mut a : AnchorSet := {}
+  for f in files do
+    if a.full then break
+    match ← readAnchorFile lim f with
+    | .ok (.ok b) => a := a.add lim f (certsOfFile b)
+    | .ok (.error e) => a := a.skip f (renderError e)
+    | .error e => a := a.skip f (toString e)
+  for d in dirs do
+    if a.full then break
+    match ← listAnchorDir d with
+    | .error e => a := a.skip d (toString e)
+    | .ok (g, names) =>
+      for n in names do
+        if a.full then break
+        let src := Effect.childPath d n
+        match ← readAnchorChild lim g n with
+        | .ok (.ok b) => a := a.add lim src (certsOfFile b)
+        | .ok (.error e) => a := a.skip src (renderError e)
+        | .error e => a := a.skip src (toString e)
+  return (a.certs, a.notes)
+
+open SafePdf.Shell.Effect (App) in
+/-- Read the anchors given with `--anchor=FILE` and `--anchor-dir=DIR` (`Config.anchors`,
+`Config.anchorDirs`; `loadAnchors`); every note (a file that cannot be read, the limit reached)
+goes to stderr. -/
 def readAnchors (cfg : Config) : App (List ByteArray) := do
-  let mut out : List ByteArray := []
-  for f in cfg.anchors do
-    match ← readAnchorFile cfg.limits f with
-    | .ok (.ok b) => out := out ++ certsOfFile b
-    | .ok (.error e) => Cli.eprintln s!"inspect: anchor {f}: {renderError e}"
-    | .error e => Cli.eprintln s!"inspect: anchor {f}: {e}"
-  return out
+  let (certs, notes) ← loadAnchors cfg.limits cfg.anchors cfg.anchorDirs
+  for n in notes do Cli.eprintln s!"inspect: anchor {n}"
+  return certs
 
 open SafePdf.Shell.Effect (App) in
 /-- The time from `SAFEPDF_NOW`; `none` (with a message) when it is unset or not an integer.

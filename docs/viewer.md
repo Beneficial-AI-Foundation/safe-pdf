@@ -14,6 +14,7 @@ bib-lean is out of scope); the viewer opens no network connection.
     .lake/build/bin/viewer            # asks for a file (tk_getOpenFile)
     lake build viewer-dev             # the development/test build (in-process fallback)
     .lake/build/bin/viewer --anchor=ROOT.der FILE.pdf   # trust anchors for signatures (14.10a)
+    .lake/build/bin/viewer --anchor-dir=CERTS FILE.pdf  # every *.der/*.cer/*.crt/*.pem in CERTS (14.22a)
 
 Since task 13.14a the viewer opens documents **only through the document worker** (`worker`,
 next to `viewer`; see "The document worker" below): without it every open is refused with
@@ -425,6 +426,17 @@ arrives (`checkOpen`, `syncSigBar`). The pure model is `SafePdf/Shell/App/Sigs.l
   `Views.Signatures.readAnchorFile`); a file that cannot be read is skipped, said on stderr and
   in the panel. Without anchors every chain is "signer not trusted" (no bundled list, no TLS
   roots; Decisions 14.11). The files appear in Help → Files touched….
+* **Anchor folders** (task 14.22a): `--anchor-dir=DIR` (repeatable) adds the regular files
+  directly in DIR (not recursive; symbolic links followed) named `*.der`, `*.cer`, `*.crt` or
+  `*.pem` (any case), in name order, after the `--anchor` files; other files are ignored. The
+  folder is a command-line read grant (`Op.cliGrant DIR false`), listed by `Op.listDir`, and each
+  file is read by `Op.readChild` (a plain name directly inside the granted folder, the capped
+  read; `Effect.listDir_justified`, `Effect.readChild_justified`); Help → Files touched… lists
+  the folder and each file. The anchor set is bounded by `Limits.maxSigAnchors` (1024
+  certificates) and `maxSigAnchorBytes` (8 MiB) in all (`Views.Signatures.loadAnchors`,
+  `AnchorSet.add_bounded`): past the limit the first certificates are used and the rest are
+  "skipped" on stderr and in the details panel, so a large folder never turns a verdict into
+  "not verified". The same options and code serve the inspector's `signatures` view.
 * **The time**: the wall clock, `Op.wallSeconds` (capability `clock`, added by task 14.10a and
   interpreted only in `Shell/Run.lean`; the worker has no such op, S4). The test executable can
   fix it (`SAFEPDF_VIEWER_TEST_NOW`, smoke runs only), so the smoke verdicts do not age.
@@ -444,7 +456,8 @@ arrives (`checkOpen`, `syncSigBar`). The pure model is `SafePdf/Shell/App/Sigs.l
   leniently opened document say it is signed (`Protocol.SigFacts`); an unsigned file that does
   not open strictly shows nothing. A worker that fails or stalls past the deadline (the worker
   is then stopped) shows `not verified (the document took too long …)` or the failure, for any
-  document; so do anchors beyond the limits (`Protocol.anchorsOk`). The development build
+  document (anchors beyond the limits would too, `Protocol.anchorsOk`, but the command-line
+  anchors are cut to the limits first, task 14.22a). The development build
   without a worker says that signatures are verified only by the document worker.
 * **Signature details…** (the bar's button) opens the window `.sigs` (read-only text,
   `Sigs.detailLines`): the time and the number of anchors used, then per signature its field and
@@ -1806,7 +1819,10 @@ bar while it runs, then `not verified (the document took too long …)` after th
 10 ms heartbeat's largest gap under 250 ms); run B without anchors: `signer not trusted: …`. For
 each file with a bar the button opens the details panel, whose text is checked (field and page,
 anchors, time, claimed times unverified, coverage and changes, each check, chain and path,
-revocation not checked). Smoke case `17.4a shipped viewer` also checks that the shipped `viewer`
+revocation not checked). The case `14.22a anchor folder` runs `rsa.pdf` with only
+`--anchor-dir=` a folder holding the two test roots (one DER `*.der`, one PEM `*.PEM`), a text
+file and a sub-folder named `*.pem`: the bar is green, the panel says `Trust anchors: 2
+certificates` and nothing was skipped. Smoke case `17.4a shipped viewer` also checks that the shipped `viewer`
 does not contain `SAFEPDF_VIEWER_TEST_NOW`.
 
 Save and the preview through the worker (13.14b) have the case `13.14b save`

@@ -37,22 +37,41 @@ pass the certificates on as DER bytes and the time as a number.
 
 ### Anchor sources (as built)
 
-Every source is a certificate file the user names, DER or PEM (a PEM file may hold several
-`CERTIFICATE` blocks; they are split into DER in pure Lean, `Views.Signatures.certsOfFile`).
-Each file is read once through the capped read (at most `Limits.maxDerBytes` = 4 MiB). A file
-that cannot be read is skipped and said so; a certificate that does not parse is dropped by
-the verdict itself (`X509.parseAll`).
+Every source is a certificate file the user names, or a folder of them the user names (task
+14.22a), DER or PEM (a PEM file may hold several `CERTIFICATE` blocks; they are split into DER
+in pure Lean, `Views.Signatures.certsOfFile`). Each file is read once through the capped read
+(at most `Limits.maxDerBytes` = 4 MiB). A file that cannot be read is skipped and said so; a
+certificate that does not parse is dropped by the verdict itself (`X509.parseAll`).
+
+**Anchor folders** (`--anchor-dir=DIR`, inspector and Tk viewer, repeatable): the regular files
+directly in DIR (not recursive; symbolic links followed) named `*.der`, `*.cer`, `*.crt` or
+`*.pem`, the extension in any case; other files and sub-folders are ignored. They are read in
+name order (byte order), after the `--anchor=FILE` files; the folders in command-line order.
+Under Phase 17's effect layer the folder is a command-line read grant (`Op.cliGrant DIR
+false`), listed by `Op.listDir` and each file read by `Op.readChild` of a plain file name under
+that grant — `Effect.listDir_justified` and `Effect.readChild_justified`: in every reachable
+trace the folder's grant was minted by the user (the command line), the name has no `/` and
+is not `.` or `..` (so the file lies directly inside the folder), and the files-touched log
+records the folder and each file read. No existing capability theorem changed.
+
+**Bounded**: the whole anchor set (files and folders) is at most `Limits.maxSigAnchors` = 1024
+certificates of `maxSigAnchorBytes` = 8 MiB in all (`Views.Signatures.loadAnchors`,
+`AnchorSet.add_bounded`). Past the limit the first certificates in the order above are used, no
+further file is read, and the shell says so (inspector: stderr; Tk viewer: stderr and a
+"skipped:" line in Signature details…); the document is still verified.
 
 | Shell | How anchors are given | The time |
 |---|---|---|
-| Inspector (`inspect --view signatures FILE`) | `--anchor=FILE`, repeatable; each a command-line read grant (`Op.cliGrant FILE false`, Phase 17) | `SAFEPDF_NOW=SECONDS` (Unix seconds), **required** — unset, the view prints a message on stderr and nothing on stdout |
-| Tk viewer | `--anchor=FILE`, repeatable, as the inspector; listed in Help → Files touched… | the wall clock, `Op.wallSeconds` (capability `clock`, interpreted only in `Shell/Run.lean`) |
+| Inspector (`inspect --view signatures FILE`) | `--anchor=FILE`, repeatable; each a command-line read grant (`Op.cliGrant FILE false`, Phase 17); `--anchor-dir=DIR`, repeatable (above) | `SAFEPDF_NOW=SECONDS` (Unix seconds), **required** — unset, the view prints a message on stderr and nothing on stdout |
+| Tk viewer | `--anchor=FILE` and `--anchor-dir=DIR`, repeatable, as the inspector; listed in Help → Files touched… | the wall clock, `Op.wallSeconds` (capability `clock`, interpreted only in `Shell/Run.lean`) |
 | macOS app | File ▸ Trust Anchors… (an open panel, several files), File ▸ Clear Trust Anchors; each read recorded in Files Touched | `Date()` as Unix seconds, passed through the C API as data |
 
 The macOS anchors are kept **for the session only** (no security-scoped bookmark, nothing in
 the defaults), so every launch starts without anchors. No shell reads a system store.
 Decision 14.11 planned a user-set anchor *directory* and an opt-in export of the macOS
-Keychain; neither was built — the shells take the individual files above instead.
+Keychain. The directory is built for the inspector and the Tk viewer (`--anchor-dir`, task
+14.22a); the macOS app still takes individual files (row 14.22b) and the Keychain export is
+not built (optional: the Plan says "and/or").
 
 **No bundled list.** Whether to ship Adobe's Approved Trust List (AATL) and/or the EU Trusted
 Lists (EUTL) is the human's decision (licensing, update cadence, size); it is open in the
