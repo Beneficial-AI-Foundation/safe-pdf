@@ -1,7 +1,7 @@
 import SafePdf
 
 /-!
-# Adversarial regression suite (tasks 2.7, 13.5)
+# Adversarial regression suite (tasks 2.7, 13.5, 14.13)
 
 Plan.md §5.2 (last line: "Bogk & Schöpl's crafted DoS file and mutations of it become
 permanent regression tests"), §7 item 3 ("All must fail *fast and cleanly*"), §6 Phase 2 M2
@@ -214,6 +214,45 @@ bounded):
 * *No longer reproduces (13.38).* `distinct-fonts.pdf`: 13.5 measured about 0.2 ms (text) and
   0.4 ms (render) per distinct font (20,000 fonts: 4.0 s and 7.8 s); 30,000 fonts now take
   text 318 ms, render 293 ms (about 0.01 ms per font).
+
+## Signature attacks (task 14.13; Plan.md §6 Phase 14, M14 part 2)
+
+The `sig-*.pdf` files (`sigFiles`; written by `generate.py`, signed in pure Python with fixed
+test keys, see `Tests/adversarial/README.md` "Signature attacks") are run through
+`Api.verifySignatures` with the anchor `sig-root.der` at 2026-12-05 12:00:00Z: signature
+wrapping (USF: `/Contents` or `/ByteRange` missing, empty, null, of the wrong type; ISA: a later
+revision replaces content; SWA: objects inside the `/Contents` hole, the signature dictionary
+re-declared), shadow attacks (hide, hide through the xref, replace, hide-and-replace, the
+trailer's `/Root` swapped to a document already in the signed revision), incremental tampering
+(annotation, form field value, page content, through an xref stream, in place, two updates),
+ByteRange tricks (gap not the `/Contents` token, overlapping, negative, extra ranges, wrong
+start, past the end, prefix ending mid-revision or at a fake `%%EOF`, bytes after the final
+`%%EOF`, an indirect ByteRange redefined later), certificate tricks (expired, not yet valid,
+keyUsage without signing bits, serverAuth EKU, self-signed signer, a fake root with the
+anchor's name, a non-CA intermediate, a certificate signature labelled with the wrong
+algorithm, an SPKI labelled RSA around an EC point), SignerInfo algorithm confusion both ways,
+and CMS attribute mismatches (messageDigest, an altered signed attribute, contentType,
+eContentType, no messageDigest, digestAlgorithm, ESS certificate hash, a swapped key). Each row
+checks the exact summary text (or, for the two files that do not open strictly, the error), the
+coverage with the exact change list where there is one (for the shadow and ISA files: the
+objects that reveal the hidden content), the parts behind the verdict, "revocation not checked",
+**flagged** (`sigFlagged`: anything but "covers the whole document" and "later revisions change
+no objects"; the two controls must not be flagged), and a budget of 300 ms per call (times
+`SAFEPDF_TIME_SCALE`; each call takes about 5–40 ms here).
+
+**Findings** (rows with a `gap`: the current verdict is recorded and must stay unflagged until
+fixed, then the row is updated):
+* `sig-shadow-root-swap.pdf`: "valid, later revisions change no objects". The update changes
+  only the trailer's `/Root` (to catalog 11 of a second document, objects 11–14, already in the
+  signed revision), so `Coverage.sigCoverage` (objects whose value differs) is empty while the
+  displayed document is entirely different. The trailer (`/Root`, `/Info`) is not part of the
+  change list.
+* `sig-isa-stale-startxref.pdf`: "valid, covers the whole document". After the signed
+  revision's `%%EOF` come an incremental update (object 8, an xref section, a trailer with
+  `/Prev`) and a final `startxref` pointing at the signed revision's xref: the strict reader
+  displays the signed revision (so the claim holds for this viewer), but 215 bytes after the
+  covered end are not reported, and a reader that scans for objects shows the update. (Bytes
+  after the final `%%EOF` are refused by the strict open, `sig-br-trailing-junk.pdf`.)
 
 Paths are relative to the current directory: run `lake exe tests` from the repo root.
 -/
@@ -1072,6 +1111,316 @@ def runOvershare (bytes : ByteArray) : IO Nat := do
     IO.println s!"  objstm-overshare.pdf / overshare: 4,097 fetches through one window {fmtMs (t1 - t0)} (all limitExceeded), then annotations, links, text, render {fmtMs (t2 - t1)}; viewer slots kept, over, failed = {countsS}; {bad} failures"
     return bad
 
+/-! ## Signature attacks (task 14.13) -/
+
+open SafePdf.Core.Sig.Coverage (ChangeKind)
+open SafePdf.Core.Sig.X509 (ChainStatus)
+open SafePdf.Api (SigVerdict)
+
+/-- The trust anchor of the signature files (written by `generate.py`). -/
+def sigAnchorFile : String := "sig-root.der"
+
+/-- The time of the signature cases: 2026-12-05 12:00:00Z (as `Tests/Signatures.lean`). -/
+def sigNow : Core.Sig.X509.Time := Core.Sig.X509.Time.ofUnix 1796472000
+
+/-- What `Api.verifySignatures` must return for a signature file. -/
+inductive SigExpect where
+  /-- One verdict with this summary text. -/
+  | verdict (summary : String)
+  /-- No verdict: the call fails (the file does not open on the strict path) with an error
+  whose text contains `sub`. -/
+  | error (sub : String)
+
+/-- One signature file: the attack class, the expectation, further checks on the verdict, the
+recorded finding when the verdict is not the honest one, and the time budget (ms, multiplied by
+`SAFEPDF_TIME_SCALE`). -/
+structure SigRow where
+  /-- File name in `Tests/adversarial`. -/
+  file : String
+  /-- Attack class (control, USF, ISA, SWA, shadow, tamper, ByteRange, certificate, OID,
+  attributes). -/
+  attack : String
+  /-- The expected outcome. -/
+  expect : SigExpect
+  /-- Checks on the single verdict: (name, check). -/
+  checks : List (String × (SigVerdict → Bool)) := []
+  /-- A finding: the verdict the file should get (the row then records the current verdict,
+  and checks that it is *not* flagged, so a fix shows up as a failure to update the row). -/
+  gap : Option String := none
+  /-- Time budget for the whole `verifySignatures` call, ms. -/
+  budgetMs : Nat := 300
+
+/-- The coverage of a verdict as `(covered, sections, changes)`. -/
+def sigCov (v : SigVerdict) : Option (Nat × Nat × List (Nat × ChangeKind)) :=
+  match v.coverage with
+  | .ok k n ch => some (k, n, ch)
+  | _ => none
+
+/-- Check: the coverage is exactly `(k, n, ch)`. -/
+def covIs (k n : Nat) (ch : List (Nat × ChangeKind)) : String × (SigVerdict → Bool) :=
+  (s!"coverage {k} of {n}, changes {ch.map (·.1)}", fun v => sigCov v == some (k, n, ch))
+
+/-- Check: the cryptography never ran (a structural refusal before it). -/
+def noCrypto : String × (SigVerdict → Bool) :=
+  ("container not checked", fun v => v.cms == .notChecked && v.chain.isNone)
+
+/-- Check: digest and signature verify (the failure is elsewhere). -/
+def cryptoOk : String × (SigVerdict → Bool) :=
+  ("digest and signature ok", fun v => v.digest == .ok && v.signature == .ok &&
+    v.keyMatch == .same)
+
+/-- Check: chain status. -/
+def chainIs (s : ChainStatus) : String × (SigVerdict → Bool) :=
+  (s!"chain {repr s}", fun v => (v.chain.map (·.status)) == some s)
+
+/-- Check: the chain is trusted (the failure is not about trust). -/
+def trusted : String × (SigVerdict → Bool) := chainIs .trusted
+
+/-- **Flagged** (M14 part 2): invalid, unsupported, signer not trusted, or valid with at least
+one object changed after signing — anything but "covers the whole document" and "later
+revisions change no objects". -/
+def sigFlagged (v : SigVerdict) : Bool :=
+  match v.summary with
+  | .validWhole | .validChanged 0 => false
+  | _ => true
+
+/-- The ByteRange-flaw verdict text. -/
+def brFlaw (tag : String) : SigExpect := .verdict s!"invalid: ByteRange: {tag}"
+
+/-- The signature files and their expected verdicts (README "Signature attacks"). -/
+def sigFiles : List SigRow := [
+  -- controls (the generator's signatures verify)
+  { file := "sig-control.pdf", attack := "control",
+    expect := .verdict "valid, covers the whole document",
+    checks := [covIs 1 1 [], cryptoOk, trusted, ("page 0", fun v => v.page == some 0),
+      ("field Sig1", fun v => v.fieldText == some "Sig1")] },
+  { file := "sig-control-cades.pdf", attack := "control",
+    expect := .verdict "valid, covers the whole document",
+    checks := [covIs 1 1 [], cryptoOk, trusted, ("ess ok", fun v => v.ess == .ok),
+      ("subfilter", fun v => v.subFilter == some "ETSI.CAdES.detached")] },
+  -- USF: /Contents or /ByteRange missing, empty, null, of the wrong type
+  { file := "sig-usf-contents-missing.pdf", attack := "USF",
+    expect := brFlaw "contents-unlocatable", checks := [noCrypto] },
+  { file := "sig-usf-contents-null.pdf", attack := "USF",
+    expect := brFlaw "contents-unlocatable", checks := [noCrypto] },
+  { file := "sig-usf-contents-empty.pdf", attack := "USF",
+    expect := .verdict "invalid: the signature is not DER (SafePdf.Core.Der.DerError.truncated 0)",
+    checks := [covIs 1 1 []] },
+  { file := "sig-usf-contents-string.pdf", attack := "USF",
+    expect := brFlaw "contents-unlocatable", checks := [noCrypto] },
+  { file := "sig-usf-contents-indirect.pdf", attack := "USF",
+    expect := brFlaw "contents-unlocatable", checks := [noCrypto] },
+  { file := "sig-usf-byterange-missing.pdf", attack := "USF",
+    expect := brFlaw "byterange-missing", checks := [noCrypto] },
+  { file := "sig-usf-byterange-empty.pdf", attack := "USF",
+    expect := brFlaw "byterange-shape", checks := [noCrypto] },
+  -- a null dictionary value is the same as an absent key (ISO 32000-2 §7.3.7)
+  { file := "sig-usf-byterange-null.pdf", attack := "USF",
+    expect := brFlaw "byterange-missing", checks := [noCrypto] },
+  { file := "sig-usf-byterange-string.pdf", attack := "USF",
+    expect := brFlaw "byterange-shape", checks := [noCrypto] },
+  { file := "sig-usf-byterange-reals.pdf", attack := "USF",
+    expect := brFlaw "byterange-shape", checks := [noCrypto] },
+  { file := "sig-usf-v-direct.pdf", attack := "USF",
+    expect := brFlaw "not-indirect", checks := [noCrypto] },
+  -- ISA: a later revision replaces content
+  { file := "sig-isa-new-page.pdf", attack := "ISA",
+    expect := .verdict "valid, 3 objects changed after signing",
+    checks := [covIs 1 2 [(2, .changed), (11, .added), (12, .added)], cryptoOk, trusted] },
+  { file := "sig-isa-no-xref.pdf", attack := "ISA",
+    expect := .error "data after %%EOF" },
+  { file := "sig-isa-stale-startxref.pdf", attack := "ISA",
+    expect := .verdict "valid, covers the whole document",
+    checks := [covIs 1 1 [], cryptoOk, trusted],
+    gap := some "flagged: 215 bytes after the covered end hold an incremental update (object 8, an xref section, a trailer) that the strict reader skips because the last startxref points at the signed revision; a reader that scans for objects shows it" },
+  { file := "sig-isa-detached-xref.pdf", attack := "ISA",
+    expect := .verdict "invalid: the signed bytes are not a complete revision (chain-mismatch)",
+    checks := [cryptoOk] },
+  -- SWA: the signed bytes still verify, the displayed document differs
+  { file := "sig-swa-hole-object.pdf", attack := "SWA",
+    expect := brFlaw "gap-not-contents", checks := [noCrypto] },
+  { file := "sig-swa-sigdict-moved.pdf", attack := "SWA",
+    expect := brFlaw "gap-not-contents", checks := [noCrypto] },
+  -- shadow attacks: the change list names the revealing objects
+  { file := "sig-shadow-hide.pdf", attack := "shadow",
+    expect := .verdict "valid, 1 object changed after signing",
+    checks := [covIs 1 2 [(3, .changed)], cryptoOk, trusted] },
+  { file := "sig-shadow-hide-free.pdf", attack := "shadow",
+    expect := .verdict "valid, 1 object changed after signing",
+    checks := [covIs 1 2 [(6, .freed)], cryptoOk, trusted] },
+  { file := "sig-shadow-replace.pdf", attack := "shadow",
+    expect := .verdict "valid, 1 object changed after signing",
+    checks := [covIs 1 2 [(9, .changed)], cryptoOk, trusted] },
+  { file := "sig-shadow-hide-replace.pdf", attack := "shadow",
+    expect := .verdict "valid, 1 object changed after signing",
+    checks := [covIs 1 2 [(3, .changed)], cryptoOk, trusted] },
+  { file := "sig-shadow-root-swap.pdf", attack := "shadow",
+    expect := .verdict "valid, later revisions change no objects",
+    checks := [covIs 1 2 [], cryptoOk, trusted],
+    gap := some "flagged with the revealing change: the update only changes the trailer's /Root (1 -> 11, a second document already in the signed revision), so every object keeps its value and the change list is empty while the displayed document is objects 11-14" },
+  -- incremental tampering after signing
+  { file := "sig-tamper-annot.pdf", attack := "tamper",
+    expect := .verdict "valid, 2 objects changed after signing",
+    checks := [covIs 1 2 [(3, .changed), (11, .added)], cryptoOk, trusted] },
+  { file := "sig-tamper-field.pdf", attack := "tamper",
+    expect := .verdict "valid, 1 object changed after signing",
+    checks := [covIs 1 2 [(10, .changed)], cryptoOk, trusted] },
+  { file := "sig-tamper-content.pdf", attack := "tamper",
+    expect := .verdict "valid, 1 object changed after signing",
+    checks := [covIs 1 2 [(8, .changed)], cryptoOk, trusted] },
+  { file := "sig-tamper-xrefstream.pdf", attack := "tamper",
+    expect := .verdict "valid, 2 objects changed after signing",
+    checks := [covIs 1 2 [(8, .changed), (11, .added)], cryptoOk, trusted] },
+  { file := "sig-tamper-inplace.pdf", attack := "tamper",
+    expect := .verdict "invalid: digest mismatch: the signed bytes were changed after signing",
+    checks := [covIs 1 1 [], ("digest mismatch", fun v => v.digest == .mismatch)] },
+  { file := "sig-tamper-two-updates.pdf", attack := "tamper",
+    expect := .verdict "valid, 2 objects changed after signing",
+    checks := [covIs 1 3 [(8, .changed), (10, .changed)], cryptoOk, trusted] },
+  -- ByteRange tricks (each signature verifies over the bytes its ByteRange names)
+  { file := "sig-br-hole-shifted.pdf", attack := "ByteRange",
+    expect := brFlaw "gap-not-contents", checks := [noCrypto] },
+  { file := "sig-br-hole-wider.pdf", attack := "ByteRange",
+    expect := brFlaw "gap-not-contents", checks := [noCrypto] },
+  { file := "sig-br-overlap.pdf", attack := "ByteRange",
+    expect := brFlaw "overlap", checks := [noCrypto] },
+  { file := "sig-br-negative.pdf", attack := "ByteRange",
+    expect := brFlaw "byterange-negative", checks := [noCrypto] },
+  { file := "sig-br-extra-ranges.pdf", attack := "ByteRange",
+    expect := brFlaw "byterange-shape", checks := [noCrypto] },
+  { file := "sig-br-start.pdf", attack := "ByteRange",
+    expect := brFlaw "byterange-start", checks := [noCrypto] },
+  { file := "sig-br-past-eof.pdf", attack := "ByteRange",
+    expect := brFlaw "past-eof", checks := [noCrypto] },
+  { file := "sig-br-mid-revision.pdf", attack := "ByteRange",
+    expect := .verdict "invalid: the signed bytes are not a complete revision (not-revision-end)",
+    checks := [cryptoOk] },
+  { file := "sig-br-inner-eof.pdf", attack := "ByteRange",
+    expect := .verdict "invalid: the signed bytes are not a complete revision (prefix-not-strict)",
+    checks := [cryptoOk] },
+  { file := "sig-br-trailing-junk.pdf", attack := "ByteRange",
+    expect := .error "data after %%EOF" },
+  { file := "sig-br-indirect.pdf", attack := "ByteRange",
+    expect := .verdict "invalid: digest mismatch: the signed bytes were changed after signing",
+    checks := [covIs 3 3 []] },
+  -- certificate tricks: the cryptography holds, the chain does not
+  { file := "sig-cert-expired.pdf", attack := "certificate",
+    expect := .verdict "signer not trusted: certificate 0 has expired",
+    checks := [cryptoOk, chainIs .expired] },
+  { file := "sig-cert-not-yet-valid.pdf", attack := "certificate",
+    expect := .verdict "signer not trusted: certificate 0 is not yet valid",
+    checks := [cryptoOk, chainIs .expired] },
+  { file := "sig-cert-keyusage.pdf", attack := "certificate",
+    expect := .verdict "signer not trusted: the signer certificate's keyUsage does not allow signing",
+    checks := [cryptoOk, chainIs .untrusted] },
+  { file := "sig-cert-eku.pdf", attack := "certificate",
+    expect := .verdict "signer not trusted: the signer certificate's extendedKeyUsage does not allow document signing",
+    checks := [cryptoOk, chainIs .untrusted] },
+  { file := "sig-cert-self-signed.pdf", attack := "certificate",
+    expect := .verdict "signer not trusted: certificate 0 is self-signed and not a trust anchor",
+    checks := [cryptoOk, chainIs .untrusted] },
+  { file := "sig-cert-fake-root.pdf", attack := "certificate",
+    expect := .verdict "signer not trusted: certificate 1 is self-signed and not a trust anchor",
+    checks := [cryptoOk, chainIs .untrusted] },
+  { file := "sig-cert-not-ca.pdf", attack := "certificate",
+    expect := .verdict "signer not trusted: certificate 1 issues certificates but is not a CA",
+    checks := [cryptoOk, chainIs .untrusted] },
+  { file := "sig-cert-alg-rsa-label.pdf", attack := "certificate",
+    expect := .verdict "signer not trusted: certificate 0's signature does not verify",
+    checks := [cryptoOk, chainIs .untrusted] },
+  { file := "sig-cert-spki-confusion.pdf", attack := "certificate",
+    expect := .verdict "unsupported: signature: RSA public key is not DER",
+    checks := [chainIs .unsupported] },
+  -- signature algorithm confusion in the SignerInfo
+  { file := "sig-oid-ecdsa-on-rsa.pdf", attack := "OID",
+    expect := .verdict "invalid: signature: signature algorithm does not match the signer's key type",
+    checks := [("digest ok", fun v => v.digest == .ok)] },
+  { file := "sig-oid-rsa-on-ecdsa.pdf", attack := "OID",
+    expect := .verdict "invalid: signature: signature algorithm does not match the signer's key type",
+    checks := [("digest ok", fun v => v.digest == .ok)] },
+  -- digest and signed-attribute mismatches
+  { file := "sig-attr-wrong-digest.pdf", attack := "attributes",
+    expect := .verdict "invalid: digest mismatch: the signed bytes were changed after signing",
+    checks := [("signature ok", fun v => v.signature == .ok)] },
+  { file := "sig-attr-altered.pdf", attack := "attributes",
+    expect := .verdict "invalid: signature: ECDSA signature does not match",
+    checks := [("digest ok", fun v => v.digest == .ok)] },
+  { file := "sig-attr-content-type.pdf", attack := "attributes",
+    expect := .verdict "invalid: malformed signature: contentType attribute differs from eContentType" },
+  { file := "sig-attr-econtent-type.pdf", attack := "attributes",
+    expect := .verdict "invalid: SubFilter profile: eContentType is not id-data" },
+  { file := "sig-attr-no-digest.pdf", attack := "attributes",
+    expect := .verdict "invalid: malformed signature: signed attributes without messageDigest" },
+  { file := "sig-attr-digest-alg.pdf", attack := "attributes",
+    expect := .verdict "invalid: digest mismatch: the signed bytes were changed after signing" },
+  { file := "sig-ess-wrong-cert.pdf", attack := "attributes",
+    expect := .verdict "invalid: ESS signing-certificate: certificate hash does not match the signer certificate",
+    checks := [cryptoOk] },
+  { file := "sig-key-swap.pdf", attack := "attributes",
+    expect := .verdict "invalid: signature: ECDSA signature does not match",
+    checks := [("digest ok", fun v => v.digest == .ok)] } ]
+
+/-- Run one signature file through `Api.verifySignatures` (anchor `sig-root.der`, time
+`sigNow`, default limits): the expectation, the checks, "revocation not checked", flagged
+unless a control (or not flagged, for a recorded finding), within the budget. Returns the
+number of failures. -/
+def runSig (row : SigRow) (bytes : ByteArray) (anchor : ByteArray) : IO Nat := do
+  let (r, ns) ← timeIt fun _ => (Api.verifySignatures bytes [anchor] sigNow).mapError apiErr
+  let budget := row.budgetMs * 1000000 * (← timeScale)
+  let mut bad : List String := []
+  let mut got := ""
+  match r, row.expect with
+  | .error e, .error sub =>
+    got := s!"error {errS e}"
+    if !hasSub (errS e) sub then bad := bad ++ [s!"error should contain '{sub}'"]
+  | .error e, .verdict _ =>
+    got := s!"error {errS e}"
+    bad := bad ++ ["expected a verdict"]
+  | .ok vs, exp =>
+    match vs, exp with
+    | [v], .verdict s =>
+      got := v.summary.text
+      if v.summary.text != s then bad := bad ++ [s!"summary should be '{s}'"]
+      bad := bad ++ (row.checks.filter (fun (_, f) => !f v)).map (·.1)
+      if !(v.revocation == .notChecked && v.headline.endsWith "; revocation not checked") then
+        bad := bad ++ ["revocation"]
+      if row.attack != "control" then
+        match row.gap with
+        | none => if !sigFlagged v then bad := bad ++ ["not flagged"]
+        | some _ => if sigFlagged v then bad := bad ++ ["flagged now: the finding is fixed, update the row"]
+      else if sigFlagged v then bad := bad ++ ["control flagged"]
+    | _, _ =>
+      got := s!"{vs.length} verdicts: {vs.map (·.summary.text)}"
+      bad := bad ++ ["expected exactly one verdict"]
+  if ns > budget then bad := bad ++ [s!"took {fmtMs ns} (budget {fmtMs budget})"]
+  let gapNote := match row.gap with
+    | some g => s!" [FINDING, should be {g}]"
+    | none => ""
+  if bad.isEmpty then
+    IO.println s!"  ok   {row.file} ({row.attack}): {got}{gapNote} [{fmtMs ns}/{budget / 1000000} ms]"
+  else
+    IO.println s!"  FAIL {row.file} ({row.attack}): {got}; failed: {bad}"
+  return if bad.isEmpty then 0 else 1
+
+/-- All signature files: every `sig-*.pdf` has a row and every row a file. Returns the number
+of failures. -/
+def runSigFiles (names : List String) : IO Nat := do
+  let mut f := 0
+  let anchor ← IO.FS.readBinFile (advDir / sigAnchorFile)
+  for n in names do
+    if n.startsWith "sig-" && !(sigFiles.any (·.file == n)) then
+      IO.println s!"  FAIL {n}: a signature file without a row in sigFiles"
+      f := f + 1
+  for row in sigFiles do
+    if names.contains row.file then
+      f := f + (← runSig row (← IO.FS.readBinFile (advDir / row.file)) anchor)
+    else
+      IO.println s!"  FAIL {row.file}: listed in sigFiles but missing from {advDir}"
+      f := f + 1
+  let gaps := (sigFiles.filter (·.gap.isSome)).length
+  IO.println s!"  signature attacks: {sigFiles.length} files, {gaps} recorded findings, {f} failures"
+  return f
+
 /-! ## Mutations -/
 
 /-- One mutated input. -/
@@ -1260,6 +1609,8 @@ def run : IO Nat := do
   if names.contains "length-self-ref.pdf" then
     let bytes ← IO.FS.readBinFile (advDir / "length-self-ref.pdf")
     failures := failures + (← runMutations "length-self-ref.pdf" (lengthVariants bytes 4) 2)
+  -- signature attacks (task 14.13)
+  failures := failures + (← runSigFiles names)
   return failures
 
 end SafePdf.Tests.Adversarial

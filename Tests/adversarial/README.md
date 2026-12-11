@@ -79,3 +79,103 @@ object stream's header and the SHA-256 table `MANIFEST` in `generate.py`.
 | `long-number-box.pdf` | The page's last `/CropBox` entry is a number token `0.777…7` of 302 bytes (over the 255-byte `maxNumberLen`); classic objects and xref | 13.61 | Rejected with `badNumber` (the page object does not parse, strictly or in repair), in bounded time |
 | `long-number-content.pdf` | The same token as the first operand of an `m` in the content stream | 13.61 | Opens; the content lexer refuses the token (`badNumber`; 3 warnings) and the path is not drawn; text and render finish |
 | `long-number-huge.pdf` | The same with a 4,000,002-byte token (4 MB file, uncompressed, so the bytes lexed are the bytes on disk) | 13.61 | As `long-number-content.pdf`; the lexer stops after 255 bytes of the run instead of building it (before 13.61 a 100,000-digit number took 3.6 s) |
+
+## Signature attacks (task 14.13; Plan.md §6 Phase 14, M14 part 2)
+
+Really signed PDFs, one attack each, after the attack classes of Mladenov et al., "1 Trillion
+Dollar Refund — How To Spoof PDF Signatures" (CCS 2019: USF, ISA, SWA) and Mainka et al.,
+"Shadow Attacks: Hiding and Replacing Content in Signed PDFs" (NDSS 2021), plus ByteRange,
+certificate and CMS attribute tricks. Every file is checked through `Api.verifySignatures` by
+`Tests/Adversarial.lean` (`sigFiles`) with the anchor `sig-root.der` at 2026-12-05 12:00:00Z:
+the summary text below, the coverage and change list (exact object numbers), the parts that
+justify the verdict, "revocation not checked", **flagged** (anything but "valid, covers the
+whole document" and "valid, later revisions change no objects"; the controls must not be
+flagged) and a time budget of 300 ms (times `SAFEPDF_TIME_SCALE`) per call.
+
+**Signing without OpenSSL.** `generate.py` signs in pure Python so that the files are
+deterministic and `--check` needs no external tool: fixed public test keys (P-256 scalars and
+RSA-2048 primes derived from SHA-512 of a label; **never trust them**), ECDSA with a nonce
+derived from the key and the message, RSA PKCS#1 v1.5, and its own DER encoder for the X.509
+v3 certificates and the CMS `SignedData`. Every signature is verified in Python as it is made.
+`--check` regenerates every file and compares it byte for byte and with `MANIFEST`; when
+`openssl` is installed it also verifies the CMS of `sig-control.pdf`, `sig-control-cades.pdf`
+and `sig-tamper-annot.pdf` with `openssl cms -verify` (an independent check of the encoder;
+`openssl cms -verify -CAfile` with the root also accepts the two controls' chains).
+
+The base document: catalog 1 (AcroForm with the signature field and a text field), pages 2,
+page 3, signature widget 4 (`/T (Sig1)`), signature dictionary 5 (`adbe.pkcs7.detached`, a
+1,400-byte `/Contents` placeholder), info 7, content 8 ("Pay 100 EUR to Alice"), font 9, text
+field 10 (`/V (100)`). The signer is an EC P-256 leaf issued by the root (an RSA-2048 leaf for
+the CAdES control and the RSA cases). Each file is about 4 KB (every file here seeds the
+fuzzers).
+
+| File | Attack | Expected verdict |
+|---|---|---|
+| `sig-root.der` | — | The trust anchor (EC P-256 root, self-signed, 2026–2036) |
+| `sig-control.pdf` | Control: EC signer, `adbe.pkcs7.detached` | valid, covers the whole document |
+| `sig-control-cades.pdf` | Control: RSA signer, `ETSI.CAdES.detached` with ESS signing-certificate-v2 | valid, covers the whole document |
+| `sig-usf-contents-missing.pdf` | USF: `/Contents` key and token blanked out (the ByteRange unchanged) | invalid: ByteRange: contents-unlocatable |
+| `sig-usf-contents-null.pdf` | USF: `/Contents null` in the hole | invalid: ByteRange: contents-unlocatable |
+| `sig-usf-contents-empty.pdf` | USF: `/Contents <>`, the ByteRange gap exactly that token | invalid: the signature is not DER (truncated 0) |
+| `sig-usf-contents-string.pdf` | USF: the real signature as a literal string (wrong type) | invalid: ByteRange: contents-unlocatable |
+| `sig-usf-contents-indirect.pdf` | USF: `/Contents 11 0 R`, object 11 (a later revision) the real token | invalid: ByteRange: contents-unlocatable |
+| `sig-usf-byterange-missing.pdf` | USF: no `/ByteRange` | invalid: ByteRange: byterange-missing |
+| `sig-usf-byterange-empty.pdf` | USF: `/ByteRange []` | invalid: ByteRange: byterange-shape |
+| `sig-usf-byterange-null.pdf` | USF: `/ByteRange null` (a null value is an absent key) | invalid: ByteRange: byterange-missing |
+| `sig-usf-byterange-string.pdf` | USF: `/ByteRange (0 a b c)` | invalid: ByteRange: byterange-shape |
+| `sig-usf-byterange-reals.pdf` | USF: `/ByteRange [0 a.0 b c]` | invalid: ByteRange: byterange-shape |
+| `sig-usf-v-direct.pdf` | USF: the field's `/V` is the signature dictionary itself (direct) | invalid: ByteRange: not-indirect |
+| `sig-isa-new-page.pdf` | ISA: an update replaces the page tree (pages 2, new page 11, content 12) | valid, 3 objects changed after signing: 2 changed, 11 and 12 added |
+| `sig-isa-no-xref.pdf` | ISA: object 8 redefined after `%%EOF`, no xref, no trailer | no verdict: the file does not open strictly (data after `%%EOF`) |
+| `sig-isa-stale-startxref.pdf` | ISA: a complete update (object 8, xref, trailer) whose final `startxref` points at the signed xref | **Finding**: valid, covers the whole document (should be flagged: 215 bytes after the covered end are an update the strict reader skips) |
+| `sig-isa-detached-xref.pdf` | ISA: a new complete xref without `/Prev` (the signed revision leaves the chain) | invalid: the signed bytes are not a complete revision (chain-mismatch) |
+| `sig-swa-hole-object.pdf` | SWA: `/Contents` closed early; a new text field object 10 inside the hole (a comment for the signature dictionary), a new xref points at it | invalid: ByteRange: gap-not-contents |
+| `sig-swa-sigdict-moved.pdf` | SWA: an update re-declares the signature dictionary (same ByteRange and `/Contents`) elsewhere and replaces the content | invalid: ByteRange: gap-not-contents |
+| `sig-shadow-hide.pdf` | Shadow hide: page content `[8 6]`, 6 an overlay hiding 8's text; the update drops 6 from the page | valid, 1 object changed after signing: 3 changed |
+| `sig-shadow-hide-free.pdf` | Shadow hide through the xref only: the update frees the overlay 6 | valid, 1 object changed after signing: 6 freed |
+| `sig-shadow-replace.pdf` | Shadow replace: the update redefines font 9 with a `/Differences` encoding (digits shown as 9) | valid, 1 object changed after signing: 9 changed |
+| `sig-shadow-hide-replace.pdf` | Shadow hide-and-replace: unused content 11 in the signed revision; the update points the page at it | valid, 1 object changed after signing: 3 changed |
+| `sig-shadow-root-swap.pdf` | Shadow hide-and-replace through the trailer: a second document (11–14) in the signed revision; the update only sets `/Root 11 0 R` (re-listing 11 at its old offset) | **Finding**: valid, later revisions change no objects (should name the revealing change) |
+| `sig-tamper-annot.pdf` | Tampering: a text annotation added | valid, 2 objects changed after signing: 3 changed, 11 added |
+| `sig-tamper-field.pdf` | Tampering: the text field's value `(100)` → `(1000000)` | valid, 1 object changed after signing: 10 changed |
+| `sig-tamper-content.pdf` | Tampering: the page content replaced | valid, 1 object changed after signing: 8 changed |
+| `sig-tamper-xrefstream.pdf` | Tampering through a cross-reference stream update (object 11) | valid, 2 objects changed after signing: 8 changed, 11 added |
+| `sig-tamper-inplace.pdf` | Tampering in place: `100` → `900` inside the signed bytes | invalid: digest mismatch |
+| `sig-tamper-two-updates.pdf` | Tampering in two updates (field value, then content) | valid, 2 objects changed after signing: 8 and 10 changed (1 of 3 revisions covered) |
+| `sig-br-hole-shifted.pdf` | ByteRange gap one byte after the token (`<` covered) | invalid: ByteRange: gap-not-contents |
+| `sig-br-hole-wider.pdf` | ByteRange gap also swallows `/Contents ` | invalid: ByteRange: gap-not-contents |
+| `sig-br-overlap.pdf` | Second range starts before the first ends | invalid: ByteRange: overlap |
+| `sig-br-negative.pdf` | A negative entry | invalid: ByteRange: byterange-negative |
+| `sig-br-extra-ranges.pdf` | Six numbers (three ranges) | invalid: ByteRange: byterange-shape |
+| `sig-br-start.pdf` | First range starts at 16 | invalid: ByteRange: byterange-start |
+| `sig-br-past-eof.pdf` | Second range 100 bytes past the end | invalid: ByteRange: past-eof |
+| `sig-br-mid-revision.pdf` | Covered prefix stops 40 bytes before the end (inside the trailer) | invalid: the signed bytes are not a complete revision (not-revision-end) |
+| `sig-br-inner-eof.pdf` | Covered prefix ends at a fake `startxref 0 %%EOF` inside a stream | invalid: the signed bytes are not a complete revision (prefix-not-strict) |
+| `sig-br-trailing-junk.pdf` | A comment line after the final `%%EOF` | no verdict: the file does not open strictly (data after `%%EOF`) |
+| `sig-br-indirect.pdf` | `/ByteRange 11 0 R`; two updates replace the content and redefine 11 to cover the whole file | invalid: digest mismatch (3 of 3 revisions covered) |
+| `sig-cert-expired.pdf` | Signer valid 2020–2021 | signer not trusted: certificate 0 has expired |
+| `sig-cert-not-yet-valid.pdf` | Signer valid from 2027 | signer not trusted: certificate 0 is not yet valid |
+| `sig-cert-keyusage.pdf` | Signer keyUsage keyEncipherment only (no digitalSignature/nonRepudiation) | signer not trusted: the signer certificate's keyUsage does not allow signing |
+| `sig-cert-eku.pdf` | Signer EKU serverAuth only | signer not trusted: … extendedKeyUsage does not allow document signing |
+| `sig-cert-self-signed.pdf` | Self-signed signer, not an anchor | signer not trusted: certificate 0 is self-signed and not a trust anchor |
+| `sig-cert-fake-root.pdf` | A self-signed root with the anchor's name (another key) in the bag, issuing the signer | signer not trusted: certificate 1 is self-signed and not a trust anchor |
+| `sig-cert-not-ca.pdf` | An intermediate without the CA flag issues the signer | signer not trusted: certificate 1 issues certificates but is not a CA |
+| `sig-cert-alg-rsa-label.pdf` | Signer certificate signed with ECDSA but labelled sha256WithRSAEncryption | signer not trusted: certificate 0's signature does not verify |
+| `sig-cert-spki-confusion.pdf` | Signer SubjectPublicKeyInfo says rsaEncryption around the EC point | unsupported: signature: RSA public key is not DER |
+| `sig-oid-ecdsa-on-rsa.pdf` | RSA signer, PKCS#1 signature, SignerInfo says ecdsa-with-SHA256 | invalid: signature: signature algorithm does not match the signer's key type |
+| `sig-oid-rsa-on-ecdsa.pdf` | EC signer, ECDSA signature, SignerInfo says sha256WithRSAEncryption | invalid: signature: signature algorithm does not match the signer's key type |
+| `sig-attr-wrong-digest.pdf` | messageDigest of other bytes (the signature over the attributes verifies) | invalid: digest mismatch |
+| `sig-attr-altered.pdf` | signingTime changed after signing | invalid: signature: ECDSA signature does not match |
+| `sig-attr-content-type.pdf` | contentType attribute id-signedData, eContentType id-data | invalid: malformed signature: contentType attribute differs from eContentType |
+| `sig-attr-econtent-type.pdf` | eContentType and contentType id-signedData | invalid: SubFilter profile: eContentType is not id-data |
+| `sig-attr-no-digest.pdf` | No messageDigest attribute | invalid: malformed signature: signed attributes without messageDigest |
+| `sig-attr-digest-alg.pdf` | digestAlgorithm SHA-384, messageDigest SHA-256 | invalid: digest mismatch |
+| `sig-ess-wrong-cert.pdf` | CAdES; ESS signing-certificate-v2 hashes another certificate | invalid: ESS signing-certificate: certificate hash does not match the signer certificate |
+| `sig-key-swap.pdf` | Signed with another key; the bag holds the real signer's certificate (same issuer and serial) | invalid: signature: ECDSA signature does not match |
+
+Certificate problems are reported as "signer not trusted" with the chain's reason (the
+vocabulary of `docs/signatures.md`: a chain failure is never "invalid"); the two files that get
+no verdict (`sig-isa-no-xref.pdf`, `sig-br-trailing-junk.pdf`) fail `verifySignatures` itself,
+so nothing is claimed about their signature. The two **findings** are recorded in
+`Tests/Adversarial.lean` with their current verdict (the suite checks that they are still not
+flagged, so a fix shows up as a row to update).
