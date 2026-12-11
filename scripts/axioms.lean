@@ -2411,3 +2411,27 @@ import SafePdf.Shell.Ffi.Sigs
 #print axioms SafePdf.Shell.Ffi.Sigs.docBadge_notVerified
 #print axioms SafePdf.Shell.Ffi.Sigs.docBadge_failed
 #print axioms SafePdf.Shell.Ffi.Sigs.docBadge_mem
+-- Task 14.21: one badge rule for both shells (SigBadge, imported through Ffi.Sigs)
+#print axioms SafePdf.Shell.SigBadge.Class.rank_inj
+#print axioms SafePdf.Shell.SigBadge.Class.le_refl
+#print axioms SafePdf.Shell.SigBadge.Class.le_trans
+#print axioms SafePdf.Shell.SigBadge.Class.le_antisymm
+#print axioms SafePdf.Shell.SigBadge.Class.le_total
+#print axioms SafePdf.Shell.SigBadge.Class.ofSummary_valid
+#print axioms SafePdf.Shell.SigBadge.classOf_ne_notVerified
+#print axioms SafePdf.Shell.SigBadge.worst_mem
+#print axioms SafePdf.Shell.SigBadge.worst_isSome
+#print axioms SafePdf.Shell.SigBadge.worst_max
+#print axioms SafePdf.Shell.SigBadge.docClass_eq_none_iff
+#print axioms SafePdf.Shell.SigBadge.docClass_verdicts
+#print axioms SafePdf.Shell.SigBadge.docClass_valid
+#print axioms SafePdf.Shell.SigBadge.docClass_notVerified
+#print axioms SafePdf.Shell.SigBadge.docClass_failed
+#print axioms SafePdf.Shell.App.Sigs.badge_kind
+#print axioms SafePdf.Shell.App.Sigs.badge_unsigned_notVerified
+#print axioms SafePdf.Shell.Ffi.Sigs.code_ofClass
+#print axioms SafePdf.Shell.Ffi.Sigs.toClass?_ofOption
+#print axioms SafePdf.Shell.Ffi.Sigs.Badge.code_inj
+#print axioms SafePdf.Shell.Ffi.Sigs.docBadge_upper
+#print axioms SafePdf.Shell.Ffi.Sigs.docBadge_eq_worst
+#print axioms SafePdf.Shell.Ffi.Sigs.shells_agree

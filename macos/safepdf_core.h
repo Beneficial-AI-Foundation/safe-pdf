@@ -455,16 +455,19 @@ typedef struct {
  * computed over all of them), at most SAFEPDF_SIG_LINES_MAX lines each, every string at most
  * 2048 bytes (cut with "…"). */
 
-/** The badge (Sigs.Badge; the codes are also the severity, the document's badge is the worst
+/** The badge (Sigs.Badge; the codes are also the severity — the ranking both shells share,
+    SafePdf/Shell/SigBadge.lean, task 14.21 — and the document's badge is the worst
     signature's). */
 typedef enum {
     SAFEPDF_SIG_BADGE_NONE = 0,         /**< no signature field: show no badge */
     SAFEPDF_SIG_BADGE_VALID = 1,        /**< every signature valid, covering the whole document */
     SAFEPDF_SIG_BADGE_CHANGED = 2,      /**< valid, but the document changed after signing
                                              (objects, trailer entries, undisplayed bytes) */
-    SAFEPDF_SIG_BADGE_NOT_TRUSTED = 3,  /**< signer not trusted (no supplied anchor reached) */
-    SAFEPDF_SIG_BADGE_NOT_VERIFIED = 4, /**< not verified (unsupported, no verdict, failed) */
-    SAFEPDF_SIG_BADGE_INVALID = 5       /**< a check failed */
+    SAFEPDF_SIG_BADGE_UNSUPPORTED = 3,  /**< a format, algorithm or limit not checked (the
+                                             headline says "unsupported: ...") */
+    SAFEPDF_SIG_BADGE_NOT_TRUSTED = 4,  /**< signer not trusted (no supplied anchor reached) */
+    SAFEPDF_SIG_BADGE_NOT_VERIFIED = 5, /**< not verified (no verdict, the request failed) */
+    SAFEPDF_SIG_BADGE_INVALID = 6       /**< a check failed */
 } safepdf_sig_badge;
 
 /** What the verification gave. */
@@ -506,7 +509,8 @@ typedef struct {
     safepdf_sigs_state state;
     safepdf_sig_badge badge;   /**< the document's badge (NONE: show none) */
     const char *badge_text;    /**< "signature valid", "valid, 2 objects changed after signing",
-                                    "2 signatures: signer not trusted", "signatures not verified";
+                                    "signature unsupported", "2 signatures: signer not trusted",
+                                    "signatures not verified";
                                     "" for NONE */
     const char *why;           /**< NOT_VERIFIED / FAILED: the reason; "" otherwise */
     const char *detail;        /**< the badge's tooltip: "not verified (why)", or one line per

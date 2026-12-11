@@ -1,4 +1,5 @@
 import SafePdf.Shell.Worker.Client
+import SafePdf.Shell.SigBadge
 import SafePdf.Shell.Views.Signatures
 
 /-!
@@ -22,6 +23,12 @@ turns that value into
   objects changed, trailer changes, bytes after the signed revision that are not displayed),
   each check with its reason, the chain path, "revocation: not checked" and the verdict's notes
   (`WireVerdict.notes`); the status words are the inspector's (`Views.Signatures`).
+
+**The kind** of the badge is the class of the badge rule both shells share (`SigBadge`, task
+14.21): valid < changed < unsupported < signer not trusted < not verified < invalid, the worst
+shown; an unsupported signature is its own kind with the core's `unsupported: …` headline. The
+macOS badge (`Ffi.Sigs`) has the same class on the same answer (`badge_kind`,
+`Ffi.Sigs.shells_agree`); only the words differ (the full headline here, short words there).
 
 **Never optimistic** (`badge_not_optimistic`): the badge's kind is at least as bad as every
 verdict's, so a "valid" badge means every signature covers the whole document
@@ -73,55 +80,26 @@ def Known.verdicts? : Known → List WireVerdict
 
 /-! ## The badge -/
 
-/-- The kind of a badge, from good to bad; it picks the bar's colours. -/
-inductive Kind where
-  /-- Valid and covering the whole document. -/
-  | valid
-  /-- Valid, but the document changed after signing (objects, trailer entries, bytes that are
-  not displayed) or later revisions are not covered. -/
-  | changed
-  /-- The cryptography holds, the signer is not trusted (no anchor reached, expired, …). -/
-  | notTrusted
-  /-- A format or algorithm this verifier does not check. -/
-  | unsupported
-  /-- A check failed. -/
-  | invalid
-  /-- No verdict. -/
-  | notVerified
-  deriving DecidableEq, Repr, Inhabited
-
-/-- The kind of a summary. -/
-def Kind.ofSummary : Summary → Kind
-  | .validWhole => .valid
-  | .validChanged _ | .validTrailer .. | .validUnshown _ => .changed
-  | .notTrusted .. => .notTrusted
-  | .unsupported _ => .unsupported
-  | .invalid _ => .invalid
-
-/-- How bad a kind is (0: valid). -/
-def Kind.rank : Kind → Nat
-  | .valid => 0 | .changed => 1 | .notTrusted => 2 | .unsupported => 3 | .invalid => 4
-  | .notVerified => 5
+/-- **The kind of a badge**, from good to bad: the class of the badge rule both shells share
+(`SigBadge.Class`, task 14.21: valid < changed < unsupported < signer not trusted < not verified
+< invalid); it picks the bar's colours. -/
+abbrev Kind := SigBadge.Class
 
 /-- The bar's background and text colours. -/
 def Kind.colors : Kind → String × String
   | .valid => ("#d8f5d0", "#0c4a00")
   | .changed => ("#fff1c2", "#5c4400")
-  | .notTrusted => ("#ffe1c2", "#6b3000")
   | .unsupported => ("#ffe1c2", "#6b3000")
-  | .invalid => ("#ffd6d6", "#7a0000")
+  | .notTrusted => ("#ffe1c2", "#6b3000")
   | .notVerified => ("#e4e4e8", "#2b2a33")
+  | .invalid => ("#ffd6d6", "#7a0000")
 
-/-- The kind of a verdict. -/
-def kindOf (v : WireVerdict) : Kind := Kind.ofSummary v.summary
+/-- The kind of a verdict (`SigBadge.classOf`). -/
+abbrev kindOf (v : WireVerdict) : Kind := SigBadge.classOf v
 
-/-- **The weakest verdict**: the first of the highest `Kind.rank` (`none`: no verdict). -/
-def worst : List WireVerdict → Option WireVerdict
-  | [] => none
-  | v :: vs =>
-    match worst vs with
-    | none => some v
-    | some w => if (kindOf w).rank ≤ (kindOf v).rank then some v else some w
+/-- **The weakest verdict**: the first of the highest `SigBadge.Class.rank` (`none`: no verdict;
+`SigBadge.worst`). -/
+abbrev worst : List WireVerdict → Option WireVerdict := SigBadge.worst
 
 /-- **The badge**: its kind and its text. -/
 structure Badge where
@@ -149,63 +127,18 @@ def badge : Known → Option Badge
 
 /-! ## The badge is never optimistic -/
 
-/-- The weakest verdict is one of them. -/
-theorem worst_mem (vs : List WireVerdict) (w : WireVerdict) (h : worst vs = some w) : w ∈ vs := by
-  induction vs generalizing w with
-  | nil => simp [worst] at h
-  | cons v vs ih =>
-    simp only [worst] at h
-    split at h
-    · cases h; simp
-    · rename_i w' hw
-      split at h
-      · cases h; simp
-      · cases h; exact List.mem_cons_of_mem _ (ih _ hw)
+/-- The weakest verdict is one of them (`SigBadge.worst_mem`). -/
+theorem worst_mem (vs : List WireVerdict) (w : WireVerdict) (h : worst vs = some w) : w ∈ vs :=
+  SigBadge.worst_mem vs w h
 
 /-- A verdict list has a weakest verdict exactly when it is not empty. -/
-theorem worst_isSome (vs : List WireVerdict) : (worst vs).isSome = !vs.isEmpty := by
-  cases vs with
-  | nil => rfl
-  | cons v vs =>
-    simp only [worst, List.isEmpty_cons, Bool.not_false]
-    split
-    · rfl
-    · split <;> rfl
+theorem worst_isSome (vs : List WireVerdict) : (worst vs).isSome = !vs.isEmpty :=
+  SigBadge.worst_isSome vs
 
-/-- Every verdict is at most as bad as the weakest one. -/
+/-- Every verdict is at most as bad as the weakest one (`SigBadge.worst_max`). -/
 theorem worst_max (vs : List WireVerdict) (w : WireVerdict) (h : worst vs = some w) :
-    ∀ v ∈ vs, (kindOf v).rank ≤ (kindOf w).rank := by
-  induction vs generalizing w with
-  | nil => simp [worst] at h
-  | cons v vs ih =>
-    simp only [worst] at h
-    split at h
-    · rename_i hn
-      cases h
-      intro u hu
-      cases hu with
-      | head => exact Nat.le_refl _
-      | tail _ hu =>
-        have hs := worst_isSome vs
-        rw [hn] at hs
-        cases vs with
-        | nil => cases hu
-        | cons x xs => simp at hs
-    · rename_i w' hw
-      have ihw := ih w' hw
-      split at h
-      · rename_i hle
-        cases h
-        intro u hu
-        cases hu with
-        | head => exact Nat.le_refl _
-        | tail _ hu => exact Nat.le_trans (ihw u hu) hle
-      · rename_i hle
-        cases h
-        intro u hu
-        cases hu with
-        | head => exact Nat.le_of_lt (Nat.lt_of_not_le hle)
-        | tail _ hu => exact ihw u hu
+    ∀ v ∈ vs, (kindOf v).rank ≤ (kindOf w).rank :=
+  SigBadge.worst_max vs w h
 
 /-- **The badge is never more optimistic than any verdict**: its kind ranks at least as bad as
 the kind of every verdict of the status. -/
@@ -229,8 +162,11 @@ theorem badge_valid (k : Known) (b : Badge) (h : badge k = some b) (hv : b.kind 
   intro v hm
   have hr := badge_not_optimistic k b h v hm
   rw [hv] at hr
-  unfold kindOf at hr
-  cases hs : v.summary <;> simp_all [Kind.ofSummary, Kind.rank]
+  apply SigBadge.Class.ofSummary_valid
+  show SigBadge.classOf v = .valid
+  apply SigBadge.Class.rank_inj
+  have : (kindOf v).rank = 0 := Nat.le_zero.mp hr
+  exact this
 
 /-- **A document without signature fields has no badge**, nor one whose verification is still
 running. -/
@@ -242,13 +178,31 @@ theorem badge_none_iff (k : Known) :
   | notVerified why => simp [badge]
   | verdicts vs =>
     cases vs with
-    | nil => simp [badge, worst]
+    | nil => simp [badge, worst, SigBadge.worst]
     | cons v vs =>
       have hs := worst_isSome (v :: vs)
       simp only [badge]
       split
       · rename_i hw; rw [hw] at hs; simp at hs
       · simp
+
+/-- **The bar's kind is the shared rule's class** (`SigBadge.docClass`, the class the macOS
+badge shows too: `Ffi.Sigs.shells_agree`) for every answer of the worker on a signed document. -/
+theorem badge_kind (o : SigOutcome) :
+    (badge (Known.ofOutcome true o)).map (·.kind) = SigBadge.docClass o := by
+  cases o with
+  | verdicts vs =>
+    simp only [Known.ofOutcome, badge, SigBadge.docClass, worst]
+    split
+    · next h => rw [h]; rfl
+    · next w h => rw [h]; rfl
+  | notVerified _ => rfl
+  | failed _ => rfl
+
+/-- On an unsigned document that does not open strictly the bar shows nothing (the only answer
+on which the bar's kind and `SigBadge.docClass` differ, see `Known.ofOutcome`). -/
+theorem badge_unsigned_notVerified (why : String) :
+    badge (Known.ofOutcome false (.notVerified why)) = none := rfl
 
 /-- **A failed or stalled worker shows "not verified"**, whatever the document. -/
 theorem ofOutcome_failed (signed : Bool) (why : String) :
@@ -405,6 +359,12 @@ proc ::safepdf::sigPanel {} {
 #guard (badge (.verdicts [{ (default : WireVerdict) with summary := .validChanged 2 },
     { (default : WireVerdict) with summary := .validChanged 3 }])).map (·.text) ==
   some "2 signatures: valid, 2 objects changed after signing; revocation not checked"
+#guard (badge (.verdicts [{ (default : WireVerdict) with summary := .unsupported "several signers" },
+    { (default : WireVerdict) with summary := .validChanged 2 }])) ==
+  some ⟨.unsupported, "1 of 2 signatures: unsupported: several signers; revocation not checked"⟩
+#guard (badge (.verdicts [{ (default : WireVerdict) with summary := .unsupported "x" },
+    { (default : WireVerdict) with summary := .notTrusted none "no anchor" }])).map (·.kind) ==
+  some .notTrusted
 #guard Known.ofOutcome false (.notVerified "x") == .idle &&
   Known.ofOutcome true (.notVerified "x") == .notVerified "x" &&
   Known.ofOutcome false (.failed "y") == .notVerified "y"

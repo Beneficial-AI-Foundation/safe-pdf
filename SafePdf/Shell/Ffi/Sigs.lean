@@ -1,6 +1,8 @@
 import SafePdf.Shell.Worker.Client
 import SafePdf.Shell.Ffi.Flat
 import SafePdf.Shell.Views.Signatures
+import SafePdf.Shell.SigBadge
+import SafePdf.Shell.App.Sigs
 
 /-!
 # The signature badge and details for the C API (task 14.10b)
@@ -15,18 +17,21 @@ the core's own texts (`WireVerdict.summaryText`, `headline`, `notes`, `fieldText
 `WireTrailerChange.text`, `Warning.text`, and the inspector's per-check words of
 `Views.Signatures`), so Swift only lays strings out.
 
-**The badge** (`docBadge`): one class per signature (`classOf` its summary) and the worst over
-all of them (`worst`, by `Badge.code`: valid < changed < signer not trusted < not verified <
-invalid), computed over **every** verdict — the cap on the rows sent to C never hides one.
+**The badge** (`docBadge`): the badge rule both shells share (`SigBadge`, task 14.21): one
+class per signature (`classOf` its summary) and the worst over all of them (by `Badge.code`,
+the shared ranking: valid < changed < unsupported < signer not trusted < not verified <
+invalid; `docBadge_eq_worst`), computed over **every** verdict — the cap on the rows sent to C
+never hides one. The Tk bar shows the same class on the same answer (`shells_agree`); only the
+words differ (short words here, the full headline there).
 
 * no signature field (`verdicts []`): `none`, no badge (`docBadge_eq_none_iff`);
 * `valid` only when **every** signature "covers the whole document" (`docBadge_valid`);
 * "valid" with a document that differs from what was signed (objects or trailer entries changed,
   bytes after the signed revision not displayed, later revisions): `changed`, shown with the
   core's summary ("valid, 2 objects changed after signing");
-* `notTrusted` ("signer not trusted"), `invalid`;
-* `notVerified`: an `unsupported` summary (nothing was decided), a file that does not open
-  strictly (`sigNotVerified`: no verdict at all, `docs/signatures.md` "Files without a
+* `unsupported` ("signature unsupported"; the details carry the core's `unsupported: …`
+  headline), `notTrusted` ("signer not trusted"), `invalid`;
+* `notVerified`: a file that does not open strictly (`sigNotVerified`: no verdict at all, `docs/signatures.md` "Files without a
   verdict"), or a request that failed (the worker stopped, the deadline, anchors beyond the
   limits): **"not verified (why)"**, never a verdict and never "unsigned"
   (`docBadge_notVerified`, `docBadge_failed`).
@@ -49,7 +54,8 @@ open SafePdf.Shell.Worker.Protocol (WireVerdict WireRange WireCoverage WireChain
 
 /-! ## The badge -/
 
-/-- **The badge classes** (the C enum `safepdf_sig_badge`, in this order). -/
+/-- **The badge classes** (the C enum `safepdf_sig_badge`, in this order): no badge, then the
+classes of the shared rule `SigBadge.Class` in rank order (task 14.21). -/
 inductive Badge where
   /-- No signature field: no badge. -/
   | none
@@ -57,38 +63,61 @@ inductive Badge where
   | valid
   /-- Valid, but the displayed document differs from the signed one. -/
   | changed
+  /-- A format, algorithm or limit this verifier does not check ("unsupported: …"). -/
+  | unsupported
   /-- The cryptography holds, the chain reaches no anchor (or is not valid now). -/
   | notTrusted
-  /-- Nothing was decided (unsupported, no verdict, the request failed). -/
+  /-- No verdict (the file does not open strictly, the request failed). -/
   | notVerified
   /-- A check failed. -/
   | invalid
   deriving DecidableEq, Repr, Inhabited
 
-/-- The C number of a class; also its severity (higher is worse). -/
+/-- The C number of a class; also its severity (higher is worse; `SigBadge.Class.rank` + 1,
+`code_ofClass`). -/
 def Badge.code : Badge → Nat
-  | .none => 0 | .valid => 1 | .changed => 2 | .notTrusted => 3 | .notVerified => 4
-  | .invalid => 5
+  | .none => 0 | .valid => 1 | .changed => 2 | .unsupported => 3 | .notTrusted => 4
+  | .notVerified => 5 | .invalid => 6
+
+/-- The badge of a class of the shared rule. -/
+def Badge.ofClass : SigBadge.Class → Badge
+  | .valid => .valid | .changed => .changed | .unsupported => .unsupported
+  | .notTrusted => .notTrusted | .notVerified => .notVerified | .invalid => .invalid
+
+/-- The badge of an optional class (`none`: no badge). -/
+def Badge.ofOption : Option SigBadge.Class → Badge
+  | some c => .ofClass c
+  | Option.none => .none
+
+/-- The class of a badge (`none` for no badge). -/
+def Badge.toClass? : Badge → Option SigBadge.Class
+  | .none => Option.none | .valid => some .valid | .changed => some .changed
+  | .unsupported => some .unsupported | .notTrusted => some .notTrusted
+  | .notVerified => some .notVerified | .invalid => some .invalid
+
+/-- The C number of a class is its rank plus one (so the codes order the classes as the shared
+ranking does). -/
+theorem code_ofClass (c : SigBadge.Class) : (Badge.ofClass c).code = c.rank + 1 := by
+  cases c <;> rfl
+
+/-- `toClass?` undoes `ofOption`. -/
+theorem toClass?_ofOption (c : Option SigBadge.Class) : (Badge.ofOption c).toClass? = c := by
+  rcases c with _ | c
+  · rfl
+  · cases c <;> rfl
 
 /-- The worse of two classes (the first on a tie). -/
 def Badge.worse (a b : Badge) : Badge := if b.code ≤ a.code then a else b
 
-/-- **The class of a signature** from its summary. -/
-def classOf : Sig.Verify.Summary → Badge
-  | .validWhole => .valid
-  | .validChanged _ | .validTrailer _ _ | .validUnshown _ => .changed
-  | .notTrusted _ _ => .notTrusted
-  | .unsupported _ => .notVerified
-  | .invalid _ => .invalid
+/-- **The class of a signature** from its summary (`SigBadge.Class.ofSummary`). -/
+def classOf (s : Sig.Verify.Summary) : Badge := .ofClass (SigBadge.Class.ofSummary s)
 
 /-- The worst class of a list (`none` for the empty list). -/
 def worst (bs : List Badge) : Badge := bs.foldl Badge.worse .none
 
-/-- **The document's badge** for the outcome of a verification. -/
-def docBadge : SigOutcome → Badge
-  | .verdicts vs => worst (vs.map fun v => classOf v.summary)
-  | .notVerified _ => .notVerified
-  | .failed _ => .notVerified
+/-- **The document's badge** for the outcome of a verification: the shared rule's class
+(`SigBadge.docClass`: the worst signature's, "not verified" without a verdict). -/
+def docBadge (o : SigOutcome) : Badge := .ofOption (SigBadge.docClass o)
 
 /-- The fold keeps a class at least as bad as its start and as every element. -/
 theorem code_foldl_worse (bs : List Badge) (acc : Badge) :
@@ -124,47 +153,39 @@ theorem foldl_worse_mem (bs : List Badge) (acc : Badge) :
 
 /-- A signature's class is never `none`. -/
 theorem classOf_ne_none (s : Sig.Verify.Summary) : classOf s ≠ .none := by
-  cases s <;> simp [classOf]
+  cases s <;> simp [classOf, SigBadge.Class.ofSummary, Badge.ofClass]
 
 /-- A signature's class is `valid` only for "covers the whole document". -/
 theorem classOf_valid {s : Sig.Verify.Summary} (h : classOf s = .valid) : s = .validWhole := by
-  cases s <;> simp_all [classOf]
+  cases s <;> simp_all [classOf, SigBadge.Class.ofSummary, Badge.ofClass]
+
+/-- Different classes have different C numbers. -/
+theorem Badge.code_inj {a b : Badge} (h : a.code = b.code) : a = b := by
+  cases a <;> cases b <;> first | rfl | (simp [Badge.code] at h)
 
 /-- **The badge says "valid" only when every signature covers the whole document** (each
 verdict's summary is `validWhole`; with `WireVerdict.ofVerdict_valid` every check of each then
 passed and its chain is trusted). -/
 theorem docBadge_valid {vs : List WireVerdict} (h : docBadge (.verdicts vs) = .valid) :
     ∀ v ∈ vs, v.summary = .validWhole := by
-  intro v hv
-  have hle := (code_foldl_worse (vs.map fun v => classOf v.summary) .none).2 (classOf v.summary)
-    (List.mem_map.2 ⟨v, hv, rfl⟩)
-  simp only [docBadge, worst] at h
-  rw [h] at hle
-  apply classOf_valid
-  have hn := classOf_ne_none v.summary
-  revert hle hn
-  cases classOf v.summary <;> simp [Badge.code]
+  apply SigBadge.docClass_valid
+  have hc := congrArg Badge.toClass? h
+  unfold docBadge at hc
+  rw [toClass?_ofOption] at hc
+  exact hc
 
 /-- **No badge exactly when the document has no signature field** (an outcome without a
 verdict always shows one: "not verified"). -/
 theorem docBadge_eq_none_iff (o : SigOutcome) : docBadge o = .none ↔ o = .verdicts [] := by
+  rw [← SigBadge.docClass_eq_none_iff]
   constructor
   · intro h
-    match o, h with
-    | .verdicts [], _ => rfl
-    | .verdicts (v :: vs), h =>
-      exfalso
-      have hle := (code_foldl_worse ((v :: vs).map fun v => classOf v.summary) .none).2
-        (classOf v.summary) (by simp)
-      simp only [docBadge, worst] at h
-      rw [h] at hle
-      have hn := classOf_ne_none v.summary
-      revert hle hn
-      cases classOf v.summary <;> simp [Badge.code]
-    | .notVerified _, h => simp [docBadge] at h
-    | .failed _, h => simp [docBadge] at h
-  · rintro rfl
-    rfl
+    have hc := congrArg Badge.toClass? h
+    unfold docBadge at hc
+    rw [toClass?_ofOption] at hc
+    exact hc
+  · intro h
+    simp [docBadge, h, Badge.ofOption]
 
 /-- A file without a verdict (it does not open strictly) shows "not verified". -/
 theorem docBadge_notVerified (w : String) : docBadge (.notVerified w) = .notVerified := rfl
@@ -177,13 +198,70 @@ theorem docBadge_failed (w : String) : docBadge (.failed w) = .notVerified := rf
 than some signature's own summary), or `none` for no signature. -/
 theorem docBadge_mem (vs : List WireVerdict) :
     docBadge (.verdicts vs) = .none ∨ ∃ v ∈ vs, docBadge (.verdicts vs) = classOf v.summary := by
-  rcases foldl_worse_mem (vs.map fun v => classOf v.summary) .none with h | h
-  · exact Or.inl h
-  · obtain ⟨v, hv, he⟩ := List.mem_map.1 h
-    exact Or.inr ⟨v, hv, he.symm⟩
+  rcases hc : SigBadge.docClass (.verdicts vs) with _ | c
+  · left
+    simp [docBadge, hc, Badge.ofOption]
+  · right
+    obtain ⟨⟨w, hw, hwc⟩, _⟩ := SigBadge.docClass_verdicts hc
+    refine ⟨w, hw, ?_⟩
+    simp only [docBadge, hc, Badge.ofOption, classOf, ← hwc, SigBadge.classOf]
+
+/-- **The badge is at least as bad as every signature's class** (by the C numbers, which order
+the classes as `SigBadge.Class.rank` does). -/
+theorem docBadge_upper (vs : List WireVerdict) :
+    ∀ v ∈ vs, (classOf v.summary).code ≤ (docBadge (.verdicts vs)).code := by
+  intro v hv
+  rcases hc : SigBadge.docClass (.verdicts vs) with _ | c
+  · rw [SigBadge.docClass_eq_none_iff, SigOutcome.verdicts.injEq] at hc
+    subst hc
+    cases hv
+  · have hle := (SigBadge.docClass_verdicts hc).2 v hv
+    have : (SigBadge.classOf v).rank ≤ c.rank := hle
+    simp only [docBadge, hc, Badge.ofOption, classOf, code_ofClass]
+    exact Nat.succ_le_succ this
+
+/-- **The 14.10b badge, unchanged as a computation**: the document's badge is still the worst
+class by C number over every signature (`worst`, a fold of `Badge.worse`); only the numbers moved
+to the shared ranking (task 14.21: `unsupported` is its own class below `notTrusted`). -/
+theorem docBadge_eq_worst (vs : List WireVerdict) :
+    docBadge (.verdicts vs) = worst (vs.map fun v => classOf v.summary) := by
+  have hup := (code_foldl_worse (vs.map fun v => classOf v.summary) .none).2
+  rcases docBadge_mem vs with h | ⟨w, hw, he⟩
+  · rw [h]
+    rw [docBadge_eq_none_iff, SigOutcome.verdicts.injEq] at h
+    subst h
+    rfl
+  · rw [he]
+    apply Badge.code_inj
+    apply Nat.le_antisymm
+    · exact hup _ (List.mem_map.2 ⟨w, hw, rfl⟩)
+    · rcases foldl_worse_mem (vs.map fun v => classOf v.summary) .none with hn | hm
+      · unfold worst
+        rw [hn]
+        exact Nat.zero_le _
+      · obtain ⟨u, hu, hue⟩ := List.mem_map.1 hm
+        unfold worst
+        rw [← hue, ← he]
+        exact docBadge_upper vs u hu
+
+/-- **Both shells show the same class on the same answer**: the macOS badge's class is the Tk
+bar's kind (`App.Sigs.badge_kind`; both are `SigBadge.docClass`), for every answer of the worker
+on a signed document. -/
+theorem shells_agree (o : SigOutcome) :
+    (docBadge o).toClass? = (App.Sigs.badge (App.Sigs.Known.ofOutcome true o)).map (·.kind) := by
+  rw [App.Sigs.badge_kind]
+  unfold docBadge
+  exact toClass?_ofOption _
 
 #guard docBadge (.verdicts []) == .none
 #guard docBadge (.notVerified "x") == .notVerified
+#guard docBadge (.verdicts [{ (default : WireVerdict) with summary := .unsupported "x" }]) ==
+  .unsupported
+#guard docBadge (.verdicts [{ (default : WireVerdict) with summary := .unsupported "x" },
+  { (default : WireVerdict) with summary := .notTrusted none "y" }]) == .notTrusted
+#guard docBadge (.verdicts [{ (default : WireVerdict) with summary := .invalid "x" },
+  { (default : WireVerdict) with summary := .unsupported "y" }]) == .invalid
+
 
 /-! ## Caps and texts -/
 
@@ -210,6 +288,7 @@ def oneText (v : WireVerdict) : Badge → String
   | .none => ""
   | .valid => "signature valid"
   | .changed => v.summaryText
+  | .unsupported => "signature unsupported"
   | .notTrusted => "signer not trusted"
   | .notVerified => "signature not verified"
   | .invalid => "signature invalid"
@@ -386,7 +465,7 @@ def blob (o : SigOutcome) : ByteArray :=
 -- No verdict: one header row, no signatures, no lines.
 #guard let b := blob (.notVerified "no xref")
   Flat.getU64 b 0 == 3 && Flat.getU64 b 8 == 1 && Flat.getU64 b 16 == 6 &&
-  Flat.getU64 b 24 == 1 && Flat.getU64 b 32 == 4 && Flat.getU64 b 40 == 0
+  Flat.getU64 b 24 == 1 && Flat.getU64 b 32 == 5 && Flat.getU64 b 40 == 0
 
 /-- **The blob of a `verifySigs` reply** (`none`: cancelled, the document was closed): the
 verdicts, "not verified" with the core's reason, or the failure's text (the deadline, a stopped
