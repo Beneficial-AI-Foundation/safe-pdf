@@ -69,6 +69,13 @@ so that the GUI can stop it (kill) at any time and, in task 12.2b, run it in a s
   `App.Save.preview`'s document as an update (`previewOf_update`) or none (`previewOf_none`).
   Errors are `pageFailed` with the in-process message. The date comes from the GUI: the
   worker reads no clock.
+* **Signature verification** (task 14.9). `verifySigs anchors now` answers with `sigAnswerOf`
+  on the open document's bytes: `Api.verifySignatures` with the request's anchors and time
+  (`Time.ofUnix now`; the worker reads no store, environment or clock, S4), each verdict
+  projected by `Protocol.WireVerdict.ofVerdict` (`sigVerdicts`; `sigAnswerOf_verdicts`,
+  `sigAnswerOf_sigVerdicts`, `answer_verifySigs`), or `sigNotVerified` with the error's text when
+  the file does not open strictly (`sigAnswerOf_notVerified`: the shells show "not verified").
+  Anchors beyond `Limits.maxSigAnchors`/`maxSigAnchorBytes` are refused (`pageFailed`).
 * **One decode budget per request** (task 12.3b). `answer` makes the request's
   `Filter.Budget` once (`requestBudget`, the full `Limits.maxDecodedTotalBytes`) and threads it
   through everything the request decodes (`answerDocB`: the render, the text, the selection
@@ -490,6 +497,60 @@ theorem previewOf_none (limits : Limits) (doc : Doc.Doc) (store : App.Marks.Stor
   · simp_all
   · split <;> simp_all
 
+/-! ### Task 14.9: signature verification -/
+
+/-- **The answer to `verifySigs anchors now`** (task 14.9) on the bytes of the open document:
+`Api.verifySignatures bytes anchors (Time.ofUnix now)` under the document's limits, each verdict
+projected to its wire form (`Protocol.WireVerdict.ofVerdict`; `sigVerdicts`); a file that does
+not open strictly has **no verdict** (`sigNotVerified` with the error's text: the shells show
+"not verified"). Anchors beyond the limits (`Protocol.anchorsOk`: `maxSigAnchors`,
+`maxSigAnchorBytes`) are refused before any is parsed (`error .pageFailed`). The anchors and the
+time are the request's: the worker reads no store, environment or clock (S4). -/
+def sigAnswerOf (limits : Limits) (bytes : ByteArray) (anchors : List ByteArray) (now : Int) :
+    Response :=
+  if Protocol.anchorsOk limits anchors then
+    match Api.verifySignatures bytes anchors (Core.Sig.X509.Time.ofUnix now) limits with
+    | .ok vs => .sigVerdicts (vs.map Protocol.WireVerdict.ofVerdict)
+    | .error e => .sigNotVerified e.message
+  else .error .pageFailed (Protocol.anchorsRefusal limits anchors)
+
+/-- **The worker's verdicts are the in-process verdicts, projected** (task 14.9): when
+`Api.verifySignatures` gives the verdicts `vs`, `verifySigs` answers exactly
+`vs.map WireVerdict.ofVerdict`, field for field, in the same order. -/
+theorem sigAnswerOf_verdicts (limits : Limits) (bytes : ByteArray) (anchors : List ByteArray)
+    (now : Int) (vs : List Api.SigVerdict) (ha : Protocol.anchorsOk limits anchors = true)
+    (h : Api.verifySignatures bytes anchors (Core.Sig.X509.Time.ofUnix now) limits = .ok vs) :
+    sigAnswerOf limits bytes anchors now = .sigVerdicts (vs.map Protocol.WireVerdict.ofVerdict) := by
+  simp [sigAnswerOf, ha, h]
+
+/-- **No verdict travels as "not verified"** (task 14.9): when `Api.verifySignatures` errors (the
+file does not open strictly), `verifySigs` answers `sigNotVerified` with the error's text — never
+a verdict list, never an `error` answer. -/
+theorem sigAnswerOf_notVerified (limits : Limits) (bytes : ByteArray) (anchors : List ByteArray)
+    (now : Int) (e : Api.Error) (ha : Protocol.anchorsOk limits anchors = true)
+    (h : Api.verifySignatures bytes anchors (Core.Sig.X509.Time.ofUnix now) limits = .error e) :
+    sigAnswerOf limits bytes anchors now = .sigNotVerified e.message := by
+  simp [sigAnswerOf, ha, h]
+
+/-- **Every `sigVerdicts` answer is the in-process result, projected** (task 14.9; the
+converse): a verdict answer means `Api.verifySignatures` succeeded, within the anchor limits,
+with verdicts whose projections are the answer. -/
+theorem sigAnswerOf_sigVerdicts (limits : Limits) (bytes : ByteArray) (anchors : List ByteArray)
+    (now : Int) (ws : List Protocol.WireVerdict)
+    (h : sigAnswerOf limits bytes anchors now = .sigVerdicts ws) :
+    Protocol.anchorsOk limits anchors = true ∧ ∃ vs,
+      Api.verifySignatures bytes anchors (Core.Sig.X509.Time.ofUnix now) limits = .ok vs ∧
+      ws = vs.map Protocol.WireVerdict.ofVerdict := by
+  unfold sigAnswerOf at h
+  split at h
+  · rename_i ha
+    split at h
+    · rename_i vs hv
+      cases h
+      exact ⟨ha, vs, hv, rfl⟩
+    · cases h
+  · cases h
+
 /-- **Answer one request on the open document `d`** with the request's decode budget `b`
 (pure; `subst` are the fonts): every decode of the request draws on `b`. -/
 def answerDocB (d : Api.Document) (subst : Raster.Subst.SubstFonts) (b : Filter.Budget) :
@@ -539,6 +600,7 @@ def answerDocB (d : Api.Document) (subst : Raster.Subst.SubstFonts) (b : Filter.
   | .saveBuild s date seed => saveBuildOf d.limits d.doc s date seed
   | .strictCheck b s w g => strictCheckOf d.limits b s w g
   | .preview s date => previewOf d.limits d.doc s date
+  | .verifySigs as now => sigAnswerOf d.limits d.doc.file.bytes as now
   | .openDoc .. | .quit => .error .malformed "unreachable"
 
 /-- Answer one request on the open document `d` (pure; `subst` are the fonts). Before task
@@ -589,6 +651,7 @@ def answerDoc (d : Api.Document) (subst : Raster.Subst.SubstFonts) : Request →
   | .saveBuild s date seed => saveBuildOf d.limits d.doc s date seed
   | .strictCheck b s w g => strictCheckOf d.limits b s w g
   | .preview s date => previewOf d.limits d.doc s date
+  | .verifySigs as now => sigAnswerOf d.limits d.doc.file.bytes as now
   | .openDoc .. | .quit => .error .malformed "unreachable"
 
 /-- **Threading the request's budget changes no answer**: from `requestBudget` the worker
@@ -615,6 +678,19 @@ def answer (st : State) (req : Request) (limits : Limits := {}) : State × Respo
     match st.doc with
     | none => (st, .error .noDocument "no document is open")
     | some d => (st, answerDocB d st.subst (requestBudget d.limits) req)
+
+/-- **`verifySigs` on the open document is the in-process verification, projected** (task
+14.9): with a document open, the worker's answer is `sigAnswerOf` on the document's bytes under
+its limits — `sigVerdicts` of `Api.verifySignatures`'s verdicts mapped by
+`WireVerdict.ofVerdict` (`sigAnswerOf_verdicts`) or `sigNotVerified` (`sigAnswerOf_notVerified`);
+the state is unchanged. Without one it is `noDocument`. -/
+theorem answer_verifySigs (st : State) (as : List ByteArray) (now : Int) (limits : Limits) :
+    answer st (.verifySigs as now) limits =
+      match st.doc with
+      | some d => (st, sigAnswerOf d.limits d.doc.file.bytes as now)
+      | none => (st, .error .noDocument "no document is open") := by
+  unfold answer
+  cases st.doc <;> rfl
 
 /-! ## The serve loop as an `App` program (task 17.2) -/
 

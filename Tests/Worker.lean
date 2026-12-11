@@ -4,6 +4,7 @@ import SafePdf.Shell.Worker.Serve
 import Tests.OptionalContent
 import Tests.Attachments
 import Tests.OpenSettings
+import SafePdf.Shell.Views.Signatures
 
 /-!
 # Document worker, end to end (tasks 12.2a, 12.2d)
@@ -97,6 +98,19 @@ executable (`.lake/build/bin/worker`, a default build target) through
   worker keeps serving; the client refuses an update frame above the cap, a cut or corrupted
   one, and a strict check above `requestCap`; a header above the cap is `tooLong` and the worker
   exits.
+* **Task 14.9, signature verification** (`signatures`): on the verdict fixtures
+  (`Tests/fixtures-sig-verify/`, with their root, another root, none and both), four golden matrix
+  files (`Tests/golden/sig/`) and sixteen adversarial files (`Tests/adversarial/sig-*`), the
+  worker's `verifySigs` answer equals the in-process `Api.verifySignatures` projected by
+  `WireVerdict.ofVerdict`, field for field (and `Serve.answer`'s); the summary, headline, notes,
+  field name and trailer texts of the wire form are the core's; `sig-isa-no-xref.pdf` and
+  `sig-br-trailing-junk.pdf` (no strict open) answer "not verified"; every summary kind, trailer
+  changes, unshown bytes, change lists, warnings, signer names, chain paths, claimed signing
+  times, flaw details and `/M` occur. Anchors beyond the limits are refused by the worker and by
+  `Session.verifySigs` (which otherwise gives the same verdicts and "not verified"); malformed
+  `verifySigs` frames are `malformed` and the worker keeps serving; the client refuses a verdict
+  frame above the cap, a cut one and a corrupted one; a header above the cap is `tooLong` and the
+  worker exits.
 -/
 
 namespace SafePdf.Tests.Worker
@@ -1381,6 +1395,266 @@ def saveCheckPreview (exe : System.FilePath) : IO Nat := do
   f := f + (← check s!"the worker exits 2 after it (got {code})" (code == some 2))
   return f
 
+/-! ## Task 14.9: signature verification through the worker -/
+
+/-- The time the signature fixtures are judged at (2026-12-05 12:00:00Z, as `Tests.Signatures`,
+`Tests.Adversarial` and the golden verdict files). -/
+def sigNow : Int := 1796472000
+
+/-- **The in-process answer** to `verifySigs anchors now` on `bytes`: `Api.verifySignatures`,
+each verdict projected by `WireVerdict.ofVerdict`, or "not verified" with its error's text
+(what `Serve.sigAnswerOf` must give, computed here without the worker's code). -/
+def localSigs (bytes : ByteArray) (anchors : List ByteArray) (limits : Limits := {}) : Response :=
+  match Api.verifySignatures bytes anchors (Core.Sig.X509.Time.ofUnix sigNow) limits with
+  | .ok vs => .sigVerdicts (vs.map Protocol.WireVerdict.ofVerdict)
+  | .error e => .sigNotVerified e.message
+
+/-- The fields of two wire verdicts that differ (by name), for failure messages. -/
+def verdictDiff (a b : Protocol.WireVerdict) : List String :=
+  [("fieldName", a.fieldName == b.fieldName), ("page", a.page == b.page),
+   ("subFilter", a.subFilter == b.subFilter), ("summary", decide (a.summary = b.summary)),
+   ("byteRange", a.byteRange == b.byteRange), ("coverage", a.coverage == b.coverage),
+   ("cms", a.cms == b.cms), ("digest", a.digest == b.digest),
+   ("signature", a.signature == b.signature), ("ess", a.ess == b.ess),
+   ("keyMatch", a.keyMatch == b.keyMatch), ("chain", a.chain == b.chain),
+   ("revocation", a.revocation == b.revocation), ("signingTime", a.signingTime == b.signingTime),
+   ("dictTime", a.dictTime == b.dictTime), ("signer", a.signer == b.signer),
+   ("signerName", a.signerName == b.signerName), ("warnings", a.warnings == b.warnings),
+   ("trailerChanges", a.trailerChanges == b.trailerChanges), ("trailing", a.trailing == b.trailing)]
+  |>.filterMap fun (n, ok) => if ok then none else some n
+
+/-- A description of a signature answer. -/
+def describeSigs : Response → String
+  | .sigVerdicts vs => s!"{vs.length} verdicts: {vs.map (·.summaryText)}"
+  | .sigNotVerified w => s!"not verified: {w}"
+  | r => describe (.ok r)
+
+/-- What the signature cases covered (every kind of verdict data, and "not verified"). -/
+structure SigSeen where
+  /-- Verdicts compared. -/
+  verdicts : Nat := 0
+  /-- Files without a verdict. -/
+  notVerified : Nat := 0
+  /-- Summary kinds seen (`Views.Signatures.summaryKind`). -/
+  kinds : List String := []
+  /-- A trailer change, unshown bytes, a change list, warnings, a display name, a chain path,
+  a claimed signing time, a flaw with detail, a `/M`. -/
+  trailer : Bool := false
+  unshown : Bool := false
+  changes : Bool := false
+  warnings : Bool := false
+  signerName : Bool := false
+  path : Bool := false
+  signingTime : Bool := false
+  flawDetail : Bool := false
+  dictTime : Bool := false
+
+/-- Records what a wire verdict carries. -/
+def SigSeen.add (s : SigSeen) (v : Protocol.WireVerdict) : SigSeen :=
+  let k := Shell.Views.Signatures.summaryKind v.summary
+  { s with
+    verdicts := s.verdicts + 1
+    kinds := if s.kinds.contains k then s.kinds else s.kinds ++ [k]
+    trailer := s.trailer || !v.trailerChanges.isEmpty
+    unshown := s.unshown || v.trailing != 0
+    changes := s.changes || (match v.coverage with | .ok _ _ (_ :: _) => true | _ => false)
+    warnings := s.warnings || !v.warnings.isEmpty
+    signerName := s.signerName || v.signerName.isSome
+    path := s.path || (match v.chain with | some c => c.path.length ≥ 2 | none => false)
+    signingTime := s.signingTime || v.signingTime.isSome
+    flawDetail := s.flawDetail || (match v.coverage with | .bad _ d => d != "" | _ => false)
+    dictTime := s.dictTime || v.dictTime.isSome }
+
+/-- **One signature case**: open `bytes` in the worker (repair allowed, as the viewers open),
+ask `verifySigs anchors sigNow` and compare with the in-process answer (`localSigs`) field for
+field, and with `Serve.answer`'s; the texts the shells show agree with the core's. -/
+def sigCase (c : Client) (name : String) (bytes : ByteArray) (anchors : List ByteArray)
+    (seen : SigSeen) : IO (Nat × SigSeen) := do
+  let mut f := 0
+  let mut seen := seen
+  match ← c.request (.openDoc bytes true) (some 60000) with
+  | .ok (.docInfo ..) => pure ()
+  | r => return (← check s!"{name}: opens in the worker ({describe r})" false, seen)
+  let t0 ← IO.monoMsNow
+  let r ← c.request (.verifySigs anchors sigNow) (some 60000)
+  let t1 ← IO.monoMsNow
+  let inProc := localSigs bytes anchors
+  let t2 ← IO.monoMsNow
+  let some d := (Api.openBytes bytes).toOption
+    | return (f + (← check s!"{name}: opens in process" false), seen)
+  let served := (Serve.answer { doc := some d } (.verifySigs anchors sigNow)).2
+  match r, inProc with
+  | .ok w@(.sigVerdicts ws), .sigVerdicts ls =>
+    f := f + (← check s!"{name}: as many verdicts as in process ({ws.length} vs {ls.length})"
+      (ws.length == ls.length))
+    for (a, b) in ws.zip ls do
+      let diff := verdictDiff a b
+      f := f + (← check s!"{name}: the worker's verdict equals the in-process one (differs: {diff})"
+        diff.isEmpty)
+    f := f + (← check s!"{name}: the answer equals the in-process answer" (w == inProc))
+    -- the texts the shells show: wire form = core
+    let some vs := (Api.verifySignatures bytes anchors (Core.Sig.X509.Time.ofUnix sigNow)).toOption
+      | return (f + (← check s!"{name}: in-process verdicts" false), seen)
+    for (a, v) in ws.zip vs do
+      f := f + (← check s!"{name}: summary, headline, notes, field, trailer texts as the core's"
+        (a.summaryText == v.summary.text && a.headline == v.headline && a.notes == v.notes &&
+         a.fieldText == Api.SigVerdict.fieldText v &&
+         a.trailerChanges.map (·.text) == v.trailerChanges.map (·.text) &&
+         a.notes.contains "revocation not checked" && a.revocation == .notChecked))
+      seen := seen.add a
+    IO.println s!"  worker sigs {name}: {ws.map (·.summaryText)} (worker {t1 - t0} ms, in process {t2 - t1} ms)"
+  | .ok w@(.sigNotVerified m), .sigNotVerified m' =>
+    f := f + (← check s!"{name}: not verified, as in process ({m} / {m'})" (w == inProc))
+    seen := { seen with notVerified := seen.notVerified + 1 }
+    IO.println s!"  worker sigs {name}: not verified: {m}"
+  | r, _ =>
+    f := f + (← check s!"{name}: the worker's answer ({describe r}) equals the in-process one ({describeSigs inProc})" false)
+  f := f + (← check s!"{name}: the answer equals Serve.answer's" (r.toOption == some served))
+  return (f, seen)
+
+/-- The signature files: the verdict fixtures (anchor `root.der`), a few golden matrix files
+(their `root.der`) and adversarial files (anchor `sig-root.der`), two of which do not open
+strictly ("not verified"). -/
+def sigFiles : IO (List (String × ByteArray × List ByteArray)) := do
+  let fx : System.FilePath := "Tests" / "fixtures-sig-verify"
+  let gd : System.FilePath := "Tests" / "golden" / "sig"
+  let ad : System.FilePath := "Tests" / "adversarial"
+  let fxRoot ← IO.FS.readBinFile (fx / "root.der")
+  let fxOther ← IO.FS.readBinFile (fx / "other-root.der")
+  let gdRoot ← IO.FS.readBinFile (gd / "root.der")
+  let adRoot ← IO.FS.readBinFile (ad / "sig-root.der")
+  let mut out := []
+  for n in ["annotated.pdf", "cades.pdf", "ecdsa.pdf", "expired.pdf", "noattr.pdf",
+      "rfc3161.pdf", "rsa.pdf", "sha1.pdf", "tampered.pdf", "x509-sha1.pdf"] do
+    out := out ++ [(s!"fixtures-sig-verify/{n}", ← IO.FS.readBinFile (fx / n), [fxRoot])]
+  out := out ++ [("fixtures-sig-verify/rsa.pdf, other anchor", ← IO.FS.readBinFile (fx / "rsa.pdf"),
+      [fxOther]),
+    ("fixtures-sig-verify/rsa.pdf, no anchor", ← IO.FS.readBinFile (fx / "rsa.pdf"), []),
+    ("fixtures-sig-verify/rsa.pdf, both anchors", ← IO.FS.readBinFile (fx / "rsa.pdf"),
+      [fxOther, fxRoot])]
+  for n in ["annotated.pdf", "p256-sha256-sha1.pdf", "rsa2048-pss-sha256-cades.pdf",
+      "rsa3072-pkcs1-sha512-cades.pdf"] do
+    out := out ++ [(s!"golden/sig/{n}", ← IO.FS.readBinFile (gd / n), [gdRoot])]
+  for n in ["sig-control.pdf", "sig-isa-new-page.pdf", "sig-isa-no-xref.pdf",
+      "sig-isa-stale-startxref.pdf", "sig-isa-detached-xref.pdf", "sig-shadow-root-swap.pdf",
+      "sig-shadow-hide-free.pdf", "sig-tamper-inplace.pdf", "sig-br-overlap.pdf",
+      "sig-br-inner-eof.pdf", "sig-br-trailing-junk.pdf", "sig-cert-expired.pdf",
+      "sig-cert-self-signed.pdf", "sig-key-swap.pdf", "sig-usf-contents-string.pdf",
+      "sig-attr-digest-alg.pdf"] do
+    out := out ++ [(s!"adversarial/{n}", ← IO.FS.readBinFile (ad / n), [adRoot])]
+  return out
+
+/-- **Task 14.9, `verifySigs`**: on the signature fixtures, golden matrix files and adversarial
+files, the worker's answer equals the in-process `Api.verifySignatures` projected by
+`WireVerdict.ofVerdict`, field for field (and `Serve.answer`'s); files that do not open strictly
+answer "not verified"; every kind of verdict data occurs. Before an open: `noDocument`. Anchors
+beyond the limits are refused by the worker and by the session helper; malformed `verifySigs`
+frames are `malformed` and the worker keeps serving; the client refuses a verdict frame above
+the cap, a cut one and a corrupted one; a header above the cap is `tooLong` and the worker
+exits. The session helper (`Session.verifySigs`) gives the same verdicts. -/
+def signatures (exe : System.FilePath) : IO Nat := do
+  let mut f := 0
+  let limits := Limits.default
+  let c ← spawn exe limits
+  f := f + (← check "verifySigs before open is noDocument"
+    (isErr .noDocument (← c.request (.verifySigs [] sigNow) (some 5000))))
+  let files ← sigFiles
+  let mut seen : SigSeen := {}
+  for (name, bytes, anchors) in files do
+    let (g, s) ← sigCase c name bytes anchors seen
+    f := f + g
+    seen := s
+  IO.println s!"  worker sigs: {files.length} files, {seen.verdicts} verdicts, {seen.notVerified} not verified; summaries {seen.kinds}"
+  f := f + (← check "two files are not verified (sig-isa-no-xref, sig-br-trailing-junk)"
+    (seen.notVerified == 2))
+  f := f + (← check s!"every summary kind occurs ({seen.kinds})"
+    (["validWhole", "validChanged", "validTrailer", "validUnshown", "invalid", "notTrusted",
+      "unsupported"].all seen.kinds.contains))
+  f := f + (← check "trailer changes, unshown bytes, change lists, warnings, signer names, paths, signing times, flaw details and /M all occur"
+    (seen.trailer && seen.unshown && seen.changes && seen.warnings && seen.signerName &&
+     seen.path && seen.signingTime && seen.flawDetail && seen.dictTime))
+  -- Anchors beyond the limits: refused by the worker (its limits) before any is parsed.
+  let rsa ← IO.FS.readBinFile ("Tests" / "fixtures-sig-verify" / "rsa.pdf")
+  let root ← IO.FS.readBinFile ("Tests" / "fixtures-sig-verify" / "root.der")
+  let small : Limits := { limits with maxSigAnchors := 2, maxSigAnchorBytes := 3 * root.size }
+  let cs ← spawn exe small
+  discard <| cs.request (.openDoc rsa true) (some 30000)
+  match ← cs.request (.verifySigs [root, root, root] sigNow) (some 30000) with
+  | .ok (.error .pageFailed m) =>
+    f := f + (← check s!"three anchors over a limit of two are refused ({m})"
+      (m == Protocol.anchorsRefusal small [root, root, root]))
+  | r => f := f + (← check s!"three anchors over a limit of two ({describe r})" false)
+  let big : ByteArray := root ++ ByteArray.mk (Array.replicate (2 * root.size + 1) 0)
+  match ← cs.request (.verifySigs [big] sigNow) (some 30000) with
+  | .ok (.error .pageFailed _) => pure ()
+  | r => f := f + (← check s!"anchors over the byte limit are refused ({describe r})" false)
+  match ← cs.request (.verifySigs [root, root] sigNow) (some 30000) with
+  | .ok r@(.sigVerdicts _) =>
+    f := f + (← check "two anchors within the limits are answered as in process"
+      (r == localSigs rsa [root, root] small))
+  | r => f := f + (← check s!"two anchors within the limits ({describe r})" false)
+  cs.close
+  -- Malformed verifySigs frames: refused, the worker keeps serving.
+  let payloads : List (String × ByteArray) :=
+    [("verifySigs without fields", ⟨#[16]⟩),
+     ("verifySigs with an anchor count above the bytes left", ⟨#[16, 100]⟩),
+     ("verifySigs cut inside an anchor", (Protocol.request.enc (.verifySigs [root] 5)).extract 0 20),
+     ("verifySigs without its time", (Protocol.request.enc (.verifySigs [] 5)).extract 0 2),
+     ("verifySigs with a trailing byte", (Protocol.request.enc (.verifySigs [] 5)).push 0),
+     ("tag 17", ⟨#[17]⟩)]
+  for (what, p) in payloads do
+    discard <| c.sendRaw (Protocol.header p.size ++ p)
+    let r ← c.awaitResponse (some 5000)
+    f := f + (← check s!"{what} → malformed ({describe r})" (isErr .malformed r))
+  discard <| c.request (.openDoc rsa true) (some 30000)
+  match ← c.request (.verifySigs [root] sigNow) (some 30000) with
+  | .ok (.sigVerdicts [_]) => pure ()
+  | r => f := f + (← check s!"still verifying after malformed frames ({describe r})" false)
+  -- The client side: a verdict frame above the cap, a cut one, a corrupted one.
+  let ans := localSigs rsa [root]
+  let frame := Protocol.encodeFrame Protocol.response ans
+  IO.println s!"  worker sigs: the answer for rsa.pdf is {frame.size} bytes"
+  f := f + (← check "a verdict frame above the cap is refused (tooLong)"
+    (match Protocol.decodeFrame Protocol.response 64 frame 0 with
+     | .error (.tooLong _ 64) => true | _ => false))
+  f := f + (← check "a cut verdict frame is incomplete"
+    (match Protocol.decodeFrame Protocol.response (Protocol.responseCap limits)
+        (frame.extract 0 (frame.size - 1)) 0 with | .incomplete => true | _ => false))
+  let body := Protocol.response.enc ans
+  f := f + (← check "a verdict answer with a trailing byte is refused"
+    (match Protocol.decodeBody Protocol.response (body.push 0) with | .error _ => true | .ok _ => false))
+  f := f + (← check "a verdict answer with a corrupted summary tag is refused"
+    (match Protocol.decodeBody Protocol.response (body.set! 2 0) with
+     | .error _ => true | .ok _ => false))
+  let nv := Protocol.response.enc (.sigNotVerified "x")
+  f := f + (← check "a 'not verified' answer with bad UTF-8 is refused"
+    (match Protocol.decodeBody Protocol.response (nv.set! 2 0xC3) with
+     | .error _ => true | .ok _ => false))
+  -- The session helper: the same verdicts, "not verified", and anchors refused without sending.
+  let ses ← Session.start { exe, limits }
+  ses.setDoc (some (1, rsa, true))
+  match ← ses.verifySigs 1 [root] sigNow with
+  | .verdicts vs => f := f + (← check "Session.verifySigs gives the in-process verdicts"
+      (Response.sigVerdicts vs == ans))
+  | .notVerified w | .failed w => f := f + (← check s!"Session.verifySigs on rsa.pdf ({w})" false)
+  let junk ← IO.FS.readBinFile ("Tests" / "adversarial" / "sig-br-trailing-junk.pdf")
+  ses.setDoc (some (2, junk, true))
+  match ← ses.verifySigs 2 [root] sigNow with
+  | .notVerified _ => pure ()
+  | .verdicts _ | .failed _ => f := f + (← check "Session.verifySigs: sig-br-trailing-junk is not verified" false)
+  match ← ses.verifySigs 2 (List.replicate (limits.maxSigAnchors + 1) .empty) sigNow with
+  | .failed w => f := f + (← check s!"Session.verifySigs refuses too many anchors ({w})"
+      (w == Protocol.anchorsRefusal limits (List.replicate (limits.maxSigAnchors + 1) .empty)))
+  | _ => f := f + (← check "Session.verifySigs refuses too many anchors" false)
+  ses.shutdown
+  -- A header above the cap: tooLong, and the worker exits.
+  discard <| c.sendRaw (Protocol.header (Protocol.requestCap limits + 1))
+  let r ← c.awaitResponse (some 5000)
+  f := f + (← check s!"a verifySigs header above the cap → tooLong ({describe r})" (isErr .tooLong r))
+  let code ← c.waitExit
+  f := f + (← check s!"the worker exits 2 after it (got {code})" (code == some 2))
+  return f
+
 /-- Run the suite. -/
 def run : IO Nat := do
   let some exe ← workerExe
@@ -1397,6 +1671,7 @@ def run : IO Nat := do
   f := f + (← factsAttachments exe)
   f := f + (← foreignCap exe)
   f := f + (← saveCheckPreview exe)
+  f := f + (← signatures exe)
   return f
 
 end SafePdf.Tests.Worker

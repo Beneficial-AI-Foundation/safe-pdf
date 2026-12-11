@@ -21,14 +21,16 @@ every message of the result). A decoded frame ends inside the buffer.
 Inputs: encodings of random messages (every response and request constructor, listed
 explicitly in `gResponse` and `gRequest`: since tasks 13.13a/13.13b also the document facts with
 every kind of fact, attachments, marks stores, Save updates with id lists, strict-check results
-and previews; strings with non-ASCII text, rationals, large natural numbers, nested lists,
+and previews; since task 14.9 signature verdicts with every summary and status (`gVerdicts`),
+"not verified" answers and `verifySigs` requests with anchors; strings with non-ASCII text, rationals, large natural numbers, nested lists,
 images), framed or not,
 concatenated frames, mutated, or random bytes. With `--long`, messages with `10^3 ..` list
 items or pixels up to `--long-bytes` (text with many glyphs, selection indexes, outlines, link
 lists, images, a document to open), mutated or not. Nested lists share that budget (`gMarks`:
 `count` marks with lists of about `n / count` items), so a message holds `O(n)` items, never
 `n^2` (task 13.c3: the `checked` response once drew `n` marks of about `n` points each, and the
-fuzz process grew past 13 GB while generating it).
+fuzz process grew past 13 GB while generating it); so do a verdict answer's verdicts
+(`gVerdicts`) and a request's anchors.
 
 **Memory**: `maxRssMiB := 1024` — the fuzzer fails the run (exit 3) when the process grows more
 than 1 GiB while this target runs (`Tests/Fuzz/Main.lean`, `watchMemory`); the long profile peaks
@@ -282,9 +284,97 @@ def gFacts (g : Rng) (n : Nat) : DocFacts × Rng :=
      protection := { methods, sig := match sk with | 0 => .unsigned | 1 => .signed | _ => .certified sp }
      saved, marks }, g)
 
+/-! ### Task 14.9: signature verdicts
+
+A verdict holds four lists (changes, chain path, warnings, trailer changes); a `sigVerdicts`
+answer of `count` verdicts gives each lists of about `n / count` items (`gVerdicts`), so the
+answer holds `O(n)` items, never `n^2` (the shared-budget rule of task 13.c3). -/
+
+/-- A random reason text, sometimes empty. -/
+def gWhy (g : Rng) : String × Rng := gStr g
+
+/-- A random verdict with lists of about `n` items each. -/
+def gVerdict (g : Rng) (n : Nat) : WireVerdict × Rng :=
+  let (field, g) := gOpt (fun g => let (s, g) := gStr g; (s.toUTF8, g)) g
+  let (page, g) := gOpt gNatV g
+  let (sf, g) := gOpt gStr g
+  let (w, g) := gWhy g
+  let (k, g) := g.below 7
+  let (m, g) := gNatV g
+  let (keys, g) := gList (fun g => g.pick #[Core.Sig.Coverage.TrailerKey.root, .encrypt, .info] .root)
+    g (n % 4)
+  let (cst, g) := g.pick #[Core.Sig.X509.ChainStatus.trusted, .untrusted, .expired, .incomplete,
+    .unsupported] .trusted
+  let (cso, g) := g.oneIn 3
+  let summary : Core.Sig.Verify.Summary := match k with
+    | 0 => .validWhole | 1 => .validChanged m | 2 => .validTrailer keys m | 3 => .validUnshown m
+    | 4 => .invalid w | 5 => .notTrusted (if cso then none else some cst) w | _ => .unsupported w
+  let (rk, g) := g.oneIn 3
+  let (a, g) := gNatV g; let (b, g) := gNatV g; let (c, g) := gNatV g
+  let (tag, g) := g.pick #["overlap", "prefix-not-strict", "gap-not-contents", ""] ""
+  let byteRange : WireRange := if rk then .bad tag w else .ok a b c
+  let (ck, g) := g.below 3
+  let (changes, g) := gList (fun g =>
+    let (o, g) := gNatV g
+    let (x, g) := g.pick #[Core.Sig.Coverage.ChangeKind.added, .changed, .freed] .added
+    ((o, x), g)) g n
+  let coverage : WireCoverage := match ck with
+    | 0 => .ok a b changes | 1 => .bad tag w | _ => .notChecked
+  let (ks, g) := g.below 5
+  let cms : Core.Sig.Verify.CmsStatus := match ks with
+    | 0 => .ok | 1 => .invalid w | 2 => .unsupported w | _ => .notChecked
+  let digest : Core.Sig.Verify.DigestStatus := match ks with
+    | 0 => .ok | 1 => .inSignature | 2 => .mismatch | 3 => .unsupported w | _ => .notChecked
+  let signature : Core.Sig.Verify.SignatureStatus := match ks with
+    | 0 => .ok | 1 => .invalid w | 2 => .unsupported w | _ => .notChecked
+  let ess : Core.Sig.Cms.EssCheck := match ks with
+    | 0 => .absent | 1 => .ok | 2 => .mismatch w | _ => .unsupported w
+  let keyMatch : Core.Sig.Verify.KeyMatch := match ks with
+    | 0 => .same | 1 => .different | _ => .unknown w
+  let (chain, g) := gOpt (fun g =>
+    let (r, g) := gStr g
+    let (path, g) := gList gStr g n
+    ((⟨cst, r, path⟩ : WireChain), g)) g
+  let (st, g) := gOpt (fun g => let (gen, g) := g.oneIn 2; let (t, g) := gStr g
+    ((⟨gen, t⟩ : Core.Sig.Cms.SigningTime), g)) g
+  let (dt, g) := gOpt (fun g => g.bytes (n % 24)) g
+  let (signer, g) := gOpt gStr g
+  let (name, g) := gOpt gStr g
+  let (warnings, g) := gList (fun g =>
+    let (k, g) := g.below 3; let (i, g) := gNatV g; let (b, g) := gNatV g
+    ((match k with | 0 => .sha1Digest | 1 => .sha1Certificate i | _ => .weakRsaKey i b :
+      Core.Sig.Verify.Warning), g)) g n
+  let (trailer, g) := gList (fun g =>
+    let (key, g) := g.pick #[Core.Sig.Coverage.TrailerKey.root, .encrypt, .info] .info
+    let (a, g) := gStr g; let (b, g) := gStr g
+    ((⟨key, a, b⟩ : WireTrailerChange), g)) g (n % 4)
+  let (trailing, g) := gNatV g
+  ({ fieldName := field, page, subFilter := sf, summary, byteRange, coverage, cms, digest,
+     signature, ess, keyMatch, chain, revocation := .notChecked, signingTime := st,
+     dictTime := dt, signer, signerName := name, warnings, trailerChanges := trailer,
+     trailing }, g)
+
+/-- `count` random verdicts sharing a budget of about `n` items: each verdict's lists hold about
+`n / count` items. -/
+def gVerdicts (g : Rng) (n count : Nat) : List WireVerdict × Rng :=
+  gList (gVerdict · (n / max 1 count)) g count
+
+/-- The list items of a verdict: changes, chain path, warnings, trailer changes. -/
+def verdictItems (v : WireVerdict) : Nat :=
+  (match v.coverage with | .ok _ _ ch => ch.length | _ => 0) +
+  (match v.chain with | some c => c.path.length | none => 0) + v.warnings.length +
+  v.trailerChanges.length
+
+-- Task 14.9: verdicts drawn with `gVerdicts` stay within their shared budget (at most three lists
+-- of `b` items and three trailer changes per verdict, for a budget `b`).
+#guard [(2003, 2003), (2003, 3), (2003, 1), (7, 50)].all fun (n, c) =>
+  (List.range 6).all fun s =>
+    let (vs, _) := gVerdicts ⟨s.toUInt64 * 7919 + 1⟩ n c
+    vs.length == c && vs.foldl (· + verdictItems ·) 0 ≤ 3 * n + 3 * c
+
 /-- A random response with lists of about `n` items. -/
 def gResponse (g : Rng) (n : Nat) : Response × Rng :=
-  let (k, g) := g.below 15
+  let (k, g) := g.below 17
   match k with
   | 0 => let (p, g) := gNat g; let (a, g) := g.oneIn 2; let (b, g) := g.oneIn 2; (.docInfo p a b, g)
   | 1 =>
@@ -331,6 +421,12 @@ def gResponse (g : Rng) (n : Nat) : Response × Rng :=
     let (ms, g) := gMarks g n (if few then n % 4 + 1 else n)
     (.checked ms, g)
   | 14 => let (u, g) := gOpt (fun g => g.bytes (n * 16)) g; (.preview u, g)
+  | 15 =>
+    -- many small verdicts or a few large ones, about `n` items in all (task 14.9)
+    let (few, g) := g.oneIn 2
+    let (vs, g) := gVerdicts g n (if few then n % 4 + 1 else n)
+    (.sigVerdicts vs, g)
+  | 16 => let (w, g) := gStr g; (.sigNotVerified w, g)
   | _ =>
     let (xs, g) := gList (fun g =>
       let (b, g) := gBox g
@@ -350,7 +446,7 @@ def gResponse (g : Rng) (n : Nat) : Response × Rng :=
 
 /-- A random request (a document of about `n` bytes to open). -/
 def gRequest (g : Rng) (n : Nat) : Request × Rng :=
-  let (k, g) := g.below 15
+  let (k, g) := g.below 16
   let (p, g) := gNat g
   let oc : Core.Doc.OptionalContent.State := { known := [(1, 0), (2, 0)], off := [(2, 0)] }
   match k with
@@ -374,7 +470,14 @@ def gRequest (g : Rng) (n : Nat) : Request × Rng :=
     let (b, g) := g.bytes n; let (s, g) := gStore g (n % 16)
     let (w, g) := gIds g (n % 16); let (x, g) := gIds g (n % 16)
     (.strictCheck b s w x, g)
-  | _ => let (s, g) := gStore g (n % 16); let (d, g) := gStr g; (.preview s d, g)
+  | 14 => let (s, g) := gStore g (n % 16); let (d, g) := gStr g; (.preview s d, g)
+  | _ =>
+    -- task 14.9: anchors sharing a budget of about `n` bytes
+    let (count, g) := g.below (n % 9 + 1)
+    let (as, g) := gList (fun g => g.bytes (n / max 1 count)) g count
+    let (t, g) := gNat g
+    let (neg, g) := g.oneIn 2
+    (.verifySigs as (if neg then -(t : Int) else t), g)
 
 /-! ## Entry points -/
 
