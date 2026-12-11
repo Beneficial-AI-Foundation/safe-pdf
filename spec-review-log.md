@@ -84,3 +84,47 @@ not added. Closing the gap needs, for each byte filter, that lowering the output
 changes a successful result; no such lemma exists.
 
 **Not changed:** theorem statements, `scripts/axioms.lean`, `Plan.md`, `progress.md`.
+
+## Group 3: the save theorems (2026-12-11)
+
+`c7`, `writeAnnots_value`, `c7Update`, and the gap "the rewritten page dictionary is
+unconstrained".
+
+**Review verdict:** `c7` CHANGE LEAN SPEC (nothing says the planned object is the page at the
+index); `writeAnnots_value` ACCEPT WITH MINOR CHANGES (the `EncKept` hypothesis is unused);
+`c7Update` ACCEPT WITH MINOR CHANGES (the Lean proves more than the row says). Gap, rated most
+damaging: a writer that dropped `/Contents` from each rewritten page would satisfy all three.
+
+**Assessment:** all four accepted. The code is right (`PagePlan.newDict` is `setKey` on the
+old dictionary); only the headline statements were missing. Two points beyond the review:
+`c7Update` had the same page-index hole as `c7`; and the viewer's Save always calls the
+general writer (`writeUpdate`, through `Annots.writeEdits`), never `writeAnnots`, so `c7` and
+`writeAnnots_value` describe an entry point the viewer does not use.
+
+**Decision (human):** add the proofs.
+
+**Fixes:**
+
+* New theorem `Spec.Write.writeUpdate_page_kept` (`SafePdf/Spec/Write.lean`): each planned
+  page is the page of the document at its index, and its dictionary on the strictly re-opened
+  result agrees with the original on every key except `/Annots`. Proved from
+  `writeUpdate_annots`, `planUpdate_page` and `newDict_lookup_ne`. Listed in
+  `scripts/axioms.lean`; the three standard axioms only.
+* `c7` and `c7Update`: the per-page clause gains
+  `∃ pg, doc.pages[pp.index]? = some pg ∧ pg.num = pp.num ∧ pg.gen = pp.gen` (from
+  `plan_page`, `planUpdate_page`). Docstrings updated. Nothing else used either theorem.
+* `specs.csv`: the `c7` and `c7Update` rows say the rewritten object is the page at that
+  position; the `c7Update` row lists what the Lean also proves and says it is the writer the
+  viewer calls; the `c7` row says it describes the add-only case. New row
+  `writeUpdate_page_kept`. The `writeAnnots_value` row is replaced by `c7Value'` (the viewer's
+  writer, no `EncKept`), which states its remaining condition and that the condition is proved
+  only for the unbudgeted open (group 2). The file now has 41 theorem rows.
+* `docs/safety.md`, C7 row: names `writeUpdate_page_kept` and says `c7Update` is the viewer's
+  writer.
+
+**Checks:** `lake build` (565 jobs) and `scripts/check-hygiene.sh` pass (axioms OK, 1250
+checked). Test suites not run, by agreement: no running code changed.
+
+**Left open:** the hypothesis `Open.openFile limits doc.file.bytes = .ok doc.file` of the
+value-level theorems is proved for `Doc.openDoc` (`openFile_self`), not for the budgeted open
+the viewer uses. Same gap as group 2.
