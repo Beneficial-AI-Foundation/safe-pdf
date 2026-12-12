@@ -26,7 +26,8 @@ modelled on PDF.js:
   1/64 px/pt, `View.stepInZ`/`stepOutZ`, zoom anchored at the pointer or window centre —
   C2's `View.reanchor`), the view modes (single / continuous / facing / continuous-facing,
   odd/even spreads), page-at-a-time wheel rules, rotation, back/forward history, document
-  open settings (9.r8: every open starts afresh), the 10 Mpx per-page cap (12.3b/c), the
+  open settings (9.r8: every open starts afresh), deep zoom by tiles (16.13: pages above the
+  10 Mpx per-page cap are tiled at the real zoom), the
   budgets and ceilings (12.3), page labels, external-link confirmation.
 * **Selection and marks**: whole-text selection bands (`Select.selBands`), the selection
   bubble, the Highlight pop-over and its five colours, notes with `Marks.noteAnchor`'s
@@ -61,10 +62,10 @@ simply looks pre-glass there.
 | Sidebar (Tk frame, 9.r9 panels) | `NSSplitViewController` with a sidebar item — glass/vibrancy material automatic; a segmented control (SF Symbols) switches thumbnails / outline / attachments / layers; `NSCollectionView` thumbnails, `NSOutlineView` outline; ⌃⌘S and the toolbar toggle animate it |
 | Canvas + scroll bars, Tcl-emulated momentum | `NSScrollView`: native momentum, rubber-banding, responsive scrolling, overlay scrollers; **live magnification** during pinch (bitmap scales in the gesture, sharp re-render at gesture end); the content scrolls edge-to-edge under the toolbar with the 26 **scroll-edge effect** |
 | Blurry-then-sharp swap after zoom | the sharp image **cross-fades** over the scaled one (short `CALayer` transition) — the swap stops being visible |
-| Status line (bottom strip) | no status bar (modern apps have none): page/zoom live in the subtitle; render notes, open-settings notes, "zoom limited to 10 Mpx", errors appear as a **transient glass pill** overlay (bottom centre, fades out); persistent flags (`repaired`, encryption) as a small titlebar accessory; the full-screen identity line stays as its own overlay (12.5 requires it) |
+| Status line (bottom strip) | no status bar (modern apps have none): page/zoom live in the subtitle; render notes, open-settings notes, errors appear (the "zoom limited to 10 Mpx" note is gone since 16.13: deep zoom is tiled) as a **transient glass pill** overlay (bottom centre, fades out); persistent flags (`repaired`, encryption) as a small titlebar accessory; the full-screen identity line stays as its own overlay (12.5 requires it) |
 | Selection fill `#3874f2` at 35 % | the user's **accent colour** at 35 % over the same `Select.selBands` geometry (falls back to the Tk blue for the default accent); I-beam/hand/crosshair via `NSCursor` from `Toolbar.cursorFor` |
 | Selection bubble (Tk window) | a floating glass bar (`NSGlassEffectView`, `NSVisualEffectView` before 26) with SF Symbol buttons; same contents and rules |
-| Highlight pop-over, note popup | `NSPopover` anchored to the button / the mark; ⌘Return / Escape / ⌘. as today |
+| Highlight pop-over, note popup | `NSPopover` anchored to the button / the mark; the note editor's modes as Tk since Phase 16 (read-only first, Return saves, ⌘Return newline, Escape / ⌘. discard or close; below) |
 | Right-click menu | `NSMenu` context menu, same items |
 | Menubar built from `Menu.lean` | real `NSMenu` menubar **built from the same exported table** (labels, key equivalents, enabled rules); a proper application menu (About SafePDF, Hide, Quit); File/Edit/View/Go plus the standard Window and Help menus |
 | Dialogs (Tk message boxes, file dialogs) | `NSOpenPanel`/`NSSavePanel` (UTType `pdf`), `NSAlert` as **document-modal sheets** (Save / Don't Save / Cancel, external link, first overwrite) |
@@ -115,8 +116,89 @@ only widgets and events.** The spike's six open questions, answered:
    the C header imports through a module map; no Xcode project — `macos/build.sh` grows a
    Swift compile step). The spike's `main.m` is replaced, not extended.
 
-Save stays in the GUI process (as in Tk since 12.2c): the GUI holds the document bytes, the
-exported `Save` logic plans the incremental update, native panels and file I/O write it.
+Save's file I/O stays in the GUI process (as in Tk since 12.2c): the GUI holds the document
+bytes, native panels and file I/O write the file. Since task 13.15 the document work behind
+it runs in workers (next section).
+
+### Opening and saving through the worker (task 13.15; the 13.12 Decision)
+
+**One parse per open, in the worker.** The app process no longer parses the document
+(`docs/safety.md` §2.4). Until 13.15 it called `Api.openBytes` three times per open on the
+main thread (`Ffi.V2.openBytes`, `FfiMarks.create`, the worker) and a fourth time per saved-mark
+preview (`MarksPreview.swift`).
+
+* **Open** (`Ffi.V2.openBytes`): the capped read, then the document's session gets the bytes;
+  the open asks the worker for `info` (page count, repaired, encrypted) and `docFacts` (per page
+  the CropBox and `/Rotate` as the shells lay them out and the label; open settings; layers;
+  attachments; protection; the saved-marks scan) and waits for both, each within the deadline —
+  a stalled worker fails the open with "the document took too long (no answer within … s; its
+  worker was stopped)", a document that does not open with the worker's message. Every
+  synchronous accessor of `safepdf_core.h` (page count, sizes, geometry, flags, open settings,
+  thumbnails, the layers toggle) answers from these facts; labels, the attachments list and the
+  layers panel are delivered asynchronously from them (the C API kept its shape); an
+  attachment's bytes come from the worker's `attachment i`.
+* **Marks** (`FfiMarks.createDoc`, `safepdf_marks_create_doc`): the store is made from the open
+  document — its saved marks are the facts' `Save.readMarks`, page count and page boxes the
+  facts' — and keeps a reference to it. `safepdf_marks_create(bytes)` remains for tests and tools
+  (it opens the bytes through a worker of its own).
+* **Save** (`FfiMarks.saveBuild`, `safepdf_marks_save_build`): the document's worker answers
+  `saveBuild store date ivSeed` (the GUI's date and `2 · Save.seedSize` random bytes) with the
+  update only; the app appends it to the bytes it read (C7 by construction); a **fresh** worker
+  runs `strictCheck` on `bytes ++ update` (strict reopen, read-back of every mark); then the
+  existing atomic write and the reopen. A certified document's refusal keeps its own error code
+  (`Save.refusal` of the facts' protection). Each wait is bounded by the deadline.
+* **Preview** (`FfiMarks.preview`, `safepdf_marks_preview`): the document's worker answers
+  `preview store date` with the update; `MarksPreview.swift` opens `bytes ++ update` with
+  `safepdf_doc_open_bytes` — a **second session** (another worker), not an in-process parse.
+* **XFDF** import and export: page count and page boxes from the facts; the XFDF bytes are
+  parsed and written in the app (the 13.12 exception, under `Xfdf.Limits`), the PDF never.
+* **What is left in the app process**: the capped read and the bytes it read, the
+  `bytes ++ update` append, the disk-state compare and the atomic rename, the IV seed, XFDF,
+  layout arithmetic on worker-supplied numbers — and the **test-only** `safepdf_test_render_sync`
+  (`V2.testRender`, called by `macos/tests/core_test.c` alone), which still parses the bytes in
+  process to compare the worker's pixels with the same renderer. 13.16's reach guard must list it
+  as a test export or move it out of the app library.
+
+**Threads (what is still on the main thread).** The Lean and C sides never require the main
+thread: every call above blocks only the thread that makes it (bounded by the deadline), save
+and preview work on a snapshot of the store taken under its lock and run without it, and
+`safepdf_doc_open_file_async` (new in 13.15) runs an open on a global queue and calls back on
+the caller's. Until 13.49 the Swift app called the blocking open and Save from `@MainActor`
+code, so a stalled worker froze the window for up to the deadline (20 s per request; Save waits
+for two workers). The change below was specified by 13.15 (which could not compile Swift on
+its Linux machine).
+
+**Status (task 13.49, made; verified by the `macos` CI job's build, self-test and
+`scripts/macos-smoke.sh` cases "13.15 stalled …" and "13.49 async open/save", not on Linux):**
+items 1–3 are in the code. `Document.open(_:done:)` wraps `safepdf_doc_open_file_async`
+(`OpenTicket`, the callback on the main queue builds `Document(handle:url:)`); the window keeps
+its document while an open runs (subtitle "opening NAME…"), drops a superseded result by an
+open counter (also on close), and shows errors as before (a hook for the headless session).
+`SaveController.build(_:prefix:done:)` runs the build on its own serial queue (`BuildTicket`,
+the seed in a buffer the build zeroes and frees) and drops the built bytes when the store
+changed meanwhile ("the marks changed while the save was being prepared; nothing was written").
+`SaveController.busy` covers a Save or Save As… from the command to the reopen: Open, Save,
+Save As… and XFDF are disabled meanwhile (`Commands.waitForWorker`), and the unsaved-marks
+question (close, quit, opening another file) answers no with "… cancelled: a save is in
+progress". What stays on the main thread: the disk-state checks, the atomic write and the
+reopen's layout, as specified.
+
+1. `DocumentWindowController.load(_:keep:)` (`macos/App/DocumentWindowController.swift`): open
+   with `safepdf_doc_open_file_async(url.path, nil, DispatchQueue.main, cb, ctx)` and build the
+   `Document` from the delivered handle (a new `Document.init(handle:url:)` that reads the
+   synchronous accessors, all answered from the facts); show a busy state meanwhile and drop a
+   result superseded by a newer open. `reopenAfterSave(_:keep:) -> Bool` becomes
+   `reopenAfterSave(_:keep:done:)`; `SaveController.afterWrite` and `SelfTestSave`'s host follow.
+   `Document.init(url:)` stays for the self-tests (`SelfTest*.swift`, `SmokeSession.openError`).
+2. `SaveController.build(_:prefix:) -> BuiltSave?` (`macos/App/SaveController.swift`): run
+   `safepdf_marks_save_build` on a background queue (as `MarksPreview.update` runs the preview:
+   `safepdf_marks_retain`, `safepdf_thread_enter`, pointers as bit patterns, the result back on
+   the main queue) and continue `overwriteInto` and `saveTo` (which becomes `saveTo(_:done:)`)
+   in the completion; keep the disk-state checks and `writeAtomic` on the main thread after it.
+   The self-tests that read `result` right after `saver.save { result = $0 }`
+   (`SelfTestSave.swift`) must wait for the completion (pump the run loop until it is set).
+3. Then turn `scripts/macos-smoke.sh`'s 13.15 cases into heartbeat checks (the window keeps
+   handling events while the stalled open or save runs), as the Tk smoke's 12.2c case does.
 
 **Files Touched** (task 17.8, Plan.md §6 "Phase 17 — Capability theorems"; ledger Decisions
 17.1 §9). Since the Swift shell does the file I/O, the list of files the app touched is kept by
@@ -198,6 +280,35 @@ distance; immediate with "Reduce motion").
   mode, as 10.16 established for Tk); the viewer corpus session re-run natively.
 * **11.6 — Feel pass with the human** (§5's checklist); fix what feels off; record the
   verdict in the ledger.
+
+Phase 16 (notes UX, issue #32; task 16.5, Decisions 16.1 and 16.4/16.5), the same behaviour as
+the Tk viewer through the C API:
+
+* **The icon**: the rounded sticky note of 16.1(b), 14 × 14 page units (a rounded square in the
+  note's colour, the upper-right corner folded, outlined `#3b3b44`, two text lines). `NoteIcon`
+  draws it from the path texts of `safepdf_marks_note_glyph` (`Core.Write.Annots.noteGlyph`, the
+  one geometry of the saved appearance and the Tk icon), scaled with the zoom.
+* **The drag**: a press on a note's icon box seals the history; past
+  `TextController.clickSlop` the icon follows the pointer (a note on text keeps its dashed quads,
+  a dashed leader line runs from the first quad to the icon); the release moves the note by the
+  distance dragged (`safepdf_marks_move_note`: a point note its point, a note on text — a
+  highlight's comment too — only its icon), one undo step, status "note moved (⌘Z puts it
+  back)". Less movement is a click: the editor opens read-only. Save writes the moved icon box as
+  a note's `/Rect` and, for a highlight's comment, as its popup's `/Rect`
+  (`docs/deviations-from-spec.md` D-004).
+* **The editor's modes** (`safepdf_marks_note_event`, the mode kept in the store): an
+  `NSPopover` that opens read-only (Edit, Delete); a just-created note opens in edit (Save,
+  Cancel). Double click in the text or Edit → edit; in edit Return or Save saves and goes back
+  to read-only (the popover stays), ⌘Return inserts a newline, Escape / ⌘. / Cancel discard the
+  edits; read-only, Escape closes. A click away (the popover's transient close) saves an edit
+  and closes; a note left blank is deleted.
+* **The icon's double click** (task 16.c2, as Tk's `selectWord` and `keepNote`): a press on the
+  icon of the note being shown — to drag it, or the second press of a double click — is no
+  click-away: the popover's transient dismissal asks its delegate (`popoverShouldClose`), which
+  keeps it open when `MarksController.keepsNote` finds the open note's icon under the press
+  (`NSApp.currentEvent`, a left mouse down in the page view's window). A press with
+  `clickCount >= 2` on a note's icon opens the note if it is not open and sends the mode
+  machine's double-click event: the note is in edit and the popover takes the keys again.
 
 ## 5. Acceptance
 

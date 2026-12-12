@@ -199,12 +199,14 @@ def smokeThumbPerf (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run ["destroy", "."]
 
 /-- Task 12.3b: the live photos without a reservation plus the reservations without a live
-photo (expected 0): page photos with an image and kept thumbnails against `photoTix`, and
-each reservation against its Tk image's present size (`Budget.photoBytes`). -/
+photo (expected 0): page photos with an image, tile photos (task 16.12) and kept thumbnails
+against `photoTix`, and each reservation against its Tk image's present size
+(`Budget.photoBytes`). -/
 def photoMismatch (st : IO.Ref State) : IO Nat := do
   let s ← st.get
   let live := (s.photos.toList.filterMap fun (p, r) => match r with
-    | .ok _ => some (photoOf p) | .error _ => none) ++ s.thHave.map thumbPhoto
+    | .ok _ => some (photoOf p) | .error _ => none) ++ s.thHave.map thumbPhoto ++
+    (s.tiles.toList.filter (·.res.toBool)).map (tilePhoto ·.key)
   let mut bad := (live.filter fun n => !s.photoTix.any (·.1 == n)).length
   for (n, t) in s.photoTix do
     if !live.contains n then bad := bad + 1; continue
@@ -222,7 +224,7 @@ one work allowance), the thumbnails panel scrolled on, two page changes and zoom
 — each
 step followed by 250 ms of the event loop, so renders, thumbnails and text requests overlap.
 Task 12.3b adds the deep zoom phase: 600 % and then 800 %, each scrolled through the whole
-document in 12 steps of 400 ms (the zoom is limited to `Budget.Ceilings.pagePixels` per page;
+document in 12 steps of 400 ms (task 16.12: the pages are tiled there, no longer zoom-limited;
 the resident memory after each step is logged). Then waits for everything in flight and writes
 `interleave.txt`: the pool's peak and what it holds at the end (must be nothing: no
 reservation leaks), waits, lowered thumbnails, refusals, unreserved text requests, stopped
@@ -274,6 +276,10 @@ def smokeInterleave (st : IO.Ref State) (dir : String) (rounds : Nat := 8) (zoom
     log := log.push s!"round {r}: page {s.page + 1} pool-used {s.pool.used} held {s.pool.held.length} jobs {s.jobs.size} thumbs {s.thJobs.size} rss-kib {← rssNow} photo-pool {s.photoPool.used} cache {s.cache.bytes} status {← run [".status", "cget", "-text"]}"
   -- Task 12.3b: the deep zoom phase — 600 % and 800 %, scrolled through the document.
   let mut rssPeak := 0
+  -- Task 16.12: the pages are tiled there (no zoom limit): steps whose current page is tiled
+  -- and shows tiles, the most tiles at once.
+  let mut tiledSteps := 0
+  let mut tilesMax := 0
   for pct in ["600", "800"] do
     zoomChoose st pct
     pump 600
@@ -281,13 +287,29 @@ def smokeInterleave (st : IO.Ref State) (dir : String) (rounds : Nat := 8) (zoom
       discard <| run [".c", "yview", "moveto", fmtFracFine ((k : Rat) / 12)]
       viewChanged st
       pump 400
+      -- A slow runner (CI) may need longer than the 400 ms for the first tile of a step to
+      -- land: wait for it in 100 ms slices, at most 10 s (the check still needs tiles shown).
+      let mut waited := 0
+      while waited < 100 do
+        let s ← st.get
+        if !(s.isTiled s.page) || s.hasTiles s.page then break
+        pump 100
+        waited := waited + 1
       let s ← st.get
       let rss ← rssNow
       deepSteps := deepSteps + 1
       rssPeak := max rssPeak rss
+      if s.isTiled s.page && s.hasTiles s.page then tiledSteps := tiledSteps + 1
+      tilesMax := max tilesMax s.tiles.size
       let px := s.photos.foldl (fun n (_, r) => match r with | .ok i => n + i.w * i.h | _ => n) 0
-      log := log.push s!"zoom {pct} step {k}: page {s.page + 1} photos {s.photos.size} photo-px {px} photo-pool {s.photoPool.used} cache {s.cache.bytes} pool-used {s.pool.used} jobs {s.jobs.size} rss-kib {rss}"
+      let tpx := s.tiles.foldl (fun n t => match t.res with | .ok i => n + i.w * i.h | _ => n) 0
+      log := log.push s!"zoom {pct} step {k}: page {s.page + 1} photos {s.photos.size} photo-px {px} tiles {s.tiles.size} tile-px {tpx} tile-jobs {s.tileJobs.size} photo-pool {s.photoPool.used} cache {s.cache.bytes} pool-used {s.pool.used} jobs {s.jobs.size} rss-kib {rss}"
   log := log.push s!"zoom-status: {← run [".status", "cget", "-text"]}"
+  log := log.push s!"deep-tiled-steps: {tiledSteps}"
+  log := log.push s!"deep-tiles-max: {tilesMax}"
+  log := log.push s!"tiles-put: {(← st.get).tilesPut}"
+  log := log.push s!"tile-renders: {(← st.get).tileRenders}"
+  log := log.push s!"tiles-cancelled: {(← st.get).tilesCancelled}"
   zoomChoose st "auto"
   pump 500
   log := log.push s!"zoom-rss-peak-kib: {rssPeak}"
@@ -712,7 +734,7 @@ def smokeUndo (st : IO.Ref State) (dir : String) : IO Unit := do
   undoKey
   syncMenus st
   let s2 ← st.get
-  out := out.push s!"saved-undo: {← count} {s2.marks.dirty} {← k.star} {← shade} {← k.menuState .save} {(sid.bind s2.marks.find?).isSome} {s2.view.isNone}"
+  out := out.push s!"saved-undo: {← count} {s2.marks.dirty} {← k.star} {← shade} {← k.menuState .save} {(sid.bind s2.marks.find?).isSome} {!s2.previewing}"
   -- 7. Recoloured green and saved: the file holds both marks, the highlight green.
   clicks 1
   discard <| run [".menubar.edit.hl", "invoke", Marks.Color.green.label]
@@ -736,6 +758,8 @@ def smokeUndo (st : IO.Ref State) (dir : String) : IO Unit := do
   sendEvent ".find.e" "<Key-Escape>"
   if let some n := (← st.get).marks.marks.toList.find? (·.isNote) then
     openNote st n.id
+    -- Task 16.4: the text is read-only in view mode; Edit makes it editable.
+    discard <| run [".note.b.edit", "invoke"]
     discard <| run ["update"]
     discard <| run [".note.t", "mark", "set", "insert", "1.2"]
     sendEvent ".note.t" "<Key-BackSpace>"
@@ -878,6 +902,22 @@ def smokeTint (st : IO.Ref State) (dir : String) : IO Unit := do
   discard <| run ["set", "::safepdf::query", "safe"]
   sendEvent ".find.e" "<Key-Return>"
   discard <| run ["update"]
+  -- Task 13.68: wait by condition (at most 5 s times `SAFEPDF_TIME_SCALE`) until the search
+  -- status shows and no render, poll, deferred resize (the find bar's `<Configure>`, 100 ms
+  -- later) or redraw of the page is pending, three checks 10 ms apart in a row; a redraw that
+  -- lands meanwhile (late under load) must keep the search result in the status line.
+  let scale ← smokeTimeScale
+  let mut calm := 0
+  for _ in [0:500 * scale] do
+    discard <| run ["update"]
+    let s ← st.get
+    let shown := ((← run [".status", "cget", "-text"]).splitOn "hit ").length > 1
+    let resizing := (← Run.Tk.eval "expr {![catch {after info $::safepdf::resizeId}]}") == "1"
+    calm := if shown && !resizing && s.jobs.isEmpty && !s.renderQueued && !s.pollQueued
+      then calm + 1 else 0
+    if calm ≥ 3 then break
+    IO.sleep 10
+  out := out.push s!"hit-settled: {decide (calm ≥ 3)} canvas={(← st.get).canvasW}x{(← st.get).canvasH}"
   out := out.push s!"hit: kind={← kindOf "hit"} items={← tagCount "hit"} photos={← tintImages} status={← run [".status", "cget", "-text"]}"
   out := out.push s!"hit-ink: {← probe inkPt}"
   out := out.push s!"hit-paper: {← probe (centre other)}"

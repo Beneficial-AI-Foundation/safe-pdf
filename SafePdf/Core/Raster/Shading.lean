@@ -1,4 +1,5 @@
 import SafePdf.Core.Raster.Clip
+import SafePdf.Core.Raster.Tiling
 import SafePdf.Core.Content.Run
 
 /-!
@@ -51,7 +52,12 @@ dictionaries, types 1–7), §8.7.3 (shading patterns, `PatternType 2`).
   equation `|p − c(s)| = r(s)` is solved per pixel in **normalised integer units** (the
   visited window and both circles scaled to ≤ 2¹³ units, so every intermediate is < 2⁶⁰),
   with an integer Newton square root seeded by the previous pixel's root (`isqrtFrom`;
-  `Nat.sqrt` at each row start); the larger root with `r(s) ≥ 0` wins
+  `Nat.sqrt` at each row start). In a window of a page (task 16.9b, `Fill.Config.page`) the
+  row starts, the stepping and the normalisation come from the rectangle the whole page
+  paints (`paint`'s `pr`), so a window paints the whole page's values; the square root at a
+  window's first column is `Nat.sqrt`, the whole page's is seeded, and the two agree whenever
+  the seeded Newton iteration converges (it lands on `⌊√n⌋` or above, and stops there). The
+  larger root with `r(s) ≥ 0` wins
   (§8.7.4.5.4), `/Extend` admits `s < 0` / `s > 1`. The colour comes from a **256-entry
   lookup table** (`lut`, as MuPDF) over `s ∈ [0, 1]` built once per shading (`/Domain`
   `[t0 t1]` mapped). Edges are not anti-aliased.
@@ -1361,31 +1367,35 @@ def clipOff (cm : Option Mask) (x y : Int) : Nat :=
   | some c => Clip.offs c.x0 c.y0 c.w x y
 
 /-- Paint `fuel` rows of `r` of an axial shading whose parameter at device point `(x, y)` is
-`α x + β y + γ` (`tOne` = 1). Row starts are exact (clamped to `±2⁴⁰`), per-pixel steps
-rounded (clamped to `±2³⁰`). -/
+`α x + β y + γ` (`tOne` = 1). Row starts are exact at the **anchor column** `ax` (clamped to
+`±2⁴⁰`), per-pixel steps rounded (clamped to `±2³⁰`); a row whose painted part starts at
+`r.x0 ≥ ax` starts `r.x0 − ax` steps on (`ax = r.x0` for a whole page; in a window, the column
+where the whole page's row starts, task 16.9b). -/
 def axialRows (W : Nat) (lut : ByteArray) (cm : Option Mask) (al : UInt32) (e0 e1 : Bool)
-    (alpha beta gamma : Rat) (r : IRect) (dt : Int64) : (fuel : Nat) → (y : Int) → ByteArray → ByteArray
+    (alpha beta gamma : Rat) (r : IRect) (ax : Int) (dt : Int64) :
+    (fuel : Nat) → (y : Int) → ByteArray → ByteArray
   | 0, _, buf => buf
   | fuel + 1, y, buf =>
-    let t0 := ((alpha * ((r.x0 : Rat) + 1 / 2) + beta * ((y : Rat) + 1 / 2) + gamma) * 16777216).floor
-    axialRows W lut cm al e0 e1 alpha beta gamma r dt fuel (y + 1)
+    let t0 := ((alpha * ((ax : Rat) + 1 / 2) + beta * ((y : Rat) + 1 / 2) + gamma) * 16777216).floor
+    axialRows W lut cm al e0 e1 alpha beta gamma r ax dt fuel (y + 1)
       (axialRow lut (cm.map (·.data)) al e0 e1 dt r.width (clipOff cm r.x0 y)
-        (4 * (y.toNat * W + r.x0.toNat)) (clampI64 40 t0) buf)
+        (4 * (y.toNat * W + r.x0.toNat)) (clampI64 40 t0 + Int64.ofInt (r.x0 - ax) * dt) buf)
 
 /-- Axial rows preserve the buffer size. -/
 theorem axialRows_size (W : Nat) (lut : ByteArray) (cm : Option Mask) (al : UInt32)
-    (e0 e1 : Bool) (alpha beta gamma : Rat) (r : IRect) (dt : Int64) :
+    (e0 e1 : Bool) (alpha beta gamma : Rat) (r : IRect) (ax : Int) (dt : Int64) :
     ∀ (fuel : Nat) (y : Int) (buf : ByteArray),
-      (axialRows W lut cm al e0 e1 alpha beta gamma r dt fuel y buf).size = buf.size
+      (axialRows W lut cm al e0 e1 alpha beta gamma r ax dt fuel y buf).size = buf.size
   | 0, _, _ => rfl
   | fuel + 1, y, buf => by
     simp only [axialRows]
-    rw [axialRows_size W lut cm al e0 e1 alpha beta gamma r dt fuel, axialRow_size]
+    rw [axialRows_size W lut cm al e0 e1 alpha beta gamma r ax dt fuel, axialRow_size]
 
 /-- **Paint an axial shading** over rectangle `r` (inside the page and the clip mask's
-rectangle) through the shading → device map `dev`. -/
+rectangle) through the shading → device map `dev`, rows stepped from column `ax`
+(`axialRows`). -/
 def paintAxial (W : Nat) (lut : ByteArray) (cm : Option Mask) (al : UInt32) (dev : Aff)
-    (x0 y0 x1 y1 : Rat) (e0 e1 : Bool) (r : IRect) (buf : ByteArray) : ByteArray :=
+    (x0 y0 x1 y1 : Rat) (e0 e1 : Bool) (r : IRect) (ax : Int) (buf : ByteArray) : ByteArray :=
   let dx := x1 - x0
   let dy := y1 - y0
   let D := dx * dx + dy * dy
@@ -1394,7 +1404,7 @@ def paintAxial (W : Nat) (lut : ByteArray) (cm : Option Mask) (al : UInt32) (dev
   let alpha := (A.a * dx + A.b * dy) / D
   let beta := (A.c * dx + A.d * dy) / D
   let gamma := ((A.e - x0) * dx + (A.f - y0) * dy) / D
-  axialRows W lut cm al e0 e1 alpha beta gamma r (clampI64 30 (roundQ (alpha * 16777216)))
+  axialRows W lut cm al e0 e1 alpha beta gamma r ax (clampI64 30 (roundQ (alpha * 16777216)))
     r.height r.y0 buf
 
 /-- Constants of a radial shading in normalised integer units (`|values| ≤ 2¹⁴`, so every
@@ -1486,35 +1496,40 @@ theorem radialRow_size (lut : ByteArray) (cd : Option ByteArray) (al : UInt32) (
     simp only [radialRow]; rw [radialRow_size lut cd al k du dv n]
     split <;> (split <;> first | rfl | exact Clip.pxU_size _ _ _ _ _ _)
 
-/-- Paint `fuel` rows of `r`; `B` maps device points to normalised units times `2¹⁸`. -/
+/-- Paint `fuel` rows of `r`; `B` maps device points to normalised units times `2¹⁸`. Row
+starts are exact at the anchor column `ax` and stepped `r.x0 − ax` times to `r.x0` (as
+`axialRows`). -/
 def radialRows (W : Nat) (lut : ByteArray) (cm : Option Mask) (al : UInt32) (k : RadK) (B : Aff)
-    (r : IRect) (du dv : Int64) : (fuel : Nat) → (y : Int) → ByteArray → ByteArray
+    (r : IRect) (ax : Int) (du dv : Int64) : (fuel : Nat) → (y : Int) → ByteArray → ByteArray
   | 0, _, buf => buf
   | fuel + 1, y, buf =>
-    let p := B.apply ⟨(r.x0 : Rat) + 1 / 2, (y : Rat) + 1 / 2⟩
-    radialRows W lut cm al k B r du dv fuel (y + 1)
+    let p := B.apply ⟨(ax : Rat) + 1 / 2, (y : Rat) + 1 / 2⟩
+    let n := Int64.ofInt (r.x0 - ax)
+    radialRows W lut cm al k B r ax du dv fuel (y + 1)
       (radialRow lut (cm.map (·.data)) al k du dv r.width (clipOff cm r.x0 y)
-        (4 * (y.toNat * W + r.x0.toNat)) (clampI64 40 p.x.floor) (clampI64 40 p.y.floor) 0 buf)
+        (4 * (y.toNat * W + r.x0.toNat)) (clampI64 40 p.x.floor + n * du)
+        (clampI64 40 p.y.floor + n * dv) 0 buf)
 
 /-- Radial rows preserve the buffer size. -/
 theorem radialRows_size (W : Nat) (lut : ByteArray) (cm : Option Mask) (al : UInt32) (k : RadK)
-    (B : Aff) (r : IRect) (du dv : Int64) : ∀ (fuel : Nat) (y : Int) (buf : ByteArray),
-      (radialRows W lut cm al k B r du dv fuel y buf).size = buf.size
+    (B : Aff) (r : IRect) (ax : Int) (du dv : Int64) : ∀ (fuel : Nat) (y : Int) (buf : ByteArray),
+      (radialRows W lut cm al k B r ax du dv fuel y buf).size = buf.size
   | 0, _, _ => rfl
   | fuel + 1, y, buf => by
-    simp only [radialRows]; rw [radialRows_size W lut cm al k B r du dv fuel, radialRow_size]
+    simp only [radialRows]; rw [radialRows_size W lut cm al k B r ax du dv fuel, radialRow_size]
 
 /-- `|q|`. -/
 def absQ (q : Rat) : Rat := if q < 0 then -q else q
 
 /-- **Paint a radial shading** over rectangle `r` through `dev`. Normalisation: the largest
-of `|c1 − c0|`, the radii and the distances (per axis) from `c0` to the corners of `r` in
-shading space becomes `2¹³` units. -/
+of `|c1 − c0|`, the radii and the distances (per axis) from `c0` to the corners of `q` in
+shading space becomes `2¹³` units; `q` is the rectangle the whole page paints (`q = r` for a
+whole page; task 16.9b), whose left column anchors the rows (`radialRows`). -/
 def paintRadial (W : Nat) (lut : ByteArray) (cm : Option Mask) (al : UInt32) (dev : Aff)
-    (x0 y0 r0 x1 y1 r1 : Rat) (e0 e1 : Bool) (r : IRect) (buf : ByteArray) : ByteArray :=
+    (x0 y0 r0 x1 y1 r1 : Rat) (e0 e1 : Bool) (r q : IRect) (buf : ByteArray) : ByteArray :=
   if dev.det = 0 ∨ r.width = 0 ∨ r.height = 0 then buf else
   let A := Aff.inv dev
-  let cs : List Pt := [⟨r.x0, r.y0⟩, ⟨r.x1, r.y0⟩, ⟨r.x0, r.y1⟩, ⟨r.x1, r.y1⟩].map A.apply
+  let cs : List Pt := [⟨q.x0, q.y0⟩, ⟨q.x1, q.y0⟩, ⟨q.x0, q.y1⟩, ⟨q.x1, q.y1⟩].map A.apply
   let L := cs.foldl (fun m p => max m (max (absQ (p.x - x0)) (absQ (p.y - y0))))
     (max (max (absQ (x1 - x0)) (absQ (y1 - y0))) (max r0 r1))
   if L ≤ 0 then buf else
@@ -1527,8 +1542,8 @@ def paintRadial (W : Nat) (lut : ByteArray) (cm : Option Mask) (al : UInt32) (de
   -- device → normalised units · 2¹⁸
   let S : Rat := K * 262144
   let B : Aff := A * ⟨S, 0, 0, S, -x0 * S, -y0 * S⟩
-  radialRows W lut cm al k B r (clampI64 30 (roundQ B.a)) (clampI64 30 (roundQ B.b)) r.height r.y0
-    buf
+  radialRows W lut cm al k B r q.x0 (clampI64 30 (roundQ B.a)) (clampI64 30 (roundQ B.b)) r.height
+    r.y0 buf
 
 /-- A triangle in device space: vertices in `1/256` pixels and channels. -/
 structure DTri where
@@ -1831,39 +1846,51 @@ theorem paintRect_area_le (W H : Nat) (cm : Option Mask) (win : IRect) :
     have h4 := IRect.inter_height_le_left (win.inter (Clip.pageRect W H)) c.rect
     exact Nat.mul_le_mul (by omega) (by omega)
 
+/-- `paintRect` on a page box `P` from rectangles alone (task 16.9b): the rectangle the whole
+page paints, given the mask's rectangle `c` and the window `win` there. -/
+def paintRectIn (P : IRect) (c : Option IRect) (win : IRect) : IRect :=
+  match c with
+  | none => win.inter P
+  | some c => (win.inter P).inter c
+
 /-- **Paint a prepared shading** through `dev` (shading space → device) over `paintRect`,
-clip/coverage mask `cm`, constant alpha `alpha` (byte): the buffer and the pixels visited. -/
+clip/coverage mask `cm`, constant alpha `alpha` (byte): the buffer and the pixels visited.
+`pr` (task 16.9b): in a window, the rectangle the whole page paints (`paintRectIn`), whose
+corner anchors the axial and radial rows and whose corners normalise the radial units;
+`none`: the painted rectangle itself (a whole page). -/
 def paint (W H : Nat) (sh : Prepared) (dev : Aff) (cm : Option Mask) (win : IRect) (alpha : Nat)
-    (buf : ByteArray) : ByteArray × Nat :=
+    (buf : ByteArray) (pr : Option IRect := none) : ByteArray × Nat :=
   let r := paintRect W H cm win
+  let q := pr.getD r
   let al : UInt32 := UInt32.ofNat (min alpha 255)
   match sh.geo with
   | .axial x0 y0 x1 y1 e0 e1 =>
-    (paintAxial W sh.lut cm al dev x0 y0 x1 y1 e0 e1 r buf, r.width * r.height)
+    (paintAxial W sh.lut cm al dev x0 y0 x1 y1 e0 e1 r q.x0 buf, r.width * r.height)
   | .radial x0 y0 r0 x1 y1 r1 e0 e1 =>
-    (paintRadial W sh.lut cm al dev x0 y0 r0 x1 y1 r1 e0 e1 r buf, r.width * r.height)
+    (paintRadial W sh.lut cm al dev x0 y0 r0 x1 y1 r1 e0 e1 r q buf, r.width * r.height)
   | .mesh tris => paintMesh W sh.lut sh.useLut cm (min alpha 255) dev r tris buf
 
 /-- Painting preserves the buffer size. -/
 theorem paint_size (W H : Nat) (sh : Prepared) (dev : Aff) (cm : Option Mask) (win : IRect)
-    (alpha : Nat) (buf : ByteArray) : (paint W H sh dev cm win alpha buf).1.size = buf.size := by
+    (alpha : Nat) (buf : ByteArray) (pr : Option IRect) :
+    (paint W H sh dev cm win alpha buf pr).1.size = buf.size := by
   unfold paint
   split
   · simp only [paintAxial]; split
     · rfl
-    · exact axialRows_size _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    · exact axialRows_size ..
   · simp only [paintRadial]; split
     · rfl
     · split
       · rfl
-      · exact radialRows_size _ _ _ _ _ _ _ _ _ _ _ _
+      · exact radialRows_size ..
   · exact (paintMesh_inv _ _ _ _ _ _ _ _ _).1
 
 /-- **S3 for a shading.** Painting visits at most `W · H + maxMeshVisits` pixels (axial and
 radial: the window ∩ page; meshes: the visit budget). -/
 theorem paint_steps_le (W H : Nat) (sh : Prepared) (dev : Aff) (cm : Option Mask) (win : IRect)
-    (alpha : Nat) (buf : ByteArray) :
-    (paint W H sh dev cm win alpha buf).2 ≤ W * H + maxMeshVisits := by
+    (alpha : Nat) (buf : ByteArray) (pr : Option IRect) :
+    (paint W H sh dev cm win alpha buf pr).2 ≤ W * H + maxMeshVisits := by
   have hle := paintRect_area_le W H cm win
   unfold paint
   split
@@ -2020,16 +2047,20 @@ theorem withBBox_cost (cfg : Config) (W H : Nat) (sh : Prepared) (ctm : Matrix) 
 `(r, name)` in the table, through `ctm × m`, under the clip (and its `/BBox`), with constant
 alpha `alpha` (the item's `ca`, task 7.3f; its blend mode and soft mask are applied by the
 transparency driver, see `Glyph.liftSh`); `/Background` ignored (§8.7.4.5.1). Nothing is drawn
-for an unknown or failed shading. -/
+for an unknown or failed shading. In a window (`cfg.page`, task 16.9b) the rectangle the whole
+page paints comes from the clip's geometry (`Tiling.clipRectIn`), not from the window's mask. -/
 def renderShading (cfg : Config) (m : Aff) (W H : Nat) (tbl : ShadingTable) (st : Clip.RState)
     (r : ResRef) (name : Name) (ctm : Matrix) (alpha : Comp) (clip : Clip) : Clip.RState :=
   match tbl.shading? r name with
   | none => st
   | some sh =>
-    let c := Clip.clipMaskC cfg m W H st.cache (withBBox sh ctm clip)
+    let c := Clip.clipMaskC cfg m W H st.room st.cache (withBBox sh ctm clip)
+    let pr := cfg.page.map fun P =>
+      let cr := Tiling.clipRectIn cfg m P (withBBox sh ctm clip)
+      paintRectIn P cr (Tiling.clipWindowIn P cr)
     let p := paint W H sh (Aff.ofMatrix ctm * m) c.1 (Clip.itemWindow W H c.1)
-      (Clip.compByte alpha) st.buf
-    { buf := p.1, cache := c.2.1, steps := st.steps + c.2.2 + p.2 }
+      (Clip.compByte alpha) st.buf pr
+    { st with buf := p.1, cache := c.2.1, steps := st.steps + c.2.2 + p.2, smemo := none }
 
 /-- Painting an `sh` item preserves the buffer size. -/
 theorem renderShading_size (cfg : Config) (m : Aff) (W H : Nat) (tbl : ShadingTable)
@@ -2037,7 +2068,7 @@ theorem renderShading_size (cfg : Config) (m : Aff) (W H : Nat) (tbl : ShadingTa
     (renderShading cfg m W H tbl st r name ctm alpha clip).buf.size = st.buf.size := by
   unfold renderShading; split
   · rfl
-  · exact paint_size _ _ _ _ _ _ _ _
+  · exact paint_size ..
 
 /-- **S3 for an `sh` item.** The counted work is at most the clip's cost, the `/BBox` path's
 cost and `W · H + maxMeshVisits` pixel visits (loading is bounded separately by the function,
@@ -2049,12 +2080,14 @@ theorem renderShading_steps_le (cfg : Config) (m : Aff) (W H : Nat) (tbl : Shadi
   unfold renderShading; split
   · omega
   · rename_i sh _
-    have h0 := Clip.clipMaskC_steps_le cfg m W H st.cache (withBBox sh ctm clip)
+    have h0 := Clip.clipMaskC_steps_le cfg m W H st.room st.cache (withBBox sh ctm clip)
     have h1 := withBBox_cost cfg W H sh ctm clip
     have h2 := paint_steps_le W H sh (Aff.ofMatrix ctm * m)
-      (Clip.clipMaskC cfg m W H st.cache (withBBox sh ctm clip)).1
-      (Clip.itemWindow W H (Clip.clipMaskC cfg m W H st.cache (withBBox sh ctm clip)).1)
-      (Clip.compByte alpha) st.buf
+      (Clip.clipMaskC cfg m W H st.room st.cache (withBBox sh ctm clip)).1
+      (Clip.itemWindow W H (Clip.clipMaskC cfg m W H st.room st.cache (withBBox sh ctm clip)).1)
+      (Clip.compByte alpha) st.buf (cfg.page.map fun P =>
+        paintRectIn P (Tiling.clipRectIn cfg m P (withBBox sh ctm clip))
+          (Tiling.clipWindowIn P (Tiling.clipRectIn cfg m P (withBBox sh ctm clip))))
     simp only
     omega
 
@@ -2062,9 +2095,14 @@ theorem renderShading_steps_le (cfg : Config) (m : Aff) (W H : Nat) (tbl : Shadi
 intersected with its clip): `mk` ∩ the shading's `/BBox`, the `/Background` first (inside the
 `/BBox`, as MuPDF bounds the shading by it), then the shading, through `pattern matrix × base
 × m` (§8.7.3: the pattern matrix maps to the default space of the using page or form, `base`
-maps that to page space), with alpha `alpha`. `cc`/`s`: the clip cache and the work so far. -/
+maps that to page space), with alpha `alpha`. `cc`/`s`: the clip cache and the work so far.
+`mkp` (task 16.9b): in a window (`cfg.page`), the rectangle the whole page's mask `mk` has; the
+rectangle the whole page paints follows (`/BBox` and page box applied as here) and anchors the
+shading (`paint`). `none`: the window's own (a whole page, or a mask whose page rectangle is
+not known here: pattern-coloured text). -/
 def paintPattern (cfg : Config) (m : Aff) (W H : Nat) (st : Clip.RState) (pat : Pattern)
-    (base : Matrix) (mk : Mask) (alpha : Comp) (cc : Clip.ClipCache) (s : Nat) : Clip.RState :=
+    (base : Matrix) (mk : Mask) (alpha : Comp) (cc : Clip.ClipCache) (s : Nat)
+    (mkp : Option IRect := none) : Clip.RState :=
   let mat := Matrix.mul pat.matrix base
   let bb := match pat.shade.bbox with
     | none => (mk, 0)
@@ -2077,13 +2115,22 @@ def paintPattern (cfg : Config) (m : Aff) (W H : Nat) (st : Clip.RState) (pat : 
   let buf := match pat.shade.background with
     | some rgb => Clip.composite st.buf W mk none win rgb a
     | none => st.buf
-  let pr := paint W H pat.shade (Aff.ofMatrix mat * m) (some mk) win a buf
-  { buf := pr.1, cache := cc, steps := st.steps + s + bb.2 + mk.area + pr.2 }
+  let q := match cfg.page, mkp with
+    | some P, some r =>
+      let r := match pat.shade.bbox with
+        | none => r
+        | some (x0, y0, x1, y1) =>
+          Tiling.tabRect (r.inter (Tiling.fillRect cfg m (Content.Run.rectPath mat x0 y0 x1 y1) r))
+      some (paintRectIn P (some r) (r.inter P))
+    | _, _ => none
+  let pr := paint W H pat.shade (Aff.ofMatrix mat * m) (some mk) win a buf q
+  { st with buf := pr.1, cache := cc, steps := st.steps + s + bb.2 + mk.area + pr.2, smemo := none }
 
 /-- Painting a pattern through a mask preserves the buffer size. -/
 theorem paintPattern_size (cfg : Config) (m : Aff) (W H : Nat) (st : Clip.RState) (pat : Pattern)
-    (base : Matrix) (mk : Mask) (alpha : Comp) (cc : Clip.ClipCache) (s : Nat) :
-    (paintPattern cfg m W H st pat base mk alpha cc s).buf.size = st.buf.size := by
+    (base : Matrix) (mk : Mask) (alpha : Comp) (cc : Clip.ClipCache) (s : Nat)
+    (mkp : Option IRect := none) :
+    (paintPattern cfg m W H st pat base mk alpha cc s mkp).buf.size = st.buf.size := by
   unfold paintPattern
   simp only
   rw [paint_size]
@@ -2091,27 +2138,36 @@ theorem paintPattern_size (cfg : Config) (m : Aff) (W H : Nat) (st : Clip.RState
   · exact Clip.composite_size _ _ _ _ _ _ _
   · rfl
 
-/-- **Paint a path filled with a shading pattern**: fill mask ∩ clip, then `paintPattern`. -/
+/-- **Paint a path filled with a shading pattern**: fill mask ∩ clip, then `paintPattern` (in
+a window, with the whole page's mask rectangle, `Tiling.fillMaskRectIn`). -/
 def renderPatternFill (cfg : Config) (m : Aff) (W H : Nat) (st : Clip.RState) (pat : Pattern)
     (base : Matrix) (p : Path) (rule : FillRule) (alpha : Comp) (clip : Clip) : Clip.RState :=
-  let c := Clip.clipMaskC cfg m W H st.cache clip
+  let c := Clip.clipMaskC cfg m W H st.room st.cache clip
   let f := Clip.fillCounted cfg m p rule (Clip.itemWindow W H c.1)
   paintPattern cfg m W H st pat base (Clip.combine f.1 c.1) alpha c.2.1 (c.2.2 + f.2)
+    (cfg.page.map fun P => Tiling.fillMaskRectIn cfg m P p clip)
 
 /-- Painting a pattern fill preserves the buffer size. -/
 theorem renderPatternFill_size (cfg : Config) (m : Aff) (W H : Nat) (st : Clip.RState)
     (pat : Pattern) (base : Matrix) (p : Path) (rule : FillRule) (alpha : Comp) (clip : Clip) :
     (renderPatternFill cfg m W H st pat base p rule alpha clip).buf.size = st.buf.size :=
-  paintPattern_size _ _ _ _ _ _ _ _ _ _ _
+  paintPattern_size _ _ _ _ _ _ _ _ _ _ _ _
 
-/-- **Paint a path stroked with a shading pattern** (task 7.3f): stroke mask (by `stroke`, as
-`Clip.renderItem`) ∩ clip, then `paintPattern`. -/
+/-- **Paint a path stroked with a shading pattern** (task 7.3f): stroke mask (the outline of
+`stroke` filled by `Clip.strokeFill` within what is left of the render work allowance, its fill
+steps charged, as `Clip.renderItem` since task 13.46) ∩ clip, then `paintPattern` (in a window,
+with the whole page's mask rectangle from the default stroker's edges,
+`Tiling.strokeMaskRectIn`). Since task 13.56 the outline is built against that room too
+(`Clip.strokeFillR`, `StrokeFn.edgesR`): a stroke whose construction stops paints nothing and
+counts `room + 1`, as in `Clip.renderItem`. -/
 def renderPatternStroke (cfg : Config) (m : Aff) (W H : Nat) (stroke : Clip.StrokeFn)
     (st : Clip.RState) (pat : Pattern) (base : Matrix) (p : Path) (style : Content.StrokeStyle)
     (clip : Clip) : Clip.RState :=
-  let c := Clip.clipMaskC cfg m W H st.cache clip
-  let fm := stroke cfg m (Clip.itemWindow W H c.1) p style
-  paintPattern cfg m W H st pat base (Clip.combine fm c.1) style.alpha c.2.1 c.2.2
+  let c := Clip.clipMaskC cfg m W H st.room st.cache clip
+  let win := Clip.itemWindow W H c.1
+  let f := Clip.strokeFillR cfg stroke (st.room - c.2.2) m win p style
+  paintPattern cfg m W H st pat base (Clip.combine f.1 c.1) style.alpha c.2.1 (c.2.2 + f.2)
+    (cfg.page.map fun P => Tiling.strokeMaskRectIn cfg m P p style clip)
 
 /-- **Paint a `fillPath` item**: a fill with a shading pattern colour through
 `renderPatternFill`, everything else (device colours, tiling patterns, unknown patterns) by
@@ -2128,7 +2184,7 @@ theorem renderFill_size (cfg : Config) (m : Aff) (W H : Nat) (tbl : ShadingTable
     (renderFill cfg m W H tbl st p rule style clip).buf.size = st.buf.size := by
   unfold renderFill renderPatternFill
   split
-  · exact paintPattern_size _ _ _ _ _ _ _ _ _ _ _
+  · exact paintPattern_size _ _ _ _ _ _ _ _ _ _ _ _
   · exact Clip.renderItem_size _ _ _ _ _ _ _
 
 /-- **Paint a `strokePath` item** (task 7.3f): a stroke with a shading pattern colour through
@@ -2145,7 +2201,7 @@ theorem renderStroke_size (cfg : Config) (m : Aff) (W H : Nat) (stroke : Clip.St
     (renderStroke cfg m W H stroke tbl st p style clip).buf.size = st.buf.size := by
   unfold renderStroke renderPatternStroke
   split
-  · exact paintPattern_size _ _ _ _ _ _ _ _ _ _ _
+  · exact paintPattern_size _ _ _ _ _ _ _ _ _ _ _ _
   · exact Clip.renderItem_size _ _ _ _ _ _ _
 
 /-! ## 10. Checks -/

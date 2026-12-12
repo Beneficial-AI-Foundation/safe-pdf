@@ -1,3 +1,4 @@
+import Std.Data.TreeSet
 import SafePdf.Core.Lex
 import SafePdf.Core.Error
 import SafePdf.Core.Limits
@@ -46,6 +47,15 @@ grammar (rules G1–G6 below) is the one the object grammar spec `SafePdf/Spec/O
   (`parseStreamBodyWith_ok`, `parseIndirectBodyWith_ok`) hold for every resolver.
 * Recursion depth is bounded by the fuel (each nesting level is one `parseObjTok` frame plus
   one loop frame), so a 100 000-deep `[[[…` fails cleanly with `limitExceeded .objectDepth`.
+
+* Task 13.47: `parseIntTailT`, `parseObjTokT`, `parseArrayT`, `parseDictT` are the same parse
+  with `Lex.nextT` (a shared table of literal-string ends), proven equal to the originals
+  (`parseObjTokT_eq`, `parseArrayT_eq`, `parseDictT_eq`), for a caller that parses again after
+  failures (the content tokenizer's inline image dictionaries).
+* Task 13.52: `parseObjT`, `parseObjectT`, `expectKeywordT`, `parseStreamBodyWithT`,
+  `parseIndirectBodyWithT`, `parseHeaderT`, `parseIndirectT`: the indirect-object entry points
+  with the table, proven equal to the originals (`parseIndirectT_eq` and the lemmas before it),
+  for the `objects` view, which parses an object at every `n g obj` header it meets.
 
 Everything is pure and total.
 -/
@@ -98,6 +108,37 @@ def errAt (bytes : ByteArray) (pos : Nat) (msg : String) : Error :=
 /-- Whether a key occurs in a (reversed) accumulator of dictionary entries. -/
 def hasKey (acc : List (Name × PdfObject)) (k : Name) : Bool := acc.any (fun e => e.1 == k)
 
+/-- An ordered set of name byte strings (a balanced tree: `O(log n)` per operation in the
+worst case, unlike a hash set whose unseeded hashes can be collided). -/
+abbrev KeySet := Std.TreeSet (List UInt8) compare
+
+/-- The key set `seen` mirrors the accumulator `acc`: `seen.contains k ↔ hasKey acc k`. -/
+def SeenOf (seen : KeySet) (acc : List (Name × PdfObject)) : Prop :=
+  ∀ k : Name, seen.contains k.bytes = hasKey acc k
+
+/-- The empty set mirrors the empty accumulator. -/
+theorem seenOf_nil : SeenOf (∅ : KeySet) [] := by
+  intro k; simp [hasKey]
+
+/-- Adding an entry to both keeps the mirror invariant. -/
+theorem seenOf_cons {seen : KeySet} {acc : List (Name × PdfObject)} (h : SeenOf seen acc)
+    (k : Name) (v : PdfObject) : SeenOf (seen.insert k.bytes) ((k, v) :: acc) := by
+  intro k'
+  rw [Std.TreeSet.contains_insert, h k']
+  simp only [hasKey, List.any_cons]
+  have : (compare k.bytes k'.bytes == Ordering.eq) = (k == k') := by
+    obtain ⟨a⟩ := k
+    obtain ⟨b⟩ := k'
+    show (compare a b == Ordering.eq) = (Name.mk a == Name.mk b)
+    by_cases hab : a = b
+    · subst hab; simp
+    · have : compare a b ≠ .eq := fun hc => hab (Std.LawfulEqOrd.eq_of_compare hc)
+      have hn : ({ bytes := a } : Name) ≠ { bytes := b } := fun hh => hab (by cases hh; rfl)
+      have e1 : (compare a b == Ordering.eq) = false := by simpa using this
+      have e2 : (Name.mk a == Name.mk b) = false := by simpa using hn
+      rw [e1, e2]
+  rw [this]
+
 /-! ## References (G1) -/
 
 /-- After `int n` (lexed from `pos`, ending at `q`): a reference `n g R` if the next two
@@ -146,7 +187,7 @@ def parseObjTok (fuel : Nat) (bytes : ByteArray) (pos : Nat) (t : Token) (q : Na
     match fuel with
     | 0 => .error (.limitExceeded .objectDepth)
     | f + 1 =>
-      match parseDict f bytes q [] with
+      match parseDict f bytes q [] ∅ with
       | .ok (d, r) => .ok (.dict d, r)
       | .error e => .error e
   | .arrayClose => .error (errAt bytes pos "unexpected ]")
@@ -179,8 +220,11 @@ decreasing_by
 
 /-- Dictionary entries from `pos` (values with fuel `fuel`) up to and including `>>`, onto
 the reversed accumulator `acc`. Returns the entries in source order and the position after
-`>>`. A key that is not a name, or that is already in `acc`, is an error. -/
-def parseDict (fuel : Nat) (bytes : ByteArray) (pos : Nat) (acc : List (Name × PdfObject)) :
+`>>`. A key that is not a name, or that is already in `acc`, is an error. The set `seen`
+mirrors the keys of `acc` (`SeenOf`) so the duplicate test is `O(log n)`, not a scan of `acc`
+(`hasKey` is the specification). -/
+def parseDict (fuel : Nat) (bytes : ByteArray) (pos : Nat) (acc : List (Name × PdfObject))
+    (seen : KeySet) :
     Except Error (List (Name × PdfObject) × Nat) :=
   match _h : Lex.next bytes pos with
   | .error e => .error (lexErr e)
@@ -189,7 +233,7 @@ def parseDict (fuel : Nat) (bytes : ByteArray) (pos : Nat) (acc : List (Name × 
     match t with
     | .dictClose => .ok (acc.reverse, q)
     | .name k =>
-      if hasKey acc k then .error (errAt bytes pos "duplicate dictionary key")
+      if seen.contains k.bytes then .error (errAt bytes pos "duplicate dictionary key")
       else
         match _h2 : Lex.next bytes q with
         | .error e => .error (lexErr e)
@@ -198,7 +242,7 @@ def parseDict (fuel : Nat) (bytes : ByteArray) (pos : Nat) (acc : List (Name × 
           match parseObjTok fuel bytes q t2 q2 with
           | .error e => .error e
           | .ok (v, r) =>
-            if _hr : pos < r then parseDict fuel bytes r ((k, v) :: acc)
+            if _hr : pos < r then parseDict fuel bytes r ((k, v) :: acc) (seen.insert k.bytes)
             else .error (.malformed pos "internal: no progress")
     | _ => .error (errAt bytes pos "dictionary key is not a name")
 termination_by (fuel, bytes.size - pos)
@@ -406,8 +450,8 @@ decreasing_by
 
 /-- **Progress** of `parseDict`: it ends after `pos` and within the input. -/
 theorem parseDict_pos (fuel : Nat) (bytes : ByteArray) (pos : Nat)
-    (acc : List (Name × PdfObject)) (d : List (Name × PdfObject)) (r : Nat)
-    (h : parseDict fuel bytes pos acc = .ok (d, r)) : pos < r ∧ r ≤ bytes.size := by
+    (acc : List (Name × PdfObject)) (seen : KeySet) (d : List (Name × PdfObject)) (r : Nat)
+    (h : parseDict fuel bytes pos acc seen = .ok (d, r)) : pos < r ∧ r ≤ bytes.size := by
   unfold parseDict at h
   split at h
   · simp at h
@@ -425,7 +469,7 @@ theorem parseDict_pos (fuel : Nat) (bytes : ByteArray) (pos : Nat)
           · simp at h
           · split at h
             · rename_i hr
-              have := parseDict_pos fuel bytes _ _ d r h
+              have := parseDict_pos fuel bytes _ _ _ d r h
               omega
             · simp at h
     · simp at h
@@ -464,9 +508,366 @@ theorem parseObjTok_pos (fuel : Nat) (bytes : ByteArray) (pos : Nat) (t : Token)
     · rename_i f
       split at h
       · rename_i d r' h1
-        have := parseDict_pos f bytes q [] d r' h1
+        have := parseDict_pos f bytes q [] ∅ d r' h1
         simp only [Except.ok.injEq, Prod.mk.injEq] at h; omega
       · simp at h
+
+/-! ## The same parse with the literal-end table (task 13.47)
+
+`parseIntTailT`, `parseObjTokT`, `parseArrayT`, `parseDictT` are `parseIntTail`, `parseObjTok`,
+`parseArray`, `parseDict` with every `Lex.next` replaced by `Lex.nextT bytes tb` (the lexer with a
+lazily built table of literal-string ends). They are equal to the originals (`parseObjTokT_eq`,
+`parseArrayT_eq`, `parseDictT_eq`), so every theorem about the originals applies; a caller that
+parses again and again after failures (the content tokenizer's inline image dictionaries) shares
+one table between the attempts, so an unterminated `(` costs `O(1)` instead of the rest of the
+input each time. -/
+
+/-- `parseIntTail` with `Lex.nextT`. -/
+def parseIntTailT (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat) (n : Int)
+    (q : Nat) : Except Error (PdfObject × Nat) :=
+  match Lex.nextT bytes tb q with
+  | .error e => .error (lexErr e)
+  | .ok (some (.int g, q2)) =>
+    match Lex.nextT bytes tb q2 with
+    | .error e => .error (lexErr e)
+    | .ok (some (.keyword kw, q3)) =>
+      if kw = kwR then
+        if refOk n g then .ok (.ref n.toNat g.toNat, q3)
+        else .error (errAt bytes pos "bad reference")
+      else .ok (.int n, q)
+    | .ok _ => .ok (.int n, q)
+  | .ok _ => .ok (.int n, q)
+
+/-- `parseIntTailT` is `parseIntTail`. -/
+theorem parseIntTailT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat)
+    (n : Int) (q : Nat) : parseIntTailT bytes tb pos n q = parseIntTail bytes pos n q := by
+  simp only [parseIntTailT, parseIntTail, Lex.nextT_eq]
+
+mutual
+
+/-- `parseObjTok` with `Lex.nextT`. -/
+def parseObjTokT (fuel : Nat) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat)
+    (t : Token) (q : Nat) : Except Error (PdfObject × Nat) :=
+  match t with
+  | .int n => parseIntTailT bytes tb pos n q
+  | .real d => .ok (.real d, q)
+  | .litString s => .ok (.string s, q)
+  | .hexString s => .ok (.string s, q)
+  | .name n => .ok (.name n, q)
+  | .keyword kw =>
+    match keywordObj kw with
+    | some o => .ok (o, q)
+    | none => .error (errAt bytes pos "unexpected keyword")
+  | .arrayOpen =>
+    match fuel with
+    | 0 => .error (.limitExceeded .objectDepth)
+    | f + 1 =>
+      match parseArrayT f bytes tb q [] with
+      | .ok (xs, r) => .ok (.array xs, r)
+      | .error e => .error e
+  | .dictOpen =>
+    match fuel with
+    | 0 => .error (.limitExceeded .objectDepth)
+    | f + 1 =>
+      match parseDictT f bytes tb q [] ∅ with
+      | .ok (d, r) => .ok (.dict d, r)
+      | .error e => .error e
+  | .arrayClose => .error (errAt bytes pos "unexpected ]")
+  | .dictClose => .error (errAt bytes pos "unexpected >>")
+  | .braceOpen => .error (errAt bytes pos "unexpected {")
+  | .braceClose => .error (errAt bytes pos "unexpected }")
+termination_by (fuel, bytes.size - q)
+
+/-- `parseArray` with `Lex.nextT`. -/
+def parseArrayT (fuel : Nat) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat)
+    (acc : List PdfObject) : Except Error (List PdfObject × Nat) :=
+  match _h : Lex.nextT bytes tb pos with
+  | .error e => .error (lexErr e)
+  | .ok none => .error (.malformed pos "unterminated array")
+  | .ok (some (t, q)) =>
+    if t = .arrayClose then .ok (acc.reverse, q)
+    else
+      match parseObjTokT fuel bytes tb pos t q with
+      | .error e => .error e
+      | .ok (o, r) =>
+        if _hr : pos < r then parseArrayT fuel bytes tb r (o :: acc)
+        else .error (.malformed pos "internal: no progress")
+termination_by (fuel, bytes.size - pos)
+decreasing_by
+  all_goals
+    have := Lex.next_pos bytes pos _ _ (Lex.nextT_eq bytes tb pos ▸ _h)
+    apply Prod.Lex.right
+    omega
+
+/-- `parseDict` with `Lex.nextT`. The two progress guards `pos < q2 ∧ q2 ≤ bytes.size` and
+`pos < r ∧ r ≤ bytes.size` always hold (`Lex.next_pos`, `parseObjTok_pos`); they stand in for
+the lexer equations `parseDict` matches on, so that this definition has no dependent match. -/
+def parseDictT (fuel : Nat) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat)
+    (acc : List (Name × PdfObject)) (seen : KeySet) :
+    Except Error (List (Name × PdfObject) × Nat) :=
+  match Lex.nextT bytes tb pos with
+  | .error e => .error (lexErr e)
+  | .ok none => .error (.malformed pos "unterminated dictionary")
+  | .ok (some (t, q)) =>
+    match t with
+    | .dictClose => .ok (acc.reverse, q)
+    | .name k =>
+      if seen.contains k.bytes then .error (errAt bytes pos "duplicate dictionary key")
+      else
+        match Lex.nextT bytes tb q with
+        | .error e => .error (lexErr e)
+        | .ok none => .error (.malformed q "unterminated dictionary")
+        | .ok (some (t2, q2)) =>
+          if _hq : pos < q2 ∧ q2 ≤ bytes.size then
+            match parseObjTokT fuel bytes tb q t2 q2 with
+            | .error e => .error e
+            | .ok (v, r) =>
+              if _hr : pos < r ∧ r ≤ bytes.size then
+                parseDictT fuel bytes tb r ((k, v) :: acc) (seen.insert k.bytes)
+              else .error (.malformed pos "internal: no progress")
+          else .error (.malformed pos "internal: no progress")
+    | _ => .error (errAt bytes pos "dictionary key is not a name")
+termination_by (fuel, bytes.size - pos)
+decreasing_by
+  all_goals
+    apply Prod.Lex.right
+    omega
+
+end
+
+/-- The three equalities at one fuel, given those for the members' fuel. -/
+theorem parseT_eq_succ (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (fuel : Nat)
+    (ht : ∀ pos t q, parseObjTokT fuel bytes tb pos t q = parseObjTok fuel bytes pos t q) :
+    (∀ pos acc, parseArrayT fuel bytes tb pos acc = parseArray fuel bytes pos acc) ∧
+      (∀ pos acc seen, parseDictT fuel bytes tb pos acc seen = parseDict fuel bytes pos acc seen) := by
+  constructor
+  · intro pos
+    induction h : bytes.size - pos using Nat.strongRecOn generalizing pos with
+    | _ m ih =>
+      intro acc
+      rw [parseArrayT, parseArray]
+      rw [Lex.nextT_eq]
+      split
+      · rfl
+      · rfl
+      · rename_i t q hq
+        have hp := Lex.next_pos bytes pos t q hq
+        split
+        · rfl
+        · rw [ht]
+          split
+          · rfl
+          · rename_i o r _
+            split
+            · exact ih (bytes.size - r) (by omega) r rfl _
+            · rfl
+  · intro pos
+    induction h : bytes.size - pos using Nat.strongRecOn generalizing pos with
+    | _ m ih =>
+      intro acc seen
+      symm
+      rw [parseDict]
+      split
+      · rename_i e heq
+        rw [parseDictT, Lex.nextT_eq, heq]
+      · rename_i heq
+        rw [parseDictT, Lex.nextT_eq, heq]
+      · rename_i t q heq
+        have hp := Lex.next_pos bytes pos t q heq
+        rw [parseDictT]
+        conv => rhs; rw [Lex.nextT_eq, heq]
+        dsimp only
+        cases t <;> try rfl
+        rename_i k
+        dsimp only
+        by_cases hk : seen.contains k.bytes = true
+        · simp only [hk, ite_true]
+        · simp only [hk, Bool.false_eq_true, ite_false]
+          split
+          · rename_i e heq2
+            rw [Lex.nextT_eq, heq2]
+          · rename_i heq2
+            rw [Lex.nextT_eq, heq2]
+          · rename_i t2 q2 heq2
+            have hp2 := Lex.next_pos bytes q t2 q2 heq2
+            conv => rhs; rw [Lex.nextT_eq, heq2]
+            dsimp only
+            rw [dite_eq_left ⟨by omega, hp2.2⟩, ht]
+            split
+            · rfl
+            · rename_i v r hv
+              have hr := parseObjTok_pos fuel bytes q t2 q2 v r hp2.2 hv
+              split
+              · rw [dite_eq_left ⟨by omega, hr.2⟩]
+                exact (ih (bytes.size - r) (by omega) r rfl _ _).symm
+              · rename_i hn
+                rw [dite_eq_right (fun hh => hn hh.1)]
+
+/-- **`parseObjTokT` is `parseObjTok`** (and the loops are the loops), whatever the table. -/
+theorem parseObjTokT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) :
+    ∀ (fuel pos : Nat) (t : Token) (q : Nat),
+      parseObjTokT fuel bytes tb pos t q = parseObjTok fuel bytes pos t q
+  | 0, pos, t, q => by
+    unfold parseObjTokT parseObjTok
+    cases t <;> simp only [parseIntTailT_eq]
+  | f + 1, pos, t, q => by
+    have hl := parseT_eq_succ bytes tb f (parseObjTokT_eq bytes tb f)
+    unfold parseObjTokT parseObjTok
+    cases t <;> simp only [parseIntTailT_eq, hl.1, hl.2]
+
+/-- `parseArrayT` is `parseArray`. -/
+theorem parseArrayT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (fuel pos : Nat)
+    (acc : List PdfObject) : parseArrayT fuel bytes tb pos acc = parseArray fuel bytes pos acc :=
+  (parseT_eq_succ bytes tb fuel (parseObjTokT_eq bytes tb fuel)).1 pos acc
+
+/-- `parseDictT` is `parseDict`. -/
+theorem parseDictT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (fuel pos : Nat)
+    (acc : List (Name × PdfObject)) (seen : KeySet) :
+    parseDictT fuel bytes tb pos acc seen = parseDict fuel bytes pos acc seen :=
+  (parseT_eq_succ bytes tb fuel (parseObjTokT_eq bytes tb fuel)).2 pos acc seen
+
+/-! ## Indirect objects with the literal-end table (task 13.52)
+
+`parseObjT`, `parseObjectT`, `expectKeywordT`, `parseStreamBodyWithT`, `parseIndirectBodyWithT`,
+`parseHeaderT` and `parseIndirectT` are the entry points above with every `Lex.next` replaced by
+`Lex.nextT bytes tb` (and `Lex.tokenAt` by `Lex.tokenAtT`). Each is equal to its original
+(`parseIndirectT_eq` and the lemmas before it). The shell's `objects` view parses an object at
+every `n g obj` header it meets; with `1 0 obj (` repeated, each failed parse scanned the
+unterminated string to the end of the input, so `n` headers cost `n` times the input. Once
+armed, the view parses with these and one table per file, so each failed header costs `O(1)`. -/
+
+/-- `parseObj` with `Lex.nextT`. -/
+def parseObjT (fuel : Nat) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat) :
+    Except Error (PdfObject × Nat) :=
+  match Lex.nextT bytes tb pos with
+  | .error e => .error (lexErr e)
+  | .ok none => .error (.malformed pos "unexpected end of input")
+  | .ok (some (t, q)) => parseObjTokT fuel bytes tb pos t q
+
+/-- `parseObjT` is `parseObj`. -/
+theorem parseObjT_eq (fuel : Nat) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) : parseObjT fuel bytes tb pos = parseObj fuel bytes pos := by
+  simp only [parseObjT, parseObj, Lex.nextT_eq, parseObjTokT_eq]
+
+/-- `parseObject` with `Lex.nextT`. -/
+def parseObjectT (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) : Except Error (PdfObject × Nat) :=
+  parseObjT limits.maxObjectDepth bytes tb pos
+
+/-- `parseObjectT` is `parseObject`. -/
+theorem parseObjectT_eq (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) : parseObjectT limits bytes tb pos = parseObject limits bytes pos :=
+  parseObjT_eq _ _ _ _
+
+/-- `expectKeyword` with `Lex.nextT`. -/
+def expectKeywordT (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat)
+    (kw : List UInt8) (msg : String) : Except Error Nat :=
+  match Lex.nextT bytes tb pos with
+  | .error e => .error (lexErr e)
+  | .ok (some (.keyword k, q)) => if k = kw then .ok q else .error (errAt bytes pos msg)
+  | .ok _ => .error (errAt bytes pos msg)
+
+/-- `expectKeywordT` is `expectKeyword`. -/
+theorem expectKeywordT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat)
+    (kw : List UInt8) (msg : String) :
+    expectKeywordT bytes tb pos kw msg = expectKeyword bytes pos kw msg := by
+  simp only [expectKeywordT, expectKeyword, Lex.nextT_eq]
+
+/-- `parseStreamBodyWith` with `Lex.tokenAtT` and `expectKeywordT`. -/
+def parseStreamBodyWithT (len : LengthResolver) (bytes : ByteArray)
+    (tb : Thunk (Lex.LitTable bytes)) (p : Nat) (d : Dict) : Except Error (Stream × Nat) :=
+  match streamDataStart bytes p with
+  | none => .error (.malformed p "stream keyword not followed by CR LF or LF")
+  | some s =>
+    match len d p with
+    | .error e => .error e
+    | .ok len =>
+      if s + len ≤ bytes.size then
+        let e := skipEol bytes (s + len)
+        match Lex.tokenAtT bytes tb e with
+        | .ok (some (.keyword k, e2)) =>
+          if k = kwEndstream then
+            match expectKeywordT bytes tb e2 kwEndobj "expected endobj" with
+            | .ok r => .ok (⟨d, bytes.extract s (s + len)⟩, r)
+            | .error err => .error err
+          else .error (.malformed e "expected endstream")
+        | .error err => .error (lexErr err)
+        | .ok _ => .error (.malformed e "expected endstream")
+      else .error (.malformed s "stream data extends past end of input")
+
+/-- `parseStreamBodyWithT` is `parseStreamBodyWith`. -/
+theorem parseStreamBodyWithT_eq (len : LengthResolver) (bytes : ByteArray)
+    (tb : Thunk (Lex.LitTable bytes)) (p : Nat) (d : Dict) :
+    parseStreamBodyWithT len bytes tb p d = parseStreamBodyWith len bytes p d := by
+  simp only [parseStreamBodyWithT, parseStreamBodyWith, Lex.tokenAtT_eq, expectKeywordT_eq]
+
+/-- `parseIndirectBodyWith` with `Lex.nextT`. -/
+def parseIndirectBodyWithT (len : LengthResolver) (limits : Limits) (bytes : ByteArray)
+    (tb : Thunk (Lex.LitTable bytes)) (p : Nat) : Except Error (IndirectBody × Nat) :=
+  match parseObjectT limits bytes tb p with
+  | .error e => .error e
+  | .ok (o, r) =>
+    match Lex.nextT bytes tb r with
+    | .error e => .error (lexErr e)
+    | .ok (some (.keyword k, r2)) =>
+      if k = kwEndobj then .ok (.obj o, r2)
+      else if k = kwStream then
+        match o with
+        | .dict d =>
+          match parseStreamBodyWithT len bytes tb r2 d with
+          | .ok (s, r3) => .ok (.stream s, r3)
+          | .error e => .error e
+        | _ => .error (errAt bytes r "stream without a dictionary")
+      else .error (errAt bytes r "expected endobj or stream")
+    | .ok _ => .error (errAt bytes r "expected endobj or stream")
+
+/-- `parseIndirectBodyWithT` is `parseIndirectBodyWith`. -/
+theorem parseIndirectBodyWithT_eq (len : LengthResolver) (limits : Limits) (bytes : ByteArray)
+    (tb : Thunk (Lex.LitTable bytes)) (p : Nat) :
+    parseIndirectBodyWithT len limits bytes tb p = parseIndirectBodyWith len limits bytes p := by
+  simp only [parseIndirectBodyWithT, parseIndirectBodyWith, parseObjectT_eq, Lex.nextT_eq,
+    parseStreamBodyWithT_eq]
+
+/-- `parseHeader` with `Lex.nextT`. -/
+def parseHeaderT (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat) :
+    Except Error (Int × Int × Nat) :=
+  match Lex.nextT bytes tb pos with
+  | .ok (some (.int n, q1)) =>
+    match Lex.nextT bytes tb q1 with
+    | .ok (some (.int g, q2)) =>
+      match Lex.nextT bytes tb q2 with
+      | .ok (some (.keyword k, q3)) =>
+        if k = kwObj then
+          if refOk n g then .ok (n, g, q3)
+          else .error (errAt bytes pos "bad object number")
+        else .error (errAt bytes q2 "expected obj")
+      | .error e => .error (lexErr e)
+      | .ok _ => .error (errAt bytes q2 "expected obj")
+    | .error e => .error (lexErr e)
+    | .ok _ => .error (errAt bytes q1 "expected generation number")
+  | .error e => .error (lexErr e)
+  | .ok _ => .error (errAt bytes pos "expected object number")
+
+/-- `parseHeaderT` is `parseHeader`. -/
+theorem parseHeaderT_eq (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes)) (pos : Nat) :
+    parseHeaderT bytes tb pos = parseHeader bytes pos := by
+  simp only [parseHeaderT, parseHeader, Lex.nextT_eq]
+
+/-- `parseIndirect` with `Lex.nextT` (the header, then the body with a direct `/Length`). -/
+def parseIndirectT (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) : Except Error (IndirectObject × Nat) :=
+  match parseHeaderT bytes tb pos with
+  | .error e => .error e
+  | .ok (n, g, q) =>
+    match parseIndirectBodyWithT streamLength limits bytes tb q with
+    | .ok (b, r) => .ok (⟨n.toNat, g.toNat, b⟩, r)
+    | .error e => .error e
+
+/-- **`parseIndirectT` is `parseIndirect`**, whatever the table. -/
+theorem parseIndirectT_eq (limits : Limits) (bytes : ByteArray) (tb : Thunk (Lex.LitTable bytes))
+    (pos : Nat) : parseIndirectT limits bytes tb pos = parseIndirect limits bytes pos := by
+  simp only [parseIndirectT, parseIndirect, parseHeaderT_eq, parseIndirectBodyWithT_eq,
+    parseIndirectBody]
 
 /-- **Progress** of `parseObj`: the object ends strictly after `pos` and within the input. -/
 theorem parseObj_pos {fuel : Nat} {bytes : ByteArray} {pos : Nat} {o : PdfObject} {r : Nat}
@@ -708,7 +1109,7 @@ theorem parseObjTok_depth (fuel : Nat) (bytes : ByteArray) (pos : Nat) (t : Toke
     · rename_i f
       split at h
       · rename_i d r' h1
-        have := parseDict_depth f bytes q [] d r' (by simp) h1
+        have := parseDict_depth f bytes q [] ∅ d r' (by simp) h1
         simp only [Except.ok.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, -⟩ := h
         have := depthDict_le this
         simp only [PdfObject.depth]; omega
@@ -751,9 +1152,9 @@ decreasing_by
 /-- **Depth bound** of `parseDict`: given an accumulator within the bound, every value of the
 result nests at most `fuel` deep. -/
 theorem parseDict_depth (fuel : Nat) (bytes : ByteArray) (pos : Nat)
-    (acc : List (Name × PdfObject)) (d : List (Name × PdfObject)) (r : Nat)
+    (acc : List (Name × PdfObject)) (seen : KeySet) (d : List (Name × PdfObject)) (r : Nat)
     (hacc : ∀ e ∈ acc, e.2.depth ≤ fuel)
-    (h : parseDict fuel bytes pos acc = .ok (d, r)) : ∀ e ∈ d, e.2.depth ≤ fuel := by
+    (h : parseDict fuel bytes pos acc seen = .ok (d, r)) : ∀ e ∈ d, e.2.depth ≤ fuel := by
   unfold parseDict at h
   split at h
   · simp at h
@@ -776,7 +1177,7 @@ theorem parseDict_depth (fuel : Nat) (bytes : ByteArray) (pos : Nat)
             split at h
             · rename_i hr
               have hv := parseObjTok_depth fuel bytes q t2 q2 v r' h3
-              refine parseDict_depth fuel bytes r' (_ :: acc) d r ?_ h
+              refine parseDict_depth fuel bytes r' (_ :: acc) _ d r ?_ h
               intro e he
               rcases List.mem_cons.mp he with rfl | he
               · exact hv
@@ -827,9 +1228,10 @@ theorem not_mem_keys_of_hasKey {acc : List (Name × PdfObject)} {k : Name}
 /-- `parseDict` keeps keys distinct: from a duplicate-free accumulator, the resulting entries
 have distinct keys. -/
 theorem parseDict_keys_nodup (fuel : Nat) (bytes : ByteArray) (pos : Nat)
-    (acc : List (Name × PdfObject)) (d : List (Name × PdfObject)) (r : Nat)
+    (acc : List (Name × PdfObject)) (seen : KeySet) (hs : SeenOf seen acc)
+    (d : List (Name × PdfObject)) (r : Nat)
     (hacc : (Dict.keys acc).Nodup)
-    (h : parseDict fuel bytes pos acc = .ok (d, r)) : (Dict.keys d).Nodup := by
+    (h : parseDict fuel bytes pos acc seen = .ok (d, r)) : (Dict.keys d).Nodup := by
   unfold parseDict at h
   split at h
   · simp at h
@@ -850,9 +1252,9 @@ theorem parseDict_keys_nodup (fuel : Nat) (bytes : ByteArray) (pos : Nat)
           · simp at h
           · split at h
             · rename_i hr
-              refine parseDict_keys_nodup fuel bytes _ (_ :: acc) d r ?_ h
+              refine parseDict_keys_nodup fuel bytes _ (_ :: acc) _ (seenOf_cons hs _ _) d r ?_ h
               simp only [Dict.keys, List.map_cons, List.nodup_cons]
-              exact ⟨not_mem_keys_of_hasKey hk, hacc⟩
+              exact ⟨not_mem_keys_of_hasKey (by rw [← hs]; exact hk), hacc⟩
             · simp at h
     · simp at h
 termination_by bytes.size - pos
@@ -881,7 +1283,7 @@ theorem parseObjTok_dict_keys_nodup {fuel : Nat} {bytes : ByteArray} {pos : Nat}
       · rename_i d' r' h1
         simp only [Except.ok.injEq, Prod.mk.injEq, PdfObject.dict.injEq] at h
         obtain ⟨rfl, -⟩ := h
-        exact parseDict_keys_nodup _ _ _ [] d' r' (by simp [Dict.keys]) h1
+        exact parseDict_keys_nodup _ _ _ [] ∅ seenOf_nil d' r' (by simp [Dict.keys]) h1
       · simp at h
 
 /-- A top-level dictionary returned by `parseObject` has distinct keys. (Nested dictionaries
@@ -952,7 +1354,7 @@ private def opens (n : Nat) : ByteArray := ⟨Array.replicate n 91⟩
 #guard po "[1 0 R 2 0 3 4 R]" == .inr (.array [.ref 1 0, .int 2, .int 0, .ref 3 4], 17)
 -- G2/G3: scalars and keywords
 #guard po "[true false null 1.50 (a) <41> /N]" ==
-  .inr (.array [.bool true, .bool false, .null, .real ⟨15, 1⟩, .string [97], .string [65],
+  .inr (.array [.bool true, .bool false, .null, .real ⟨15, 1⟩, .string [97].toByteArray, .string [65].toByteArray,
     .name (nm "N")], 34)
 #guard po "obj" == .inl "malformed@0"
 #guard po "  ]" == .inl "malformed@2"

@@ -14,10 +14,17 @@
  * Documents
  *   safepdf_doc_open_file reads the file through the capped read (task 12.1: at most
  *   Limits.maxInputBytes + 1 bytes through a handle); safepdf_doc_open_bytes takes a caller
- *   buffer (copied; the caller keeps its buffer). Both parse the document in this process (page
- *   count and sizes are answered synchronously from that parse) and start the document's
- *   worker session: one confined `worker` process per document, spawned on the first request,
- *   sent the bytes (never the path).
+ *   buffer (copied; the caller keeps its buffer). Neither parses the document in this process
+ *   (task 13.15: one parse per open, in the worker). Both start the document's worker session —
+ *   one confined `worker` process per document, sent the bytes (never the path) — and BLOCK the
+ *   calling thread until the worker has answered `info` (page count, repaired, encrypted) and
+ *   `docFacts` (per page the CropBox, /Rotate and label; open settings; layers; attachments;
+ *   protection; the saved marks), each within the deadline: a document that does not open fails
+ *   with the worker's message, a stalled worker with "the document took too long (…)". Every
+ *   synchronous accessor (page count, sizes, geometry, flags, open settings, thumbnails, the
+ *   layers toggle) is answered from those open-time facts. safepdf_doc_open_file_async does the
+ *   same open on a global dispatch queue and calls back on the caller's queue (a GUI opens off
+ *   its main thread with it).
  *   safepdf_doc_page_geom gives each page's CropBox as exact rationals and its /Rotate, in the
  *   safepdf_page_geom of safepdf_view.h (included here), ready for safepdf_view_layout.
  *
@@ -29,7 +36,7 @@
  * Reference counting
  *   An open returns a document with one reference. safepdf_doc_retain adds one,
  *   safepdf_doc_release drops one. The LAST release closes the document: queued requests are
- *   cancelled, a request in flight is stopped (its worker is killed), in-process requests that
+ *   cancelled, a request in flight is stopped (its worker is killed), fact requests that
  *   have not started are cancelled — and release BLOCKS until every outstanding request's
  *   callback has been enqueued on its queue (it does not wait for the callbacks to run, so it
  *   may be called from a callback's own queue). Then the handle is freed. A callback never
@@ -46,10 +53,10 @@
  *   passed through untouched. A call with a NULL document, queue or callback returns 0 and
  *   never calls back.
  *
- *   Where they run: render, page index, links and outline go to the worker (priorities,
- *   cancel, deadline). The worker protocol has no request for page labels, attachments or the
- *   layers configuration, so those (and an attachment's bytes) are computed from the
- *   in-process parse on a Lean task, as the Tk viewer does; their priority is ignored.
+ *   Where they run: render, region render, page index, links, outline and an attachment's
+ *   bytes go to the worker (priorities, cancel, deadline). Page labels, the attachments list
+ *   and the layers panel are answered from the open-time facts on a Lean task (task 13.15);
+ *   their priority is ignored.
  *
  * Priorities (worker requests): 0 most urgent (the current page or spread, the outline),
  *   1 other visible pages and the prefetch, 2 thumbnails; oldest first among equals.
@@ -87,8 +94,12 @@
  *   and may call the API again (e.g. submit the next request).
  *
  * Tests only
- *   safepdf_open_options.test_stall_ms and safepdf_test_render_sync exist for
- *   macos/tests/core_test.c; an application never calls them.
+ *   safepdf_open_options.test_stall_ms, .test_stall_on, .test_zero_render_work and
+ *   safepdf_test_render_sync exist for macos/tests; an application never sets or calls them.
+ *   An open with NULL options also reads SAFEPDF_TEST_WORKER_STALL_MS,
+ *   SAFEPDF_TEST_WORKER_STALL_ON, SAFEPDF_TEST_DEADLINE_MS and SAFEPDF_TEST_ZERO_RENDER_WORK from
+ *   the environment (scripts/macos-smoke.sh's stalled-open, stalled-save and stopped-page
+ *   sessions of the app); each only slows the worker down or stops it sooner.
  */
 #ifndef SAFEPDF_CORE_H
 #define SAFEPDF_CORE_H
@@ -106,12 +117,16 @@ extern "C" {
 /* ----------------------------------------------------------------- common */
 
 /** A rendered page: `height` rows of `stride` bytes, each pixel R, G, B, A (A = 255;
-    white background), rows from the top. */
+    white background), rows from the top. `partial` (task 13.32): the worker spent the render
+    work allowance and stopped the page — the pixels are those painted until then; show them
+    with "page drawn partly: render work limit reached" and do not render the same page at the
+    same zoom again. */
 typedef struct {
     uint8_t *rgba;
     size_t width;
     size_t height;
     size_t stride;
+    bool partial;
 } safepdf_image;
 
 /** Initialise the Lean runtime and the core's modules. 0 on success. Idempotent. */
@@ -153,8 +168,16 @@ typedef struct {
     uint32_t deadline_ms;
     /** Nonzero: strict mode, the repair path never runs (task 12.1). */
     int strict;
-    /** TESTS ONLY: the worker sleeps this many ms before each render (0: off). */
+    /** TESTS ONLY: the worker sleeps this many ms before each request named by
+        `test_stall_on` (0: off). */
     uint32_t test_stall_ms;
+    /** TESTS ONLY: the requests the stall applies to, comma-separated worker request names
+        (e.g. "openDoc", "docFacts", "saveBuild", "strictCheck", "preview"); NULL or "": the
+        worker hook's default (render). */
+    const char *test_stall_on;
+    /** TESTS ONLY: nonzero starts the worker with a render work allowance of zero, so every
+        page with content is drawn partly (safepdf_image.partial). */
+    int test_zero_render_work;
 } safepdf_open_options;
 
 /** Set the default worker executable for later opens (copied; NULL clears). 0 on success. */
@@ -167,6 +190,17 @@ safepdf_document *safepdf_doc_open_file(const char *path, const safepdf_open_opt
 /** Open a PDF from `len` bytes at `bytes` (copied). NULL on failure, `*error` set. */
 safepdf_document *safepdf_doc_open_bytes(const uint8_t *bytes, size_t len,
                                          const safepdf_open_options *opts, char **error);
+
+/** The callback of safepdf_doc_open_file_async: the document (one reference, owned by the
+    callback) or NULL with `error` (borrowed: valid only during the callback). */
+typedef void (*safepdf_open_fn)(void *context, safepdf_document *doc, const char *error);
+
+/** safepdf_doc_open_file on a global dispatch queue (task 13.15): returns at once and calls
+    `fn` EXACTLY ONCE on `queue` with the outcome. `path` and `opts` (and its strings) are
+    copied. 0 when submitted; -1 (and no callback) for a NULL path, queue or callback or when
+    out of memory. */
+int safepdf_doc_open_file_async(const char *path, const safepdf_open_options *opts,
+                                dispatch_queue_t queue, safepdf_open_fn fn, void *context);
 
 /** Add a reference; returns `doc`. NULL is allowed. */
 safepdf_document *safepdf_doc_retain(safepdf_document *doc);
@@ -233,8 +267,8 @@ typedef struct {
     size_t note_count;
 } safepdf_open_settings;
 
-/** The open settings of `doc` (synchronous, from the in-process parse; a few dictionary
-    lookups). 0 on success (free with safepdf_free_open_settings), -1 on failure (`*out`
+/** The open settings of `doc` (synchronous, from the open-time facts). 0 on success (free
+    with safepdf_free_open_settings), -1 on failure (`*out`
     zeroed). */
 int safepdf_doc_open_settings(const safepdf_document *doc, safepdf_open_settings *out);
 void safepdf_free_open_settings(safepdf_open_settings *s);
@@ -373,9 +407,14 @@ typedef struct {
 } safepdf_bytes;
 
 /** A copy of the bytes the document was opened from (the capped read's, or the buffer given to
-    safepdf_doc_open_bytes; task 11.3e1: the GUI creates the marks store from them, see
-    safepdf_marks.h). NULL when `doc` is NULL or out of memory; free with safepdf_free_bytes. */
+    safepdf_doc_open_bytes). NULL when `doc` is NULL or out of memory; free with
+    safepdf_free_bytes. (Task 13.15: the marks store is created from the document itself,
+    safepdf_marks_create_doc, not from a copy.) */
 safepdf_bytes *safepdf_doc_bytes(const safepdf_document *doc);
+
+/** The number of bytes the document was opened from (0 for NULL): the changed-on-disk check
+    reads at most one byte more. */
+size_t safepdf_doc_byte_count(const safepdf_document *doc);
 
 /** A row of the layers panel (the Tk viewer's `Sidebar.layerRows`). */
 typedef struct {
@@ -428,6 +467,32 @@ safepdf_request_id safepdf_doc_render(safepdf_document *doc, size_t page, uint32
                                       dispatch_queue_t queue, safepdf_render_fn fn,
                                       void *context);
 
+/** Render the window (x, y, w, h) of `page` at `zoom_num / zoom_den` pixels per point with an
+    extra clockwise `rotation` (quarter turns, 0–3) under `layers` (NULL: the default state).
+    Worker (task 16.11, issue #38: deep zoom by tiles).
+
+    Coordinates are page-image pixels: the pixels of the page's whole, uncropped image at that
+    zoom and rotation, origin at its top-left corner — the space of safepdf_view_tiling and
+    safepdf_view_tiles (safepdf_view.h). Pass the zoom and rotation the tiling was computed
+    for, and a tile's x, y, w, h as they are: the image delivered is exactly that tile, w x h
+    pixels, equal to the same crop of safepdf_doc_render's whole page (no 16384-pixel side
+    cap applies to a window; the core's suite region-render checks the equality).
+
+    It answers through the same safepdf_render_fn as safepdf_doc_render, with the same
+    priorities, safepdf_doc_cancel, safepdf_doc_raise and deadline. The worker keeps the last
+    prepared page (page, zoom, rotation, layers), so the tiles of one view are prepared once;
+    submit a view's tiles together and cancel those that leave it. Errors
+    (SAFEPDF_STATUS_ERROR): an empty window or one of more than 2^20 pixels (four 512 x 512
+    tiles) is refused without being queued; a window past the page image, a bad page, zoom or
+    rotation is refused by the worker. */
+safepdf_request_id safepdf_doc_render_region(safepdf_document *doc, size_t page,
+                                             uint32_t zoom_num, uint32_t zoom_den,
+                                             unsigned rotation, uint64_t x, uint64_t y,
+                                             uint64_t w, uint64_t h,
+                                             const safepdf_layers_state *layers, int priority,
+                                             dispatch_queue_t queue, safepdf_render_fn fn,
+                                             void *context);
+
 /** The selection and search index of `page` under `layers` (NULL: default). Worker. */
 safepdf_request_id safepdf_doc_page_index(safepdf_document *doc, size_t page,
                                           const safepdf_layers_state *layers, int priority,
@@ -444,21 +509,22 @@ safepdf_request_id safepdf_doc_outline(safepdf_document *doc, int priority,
                                        dispatch_queue_t queue, safepdf_outline_fn fn,
                                        void *context);
 
-/** The page labels. In process. */
+/** The page labels. From the open-time facts. */
 safepdf_request_id safepdf_doc_page_labels(safepdf_document *doc, dispatch_queue_t queue,
                                            safepdf_labels_fn fn, void *context);
 
-/** The attachments (listed, none decoded). In process. */
+/** The attachments (listed, none decoded). From the open-time facts. */
 safepdf_request_id safepdf_doc_attachments(safepdf_document *doc, dispatch_queue_t queue,
                                            safepdf_attachments_fn fn, void *context);
 
-/** The decoded bytes of attachment `index` (of safepdf_doc_attachments' list). In process
-    (the worker protocol has no such request). */
+/** The decoded bytes of attachment `index` (of safepdf_doc_attachments' list). Worker
+    (`attachment`, task 13.15). */
 safepdf_request_id safepdf_doc_attachment_bytes(safepdf_document *doc, size_t index,
                                                 dispatch_queue_t queue, safepdf_bytes_fn fn,
                                                 void *context);
 
-/** The layers panel (optional content groups) and the default layers state. In process. */
+/** The layers panel (optional content groups) and the default layers state. From the
+    open-time facts. */
 safepdf_request_id safepdf_doc_layers(safepdf_document *doc, dispatch_queue_t queue,
                                       safepdf_layers_fn fn, void *context);
 
@@ -580,10 +646,12 @@ char *safepdf_identity_line(const char *path, bool in_memory);
 
 /* ----------------------------------------------------------------- tests only */
 
-/** TESTS ONLY (macos/tests/core_test.c): renders `page` IN THIS PROCESS, on the calling thread
-    (blocks), with the call the worker answers safepdf_doc_render with (same zoom, extra
-    rotation, default layers state, substitute fonts), so a test can compare the two byte for
-    byte. Returns an image to free with safepdf_free_image, or NULL with `*error` set. */
+/** TESTS ONLY (macos/tests/core_test.c): parses the document's bytes and renders `page` IN THIS
+    PROCESS, on the calling thread (blocks), with the call the worker answers safepdf_doc_render
+    with (same zoom, extra rotation, default layers state, substitute fonts), so a test can
+    compare the two byte for byte. The only in-process parse left (task 13.15); an application
+    never calls it. Returns an image to free with safepdf_free_image, or NULL with `*error`
+    set. */
 safepdf_image *safepdf_test_render_sync(safepdf_document *doc, size_t page, uint32_t zoom_num,
                                         uint32_t zoom_den, unsigned rotation, char **error);
 

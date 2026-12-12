@@ -2,6 +2,7 @@ import SafePdf.Core.Raster.Geom
 import SafePdf.Core.Raster.Clip
 import SafePdf.Core.Limits
 import SafePdf.Core.Doc.OpenSettings
+import SafePdf.Shell.App.Budget
 
 /-!
 # Viewer geometry, wheel, view modes and page cache (tasks 8.2b, 9.2, 9.3; Plan.md §6 Phases 8–9, §8 native app, §10 `SafePdf/Shell/`)
@@ -37,6 +38,24 @@ LRU cache of rendered pages bounded by total bytes.
 * **Cache.** `Cache` keyed by (document generation, page, zoom, rotation); `Cache.insert`
   evicts least-recently-used entries until the total image bytes are at most the budget
   (`cacheBytes`, 256 MiB) and there are at most `cacheEntries` entries.
+* **Deep zoom: tiles** (task 16.10, issue #38, Plan.md §6 Phase 16 "Deep zoom"; Decisions
+  16.8 (a), (b), (f), (g)). A page is `tiled` when its whole image at the layout zoom
+  (`pageImageSize`, uncropped) exceeds the pixel cap; the shells then lay it out at the real
+  zoom, draw the capped image (`backdropZoom`) under it while tiles arrive (macOS) and ask for
+  `tilesFor`: the `tileSide` grid tiles (page-image pixels, last row and column clipped)
+  meeting the visible band, then a ring of tiles around them. Theorems: tiles lie in the page
+  with positive area (`tilesFor_inside`), cover band ∩ page (`tilesFor_covers`), are pairwise
+  disjoint (`tilesFor_nodup`, `tilesFor_disjoint`), number at most
+  `(⌈bw/side⌉ + 1 + 2·ring) · (⌈bh/side⌉ + 1 + 2·ring)` (`tilesFor_length_le`), and fit the
+  Tk photo pool (`tilesFor_fit_photos`, over `Budget.tiles_fit_photos`).
+* **The tiles of a view** (task 16.12, the Tk viewer). `viewTiles` takes the visible tiles of
+  every tiled page in view (the current page first), then their one-tile rings, and keeps the
+  longest prefix whose photos fit the view's budget (`takeFit`): the ring is budgeted **per
+  view**, not per page. Theorems: the kept tiles fit the budget (`viewTiles_fit`), the visible
+  tiles are kept whenever they fit (`viewTiles_visible`), every kept tile is one its page wants
+  (`viewTiles_mem`), and one page with a band of at most 4096 × 2048 keeps its whole ring
+  (`viewTiles_one_page`). Page images and tiles share one LRU render cache (`RenderCache`,
+  `Lru` keyed by `RenderKey`).
 -/
 
 namespace SafePdf.Shell.App.View
@@ -1062,5 +1081,719 @@ private def key (p : Nat) : Key := ⟨0, p, 1, .r0⟩
   let c : Cache := { maxEntries := 2 }
   let c := [0, 1, 2, 3].foldl (fun c p => c.insert (key p) (.error (.malformed 0 "x"))) c
   c.entries.size == 2 && c.contains (key 3) && c.contains (key 2)
+
+/-! ## Deep zoom: tiles (task 16.10, issue #38; Decisions 16.8)
+
+Above the per-page pixel cap (`Budget.ceilings.pagePixels`) a page is no longer shown at a
+lowered zoom: it is laid out at the real zoom and its visible part is rendered in tiles. This
+section is the shared, Tk-free geometry. Coordinates are **page-image pixels**: the pixels of
+the page's whole image at the layout zoom and rotation (`pageImageSize`, origin at its top-left
+corner, after the rotation — the same space as `toScreen` and the core's region render). The
+tiles form a grid of `tileSide`-pixel squares anchored at `(0, 0)`, the last column and row
+clipped to the page. Until 16.12/16.13 rewire the shells, they keep calling `capZoom`. -/
+
+/-- **The uncropped pixel size** `(W, H)` of the page image at zoom `z`, rotation `r` and box
+`bx`: `pixelSize`, without `Limits.maxPageSide`'s crop (`Clip.pageSize`) and without the pixel
+cap. A tiled page's tiles are cut from this image. -/
+def pageImageSize (z : Rat) (r : Doc.Rotation) (bx : Box) : Nat × Nat := pixelSize z r bx
+
+/-- **Whether a page is tiled** at zoom `z`: its whole image has more than `maxPx` pixels (the
+shells pass `Budget.ceilings.pagePixels`). Exactly when `capZoom` would lower the zoom
+(`capZoom_snd`). -/
+def tiled (maxPx : Nat) (z : Rat) (r : Doc.Rotation) (bx : Box) : Bool :=
+  let s := pageImageSize z r bx
+  decide (maxPx < s.1 * s.2)
+
+/-- `capZoom` lowers the zoom exactly for tiled pages. -/
+theorem capZoom_snd (maxPx : Nat) (z : Rat) (r : Doc.Rotation) (bx : Box) :
+    (capZoom maxPx z r bx).2 = tiled maxPx z r bx := by
+  rcases hp : pixelSize z r bx with ⟨w, h⟩
+  simp only [capZoom, tiled, pageImageSize, hp]
+  by_cases hc : w * h ≤ maxPx <;> simp [hc] <;> omega
+
+/-- **The backdrop zoom** of a page: the zoom `capZoom` gives, at which its whole image has at
+most `maxPx` pixels. macOS draws that image scaled to the page's rectangle under the tiles
+while they arrive (Decisions 16.8 (c)); for an untiled page it is the zoom itself
+(`backdropZoom_untiled`). -/
+def backdropZoom (maxPx : Nat) (z : Rat) (r : Doc.Rotation) (bx : Box) : Rat :=
+  (capZoom maxPx z r bx).1
+
+/-- An untiled page's backdrop zoom is its zoom. -/
+theorem backdropZoom_untiled {maxPx : Nat} {z : Rat} {r : Doc.Rotation} {bx : Box}
+    (h : tiled maxPx z r bx = false) : backdropZoom maxPx z r bx = z := by
+  rcases hp : pixelSize z r bx with ⟨w, h'⟩
+  simp only [tiled, pageImageSize, hp, decide_eq_false_iff_not, Nat.not_lt] at h
+  simp only [backdropZoom, capZoom, hp, h, ↓reduceIte]
+
+#guard tiled 10000 1 .r0 ⟨0, 0, 100, 100⟩ = false && tiled 9999 1 .r0 ⟨0, 0, 100, 100⟩
+#guard backdropZoom 10000 1 .r0 ⟨0, 0, 100, 100⟩ = 1
+-- A Letter page at 800 % on a 2× screen (zoom 16) is 9792 × 12672 pixels: tiled at the
+-- 10 Mpx cap; its backdrop zoom brings it under the cap.
+#guard pageImageSize 16 .r0 ⟨0, 0, 612, 792⟩ = (9792, 12672)
+#guard tiled Budget.ceilings.pagePixels 16 .r0 ⟨0, 0, 612, 792⟩
+#guard let z := backdropZoom Budget.ceilings.pagePixels 16 .r0 ⟨0, 0, 612, 792⟩
+  let s := pageImageSize z .r0 ⟨0, 0, 612, 792⟩
+  s.1 * s.2 ≤ Budget.ceilings.pagePixels && z < 16
+-- Rotation swaps the sides.
+#guard pageImageSize 2 .r90 ⟨0, 0, 612, 792⟩ = (1584, 1224)
+
+/-- The side of a tile in page-image pixels (Decisions 16.8 (b)): 512. -/
+def tileSide : Nat := 512
+
+/-- One tile of a page: its grid column and row, and its rectangle in page-image pixels (left,
+top, width, height; the last column and row are clipped to the page). -/
+structure Tile where
+  /-- Grid column (`x / side`). -/
+  col : Nat
+  /-- Grid row (`y / side`). -/
+  row : Nat
+  /-- Left edge. -/
+  x : Nat
+  /-- Top edge. -/
+  y : Nat
+  /-- Width (at most the tile side). -/
+  w : Nat
+  /-- Height (at most the tile side). -/
+  h : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The pixel `(px, py)` lies in tile `t`. -/
+def Tile.contains (t : Tile) (px py : Nat) : Prop :=
+  t.x ≤ px ∧ px < t.x + t.w ∧ t.y ≤ py ∧ py < t.y + t.h
+
+instance (t : Tile) (px py : Nat) : Decidable (t.contains px py) := by
+  unfold Tile.contains; infer_instance
+
+/-- `⌈a / s⌉` (`0` when `s = 0`). -/
+def ceilDiv (a s : Nat) : Nat := (a + s - 1) / s
+
+/-- The grid tile in column `c` and row `r` of a `W × H` page image with tile side `side`,
+clipped to the page. -/
+def gridTile (W H side c r : Nat) : Tile :=
+  ⟨c, r, c * side, r * side, min side (W - c * side), min side (H - r * side)⟩
+
+/-- The grid indices `[lo, hi)` (columns or rows) of the tiles meeting the pixel interval
+`[p, p + len)` of an axis `total` pixels long; `(0, 0)` when the interval misses
+`[0, total)`. -/
+def tileSpan (p len : Int) (total side : Nat) : Nat × Nat :=
+  let a := max p 0
+  let b := min (p + len) (total : Int)
+  if a < b then (a.toNat / side, ceilDiv b.toNat side) else (0, 0)
+
+/-- Whether index `i` lies in the span `s` (`[s.1, s.2)`). -/
+def inSpan (s : Nat × Nat) (i : Nat) : Bool := decide (s.1 ≤ i) && decide (i < s.2)
+
+/-- The grid keys `(column, row)` of the rectangle `[c0, c1) × [r0, r1)`, row-major. -/
+def rectKeys (c0 c1 r0 r1 : Nat) : List (Nat × Nat) :=
+  (List.range' r0 (r1 - r0)).flatMap fun r => (List.range' c0 (c1 - c0)).map fun c => (c, r)
+
+/-- **The tiles of a view** of a `W × H` page image (Decisions 16.8 (b)). `band` is the visible
+part `(x, y, w, h)` in page-image pixels; it may extend past the page or miss it. The result:
+the grid tiles (side `side`, anchored at `(0, 0)`, clipped to the page) meeting the band, in
+row-major order, then the tiles of a ring `ring` tiles wide around them (inside the page,
+row-major). A band that misses the page (or `side = 0`) gives no tile. -/
+def tilesFor (W H : Nat) (band : Int × Int × Int × Int) (side ring : Nat) : List Tile :=
+  let cs := tileSpan band.1 band.2.2.1 W side
+  let rs := tileSpan band.2.1 band.2.2.2 H side
+  if cs.1 < cs.2 ∧ rs.1 < rs.2 then
+    let keys := rectKeys (cs.1 - ring) (min (cs.2 + ring) (ceilDiv W side))
+      (rs.1 - ring) (min (rs.2 + ring) (ceilDiv H side))
+    let vis : Nat × Nat → Bool := fun k => inSpan cs k.1 && inSpan rs k.2
+    (keys.filter vis ++ keys.filter (fun k => !vis k)).map fun k => gridTile W H side k.1 k.2
+  else []
+
+/-- **The band of a page** in page-image pixels, from the viewport `vw × vh` at scroll offset
+`(left, top)` in the canvas (scroll region) and the page's place `pl` (`layoutRows`, laid out
+at the real zoom). The page image at its place is already rotated, so the band needs no
+rotation: it is the viewport minus the place's corner. -/
+def pageBand (pl : Place) (left top vw vh : Nat) : Int × Int × Int × Int :=
+  ((left : Int) - pl.x, (top : Int) - pl.y, vw, vh)
+
+/-! ### Tile lemmas -/
+
+/-- An index is below `⌈W / s⌉` exactly when its tile starts inside `W`. -/
+theorem lt_ceilDiv {c W s : Nat} (hs : 0 < s) : c < ceilDiv W s ↔ c * s < W := by
+  unfold ceilDiv
+  rw [Nat.lt_iff_add_one_le, Nat.le_div_iff_mul_le hs, Nat.add_one_mul]
+  omega
+
+/-- `ceilDiv` is monotone. -/
+theorem ceilDiv_mono {a b s : Nat} (h : a ≤ b) : ceilDiv a s ≤ ceilDiv b s :=
+  Nat.div_le_div_right (by omega)
+
+/-- `⌈b / s⌉ ≤ ⌊a / s⌋ + ⌈(b − a) / s⌉ + 1`: a pixel interval `[a, b)` meets at most
+`⌈(b − a) / s⌉ + 1` grid cells. -/
+theorem ceilDiv_le_div_add {a b s : Nat} (hs : 0 < s) (hab : a ≤ b) :
+    ceilDiv b s ≤ a / s + ceilDiv (b - a) s + 1 := by
+  have h1 := Nat.lt_div_mul_add (a := a) hs
+  have h2 : b + s - 1 ≤ s * (a / s + 1) + (b - a + s - 1) := by
+    rw [Nat.mul_add_one, Nat.mul_comm]; omega
+  have h3 := Nat.div_le_div_right (c := s) h2
+  rw [Nat.mul_add_div hs] at h3
+  unfold ceilDiv; omega
+
+/-- `ceilDiv` by a zero side is `0`. -/
+theorem ceilDiv_zero (a : Nat) : ceilDiv a 0 = 0 := by simp [ceilDiv]
+
+/-- A non-empty span needs a positive tile side. -/
+theorem tileSpan_pos {p len : Int} {total side : Nat}
+    (h : (tileSpan p len total side).1 < (tileSpan p len total side).2) : 0 < side := by
+  cases side with
+  | zero =>
+    simp only [tileSpan] at h
+    split at h <;> simp [ceilDiv_zero] at h
+  | succ n => omega
+
+/-- A non-empty span ends inside the grid. -/
+theorem tileSpan_le {p len : Int} {total side : Nat} :
+    (tileSpan p len total side).2 ≤ ceilDiv total side := by
+  simp only [tileSpan]
+  split
+  · exact ceilDiv_mono (by omega)
+  · exact Nat.zero_le _
+
+/-- A span is at most `⌈len / side⌉ + 1` indices long. -/
+theorem tileSpan_width (p len : Int) (total side : Nat) :
+    (tileSpan p len total side).2 - (tileSpan p len total side).1 ≤
+      ceilDiv len.toNat side + 1 := by
+  rcases Nat.eq_zero_or_pos side with rfl | hs
+  · simp only [tileSpan]; split <;> simp [ceilDiv_zero]
+  simp only [tileSpan]
+  split
+  · next hab =>
+    have := ceilDiv_le_div_add (s := side) hs
+      (a := (max p 0).toNat) (b := (min (p + len) (total : Int)).toNat) (by omega)
+    have := ceilDiv_mono (s := side)
+      (a := (min (p + len) (total : Int)).toNat - (max p 0).toNat) (b := len.toNat) (by omega)
+    dsimp only
+    omega
+  · simp
+
+/-- A pixel of the axis inside the interval lies in a span index. -/
+theorem tileSpan_mem {p len : Int} {total side i : Nat} (hs : 0 < side)
+    (hp : p ≤ (i : Int)) (hl : (i : Int) < p + len) (ht : i < total) :
+    (tileSpan p len total side).1 ≤ i / side ∧ i / side < (tileSpan p len total side).2 := by
+  simp only [tileSpan]
+  have hab : max p 0 < min (p + len) (total : Int) := by omega
+  simp only [hab, ↓reduceIte]
+  refine ⟨Nat.div_le_div_right (by omega), ?_⟩
+  rw [lt_ceilDiv hs]
+  have := Nat.div_mul_le_self i side
+  omega
+
+/-- Membership in `rectKeys`. -/
+theorem mem_rectKeys {c0 c1 r0 r1 : Nat} {k : Nat × Nat} :
+    k ∈ rectKeys c0 c1 r0 r1 ↔ c0 ≤ k.1 ∧ k.1 < c1 ∧ r0 ≤ k.2 ∧ k.2 < r1 := by
+  rcases k with ⟨c, r⟩
+  simp only [rectKeys, List.mem_flatMap, List.mem_map, List.mem_range'_1, Prod.mk.injEq]
+  constructor
+  · rintro ⟨r', ⟨h1, h2⟩, c', ⟨h3, h4⟩, rfl, rfl⟩; omega
+  · rintro ⟨h1, h2, h3, h4⟩; exact ⟨r, ⟨h3, by omega⟩, c, ⟨h1, by omega⟩, rfl, rfl⟩
+
+/-- `rectKeys` has no duplicate. -/
+theorem rectKeys_nodup (c0 c1 r0 r1 : Nat) : (rectKeys c0 c1 r0 r1).Nodup := by
+  unfold rectKeys List.Nodup
+  rw [List.pairwise_flatMap]
+  refine ⟨fun r _ => ?_, ?_⟩
+  · rw [List.pairwise_map]
+    exact (List.nodup_range' (step := 1)).imp fun h e => h (Prod.mk.inj e).1
+  · refine (List.nodup_range' (step := 1)).imp fun h x hx y hy e => h ?_
+    simp only [List.mem_map] at hx hy
+    obtain ⟨_, _, rfl⟩ := hx
+    obtain ⟨_, _, rfl⟩ := hy
+    exact (Prod.mk.inj e).2
+
+/-- The length of `rectKeys`. -/
+theorem length_rectKeys (c0 c1 r0 r1 : Nat) :
+    (rectKeys c0 c1 r0 r1).length = (r1 - r0) * (c1 - c0) := by
+  simp [rectKeys, List.length_flatMap, List.map_const', List.sum_replicate_nat]
+
+/-- Every tile of `tilesFor` is a grid tile of an index inside the grid, and the side is
+positive. -/
+theorem mem_tilesFor {W H side ring : Nat} {band : Int × Int × Int × Int} {t : Tile}
+    (ht : t ∈ tilesFor W H band side ring) :
+    0 < side ∧ ∃ c r, c < ceilDiv W side ∧ r < ceilDiv H side ∧ t = gridTile W H side c r := by
+  simp only [tilesFor] at ht
+  split at ht
+  · next hne =>
+    refine ⟨tileSpan_pos hne.1, ?_⟩
+    simp only [List.mem_map, List.mem_append, List.mem_filter] at ht
+    obtain ⟨k, hk, rfl⟩ := ht
+    have hk' := hk.elim (·.1) (·.1)
+    rw [mem_rectKeys] at hk'
+    exact ⟨k.1, k.2, by omega, by omega, rfl⟩
+  · simp at ht
+
+/-! ### Tile theorems -/
+
+/-- **Tiles lie in the page** and have positive area, at most `side × side`. -/
+theorem tilesFor_inside {W H side ring : Nat} {band : Int × Int × Int × Int} {t : Tile}
+    (ht : t ∈ tilesFor W H band side ring) :
+    0 < t.w ∧ 0 < t.h ∧ t.x + t.w ≤ W ∧ t.y + t.h ≤ H ∧ t.w ≤ side ∧ t.h ≤ side := by
+  obtain ⟨hs, c, r, hc, hr, rfl⟩ := mem_tilesFor ht
+  rw [lt_ceilDiv hs] at hc hr
+  simp only [gridTile]
+  omega
+
+/-- A pixel of a tile of `tilesFor` determines the tile's column and row. -/
+theorem tilesFor_key {W H side ring : Nat} {band : Int × Int × Int × Int} {t : Tile}
+    (ht : t ∈ tilesFor W H band side ring) {px py : Nat} (hp : t.contains px py) :
+    t.col = px / side ∧ t.row = py / side := by
+  obtain ⟨_, c, r, _, _, rfl⟩ := mem_tilesFor ht
+  simp only [Tile.contains, gridTile] at hp ⊢
+  constructor
+  · exact (Nat.div_eq_of_lt_le hp.1 (by rw [Nat.add_one_mul]; omega)).symm
+  · exact (Nat.div_eq_of_lt_le hp.2.2.1 (by rw [Nat.add_one_mul]; omega)).symm
+
+/-- **The tiles cover band ∩ page**: every page pixel inside the band lies in a tile (one of
+the visible ones). -/
+theorem tilesFor_covers {W H side ring : Nat} {band : Int × Int × Int × Int} (hs : 0 < side)
+    {px py : Nat} (hx : px < W) (hy : py < H)
+    (hbx : band.1 ≤ (px : Int)) (hbx' : (px : Int) < band.1 + band.2.2.1)
+    (hby : band.2.1 ≤ (py : Int)) (hby' : (py : Int) < band.2.1 + band.2.2.2) :
+    ∃ t ∈ tilesFor W H band side ring, t.contains px py := by
+  have hc := tileSpan_mem (total := W) hs hbx hbx' hx
+  have hr := tileSpan_mem (total := H) hs hby hby' hy
+  have hce := tileSpan_le (p := band.1) (len := band.2.2.1) (total := W) (side := side)
+  have hre := tileSpan_le (p := band.2.1) (len := band.2.2.2) (total := H) (side := side)
+  refine ⟨gridTile W H side (px / side) (py / side), ?_, ?_⟩
+  · simp only [tilesFor]
+    split
+    · simp only [List.mem_map, List.mem_append, List.mem_filter]
+      refine ⟨(px / side, py / side), Or.inl ⟨?_, ?_⟩, rfl⟩
+      · rw [mem_rectKeys]; dsimp only; omega
+      · simp only [inSpan, Bool.and_eq_true, decide_eq_true_eq]; omega
+    · next hn => exact absurd ⟨by omega, by omega⟩ hn
+  · have h1 := Nat.div_mul_le_self px side
+    have h2 := Nat.lt_div_mul_add (a := px) hs
+    have h3 := Nat.div_mul_le_self py side
+    have h4 := Nat.lt_div_mul_add (a := py) hs
+    simp only [Tile.contains, gridTile]
+    omega
+
+/-- **No duplicate tile**: the columns and rows of `tilesFor` are pairwise distinct. -/
+theorem tilesFor_nodup (W H : Nat) (band : Int × Int × Int × Int) (side ring : Nat) :
+    ((tilesFor W H band side ring).map fun t => (t.col, t.row)).Nodup := by
+  simp only [tilesFor]
+  split
+  · rw [List.map_map]
+    rw [List.map_id'' (fun k => by simp [gridTile])]
+    exact (rectKeys_nodup _ _ _ _).perm (List.filter_append_perm _ _).symm
+  · simp
+
+/-- **The tiles are pairwise disjoint**: no pixel lies in two tiles of `tilesFor`. -/
+theorem tilesFor_disjoint (W H : Nat) (band : Int × Int × Int × Int) (side ring : Nat) :
+    (tilesFor W H band side ring).Pairwise
+      fun a b => ∀ px py, ¬ (a.contains px py ∧ b.contains px py) := by
+  have hp := List.pairwise_map.mp (tilesFor_nodup W H band side ring)
+  refine hp.imp_of_mem fun ha hb hne px py ⟨hpa, hpb⟩ => hne ?_
+  have ka := tilesFor_key ha hpa
+  have kb := tilesFor_key hb hpb
+  rw [ka.1, ka.2, kb.1, kb.2]
+
+/-- **The tile count is bounded by the view**, not by the page:
+`(⌈bw/side⌉ + 1 + 2·ring) · (⌈bh/side⌉ + 1 + 2·ring)` (`+ 3` for the one-tile ring). -/
+theorem tilesFor_length_le (W H : Nat) (band : Int × Int × Int × Int) (side ring : Nat) :
+    (tilesFor W H band side ring).length ≤
+      (ceilDiv band.2.2.1.toNat side + 1 + 2 * ring) *
+        (ceilDiv band.2.2.2.toNat side + 1 + 2 * ring) := by
+  have wc := tileSpan_width band.1 band.2.2.1 W side
+  have wr := tileSpan_width band.2.1 band.2.2.2 H side
+  simp only [tilesFor]
+  split
+  · rw [List.length_map, (List.filter_append_perm _ _).length_eq, length_rectKeys,
+      Nat.mul_comm]
+    exact Nat.mul_le_mul (by omega) (by omega)
+  · simp
+
+/-- **The tiles of one full view fit the Tk photo pool** next to the thumbnails: a band at most
+`4096 × 2048` pixels with the one-tile ring (`Budget.tiles_fit_photos`; a 3840 × 2160 canvas
+does not fit). -/
+theorem tilesFor_fit_photos (W H : Nat) (band : Int × Int × Int × Int)
+    (hw : band.2.2.1.toNat ≤ 4096) (hh : band.2.2.2.toNat ≤ 2048) :
+    ((tilesFor W H band tileSide 1).map fun t => Budget.photoBytes t.w t.h).sum ≤
+      Budget.ceilings.photoPoolBytes - Budget.ceilings.thumbReserve := by
+  have hn := tilesFor_length_le W H band tileSide 1
+  have e1 : ceilDiv band.2.2.1.toNat tileSide + 1 + 2 * 1 = (band.2.2.1.toNat + 511) / 512 + 3 := by
+    simp only [ceilDiv, tileSide]; omega
+  have e2 : ceilDiv band.2.2.2.toNat tileSide + 1 + 2 * 1 = (band.2.2.2.toNat + 511) / 512 + 3 := by
+    simp only [ceilDiv, tileSide]; omega
+  rw [e1, e2] at hn
+  have := Budget.tiles_fit_photos ((tilesFor W H band tileSide 1).map fun t => (t.w, t.h))
+    band.2.2.1.toNat band.2.2.2.toNat
+    (fun p hp => by
+      simp only [List.mem_map] at hp
+      obtain ⟨t, ht, rfl⟩ := hp
+      have := tilesFor_inside ht
+      exact ⟨this.2.2.2.2.1, this.2.2.2.2.2⟩)
+    (by rw [List.length_map]; exact hn) hw hh
+  rw [List.map_map] at this
+  exact this
+
+/-! ### Tile `#guard`s -/
+
+/-- The `(column, row)` keys of a tile list (for the `#guard`s). -/
+private def keysOf (ts : List Tile) : List (Nat × Nat) := ts.map fun t => (t.col, t.row)
+
+-- A band outside the page (left of it, below it, empty) gives no tile.
+#guard tilesFor 1000 700 (-600, 0, 500, 100) 512 1 = []
+#guard tilesFor 1000 700 (0, 700, 500, 100) 512 1 = []
+#guard tilesFor 1000 700 (10, 10, 0, 100) 512 1 = []
+#guard tilesFor 1000 700 (10, 10, 100, 100) 0 1 = []
+-- A band of exactly one tile: that tile; with the ring, its neighbours inside the page after it.
+#guard tilesFor 1000 700 (0, 0, 512, 512) 512 0 = [⟨0, 0, 0, 0, 512, 512⟩]
+#guard keysOf (tilesFor 1000 700 (0, 0, 512, 512) 512 1) = [(0, 0), (1, 0), (0, 1), (1, 1)]
+-- The last column and row are clipped: 1000 − 512 = 488 wide, 700 − 512 = 188 high.
+#guard tilesFor 1000 700 (600, 600, 10, 10) 512 0 = [⟨1, 1, 512, 512, 488, 188⟩]
+-- The ring at a page corner stays inside the page: a band in the bottom-right tile of a
+-- 3000 × 3000 page (6 × 6 tiles of 512, the last 440) gets only the three neighbours inside.
+#guard keysOf (tilesFor 3000 3000 (2600, 2600, 300, 300) 512 1) =
+  [(5, 5), (4, 4), (5, 4), (4, 5)]
+#guard keysOf (tilesFor 3000 3000 (-50, -50, 100, 100) 512 1) = [(0, 0), (1, 0), (0, 1), (1, 1)]
+-- Visible tiles first (row-major), then the ring (row-major): a band across four tiles in the
+-- middle of the page.
+#guard keysOf (tilesFor 3000 3000 (1000, 1000, 100, 100) 512 1) =
+  [(1, 1), (2, 1), (1, 2), (2, 2),
+   (0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (3, 1), (0, 2), (3, 2), (0, 3), (1, 3), (2, 3), (3, 3)]
+-- A band larger than the page gives every tile once, visible, no ring.
+#guard (tilesFor 1000 700 (-100, -100, 5000, 5000) 512 1).length = 4
+-- `pageBand`: a 1600 × 1000 viewport scrolled to (5000, 3000) over a page placed at (8, 8).
+#guard pageBand ⟨0, 8, 8, 9792, 12672⟩ 5000 3000 1600 1000 = (4992, 2992, 1600, 1000)
+#guard pageBand ⟨0, 100, 8, 500, 600⟩ 0 0 1600 1000 = (-100, -8, 1600, 1000)
+-- A 1600 × 1000 view at 800 % on a 2× screen (Letter at zoom 16, 9792 × 12672): at most
+-- 7 · 5 = 35 tiles; here 4 × 3 = 12 visible (columns 9–12, rows 5–7) and 18 ring tiles.
+#guard let ts := tilesFor 9792 12672 (4992, 2992, 1600, 1000) 512 1
+  ts.length == 30 && ts.length ≤ 35 &&
+  keysOf (ts.take 12) == [(9, 5), (10, 5), (11, 5), (12, 5), (9, 6), (10, 6), (11, 6), (12, 6),
+    (9, 7), (10, 7), (11, 7), (12, 7)] &&
+  ts.all fun t => t.x + t.w ≤ 9792 && t.y + t.h ≤ 12672
+-- Brute force on a small page (37 × 23, side 8) over a grid of bands and rings: every tile is
+-- inside the page with positive area, no key repeats, every pixel of band ∩ page is in exactly
+-- one tile, and the count bound holds.
+#guard
+  let W := 37; let H := 23; let s := 8
+  let vals : List Int := [-9, -1, 0, 3, 8, 15, 22, 30, 36, 40]
+  let lens : List Int := [0, 1, 7, 8, 9, 20, 50]
+  vals.all fun bx => vals.all fun bY => lens.all fun bw => lens.all fun bh =>
+    [0, 1, 2].all fun ring =>
+      let ts := tilesFor W H (bx, bY, bw, bh) s ring
+      let inside := ts.all fun t => 0 < t.w && 0 < t.h && t.x + t.w ≤ W && t.y + t.h ≤ H
+      let nodup := (keysOf ts).eraseDups.length == ts.length
+      let cover := (List.range W).all fun px => (List.range H).all fun py =>
+        !(decide (bx ≤ (px : Int)) && decide ((px : Int) < bx + bw) &&
+          decide (bY ≤ (py : Int)) && decide ((py : Int) < bY + bh)) ||
+        (ts.filter fun t => decide (t.contains px py)).length == 1
+      let count := ts.length ≤ (ceilDiv bw.toNat s + 1 + 2 * ring) * (ceilDiv bh.toNat s + 1 + 2 * ring)
+      inside && nodup && cover && count
+
+/-! ## Deep zoom in the Tk viewer (task 16.12, issue #38)
+
+The tiles one view keeps, budgeted **per view** (not per page), and the render cache that holds
+page images and tiles under one byte budget. -/
+
+/-! ### The tiles of a view -/
+
+/-- The longest prefix of `xs` whose costs sum to at most `budget` (the tiles of a view that
+fit the photo pool, in priority order). -/
+def takeFit {α : Type} (cost : α → Nat) : Nat → List α → List α
+  | _, [] => []
+  | b, x :: xs => if cost x ≤ b then x :: takeFit cost (b - cost x) xs else []
+
+/-- `takeFit` stays within the budget. -/
+theorem takeFit_sum_le {α : Type} (cost : α → Nat) :
+    ∀ (b : Nat) (xs : List α), ((takeFit cost b xs).map cost).sum ≤ b
+  | _, [] => by simp [takeFit]
+  | b, x :: xs => by
+    by_cases hx : cost x ≤ b
+    · have := takeFit_sum_le cost (b - cost x) xs
+      simp only [takeFit, hx, ↓reduceIte, List.map_cons, List.sum_cons]
+      omega
+    · simp [takeFit, hx]
+
+/-- `takeFit` keeps a prefix: the order of priority is kept and nothing is added. -/
+theorem takeFit_prefix {α : Type} (cost : α → Nat) :
+    ∀ (b : Nat) (xs : List α), takeFit cost b xs <+: xs
+  | _, [] => by simp [takeFit]
+  | b, x :: xs => by
+    by_cases hx : cost x ≤ b
+    · simp only [takeFit, hx, ↓reduceIte]
+      exact List.cons_prefix_cons.mpr ⟨rfl, takeFit_prefix cost _ xs⟩
+    · simp only [takeFit, hx, ↓reduceIte]
+      exact List.nil_prefix
+
+/-- A first part `xs` that fits the budget is kept whole, whatever follows it. -/
+theorem takeFit_append {α : Type} (cost : α → Nat) :
+    ∀ (b : Nat) (xs ys : List α), (xs.map cost).sum ≤ b → xs <+: takeFit cost b (xs ++ ys)
+  | _, [], _, _ => List.nil_prefix
+  | b, x :: xs, ys, h => by
+    simp only [List.map_cons, List.sum_cons] at h
+    have hx : cost x ≤ b := by omega
+    simp only [List.cons_append, takeFit, hx, ↓reduceIte]
+    exact List.cons_prefix_cons.mpr ⟨rfl, takeFit_append cost (b - cost x) xs ys (by omega)⟩
+
+/-- A list that fits the budget is kept whole. -/
+theorem takeFit_all {α : Type} (cost : α → Nat) :
+    ∀ (b : Nat) (xs : List α), (xs.map cost).sum ≤ b → takeFit cost b xs = xs
+  | _, [], _ => rfl
+  | b, x :: xs, h => by
+    simp only [List.map_cons, List.sum_cons] at h
+    have hx : cost x ≤ b := by omega
+    simp only [takeFit, hx, ↓reduceIte, takeFit_all cost (b - cost x) xs (by omega)]
+
+/-- A tiled page in the view (task 16.12): its index, the size of its whole image (`W × H`,
+`pageImageSize`) and its band (`pageBand`). -/
+structure TiledPage where
+  /-- Page index. -/
+  page : Nat
+  /-- Page image width. -/
+  W : Nat
+  /-- Page image height. -/
+  H : Nat
+  /-- The view band over the page image (page-image pixels, `pageBand`). -/
+  band : Int × Int × Int × Int
+  deriving DecidableEq, Repr
+
+/-- The tiles a tiled page wants: `tilesFor` with the one-tile ring (visible tiles first). -/
+def TiledPage.tiles (tp : TiledPage) : List Tile := tilesFor tp.W tp.H tp.band tileSide 1
+
+/-- How many of `TiledPage.tiles` are visible: the tiles without the ring. -/
+def TiledPage.visibleCount (tp : TiledPage) : Nat := (tilesFor tp.W tp.H tp.band tileSide 0).length
+
+/-- The photo estimate of a tile (`Budget.photoBytes`, 4 MiB for a full 512² tile). -/
+def tileCost (t : Nat × Tile) : Nat := Budget.photoBytes t.2.w t.2.h
+
+/-- The visible tiles of the tiled pages of a view, page by page in the given order (the
+viewer puts the current page first), as `(page, tile)`. -/
+def viewVisible (pages : List TiledPage) : List (Nat × Tile) :=
+  pages.flatMap fun tp => (tp.tiles.take tp.visibleCount).map (tp.page, ·)
+
+/-- The ring tiles of the tiled pages of a view, page by page in the given order. -/
+def viewRing (pages : List TiledPage) : List (Nat × Tile) :=
+  pages.flatMap fun tp => (tp.tiles.drop tp.visibleCount).map (tp.page, ·)
+
+/-- **The tiles one view keeps** (task 16.12; Decisions 16.8 (b), (f)): the visible tiles of
+every tiled page in view (the current page first), then their rings, cut to the longest prefix
+whose photos fit `budget` (the viewer passes the page photos' room of the photo pool less what
+the thumbnails and the page photos in view hold). The ring is budgeted **per view**: a view
+across two tiled pages, or a canvas larger than `Budget.tiles_fit_photos` covers, loses ring
+tiles first, then visible tiles of the later pages; whatever is kept fits (`viewTiles_fit`). -/
+def viewTiles (pages : List TiledPage) (budget : Nat) : List (Nat × Tile) :=
+  takeFit tileCost budget (viewVisible pages ++ viewRing pages)
+
+/-- **The tiles of a view fit their budget**, however many tiled pages the view spans. -/
+theorem viewTiles_fit (pages : List TiledPage) (budget : Nat) :
+    ((viewTiles pages budget).map tileCost).sum ≤ budget :=
+  takeFit_sum_le _ _ _
+
+/-- The tiles of a view are a prefix of the visible tiles followed by the rings. -/
+theorem viewTiles_prefix (pages : List TiledPage) (budget : Nat) :
+    viewTiles pages budget <+: viewVisible pages ++ viewRing pages :=
+  takeFit_prefix _ _ _
+
+/-- **Visible tiles go first**: when the visible tiles fit the budget they are all kept. -/
+theorem viewTiles_visible {pages : List TiledPage} {budget : Nat}
+    (h : ((viewVisible pages).map tileCost).sum ≤ budget) :
+    viewVisible pages <+: viewTiles pages budget :=
+  takeFit_append _ _ _ _ h
+
+/-- Every tile of a view is a tile its page wants (`TiledPage.tiles`: inside the page,
+`View.tilesFor_inside`). -/
+theorem viewTiles_mem {pages : List TiledPage} {budget : Nat} {t : Nat × Tile}
+    (ht : t ∈ viewTiles pages budget) : ∃ tp ∈ pages, t.1 = tp.page ∧ t.2 ∈ tp.tiles := by
+  have hm := (viewTiles_prefix pages budget).subset ht
+  simp only [viewVisible, viewRing, List.mem_append, List.mem_flatMap, List.mem_map] at hm
+  rcases hm with ⟨tp, hp, u, hu, rfl⟩ | ⟨tp, hp, u, hu, rfl⟩
+  · exact ⟨tp, hp, rfl, List.mem_of_mem_take hu⟩
+  · exact ⟨tp, hp, rfl, List.mem_of_mem_drop hu⟩
+
+/-- **One tiled page keeps its whole ring** when the band is at most `4096 × 2048`
+(`tilesFor_fit_photos`): with the photo pool's room for page photos as the budget, the view
+keeps every tile of `TiledPage.tiles`. -/
+theorem viewTiles_one_page (tp : TiledPage) (hw : tp.band.2.2.1.toNat ≤ 4096)
+    (hh : tp.band.2.2.2.toNat ≤ 2048) :
+    viewTiles [tp] (Budget.ceilings.photoPoolBytes - Budget.ceilings.thumbReserve) =
+      tp.tiles.map (tp.page, ·) := by
+  have e : viewVisible [tp] ++ viewRing [tp] = tp.tiles.map (tp.page, ·) := by
+    simp only [viewVisible, viewRing, List.flatMap_cons, List.flatMap_nil, List.append_nil,
+      ← List.map_append, List.take_append_drop]
+  simp only [viewTiles, e]
+  apply takeFit_all
+  rw [List.map_map]
+  exact tilesFor_fit_photos tp.W tp.H tp.band hw hh
+
+/-- The tiles of the guards below: `(page, column, row)`. -/
+private def vkeys (ts : List (Nat × Tile)) : List (Nat × Nat × Nat) :=
+  ts.map fun (p, t) => (p, t.col, t.row)
+
+/-- The page photos' room of the photo pool (the guards' budget). -/
+private def roomBytes : Nat := Budget.ceilings.photoPoolBytes - Budget.ceilings.thumbReserve
+
+-- The visible tiles of `TiledPage.tiles` are exactly the ring-0 tiles, in the same order.
+#guard [(4992, 2992, 1600, 1000), (-100, -50, 1600, 1000), (9000, 12000, 1600, 1000),
+    (0, 0, 512, 512), (5000, 3000, 3840, 2160)].all fun (b : Int × Int × Int × Int) =>
+  let tp : TiledPage := ⟨0, 9792, 12672, b⟩
+  tp.tiles.take tp.visibleCount == tilesFor 9792 12672 b tileSide 0
+-- A 1600 × 1000 view at 800 % on a 2× screen (Letter, 9792 × 12672): 12 visible + 18 ring
+-- tiles, all kept (120 MiB), the visible ones first.
+#guard let tp : TiledPage := ⟨3, 9792, 12672, (4992, 2992, 1600, 1000)⟩
+  let v := viewTiles [tp] roomBytes
+  v.length == 30 && vkeys (v.take 12) == (tilesFor 9792 12672 tp.band tileSide 0).map
+    (fun t => (3, t.col, t.row))
+-- A 4K canvas (3840 × 2160) does not fit with the ring: every visible tile is kept and the
+-- ring is cut to what fits.
+#guard let tp : TiledPage := ⟨0, 9792, 12672, (5000, 3000, 3840, 2160)⟩
+  let v := viewTiles [tp] roomBytes
+  tp.visibleCount < v.length && v.length < tp.tiles.length &&
+  vkeys (v.take tp.visibleCount) == vkeys (viewVisible [tp]) &&
+  (v.map tileCost).sum ≤ roomBytes
+-- A view across two tiled pages (the bottom of page 0, the top of page 1): the visible tiles
+-- of both first (page 0 first), then the rings; within the room.
+#guard let a : TiledPage := ⟨0, 9792, 12672, (4000, 12172, 1600, 1000)⟩
+  let b : TiledPage := ⟨1, 9792, 12672, (4000, -510, 1600, 1000)⟩
+  let v := viewTiles [a, b] roomBytes
+  0 < a.visibleCount && 0 < b.visibleCount &&
+  vkeys (v.take (a.visibleCount + b.visibleCount)) == vkeys (viewVisible [a, b]) &&
+  (v.take a.visibleCount).all (·.1 == 0) &&
+  (v.map tileCost).sum ≤ roomBytes
+-- A small budget keeps a prefix: here three full tiles (12 MiB) of the visible ones.
+#guard let tp : TiledPage := ⟨0, 9792, 12672, (4992, 2992, 1600, 1000)⟩
+  vkeys (viewTiles [tp] (12 * 1048576)) == vkeys ((viewVisible [tp]).take 3)
+
+/-! ### The render cache of pages and tiles -/
+
+/-- A render cache key (task 16.12): a whole page image (`Key`), or one tile of a tiled page
+(its page's key and the tile's grid column and row, Decisions 16.8 (b); the layers state is
+covered by the document generation, which the viewer bumps on every layers change). -/
+inductive RenderKey where
+  /-- A whole page image. -/
+  | page (k : Key)
+  /-- Tile `(col, row)` of the page image of `k`. -/
+  | tile (k : Key) (col row : Nat)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The page key of a render key. -/
+def RenderKey.base : RenderKey → Key
+  | .page k => k
+  | .tile k _ _ => k
+
+/-- An entry of an `Lru` cache. -/
+structure LruEntry (κ : Type) where
+  /-- Its key. -/
+  key : κ
+  /-- The rendered image, or the error. -/
+  result : Except Error Raster.Clip.Image
+  /-- Bytes held (`0` for an error). -/
+  bytes : Nat
+  /-- Tick of the last use (LRU order). -/
+  used : Nat
+
+/-- Most entries of the viewer's render cache of pages and tiles: 256 (a view at 800 % keeps
+up to 77 tiles; cached errors hold no bytes). -/
+def renderCacheEntries : Nat := 256
+
+/-- **LRU cache of render results** keyed by `κ` (task 16.12: `Cache` for any key; the viewer
+keys it by `RenderKey`, so page images and tiles share one byte budget), bounded by total
+bytes and entry count. -/
+structure Lru (κ : Type) where
+  /-- The entries, in no particular order. -/
+  entries : Array (LruEntry κ) := #[]
+  /-- Sum of the entries' `bytes`. -/
+  bytes : Nat := 0
+  /-- Use counter. -/
+  tick : Nat := 0
+  /-- Byte budget. -/
+  budget : Nat := cacheBytes
+  /-- Entry budget. -/
+  maxEntries : Nat := renderCacheEntries
+
+/-- The viewer's render cache: page images and tiles (task 16.12). -/
+abbrev RenderCache := Lru RenderKey
+
+section Lru
+variable {κ : Type} [DecidableEq κ]
+
+/-- Looks `k` up and, on a hit, marks the entry as most recently used (`Cache.find?`). -/
+def Lru.find? (c : Lru κ) (k : κ) : Option (Except Error Raster.Clip.Image) × Lru κ :=
+  match c.entries.findIdx? (·.key == k) with
+  | some i =>
+    match c.entries[i]? with
+    | some e =>
+      (some e.result, { c with entries := c.entries.modify i ({ · with used := c.tick + 1 }),
+                               tick := c.tick + 1 })
+    | none => (none, c)
+  | none => (none, c)
+
+/-- `true` when `k` is cached (no LRU update). -/
+def Lru.contains (c : Lru κ) (k : κ) : Bool :=
+  c.entries.any (·.key == k)
+
+/-- Removes the least recently used entry. -/
+def Lru.evictOne (c : Lru κ) : Lru κ :=
+  match c.entries[0]? with
+  | none => c
+  | some e0 =>
+    let (_, best) := c.entries.foldl (fun (acc : Nat × Nat) e =>
+      let (i, b) := acc
+      (i + 1, if e.used < (c.entries[b]?.map (·.used)).getD 0 then i else b)) (0, 0)
+    let victim := (c.entries[best]?).getD e0
+    { c with entries := c.entries.eraseIdxIfInBounds best, bytes := c.bytes - victim.bytes }
+
+/-- Evicts LRU entries (at most `fuel`) while over either budget. -/
+def Lru.trim (c : Lru κ) : Nat → Lru κ
+  | 0 => c
+  | fuel + 1 =>
+    if c.bytes > c.budget || c.entries.size > c.maxEntries then (c.evictOne).trim fuel else c
+
+/-- Inserts (or replaces) `k ↦ r` as the most recently used entry, then evicts LRU entries
+until both budgets hold. A result larger than half the byte budget is not cached
+(`Cache.insert`). -/
+def Lru.insert (c : Lru κ) (k : κ) (r : Except Error Raster.Clip.Image) : Lru κ :=
+  let b := resultBytes r
+  if 2 * b > c.budget then c
+  else
+    let old := c.entries.filter (·.key == k)
+    let c := { c with entries := c.entries.filter (·.key != k),
+                      bytes := c.bytes - (old.foldl (fun n (e : LruEntry κ) => n + e.bytes) 0) }
+    let c := { c with entries := c.entries.push ⟨k, r, b, c.tick + 1⟩, bytes := c.bytes + b,
+                      tick := c.tick + 1 }
+    c.trim c.entries.size
+
+end Lru
+
+/-- A test image of `n × 1` pixels. -/
+private def rimg (n : Nat) : Except Error Raster.Clip.Image :=
+  .ok ⟨n, 1, Raster.Clip.filledBuf (4 * n) 1 255⟩
+
+/-- A test page key. -/
+private def pkey (p : Nat) : RenderKey := .page ⟨0, p, 1, .r0⟩
+
+/-- A test tile key (page 0). -/
+private def tkey (c r : Nat) : RenderKey := .tile ⟨0, 0, 1, .r0⟩ c r
+
+-- The `Cache` guards, on the render cache: LRU eviction, replacement, the entry budget.
+#guard
+  let c : RenderCache := { budget := 100 }
+  let c := (c.insert (pkey 0) (rimg 10)).insert (pkey 1) (rimg 10)
+  let (_, c) := c.find? (pkey 0)
+  let c := c.insert (pkey 2) (rimg 10)
+  c.contains (pkey 0) && !c.contains (pkey 1) && c.contains (pkey 2) && c.bytes == 80
+#guard
+  let c : RenderCache := { budget := 100 }
+  let c := (c.insert (pkey 0) (rimg 10)).insert (pkey 0) (rimg 5)
+  let c := c.insert (pkey 1) (rimg 20)
+  c.entries.size == 1 && c.bytes == 20
+#guard
+  let c : RenderCache := { maxEntries := 2 }
+  let c := [0, 1, 2, 3].foldl (fun c p => c.insert (pkey p) (.error (.malformed 0 "x"))) c
+  c.entries.size == 2 && c.contains (pkey 3) && c.contains (pkey 2)
+-- Tiles and the whole page of the same key are different entries sharing the byte budget: a
+-- page and two tiles in 100 bytes; a third tile evicts the least recently used (the page).
+#guard
+  let c : RenderCache := { budget := 100 }
+  let c := ((c.insert (pkey 0) (rimg 10)).insert (tkey 0 0) (rimg 5)).insert (tkey 1 0) (rimg 5)
+  let c1 := c.insert (tkey 0 1) (rimg 6)
+  c.entries.size == 3 && c.bytes == 80 && c.contains (tkey 0 0) && !c.contains (tkey 0 1) &&
+  !c1.contains (pkey 0) && c1.contains (tkey 0 0) && c1.contains (tkey 1 0) && c1.bytes == 64
+#guard (tkey 3 4).base == ⟨0, 0, 1, .r0⟩ && (pkey 2).base.page == 2
 
 end SafePdf.Shell.App.View

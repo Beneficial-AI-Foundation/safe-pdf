@@ -53,8 +53,18 @@ struct DialogButton: Equatable {
     var pages: PageViewController { get }
     var pdf: Document? { get }
     /// Opens `url` again after a save, keeping `keep` (9.r8: the only open that carries the view
-    /// over). Returns whether it opened.
-    func reopenAfterSave(_ url: URL, keep: KeptView?) -> Bool
+    /// over). `done` runs once, on the main thread, with whether it opened (task 13.49: the
+    /// window opens off the main thread).
+    func reopenAfterSave(_ url: URL, keep: KeptView?, done: @escaping @MainActor (Bool) -> Void)
+}
+
+/// Who gets a save build's outcome (task 13.49): retained across the background build, released
+/// once on the main queue. `deliver` gets the SAFEPDF_SAVE_* code, the error text ("" on
+/// success) and the built save (nil on failure).
+@MainActor final class BuildTicket {
+    let deliver: @MainActor (Int32, String, BuiltSave?) -> Void
+
+    init(deliver: @escaping @MainActor (Int32, String, BuiltSave?) -> Void) { self.deliver = deliver }
 }
 
 /// A built save (safepdf_save_result, freed with this object).
@@ -98,6 +108,13 @@ struct WriteError: Error { let message: String }
     /// The largest XFDF file read for an import (Xfdf.Limits.maxBytes + 1: the reader refuses
     /// anything larger itself).
     static let importReadCap = 8 * 1024 * 1024 + 1
+    /// The serial queue save builds run on (task 13.49; as MarksPreview.queue for previews):
+    /// safepdf_marks_save_build blocks for two workers, each up to the deadline.
+    nonisolated static let queue = DispatchQueue(label: "org.safe-pdf.save-build", qos: .userInitiated)
+    /// A Save or Save As… is running, from the command to the reopen of the written file (task
+    /// 13.49: the build runs off the main thread). Another save, and the unsaved-marks question
+    /// (close, quit, opening another file), are refused meanwhile with a status.
+    private(set) var busy = false
 
     init(dialogs: SaveDialogs) { self.dialogs = dialogs }
 
@@ -255,41 +272,103 @@ struct WriteError: Error { let message: String }
     /// every mark; fresh IVs for an encrypted document; the output ceiling). On failure the pill
     /// says why (`prefix` names the target), a certified document's refusal is a sheet that
     /// offers the XFDF export instead; nil.
-    func build(_ m: MarksModel, prefix: String) -> BuiltSave? {
+    ///
+    /// Task 13.49: the build blocks for the document's worker and a fresh one (each up to the
+    /// deadline), so it runs on `queue`, as MarksPreview runs the preview: a reference to the
+    /// store (`safepdf_marks_retain`; the build works on a snapshot taken under the store's
+    /// lock), the thread registered with `safepdf_thread_enter`, pointers crossing as bit
+    /// patterns; `done` runs on the main queue. When the store changed meanwhile (an edit, or
+    /// another document) the built bytes are dropped (nil, "nothing was written"): writing them
+    /// and reopening would lose that edit.
+    func build(_ m: MarksModel, prefix: String, done: @escaping @MainActor (BuiltSave?) -> Void) {
         var seed: [UInt8] = []
         if m.state.encrypted != 0 {
             guard let s = randomBytes(64), s.count >= 64 else {
                 status("\(prefix): no fresh random bytes for the encryption's IVs (the system's random source failed); nothing was written")
-                return nil
+                done(nil)
+                return
             }
             seed = s
         }
-        defer {
-            // The seed is never kept or logged.
-            for i in seed.indices { seed[i] = 0 }
+        // The seed is never kept or logged: copied into a buffer the build zeroes and frees.
+        let seedLen = seed.count
+        let seedBits: UInt
+        if seedLen > 0 {
+            let p = UnsafeMutablePointer<UInt8>.allocate(capacity: seedLen)
+            p.initialize(from: seed, count: seedLen)
+            seedBits = UInt(bitPattern: p)
+        } else {
+            seedBits = 0
         }
-        var r = safepdf_save_result()
-        var err: UnsafeMutablePointer<CChar>? = nil
+        for i in seed.indices { seed[i] = 0 }
+        let version = m.version
+        let ticket = BuildTicket { [weak self] code, message, built in
+            guard let self else { done(nil); return }
+            if code == Int32(SAFEPDF_SAVE_OK), let built {
+                guard self.model === m, m.version == version else {
+                    self.status("\(prefix): the marks changed while the save was being prepared; nothing was written (save again)")
+                    done(nil)
+                    return
+                }
+                done(built)
+                return
+            }
+            self.status("\(prefix): \(message)")
+            if code == Int32(SAFEPDF_SAVE_ERR_CERTIFIED) {
+                // /DocMDP P1/P2: refused; the marks can still leave as XFDF (Save.certifiedRefusal).
+                self.dialogs.choose("This document cannot be saved with marks", message,
+                                    buttons: [DialogButton(key: "cancel", label: "OK"),
+                                              DialogButton(key: "export", label: "Export Annotations…")],
+                                    dflt: "export") { [weak self] key in
+                    if key == "export" { self?.exportXfdf() }
+                }
+            }
+            done(nil)
+        }
+        let ctx = UInt(bitPattern: Unmanaged.passRetained(ticket).toOpaque())
+        let store = UInt(bitPattern: safepdf_marks_retain(m.handle))
         let ceiling = safepdf_marks_output_ceiling()
-        let rc: Int32 = seed.withUnsafeBufferPointer { b in
-            safepdf_marks_save_build(m.handle, b.count > 0 ? b.baseAddress : nil, b.count, nil, ceiling, &r, &err)
-        }
-        if rc == Int32(SAFEPDF_SAVE_OK) {
-            if let err { free(err) }
-            return BuiltSave(r)
-        }
-        let msg = Core.take(err) ?? "the save failed (\(rc))"
-        status("\(prefix): \(msg)")
-        if rc == Int32(SAFEPDF_SAVE_ERR_CERTIFIED) {
-            // /DocMDP P1/P2: refused; the marks can still leave as XFDF (Save.certifiedRefusal).
-            dialogs.choose("This document cannot be saved with marks", msg,
-                           buttons: [DialogButton(key: "cancel", label: "OK"),
-                                     DialogButton(key: "export", label: "Export Annotations…")],
-                           dflt: "export") { [weak self] key in
-                if key == "export" { self?.exportXfdf() }
+        Self.queue.async {
+            safepdf_thread_enter()
+            var r = safepdf_save_result()
+            var err: UnsafeMutablePointer<CChar>? = nil
+            var rc = Int32(SAFEPDF_SAVE_ERR_BUILD)
+            let sp = UnsafeMutablePointer<UInt8>(bitPattern: seedBits)
+            if let mh = OpaquePointer(bitPattern: store) {
+                rc = safepdf_marks_save_build(mh, sp.map { UnsafePointer($0) }, seedLen, nil, ceiling, &r, &err)
+            }
+            if let sp {
+                sp.update(repeating: 0, count: seedLen)
+                sp.deallocate()
+            }
+            var message = ""
+            var resultBits: UInt = 0
+            if rc == Int32(SAFEPDF_SAVE_OK) {
+                if let err { free(err) }
+                let p = UnsafeMutablePointer<safepdf_save_result>.allocate(capacity: 1)
+                p.initialize(to: r)
+                resultBits = UInt(bitPattern: p)
+            } else {
+                message = Core.take(err) ?? "the save failed (\(rc))"
+                safepdf_free_save_result(&r)
+            }
+            let code = rc
+            let msg = message
+            let bits = resultBits
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    // The store's reference is dropped where the store lives (the main thread).
+                    safepdf_marks_release(OpaquePointer(bitPattern: store))
+                    var built: BuiltSave? = nil
+                    if let p = UnsafeMutablePointer<safepdf_save_result>(bitPattern: bits) {
+                        built = BuiltSave(p.move())
+                        p.deallocate()
+                    }
+                    guard let c = UnsafeMutableRawPointer(bitPattern: ctx) else { return }
+                    Unmanaged<BuildTicket>.fromOpaque(c).takeRetainedValue().deliver(code, msg, built)
+                }
             }
         }
-        return nil
     }
 
     // MARK: Save (Viewer.save, overwriteInto, afterWrite)
@@ -297,8 +376,29 @@ struct WriteError: Error { let message: String }
     /// **Save** (⌘S; Save.route): nothing to do without unsaved marks; else into the opened file,
     /// asking Overwrite / Save As… / Cancel before the first overwrite of this session
     /// (`confirmed`: the unsaved-marks question said so already). `done` gets whether the marks
-    /// are saved afterwards.
+    /// are saved afterwards. Task 13.49: `done` runs once the save, its write and the reopen of
+    /// the written file are over (the build runs off the main thread); a save while another one
+    /// runs is refused (`busy`).
     func save(confirmed: Bool = false, done: @escaping @MainActor (Bool) -> Void = { _ in }) {
+        guard begin() else { done(false); return }
+        saveRoute(confirmed: confirmed) { [weak self] r in
+            self?.busy = false
+            done(r)
+        }
+    }
+
+    /// Starts a save (task 13.49): false, with a status, while another one runs.
+    private func begin() -> Bool {
+        if busy {
+            status("a save is in progress; wait for it to finish")
+            return false
+        }
+        busy = true
+        return true
+    }
+
+    /// The route of a Save (Viewer.save).
+    private func saveRoute(confirmed: Bool, done: @escaping @MainActor (Bool) -> Void) {
         guard let doc = host?.pdf, let m = model else { done(false); return }
         let path = doc.url.path
         let st = m.state
@@ -308,10 +408,10 @@ struct WriteError: Error { let message: String }
             status("no unsaved marks: nothing to save")
             done(true)
         case Int32(SAFEPDF_ROUTE_SAVE_AS):
-            saveAs(done: done)
+            saveAsRound(0, done: done)
         case Int32(SAFEPDF_ROUTE_OVERWRITE), Int32(SAFEPDF_ROUTE_OVERWRITE_ASK):
             overwriteInto(path, ask: route == Int32(SAFEPDF_ROUTE_OVERWRITE_ASK)) { [weak self] r in
-                if let r { done(r) } else { self?.saveAs(done: done) ?? done(false) }
+                if let r { done(r) } else { self?.saveAsRound(0, done: done) ?? done(false) }
             }
         default:
             done(false)
@@ -324,11 +424,24 @@ struct WriteError: Error { let message: String }
     /// holds the bytes it was opened from (checked before the question and again just before
     /// writing) and then offers Save As…; with `ask` asks Overwrite / Save As… / Cancel; writes
     /// atomically to the resolved path (a symbolic link stays one) and reopens in place.
-    /// `done(nil)`: the user chose Save As….
+    /// `done(nil)`: the user chose Save As…. Task 13.49: the build runs off the main thread (the
+    /// pill says "saving to …" meanwhile); the checks, the question and the write follow on the
+    /// main thread once it is there.
     func overwriteInto(_ path: String, ask: Bool, done: @escaping @MainActor (Bool?) -> Void) {
         guard let m = model, let pv = pages else { done(false); return }
         let name = Self.base(path)
-        guard let built = build(m, prefix: "cannot save to \(name)") else { done(false); return }
+        status("saving to \(path)...")
+        build(m, prefix: "cannot save to \(name)") { [weak self] built in
+            guard let self, let built else { done(false); return }
+            self.overwriteBuilt(path, built, m: m, pv: pv, ask: ask, done: done)
+        }
+    }
+
+    /// The rest of `overwriteInto` once the bytes are built (Viewer.overwriteInto after
+    /// Save.build).
+    private func overwriteBuilt(_ path: String, _ built: BuiltSave, m: MarksModel, pv: PageViewController,
+                                ask: Bool, done: @escaping @MainActor (Bool?) -> Void) {
+        let name = Self.base(path)
         let real = Self.resolved(path)
         let dir = Self.dirOf(real)
         if Self.exists(real),
@@ -354,7 +467,6 @@ struct WriteError: Error { let message: String }
             guard let self else { done(false); return }
             let d1 = Self.diskState(m, path: real)
             if d1 != Int32(SAFEPDF_DISK_SAME) { changed(d1); return }
-            self.status("saving to \(path)...")
             do {
                 try Self.writeAtomic(real, built.data)
             } catch {
@@ -362,8 +474,7 @@ struct WriteError: Error { let message: String }
                 done(false)
                 return
             }
-            self.afterWrite(path, built, keep: pv.keptView ?? keep)
-            done(true)
+            self.afterWrite(path, built, keep: pv.keptView ?? keep) { done(true) }
         }
         guard ask else { write(); return }
         let q = Core.take(safepdf_marks_overwrite_question(m.handle, name)) ?? ""
@@ -380,21 +491,35 @@ struct WriteError: Error { let message: String }
 
     /// After a save wrote `path` (Viewer.afterWrite): remembered as written by this session,
     /// reopened keeping the view (9.r8) on the same page, and reported — with the protection
-    /// notes and the revision-retention note when saved marks were deleted (12.5).
-    private func afterWrite(_ path: String, _ built: BuiltSave, keep: KeptView?) {
+    /// notes and the revision-retention note when saved marks were deleted (12.5). Task 13.49:
+    /// the reopen is asynchronous; the status and `done` follow it.
+    private func afterWrite(_ path: String, _ built: BuiltSave, keep: KeptView?,
+                            done: @escaping @MainActor () -> Void) {
         let real = Self.resolved(path)
         ownFiles.removeAll { $0 == real }
         ownFiles.insert(real, at: 0)
-        _ = host?.reopenAfterSave(URL(fileURLWithPath: path), keep: keep)
-        status(built.status(path: path))
+        guard let host else {
+            status(built.status(path: path))
+            done()
+            return
+        }
+        host.reopenAfterSave(URL(fileURLWithPath: path), keep: keep) { [weak self] _ in
+            self?.status(built.status(path: path))
+            done()
+        }
     }
 
     // MARK: Save As… (Viewer.saveAs, saveAsOnce, saveTo, checkTarget)
 
     /// **Save As…** (⇧⌘S): one round of `saveAsOnce`, asked again (at most three times) while
-    /// the chosen file is the opened one and it changed on disk.
+    /// the chosen file is the opened one and it changed on disk. Task 13.49: as `save`, `done`
+    /// runs once everything is over, and a Save As… while a save runs is refused.
     func saveAs(done: @escaping @MainActor (Bool) -> Void = { _ in }) {
-        saveAsRound(0, done: done)
+        guard begin() else { done(false); return }
+        saveAsRound(0) { [weak self] r in
+            self?.busy = false
+            done(r)
+        }
     }
 
     private func saveAsRound(_ round: Int, done: @escaping @MainActor (Bool) -> Void) {
@@ -438,27 +563,30 @@ struct WriteError: Error { let message: String }
                     }
                     return
                 }
-                done(self.saveTo(target))
+                self.saveTo(target) { done($0) }
             }
         }
     }
 
     /// Writes the document with its unsaved marks to another file `target` (Viewer.saveTo;
     /// Save.write: built and checked, then the atomic write keeping the permissions of a file it
-    /// replaces) and opens it on the same page. Returns whether it was written.
-    func saveTo(_ target: String) -> Bool {
-        guard let m = model, let pv = pages else { return false }
+    /// replaces) and opens it on the same page. `done` gets whether it was written (task 13.49:
+    /// after the build off the main thread and the reopen).
+    func saveTo(_ target: String, done: @escaping @MainActor (Bool) -> Void) {
+        guard let m = model, let pv = pages else { done(false); return }
         let name = Self.base(target)
-        guard let built = build(m, prefix: "cannot save to \(name)") else { return false }
         status("saving to \(target)...")
-        do {
-            try Self.writeAtomic(target, built.data)
-        } catch {
-            status("cannot save to \(name): cannot write \(target): \(Self.oneLine(error.message))")
-            return false
+        build(m, prefix: "cannot save to \(name)") { [weak self] built in
+            guard let self, let built else { done(false); return }
+            do {
+                try Self.writeAtomic(target, built.data)
+            } catch {
+                self.status("cannot save to \(name): cannot write \(target): \(Self.oneLine((error as? WriteError)?.message ?? "\(error)"))")
+                done(false)
+                return
+            }
+            self.afterWrite(target, built, keep: pv.keptView) { done(true) }
         }
-        afterWrite(target, built, keep: pv.keptView)
-        return true
     }
 
     /// The file a Save As… or Export panel returned, made ready to write (Viewer.checkTarget,
@@ -506,8 +634,16 @@ struct WriteError: Error { let message: String }
     /// **Before `what`** (closing, quitting, opening another file): with unsaved marks asks Save
     /// / Don't Save / Cancel (Save.unsavedQuestion); Save saves into the opened file without a
     /// second question; a failed or cancelled save and Cancel abort `what` (Save.closeGoesOn).
-    /// `done` gets whether to go on. Nothing is ever saved without this answer.
+    /// `done` gets whether to go on. Nothing is ever saved without this answer. While a save
+    /// runs (`busy`) the answer is no, with a status.
     func confirmDiscard(_ what: String, done: @escaping @MainActor (Bool) -> Void) {
+        // Task 13.49: nothing closes, quits or opens another file while a save runs (its build
+        // works off the main thread, then writes and reopens).
+        if busy {
+            status("\(what) cancelled: a save is in progress")
+            done(false)
+            return
+        }
         guard let doc = host?.pdf, let m = model, m.state.dirty != 0 else { done(true); return }
         let path = doc.url.path
         let name = Self.base(path)

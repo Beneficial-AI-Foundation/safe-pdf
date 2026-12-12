@@ -46,6 +46,32 @@ def defaultWritable (path : String) : IO Bool := do
     return true
   catch _ => return false
 
+/-- The stdio configuration of a worker process (`Worker.workerStdio`). -/
+abbrev workerStdio : IO.Process.StdioConfig :=
+  { stdin := .piped, stdout := .piped, stderr := .null }
+
+/-- A started worker. -/
+structure WorkerProc where
+  /-- The process. -/
+  child : IO.Process.Child workerStdio
+  /-- Its exit status once reaped. -/
+  status : IO.Ref (Option UInt32)
+
+/-- Whether the worker has exited (its status; reaps it). Never throws. -/
+def WorkerProc.exited? (w : WorkerProc) : IO (Option UInt32) := do
+  if let some s ← w.status.get then return some s
+  match ← (try w.child.tryWait catch _ => pure none) with
+  | some s => w.status.set (some s); return some s
+  | none => return none
+
+/-- Kill (unless exited) and reap (`Worker.Client.kill`). Never throws. -/
+def WorkerProc.kill (w : WorkerProc) : IO (Option UInt32) := do
+  if let some s ← w.exited? then return some s
+  try w.child.kill catch _ => pure ()
+  match ← (try some <$> w.child.wait catch _ => pure none) with
+  | some s => w.status.set (some s); return some s
+  | none => return none
+
 /-- **The executable-specific primitives.** -/
 structure Backend where
   /-- Load Tcl/Tk and register `::safepdf::emit` (`Shim.init`). -/
@@ -74,6 +100,10 @@ structure Backend where
   copyMode : String → System.FilePath → IO Unit := fun _ _ => pure ()
   /-- Our worker executable (`worker` next to this executable). -/
   workerExe : IO System.FilePath := do return (← IO.appDir) / "worker"
+  /-- Stop a worker that missed its deadline after `waitedMs` ms on `what` (`Op.workerStopOverdue`,
+  task 13.c7): the plain kill; the test executable's backend may send `SIGABRT` first and log
+  the stop (`Smoke.stopOverdue`). -/
+  stopOverdue : WorkerProc → String → Nat → IO (Option UInt32) := fun w _ _ => w.kill
   /-- The worker's environment size (`Sandbox.envCount`). -/
   envCount : IO Nat := throw (unavailable "the worker sandbox")
   /-- `Sandbox.fenceRaw`. -/
@@ -91,17 +121,6 @@ structure Backend where
 
 /-- The backend without Tk and without the worker sandbox (the inspector). -/
 def Backend.default : Backend := {}
-
-/-- The stdio configuration of a worker process (`Worker.workerStdio`). -/
-abbrev workerStdio : IO.Process.StdioConfig :=
-  { stdin := .piped, stdout := .piped, stderr := .null }
-
-/-- A started worker. -/
-structure WorkerProc where
-  /-- The process. -/
-  child : IO.Process.Child workerStdio
-  /-- Its exit status once reaped. -/
-  status : IO.Ref (Option UInt32)
 
 /-- The interpreter's state: the monitor and, when recording, the trace (`Event.label`s). -/
 structure RunState where
@@ -188,21 +207,6 @@ def freshBytes (n : Nat) : IO ByteArray := do
   if parts.isEmpty then
     throw (IO.userError "no randomness from the operating system")
   return parts.foldl (· ++ ·) ByteArray.empty
-
-/-- Whether the worker has exited (its status; reaps it). Never throws. -/
-def WorkerProc.exited? (w : WorkerProc) : IO (Option UInt32) := do
-  if let some s ← w.status.get then return some s
-  match ← (try w.child.tryWait catch _ => pure none) with
-  | some s => w.status.set (some s); return some s
-  | none => return none
-
-/-- Kill (unless exited) and reap (`Worker.Client.kill`). Never throws. -/
-def WorkerProc.kill (w : WorkerProc) : IO (Option UInt32) := do
-  if let some s ← w.exited? then return some s
-  try w.child.kill catch _ => pure ()
-  match ← (try some <$> w.child.wait catch _ => pure none) with
-  | some s => w.status.set (some s); return some s
-  | none => return none
 
 mutual
 /-- **The machine**: runs `p` with continuation `k` (the model's `Thread.Silent` steps and
@@ -306,6 +310,7 @@ partial def runPrim {α : Type} (c : Ctx) : Op α → IO α
     readExact (IO.FS.Stream.ofHandle p.child.stdout) n presize
   | .workerPoll w => do (← c.worker w).exited?
   | .workerKill w => do (← c.worker w).kill
+  | .workerStopOverdue w what ms => do c.backend.stopOverdue (← c.worker w) what ms
   | .workerFound => do
     let exe ← c.backend.workerExe
     return (exe.toString, ← exe.pathExists)

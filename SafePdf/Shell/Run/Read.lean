@@ -21,7 +21,7 @@ without reading a byte.
 
 **An interpreter module** (task 17.4c; Plan.md §6 "Phase 17 — Capability theorems"): this is
 the implementation of the `Effect.Op.readFile` primitive (`Run.runPrim`), so it lives under
-`SafePdf.Shell.Run`, where the capability scan (`scripts/capscan.lean`) allows file IO. The
+`SafePdf.Shell.Run`, where the capability scan (`scripts/envscan.lean --caps`) allows file IO. The
 declarations keep their names (`SafePdf.Shell.Read.*`) and `SafePdf.Shell.Read` re-exports
 them, so the callers not yet ported to the effect layer (the viewer's `Save`/`Xfdf`, `Api`,
 the macOS FFI) compile unchanged; ported code reads through `Op.readFile` and a grant.

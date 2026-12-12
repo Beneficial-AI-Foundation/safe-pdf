@@ -89,13 +89,36 @@ def tkLinkArgs : Array String := run_io do
   let dirs ← systemLibDirs
   return libs ++ dirs.map (s!"-Wl,-L{·}") ++ #["-Wl,--allow-shlib-undefined"]
 
+/-- Assertions build (task 13.10): `lake -R -Kasserts=1 build …` compiles this package's generated
+C without `NDEBUG`. Lake's release build passes `-O3 -DNDEBUG`, which compiles out the
+`assert(i < lean_array_size(o))` of `lean.h`'s `lean_array_get_core` and its siblings, the check
+behind every proof-carrying index (`a[i]'h`). The flag reaches only the generated C and the
+inline functions of `lean.h`; the prebuilt runtime library stays a release build.
+
+**Never run this in the release workspace.** Lake caches the elaborated lakefile together with
+the `-K` options and reuses it on later calls without `-K` (only `-R` reconfigures), so a plain
+`lake build` afterwards would keep building with assertions. `scripts/asserts.sh` runs it in a
+separate copy of the sources (its own `.lake`), which is also where the `jpeg2000` dependency,
+whose flags this file cannot set, gets `-UNDEBUG` (through clang's `CCC_OVERRIDE_OPTIONS`).
+
+Task 13.62: the same compiles force-include `c/safepdf_assert.h`, so a failed assert writes
+"LEAN ASSERTION VIOLATION" and aborts. Without it `lean.h`'s `assert` calls the runtime's
+`lean_notify_assert`, which asks "(C)ontinue, (A)bort/exit, (S)top/trap" and reads the answer
+from stdin — the worker's request pipe (`docs/sanitizers.md` §6). -/
+def assertsBuild : Bool := (get_config? asserts) == some "1"
+
 package «safe-pdf» where
   version := v!"0.1.0"
   leanOptions := #[⟨`autoImplicit, false⟩, ⟨`relaxedAutoImplicit, false⟩]
   -- macOS: compile Lean's C output for the app's minimum, macOS 15 (decided 2026-11-24, task
   -- 11.6a), so `libsafepdfffi.a` links into `SafePdf.app` without "built for newer macOS"
-  -- warnings; no effect elsewhere.
-  moreLeancArgs := if System.Platform.isOSX then #["-mmacosx-version-min=15.0"] else #[]
+  -- warnings; no effect elsewhere. `-UNDEBUG` (task 13.10) comes after the build type's
+  -- `-DNDEBUG`, so it wins; `-include c/safepdf_assert.h` (task 13.62) makes a failed assert
+  -- abort without reading stdin.
+  moreLeancArgs :=
+    (if System.Platform.isOSX then #["-mmacosx-version-min=15.0"] else #[]) ++
+    (if assertsBuild then #["-UNDEBUG", "-include", (__dir__ / "c" / "safepdf_assert.h").toString]
+     else #[])
 
 require jpeg2000 from git
   "https://github.com/Beneficial-AI-Foundation/jpeg2000-lean.git" @
@@ -109,7 +132,7 @@ require jpeg2000 from git
 quoting is injection-free. A default target so that `scripts/axioms.lean` can audit its
 theorems after a plain `lake build`. -/
 @[default_target] lean_lib SafePdfApp where
-  roots := #[`SafePdf.Shell.App.Tcl, `SafePdf.Shell.App.TclLemmas, `SafePdf.Shell.App.View, `SafePdf.Shell.App.Select, `SafePdf.Shell.App.Links, `SafePdf.Shell.App.Menu, `SafePdf.Shell.App.Icons, `SafePdf.Shell.App.Toolbar, `SafePdf.Shell.App.Sidebar, `SafePdf.Shell.App.Marks, `SafePdf.Shell.App.Bubble, `SafePdf.Shell.App.Save, `SafePdf.Shell.App.Xfdf, `SafePdf.Shell.App.Budget, `SafePdf.Shell.Effect, `SafePdf.Shell.Run]
+  roots := #[`SafePdf.Shell.App.Tcl, `SafePdf.Shell.App.TclLemmas, `SafePdf.Shell.App.View, `SafePdf.Shell.App.Select, `SafePdf.Shell.App.Links, `SafePdf.Shell.App.Menu, `SafePdf.Shell.App.Icons, `SafePdf.Shell.App.Toolbar, `SafePdf.Shell.App.Sidebar, `SafePdf.Shell.App.Marks, `SafePdf.Shell.App.Note, `SafePdf.Shell.App.Bubble, `SafePdf.Shell.App.Save, `SafePdf.Shell.App.Xfdf, `SafePdf.Shell.App.Budget, `SafePdf.Shell.Effect, `SafePdf.Shell.Run, `SafePdf.Shell.Worker.ClientApp]
 
 /-- `safe-pdf-core` (task 8.4, Plan.md §6 Phase 8): the public library API `SafePdf.Api` and
 the verified core it imports, without the shell (inspector, viewer). A separate target so
@@ -133,14 +156,27 @@ lean_exe inspect where
   srcDir := "apps"
   root := `SafePdfInspect
 
+/-- Compile flags of our hand-written C (`c/*.c`; task 13.11, `docs/sanitizers.md`): `-O2`,
+warnings, and hardening — stack canaries in functions with arrays or address-taken locals,
+`_FORTIFY_SOURCE=2` (checked `snprintf`/`memcpy`/... where the object size is known; needs
+`-O1` or more; `-U` first because some compilers predefine it) and format-string warnings.
+The sanitizer build (`scripts/sanitize.sh`) compiles the same files with its own flags. -/
+def ourCFlags : Array String :=
+  #["-fPIC", "-O2", "-Wall", "-Wextra", "-fstack-protector-strong", "-U_FORTIFY_SOURCE",
+    "-D_FORTIFY_SOURCE=2", "-Wformat", "-Wformat-security"]
+
+/-- Extra trace of our C objects: Lean's trace plus `c/safepdf_assert.h` (task 13.62), which
+every `c/*.c` includes before `lean.h`; `buildO` traces only the source file itself. -/
+def ourCTrace (dir : FilePath) : JobM BuildTrace := do
+  return (← getLeanTrace).mix (← computeTrace (TextFilePath.mk (dir / "c" / "safepdf_assert.h")))
+
 /-- `c/worker_sandbox.c` (task 12.2b): the worker's confinement (macOS seatbelt, Linux
 seccomp). Plain C with Lean's include directory; no pkg-config. Attached only to `worker`
 (like `tkShim` to `viewer`: an `extern_lib` would be linked into every executable). -/
 target workerSandbox pkg : FilePath := do
   let src ← inputTextFile <| pkg.dir / "c" / "worker_sandbox.c"
   let oFile := pkg.buildDir / "c" / "worker_sandbox.o"
-  buildO oFile src #["-I", (← getLeanIncludeDir).toString] #["-fPIC", "-O2", "-Wall", "-Wextra"]
-    "cc" getLeanTrace
+  buildO oFile src #["-I", (← getLeanIncludeDir).toString] ourCFlags "cc" (ourCTrace pkg.dir)
 
 /-- The same file compiled with `-DSAFEPDF_WORKER_PROBE` (adds the TCP probe), for the
 test-only `worker-probe` executable. -/
@@ -148,7 +184,7 @@ target workerSandboxProbe pkg : FilePath := do
   let src ← inputTextFile <| pkg.dir / "c" / "worker_sandbox.c"
   let oFile := pkg.buildDir / "c" / "worker_sandbox_probe.o"
   buildO oFile src #["-I", (← getLeanIncludeDir).toString]
-    #["-fPIC", "-O2", "-Wall", "-Wextra", "-DSAFEPDF_WORKER_PROBE"] "cc" getLeanTrace
+    (ourCFlags.push "-DSAFEPDF_WORKER_PROBE") "cc" (ourCTrace pkg.dir)
 
 /-- The document worker (tasks 12.2a, 12.2b): confines itself, then serves a document received
 as bytes over stdin/stdout. -/
@@ -188,6 +224,11 @@ lean_exe tests where
 lean_exe fuzz where
   root := `Tests.Fuzz.Main
 
+/-- Self-test of the assertions build (task 13.10; not a default target): performs a deliberate
+out-of-range proof-carrying read, which must abort under `-Kasserts=1` (`scripts/asserts.sh`). -/
+lean_exe «assert-rig» where
+  root := `Tests.AssertRig
+
 /-! ## Native viewer (task 8.2a; not a default target) -/
 
 /-- `c/tk_shim.c` compiled with the system C compiler, Lean's include directory and
@@ -200,12 +241,21 @@ target tkShim pkg : FilePath := do
     | error "tk_shim: Tcl/Tk development files not found by pkg-config (Debian/Ubuntu: \
         apt-get install tk-dev; macOS: brew install tcl-tk)"
   let weak := #["-I", (← getLeanIncludeDir).toString] ++ cflags
-  buildO oFile src weak #["-fPIC", "-O2", "-Wall", "-Wextra"] "cc" getLeanTrace
+  buildO oFile src weak ourCFlags "cc" (ourCTrace pkg.dir)
 
 /-- The native viewer (Tcl/Tk shell; `docs/viewer.md`). Links the Tk shim and Tk itself. -/
 lean_exe viewer where
   srcDir := "apps"
   root := `SafePdfViewer
+  moreLinkObjs := #[tkShim]
+  moreLinkArgs := tkLinkArgs
+
+/-- The development/test build of the Tk viewer (task 13.14a, ledger Decision 13.12): `viewer`
+with the in-process fallback (`SAFEPDF_VIEWER_WORKER=0`, a missing worker), which release
+builds do not have (`SafePdf.Shell.App.Fallback`). Not a default target. -/
+lean_exe «viewer-dev» where
+  srcDir := "apps"
+  root := `SafePdfViewerDev
   moreLinkObjs := #[tkShim]
   moreLinkArgs := tkLinkArgs
 

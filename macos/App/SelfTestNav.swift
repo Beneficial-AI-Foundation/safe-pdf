@@ -239,17 +239,14 @@ extension SelfTest {
         check(sub == wantSub && sub.hasPrefix("page "), "subtitle \(sub), expected \(wantSub)")
         say("subtitle: \(sub)\(labelsCame ? "" : " (labels did not come)"); labels: \(doc.labels.prefix(4))")
 
-        // 7. Status pill: the 10 Mpx cap (12.3b) at 800 %, the subtitle shows the capped zoom.
-        pv.setZoom(ZoomModel.percent(800))
-        if let note = pv.capNote {
-            check(pv.pill.message.contains(note) && note.hasPrefix("zoom limited to "), "cap pill: \(pv.pill.message)")
-            check((pv.shownPct ?? 800) < 800, "subtitle shows the capped zoom: \(pv.shownPct ?? 0)%")
-            say("pill at 800 %: \(pv.pill.message); subtitle \(DocumentWindowController.subtitle(pdf: doc, pages: pv))")
-        } else {
-            say("800 % is not capped for this page (small page)")
-        }
+        // 7. Deep zoom (task 16.13, issue #38; replaces 12.3b's "zoom limited" pill): at 800 %
+        // the page is laid out at the real zoom and tiled; tiles are asked for the visible band
+        // and its one-tile ring only and drawn at full resolution; scrolling brings new tiles;
+        // a pinch past 300 % ends tiled; the subtitle shows 800 % and no cap note appears.
+        deepZoom(doc, pv, dir: dir)
         waitRenders(pv)
         pv.setZoom(ZoomModel.auto)
+        waitRenders(pv)
         check(pv.pill.glass == ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)),
               "pill material: glass \(pv.pill.glass)")
 
@@ -258,6 +255,227 @@ extension SelfTest {
               DocumentWindowController.flagsView(repaired: true, encrypted: true) != nil, "titlebar flags view")
 
         openSettings(pv, dir: dir)
+    }
+
+    // MARK: deep zoom (task 16.13, issue #38)
+
+    /// A tile cell (column, row) as one number.
+    private static func cellKey(_ col: Int64, _ row: Int64) -> Int64 { (col << 32) | row }
+
+    /// The grey level of a pixel (0 black, 1 white); nil outside the bitmap.
+    private static func grey(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> CGFloat? {
+        guard x >= 0, y >= 0, x < rep.pixelsWide, y < rep.pixelsHigh,
+              let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return nil }
+        return (c.redComponent + c.greenComponent + c.blueComponent) / 3
+    }
+
+    /// Item 7 of `viewingParity`: 800 % on the current page (tiled at the real zoom, tiles for the
+    /// visible band and its ring only, drawn at full resolution), scrolling, a pinch past 300 %.
+    private static func deepZoom(_ doc: Document, _ pv: PageViewController, dir: String) {
+        let c = pv.canvas
+        let p = c.currentPage
+        guard let k = ZoomModel.constants, p < doc.geometry.count else {
+            check(false, "deep zoom: view constants or page geometry")
+            return
+        }
+        let box = doc.geometry[p].box
+        pv.setZoom(ZoomModel.percent(800))
+        // The page's top-left corner at the view's top-left (the test files' text is there).
+        pv.show(page: p, .dest(left: box.llx, top: box.ury))
+        check(pv.shownPct == 800, "800 %: the subtitle shows \(pv.shownPct ?? 0) %, not a capped zoom")
+        check(DocumentWindowController.subtitle(pdf: doc, pages: pv).hasSuffix(" · 800%"),
+              "800 %: subtitle \(DocumentWindowController.subtitle(pdf: doc, pages: pv))")
+        check(!pv.pill.history.contains { $0.contains("zoom limited") }, "a \"zoom limited\" note was shown: \(pv.pill.history)")
+        guard let pl = c.place(ofPage: p) else {
+            check(false, "800 %: page \(p + 1) is not laid out")
+            return
+        }
+        let z800 = ZoomModel.pctZoom(800, scaling: c.scaling)
+        check(z800.map { ZoomModel.same($0, pl.zoom) } == true && !pl.capped,
+              "800 %: page \(p + 1) laid out at zoom \(ZoomModel.double(pl.zoom)), expected the real \(z800.map(ZoomModel.double) ?? -1)")
+        guard let t = ZoomModel.tiling(maxPixels: k.page_pixels, z: pl.zoom, rot: pl.rotation, box: box) else {
+            check(false, "safepdf_view_tiling")
+            return
+        }
+        check(t.tiled == pl.tiled, "800 %: the layout's tiled flag \(pl.tiled) vs safepdf_view_tiling's \(t.tiled)")
+        guard pl.tiled else {
+            say("800 %: page \(p + 1) is \(t.width) x \(t.height) px, not above the cap (a small page): tile checks skipped")
+            return
+        }
+        check(UInt64(pl.pixels.width) == t.width && UInt64(pl.pixels.height) == t.height,
+              "800 %: the tiled page is placed at its whole image \(t.width) x \(t.height) px: \(pl.pixels.size)")
+        check(pl.tileKey != nil && pl.key != nil && pl.key != pl.tileKey,
+              "800 %: backdrop key \(String(describing: pl.key)), tile key \(String(describing: pl.tileKey))")
+        say("800 %: page \(p + 1) tiled, \(t.width) x \(t.height) px, backdrop zoom \(ZoomModel.double(t.backdrop_zoom)) (x\(pl.backdropScale) under the tiles)")
+        guard let asked = checkTiles(pv, page: p, "800 %") else { return }
+        if let rep = snapshot(pv.scrollView, scale: c.laidOutBacking) {
+            check(writePNG(rep, "\(dir)/deepzoom-800-\(Int(c.laidOutBacking))x.png"), "write png")
+        }
+        checkTileDrawn(pv, page: p, dir: dir)
+
+        // Scrolling one and a half views down within the page brings new tiles.
+        let clip = pv.scrollView.contentView
+        let o = clip.bounds.origin
+        clip.scroll(to: NSPoint(x: o.x, y: o.y + (clip.bounds.height * 1.5).rounded()))
+        pv.scrollView.reflectScrolledClipView(clip)
+        pv.refresh()
+        if abs(clip.bounds.origin.y - o.y) < 1 {
+            say("800 %: the view did not scroll (clamped); scrolling check skipped")
+        } else if c.rect(ofPage: p).map({ $0.intersects(c.visibleRect) }) != true {
+            say("800 %: page \(p + 1) left the view after scrolling; scrolling check skipped")
+        } else if let after = checkTiles(pv, page: p, "800 % scrolled") {
+            check(!after.subtracting(asked).isEmpty, "800 %: scrolling asked for no new tiles")
+        }
+
+        // A pinch from 200 % with magnification 2 (to 400 %, past 300 %): the scaled bitmap
+        // during the gesture (no tiles asked), then the page tiled, its tiles cross-faded over
+        // the scaled image.
+        pv.setZoom(ZoomModel.percent(200))
+        pv.show(page: p, .dest(left: box.llx, top: box.ury))
+        waitRenders(pv)
+        let swaps = c.sharpSwaps, fades = pv.crossFades
+        let base = c.baseZoom
+        pv.scrollView.setMagnification(2, centeredAt: pv.centreAnchor().doc)
+        pv.refresh()
+        check(c.pendingTiles == 0, "pinch: \(c.pendingTiles) tiles asked during the live magnification")
+        pv.commitMagnification(anchor: pv.centreAnchor())
+        let want = base.flatMap { ZoomModel.pinchPct(base: $0, magnification: 2, scaling: c.scaling) }
+        check(pv.scrollView.magnification == 1 && c.zoomChoice.kind == SAFEPDF_ZOOM_PERCENT.rawValue &&
+              c.zoomChoice.pct == want && (want ?? 0) > 300,
+              "pinch 2x from 200 %: \(c.zoomChoice.pct) %, expected \(want.map(String.init) ?? "?") (past 300 %)")
+        let q = c.currentPage
+        if c.place(ofPage: q)?.tiled == true {
+            checkTiles(pv, page: q, "pinch to \(c.zoomChoice.pct) %")
+            check(c.sharpSwaps > swaps && pv.crossFades > fades,
+                  "pinch past 300 %: \(c.sharpSwaps - swaps) sharp swaps, \(pv.crossFades - fades) cross-fades")
+            say("pinch 2x from 200 %: \(c.zoomChoice.pct) %, page \(q + 1) tiled; \(c.sharpSwaps - swaps) sharp swaps, \(pv.crossFades - fades) cross-fades")
+        } else {
+            say("pinch 2x from 200 %: \(c.zoomChoice.pct) %, page \(q + 1) not above the cap: tile checks skipped")
+        }
+    }
+
+    /// Checks the tiles of tiled page `p` as asked for by the last update: they cover the visible
+    /// band, lie in it and its one-tile ring, are fewer than the page's tiles and lie on the
+    /// grid; after the renders, each is cached at its full size (one image pixel per device
+    /// pixel) and the cache stays within its bound. Returns the cells asked for (nil: no check).
+    @discardableResult
+    private static func checkTiles(_ pv: PageViewController, page p: Int, _ what: String) -> Set<Int64>? {
+        let c = pv.canvas
+        guard let pl = c.place(ofPage: p), pl.tiled, let band = c.tileBands[p],
+              let wanted = c.wantedTiles[p], !wanted.isEmpty else {
+            check(false, "\(what): no tiles asked for page \(p + 1)")
+            return nil
+        }
+        let side = Int64(ZoomModel.tileSide)
+        let w = Int64(pl.pixels.width), h = Int64(pl.pixels.height)
+        let b = c.laidOutBacking
+        let vis = c.visibleRect
+        // The band is the visible area less the page's place, in device pixels (View.pageBand).
+        let ex = Double(vis.minX * b - pl.pixels.minX), ey = Double(vis.minY * b - pl.pixels.minY)
+        check(abs(Double(band.x) - ex) <= 1 && abs(Double(band.y) - ey) <= 1 &&
+              abs(Double(band.w) - Double(vis.width * b)) <= 2 && abs(Double(band.h) - Double(vis.height * b)) <= 2,
+              "\(what): tile band \(band.x),\(band.y) \(band.w) x \(band.h) vs the visible area \(vis) at \(b)x")
+        let bx0 = max(0, band.x), by0 = max(0, band.y)
+        let bx1 = min(w, band.x + band.w), by1 = min(h, band.y + band.h)
+        guard bx0 < bx1, by0 < by1 else {
+            check(false, "\(what): the band misses page \(p + 1)")
+            return nil
+        }
+        var seen = Set<Int64>()
+        for col in (bx0 / side)...((bx1 - 1) / side) {
+            for row in (by0 / side)...((by1 - 1) / side) { seen.insert(cellKey(col, row)) }
+        }
+        let asked = Set(wanted.map { cellKey(Int64($0.col), Int64($0.row)) })
+        let cols = (w + side - 1) / side, rows = (h + side - 1) / side
+        check(seen.isSubset(of: asked),
+              "\(what): \(seen.subtracting(asked).count) of the \(seen.count) visible tiles not asked for")
+        let inRing = wanted.allSatisfy { t in
+            let col = Int64(t.col), row = Int64(t.row)
+            return col >= bx0 / side - 1 && col <= (bx1 - 1) / side + 1 &&
+                row >= by0 / side - 1 && row <= (by1 - 1) / side + 1
+        }
+        check(inRing, "\(what): a tile asked for lies outside the visible band and its one-tile ring")
+        check(asked.count == wanted.count && Int64(asked.count) < cols * rows,
+              "\(what): \(wanted.count) tiles asked (\(asked.count) cells) of the page's \(cols * rows)")
+        check(wanted.allSatisfy { t in
+            Int64(t.x) == Int64(t.col) * side && Int64(t.y) == Int64(t.row) * side && t.w > 0 && t.h > 0 &&
+                Int64(t.x + t.w) <= w && Int64(t.y + t.h) <= h
+        }, "\(what): a tile rectangle off the grid or outside the page")
+        let t0 = Core.nowMs()
+        waitRenders(pv)
+        let ms = Int(Core.nowMs() - t0)
+        check(c.errors.isEmpty, "\(what): render errors \(c.errors)")
+        var full = 0
+        for t in wanted {
+            if let img = c.tileImage(page: p, col: t.col, row: t.row), img.width == Int(t.w), img.height == Int(t.h) {
+                full += 1
+            }
+        }
+        check(full == wanted.count, "\(what): \(full) of \(wanted.count) tiles cached at full resolution")
+        check(c.tileBytes <= PageCanvasView.tileCacheBytes,
+              "\(what): tile cache \(c.tileBytes) bytes over its bound \(PageCanvasView.tileCacheBytes)")
+        say("\(what): page \(p + 1) \(w) x \(h) px (\(cols) x \(rows) tiles); band \(band.x),\(band.y) \(band.w) x \(band.h): \(seen.count) visible tiles, \(wanted.count) asked with the ring; all in after \(ms) ms; tile cache \(c.tileBytes >> 20) MiB")
+        return asked
+    }
+
+    /// Draws the canvas over the visible tile with the most ink, at the layout's backing scale,
+    /// and compares it with the tile image: drawn pixel for pixel, they agree (up to colour
+    /// conversion); a scaled-up backdrop would blur every glyph edge.
+    private static func checkTileDrawn(_ pv: PageViewController, page p: Int, dir: String) {
+        let c = pv.canvas
+        guard let pl = c.place(ofPage: p), let wanted = c.wantedTiles[p] else { return }
+        let b = c.laidOutBacking
+        func rect(_ t: safepdf_tile) -> NSRect {
+            NSRect(x: (pl.pixels.minX + CGFloat(t.x)) / b, y: (pl.pixels.minY + CGFloat(t.y)) / b,
+                   width: CGFloat(t.w) / b, height: CGFloat(t.h) / b)
+        }
+        var best: (tile: safepdf_tile, rep: NSBitmapImageRep, ink: Int)? = nil
+        for t in wanted where rect(t).intersects(c.visibleRect) {
+            guard let img = c.tileImage(page: p, col: t.col, row: t.row) else { continue }
+            let rep = NSBitmapImageRep(cgImage: img)
+            var ink = 0
+            for y in stride(from: 0, to: rep.pixelsHigh, by: 16) {
+                for x in stride(from: 0, to: rep.pixelsWide, by: 16) where (grey(rep, x, y) ?? 1) < 0.5 { ink += 1 }
+            }
+            if ink > (best?.ink ?? 0) { best = (tile: t, rep: rep, ink: ink) }
+        }
+        guard let pick = best else {
+            say("800 %: no ink in the visible tiles; the pixel check is skipped")
+            return
+        }
+        let t = pick.tile
+        let tr = rect(t)
+        guard let drawn = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(t.w), pixelsHigh: Int(t.h), bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0) else {
+            check(false, "800 %: bitmap for the drawn tile")
+            return
+        }
+        drawn.size = tr.size
+        c.cacheDisplay(in: tr, to: drawn)
+        check(c.drawnTiles > 0 && c.drawnTilesExact == c.drawnTiles,
+              "800 %: \(c.drawnTilesExact) of \(c.drawnTiles) tiles drawn pixel for pixel")
+        // Compared row for row (the bitmap's first row is the top of the rectangle drawn); the
+        // mirrored comparison only guards the check against the bitmap's row order: either way
+        // the drawing is pixel for pixel when one of them agrees.
+        var n = 0, off = 0, offMirrored = 0, dark = 0
+        let hh = Int(t.h)
+        for y in stride(from: 0, to: hh, by: 2) {
+            for x in stride(from: 0, to: Int(t.w), by: 2) {
+                guard let a = grey(drawn, x, y), let g = grey(pick.rep, x, y),
+                      let m = grey(drawn, x, hh - 1 - y) else { continue }
+                n += 1
+                if g < 0.5 { dark += 1 }
+                if abs(a - g) > 0.2 { off += 1 }
+                if abs(m - g) > 0.2 { offMirrored += 1 }
+            }
+        }
+        let differ = min(off, offMirrored)
+        check(n > 0 && dark > 0 && differ * 100 <= n,
+              "800 %: tile \(t.col),\(t.row) as drawn differs from the tile image in \(differ) of \(n) sampled pixels (\(dark) dark; row for row \(off), mirrored \(offMirrored))")
+        say("800 %: tile \(t.col),\(t.row) drawn pixel for pixel: \(differ) of \(n) sampled pixels differ (row for row \(off), mirrored \(offMirrored)), \(dark) dark")
+        check(writePNG(drawn, "\(dir)/deepzoom-tile-drawn.png") && writePNG(pick.rep, "\(dir)/deepzoom-tile.png"), "write png")
     }
 
     /// The open settings (task 9.r8) on generated files: each opens as its settings say, and

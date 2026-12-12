@@ -74,7 +74,14 @@ most `maxRunSegs` segments (`runPath_size_le`: further glyphs of the run are not
 documented degradation, never an error); the cache holds at most `glyphCacheCap` outlines
 (`Cache.insert_length_le`); the rendered page keeps its `4 · w · h` bytes (`renderPage_size`).
 The fill and stroke work of a run is then 7.2a/7.2b's bound for a path of at most
-`maxRunSegs` segments.
+`maxRunSegs` segments. Both are counted against the render work allowance: the fill per
+column group (task 13.4b), the stroke's outline fill like a path stroke's (task 13.51,
+`runStroke`: `runStroke_steps_le`, `runStroke_room_eq`, `runStroke_eq`; skipped when its fill
+alone exceeds what is left of the allowance). Since task 13.54 a fill group is filled within what
+is left of the allowance (`Fill.fillEdgesCountedR`: not rasterized when its own count exceeds
+it), and the stroke's outline is built against it (`runStrokeEdgesR`, `Stroke.strokeDPathR`): its
+construction stops once the charge of the edges built so far exceeds the room, so the outline
+held is at most `room / S + 3·polyCap` edges (`Stroke.strokeDPathC_held_le'`).
 
 ## Wiring (driver and hook)
 
@@ -116,6 +123,12 @@ left (`loadType3`), and loads the images and shadings of their glyphs. `renderIt
 glyph run whose source has a loaded Type 3 font with `Type3.renderRun`, each glyph painted by
 the item's cell painter `paint` (so nested Type 3 glyphs and tiling cells share the depth cap
 `Tiling.maxTileDepth`; depth 0 paints paths only).
+
+Task 16.9c (windows of a page, `Fill.Config.page`): a pattern-painted run mask carries the
+rectangle the whole page's mask has (`runMasks`), which `paintAll` gives the shading and tiling
+painters; a cell painter receives the page box of its buffer (`Tiling.CellPainter`), set as
+`Fill.Config.page` for the cell's items (`cellRender`, `cellPainterD`), when the buffer is a
+window's part of a larger layer (mode-B tiling cells, Type 3 glyph layers).
 -/
 
 namespace SafePdf.Core.Raster.Glyph
@@ -412,34 +425,55 @@ def buildSource {σ : Type} (limits : Limits) (src : Source σ) (s0 : σ) (fontO
   else if subtype == "Type3" then ({ GlyphSource.none "Type3" with t3obj := some fontObj }, s0)
   else (orSubst (GlyphSource.none s!"{subtype} (not rendered)"), s0)
 
-/-- Glyph sources by font key (the keys of `Text.FontTable`). -/
-abbrev SourceTable := List (FontKey × GlyphSource)
+/-- Glyph sources by font key (the keys of `Text.FontTable`), with the ordered index of
+`Text.KeyTable` (task 13.31: `O(log n)` per lookup). -/
+abbrev SourceTable := Text.KeyTable GlyphSource
 
 /-- The source of a font reference: by its key, else the page's font of that name (as
-`Text.FontTable.get`). -/
+`Text.FontTable.get`). `O(log n)`; the list scan of the entries (`SourceTable.get_eq`). -/
 def SourceTable.get (t : SourceTable) (f : FontRef) : Option GlyphSource :=
-  match t.lookup (Text.fontKey f) with
+  match t.find? (Text.fontKey f) with
   | some g => some g
-  | .none => t.lookup (.res 0 f.name)
+  | .none => t.find? (.res 0 f.name)
+
+/-- **`SourceTable.get` is the list scan** of the table's entries (first entry of a key). -/
+theorem SourceTable.get_eq (t : SourceTable) (f : FontRef) :
+    t.get f =
+      match t.entries.lookup (Text.fontKey f) with
+      | some g => some g
+      | .none => t.entries.lookup (.res 0 f.name) := by
+  unfold SourceTable.get
+  rw [Text.KeyTable.find?_eq, Text.KeyTable.find?_eq]
+
+/-- **Specification of the glyph sources of a page** (a list scan per key): every font
+`Text.scanFonts` collects from the resources `res` of `owner`, each font object built once, at
+most `Text.maxFonts` (`Text.tableStep`, as `Text.loadFontsSpec`). -/
+def loadSourcesSpec {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict)
+    (owner : Nat := 0) (subst : Subst.SubstFonts := {}) : SourceTable × σ :=
+  let (es, s) := Text.scanFonts src (Text.maxFormFonts + 1) [(owner, res)] [] [] s
+  let (t, _, s) := es.foldl (Text.tableStep fun s o => buildSource limits src s o subst)
+    (([] : List (FontKey × GlyphSource)), 0, s)
+  (Text.KeyTable.ofList t, s)
 
 /-- **Glyph sources of a page**: every font `Text.scanFonts` collects from the page resources,
-each font object built once, at most `Text.maxFonts` (as `Text.loadFonts`). -/
+each font object built once, at most `Text.maxFonts` (as `Text.loadFonts`). Built with the
+ordered index of `Text.loadTable` (task 13.31); equal to `loadSourcesSpec`
+(`loadSources_eq`). -/
 def loadSources {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict)
     (owner : Nat := 0) (subst : Subst.SubstFonts := {}) : SourceTable × σ :=
   let (es, s) := Text.scanFonts src (Text.maxFormFonts + 1) [(owner, res)] [] [] s
-  let (t, _, s) := es.foldl (fun (acc : SourceTable × Nat × σ) (e : Text.FontEntry) =>
-    let (t, k, s) := acc
-    let (key, keys, o) := e
-    let add (g : GlyphSource) : SourceTable :=
-      t ++ (keys.filter fun k' => (t.lookup k').isNone).map fun k' => (k', g)
-    match t.lookup key with
-    | some g => (add g, k, s)
-    | .none =>
-      if Text.maxFonts ≤ k then acc
-      else
-        let (g, s') := buildSource limits src s o subst
-        (add g, k + 1, s')) (([] : SourceTable), 0, s)
-  (t, s)
+  Text.loadTable (fun s o => buildSource limits src s o subst) {} es s
+
+/-- **`loadSources` is `loadSourcesSpec`**: the ordered index changes the cost, not the
+table. -/
+theorem loadSources_eq {σ : Type} (limits : Limits) (src : Source σ) (s : σ) (res : Dict)
+    (owner : Nat) (subst : Subst.SubstFonts) :
+    loadSources limits src s res owner subst = loadSourcesSpec limits src s res owner subst := by
+  unfold loadSources loadSourcesSpec
+  obtain ⟨es, s1⟩ := Text.scanFonts src (Text.maxFormFonts + 1) [(owner, res)] [] [] s
+  simp only []
+  rw [Text.loadTable_eq]
+  rfl
 
 /-- The object key of an indirect font object. -/
 def objKey : PdfObject → Option (Nat × Nat)
@@ -452,29 +486,29 @@ budget `bud`); an indirect font object is loaded once for all its keys; at most
 `Type3.maxType3Fonts` fonts, numbered `0, 1, …` (`T3Font.uid`, the glyph cache's font key). Returns the table, the states and the budget left. -/
 def loadType3 {σ ω : Type} (env : Env σ ω) (s : σ) (obs : ω) (bud : Tiling.Budget)
     (pageRes : Dict) (t : SourceTable) : SourceTable × σ × ω × Tiling.Budget :=
-  let r := t.foldl (fun (acc : SourceTable × List ((Nat × Nat) × Option Type3.T3Font) × Nat × σ × ω ×
+  let r := t.entries.foldl (fun (acc : List (FontKey × GlyphSource) × List ((Nat × Nat) × Option Type3.T3Font) × Nat × σ × ω ×
       Tiling.Budget) e =>
     let (out, memo, k, s, obs, bud) := acc
     let (key, g) := e
     match g.t3obj, g.t3 with
     | some o, .none =>
       match (objKey o).bind fun ok => memo.lookup ok with
-      | some f => (out ++ [(key, { g with t3 := f })], memo, k, s, obs, bud)
+      | some f => ((key, { g with t3 := f }) :: out, memo, k, s, obs, bud)
       | .none =>
-        if Type3.maxType3Fonts ≤ k then (out ++ [e], memo, k, s, obs, bud) else
+        if Type3.maxType3Fonts ≤ k then (e :: out, memo, k, s, obs, bud) else
         let (f, s, obs, bud) := Type3.loadFont env s obs bud pageRes o
         let f := f.map fun f => { f with uid := k }
         let memo := match objKey o with
           | some ok => (ok, f) :: memo
           | .none => memo
-        (out ++ [(key, { g with t3 := f })], memo, k + 1, s, obs, bud)
-    | _, _ => (out ++ [e], memo, k, s, obs, bud)) ([], [], 0, s, obs, bud)
-  (r.1, r.2.2.2.1, r.2.2.2.2.1, r.2.2.2.2.2)
+        ((key, { g with t3 := f }) :: out, memo, k + 1, s, obs, bud)
+    | _, _ => (e :: out, memo, k, s, obs, bud)) ([], [], 0, s, obs, bud)
+  (Text.KeyTable.ofList r.1.reverse, r.2.2.2.1, r.2.2.2.2.1, r.2.2.2.2.2)
 
 /-- The items of every loaded Type 3 glyph of a source table (for the image and shading
 loaders). -/
 def type3Items (t : SourceTable) : DisplayList :=
-  t.foldl (fun acc e => match e.2.t3 with
+  t.entries.foldl (fun acc e => match e.2.t3 with
     | some f => acc ++ f.allItems
     | .none => acc) #[]
 
@@ -617,8 +651,8 @@ def gxShift (q : Rat) : Option Nat :=
   let qq := (gxLinCap * q.den) / q.num.natAbs
   if qq = 0 then none else some (min 60 (Nat.log2 qq))
 
-/-- `round(q · 2ᴷ)` (halves up). -/
-def fixK (k : Nat) (q : Rat) : Int := roundDivI (q.num * (2 ^ k : Nat)) (q.den : Int)
+/-- `round(q · 2ᴷ)` (halves up); `2ᴷ` is `Image.pow2` (`Nat.pow` goes through GMP, task 13.18). -/
+def fixK (k : Nat) (q : Rat) : Int := roundDivI (q.num * (Image.pow2 k : Nat)) (q.den : Int)
 
 /-- The fixed-point linear part of `m`, when some `K ≥ 1` keeps every entry within `2²⁴`. -/
 def GXf.ofAff? (m : Aff) : Option GXf :=
@@ -630,7 +664,7 @@ def GXf.ofAff? (m : Aff) : Option GXf :=
   | some ka, some kb, some kc, some kd =>
     let k := min (min ka kb) (min kc kd)
     if k = 0 then none else
-    some { k, one := ((2 ^ k : Nat) : Int).toInt64, half := ((2 ^ (k - 1) : Nat) : Int).toInt64,
+    some { k, one := ((Image.pow2 k : Nat) : Int).toInt64, half := ((Image.pow2 (k - 1) : Nat) : Int).toInt64,
            a := (fixK k la).toInt64, b := (fixK k lb).toInt64, c := (fixK k lc).toInt64,
            d := (fixK k ld).toInt64 }
   | _, _, _, _ => none
@@ -651,7 +685,7 @@ structure GOff where
 
 /-- `⌊q⌋` and `round(frac q · 2ᴷ)` (in `[0, 2ᴷ]`). -/
 def splitK (k : Nat) (q : Rat) : Int × Int64 :=
-  (q.num / (q.den : Int), (roundDivI ((q.num % (q.den : Int)) * (2 ^ k : Nat)) (q.den : Int)).toInt64)
+  (q.num / (q.den : Int), (roundDivI ((q.num % (q.den : Int)) * (Image.pow2 k : Nat)) (q.den : Int)).toInt64)
 
 /-- The fixed-point translation of a glyph whose matrix has translation `(e, f)` (pixels). -/
 def GXf.off (g : GXf) (e f : Rat) : GOff :=
@@ -672,12 +706,20 @@ structure GTx where
   /-- Largest `|T|` handled: `min 2⁴⁰ ⌊2⁶¹ / max(|va|, |vb|, 1)⌋`, so `|va · T|, |vb · T| ≤ 2⁶¹`. -/
   tmax : Int64
 
+/-- `2⁴⁰`, the bound on the slopes of `GTx.make?` and on `tmax`. Out of line (`noinline`): a
+literal of `2³²` or more in a function body is parsed from its decimal string through GMP on
+every call (`scripts/check-codegen.sh`, task 13.18). -/
+@[noinline] def gxSlopeCap : Nat := 1099511627776
+
+/-- `2⁶¹`, the bound on `|va · T|` (out of line, like `gxSlopeCap`). -/
+@[noinline] def gxProdCap : Nat := 2305843009213693952
+
 /-- The `GTx` of `L` and `rm` for `g`, when the slopes are within `2⁴⁰`. -/
 def GTx.make? (g : GXf) (L rm : Aff) : Option GTx :=
   let va := fixK g.k (subPerRaw rm.a)
   let vb := fixK g.k (subPerRaw rm.b)
-  if absLe va 1099511627776 && absLe vb 1099511627776 then
-    let tmax : Nat := min 1099511627776 (2305843009213693952 / max 1 (max va.natAbs vb.natAbs))
+  if absLe va gxSlopeCap && absLe vb gxSlopeCap then
+    let tmax : Nat := min gxSlopeCap (gxProdCap / max 1 (max va.natAbs vb.natAbs))
     some ⟨g.off L.e L.f, va.toInt64, vb.toInt64, (tmax : Int).toInt64⟩
   else none
 
@@ -992,6 +1034,120 @@ def columnGroups (dp : DPath) : Array DPath :=
       gs.modify (comp[k]?.getD 0) (·.push s)) (Array.replicate n #[])
   | _ => #[dp]
 
+/-! ### Stroked text (task 13.51)
+
+The stroke of a glyph run (render modes 1, 2, 5, 6) is 7.2b's stroker on the run's device path
+(`Stroke.strokeDPath`), its outline filled with the nonzero rule. Before task 13.51 that fill
+was `Fill.fillEdges` with **0 counted steps**, so the render work allowance could not stop a
+long stroked run. Now it is filled as a path stroke is (task 13.46, `Clip.strokeFillN`): within
+what is left of the allowance after the run's fill groups, its counted steps charged, an outline
+whose fill alone exceeds the remaining room not rasterized (task 13.36's rule). The cap is
+`Clip.strokeEdgeCapN` of the device path's size, which the stroker never exceeds
+(`runStrokeEdges_size_le`), so with enough room the mask is the old one (`runStroke_eq`). The
+construction of the outline itself is 7.2b's bound and not counted (as for path strokes).
+Until task 13.54 that construction happened before the fill was checked: one `1 Tr` run of
+250,000 overlapping 700-pt glyphs (10⁶ device segments, about 400 outline edges per glyph) held
+about 11 GB of outline edges at 72 dpi before the page stopped. Now, when the room is below the
+fill's bound, the outline is built against the room (`runStrokeEdgesR`, `Stroke.strokeDPathR`)
+and its construction stops once the charge of the edges built so far exceeds it; the stroke then
+paints nothing and counts `room + 1` (the page is over its allowance). -/
+
+/-- Most outline edges of a glyph run's stroke: `Clip.strokeEdgeCapN` for the size of the run's
+device path `dp`. -/
+def runStrokeCap (cfg : Fill.Config) (dp : DPath) : Nat := Clip.strokeEdgeCapN cfg dp.size
+
+/-- The outline edges of a glyph run's stroke: 7.2b's stroker (`Stroke.strokeDPath`) on the
+run's device path `dp`, with the run's line style and CTM. -/
+def runStrokeEdges (cfg : Fill.Config) (view : Aff) (r : GlyphRun) (dp : DPath) : Array Edge :=
+  let geo := Stroke.Geo.make (Stroke.userToSub view r.stroke.ctm)
+    (Fixed.toRat r.stroke.line.width) cfg
+  Stroke.strokeDPath cfg geo r.stroke.line dp
+
+/-- The stroker's outline of a glyph run is within `runStrokeCap` (`Stroke.strokeDPath_size_le`,
+`Stroke.subpaths_bound`). -/
+theorem runStrokeEdges_size_le (cfg : Fill.Config) (view : Aff) (r : GlyphRun) (dp : DPath) :
+    (runStrokeEdges cfg view r dp).size ≤ runStrokeCap cfg dp := by
+  unfold runStrokeEdges runStrokeCap Clip.strokeEdgeCapN
+  have h1 := Stroke.strokeDPath_size_le cfg
+    (Stroke.Geo.make (Stroke.userToSub view r.stroke.ctm) (Fixed.toRat r.stroke.line.width) cfg)
+    r.stroke.line dp
+  rw [Stroke.Geo.make_polyCap] at h1
+  have h2 := Stroke.subpaths_bound cfg dp
+  refine Nat.le_trans h1 (Nat.mul_le_mul_left _ ?_)
+  omega
+
+/-- A run's device path has at most `maxRunSegs` segments (`runPath_size_le`), so its stroke cap
+is at most `Clip.strokeEdgeCapN cfg maxRunSegs`. -/
+theorem runStrokeCap_le (cfg : Fill.Config) (dp : DPath) (h : dp.size ≤ maxRunSegs) :
+    runStrokeCap cfg dp ≤ Clip.strokeEdgeCapN cfg maxRunSegs := by
+  unfold runStrokeCap Clip.strokeEdgeCapN
+  refine Nat.mul_le_mul_left _ ?_
+  have := Nat.mul_le_mul_left (max 2 cfg.segCap) h
+  omega
+
+/-- The outline of a glyph run's stroke built against the room `room` of its fill over `win`
+(task 13.54, `Stroke.strokeDPathR`): `runStrokeEdges`, or `none` when the construction stopped. -/
+def runStrokeEdgesR (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun) (dp : DPath)
+    (room : Nat) : Option (Array Edge) :=
+  let geo := Stroke.Geo.make (Stroke.userToSub view r.stroke.ctm)
+    (Fixed.toRat r.stroke.line.width) cfg
+  Stroke.strokeDPathR cfg room win geo r.stroke.line dp
+
+/-- An outline `runStrokeEdgesR` returns is `runStrokeEdges`'s. -/
+theorem runStrokeEdgesR_some (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun)
+    (dp : DPath) (room : Nat) (es : Array Edge)
+    (h : runStrokeEdgesR cfg view win r dp room = some es) :
+    es = runStrokeEdges cfg view r dp :=
+  Stroke.strokeDPathR_some cfg room win _ r.stroke.line dp es h
+
+/-- **The stroke mask of a glyph run** (task 13.51) inside the device window `win`, with the
+counted steps of its fill: the run's outline filled by `Clip.strokeFillN` within `room`. When
+`room` is below the bound of that fill the outline is built against it (task 13.54,
+`runStrokeEdgesR`); if its construction stops, nothing is painted and the stroke counts
+`room + 1`. -/
+def runStroke (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun) (dp : DPath)
+    (room : Nat) : Mask × Nat :=
+  if room < win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) then
+    match runStrokeEdgesR cfg view win r dp room with
+    | some es => Clip.strokeFillN cfg room (runStrokeCap cfg dp) es win
+    | none => ({}, room + 1)
+  else Clip.strokeFillN cfg room (runStrokeCap cfg dp) (runStrokeEdges cfg view r dp) win
+
+/-- **Work bound of a glyph run's stroke**: at most `h · (S · runStrokeCap + w + 1)` for the
+window's height `h` and width `w`, whatever the room. -/
+theorem runStroke_steps_le (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun)
+    (dp : DPath) (room : Nat) :
+    (runStroke cfg view win r dp room).2 ≤
+      win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) := by
+  unfold runStroke
+  split
+  · rename_i hr
+    split
+    · exact Clip.strokeFillN_steps_le cfg room _ _ win
+    · exact hr
+  · exact Clip.strokeFillN_steps_le cfg room _ _ win
+
+/-- With `room` covering the bound of `runStroke_steps_le`, `runStroke` does not depend on it. -/
+theorem runStroke_room_eq (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun)
+    (dp : DPath) (r1 r2 : Nat)
+    (h1 : win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) ≤ r1)
+    (h2 : win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) ≤ r2) :
+    runStroke cfg view win r dp r1 = runStroke cfg view win r dp r2 := by
+  unfold runStroke
+  simp only [Nat.not_lt.2 h1, Nat.not_lt.2 h2, ↓reduceIte]
+  exact Clip.strokeFillN_room_eq cfg r1 r2 _ _ win h1 h2
+
+/-- **Same mask as before task 13.51**: with room covering the bound of `runStroke_steps_le`,
+the stroke mask is the plain fill of the stroker's outline (`Fill.fillEdges`, what `runMasks`
+painted before). -/
+theorem runStroke_eq (cfg : Fill.Config) (view : Aff) (win : IRect) (r : GlyphRun) (dp : DPath)
+    (room : Nat) (h : win.height * (cfg.samples * runStrokeCap cfg dp + win.width + 1) ≤ room) :
+    (runStroke cfg view win r dp room).1 =
+      fillEdges (runStrokeEdges cfg view r dp) .nonzero win cfg := by
+  unfold runStroke
+  simp only [Nat.not_lt.2 h, ↓reduceIte]
+  exact Clip.strokeFillN_eq_fillEdges cfg room _ _ win (runStrokeEdges_size_le cfg view r dp) h
+
 /-- The page's fonts for rendering: positions (`Text.FontTable`) and outlines. -/
 structure PageFonts where
   /-- Widths and code splitting (as text extraction). -/
@@ -1012,35 +1168,89 @@ structure PageFonts where
 def PageFonts.source (pf : PageFonts) (f : FontRef) : Option GlyphSource :=
   (pf.sources.get f).orElse fun _ => pf.fallback
 
+/-- Does a run colour with its pattern use name a loaded shading or tiling pattern? -/
+def PageFonts.isPattern (pf : PageFonts) (c : Color) (u : Option Content.PatternUse) : Bool :=
+  (pf.shadings.patternOf c u).isSome || (pf.tilings.tileOf c u).isSome
+
 /-- **Per-run hook**: the coverage masks of a glyph run inside the device window `win`, in
 painting order, each with its colour, alpha and counted work: the fill (modes 0, 2, 4, 6) then
-the stroke (modes 1, 2, 5, 6); nothing for modes 3 and 7 or a font without outlines. -/
+the stroke (modes 1, 2, 5, 6); nothing for modes 3 and 7 or a font without outlines. Task
+16.9c: in a window of a page (`cfg.page`), a mask painted with a loaded pattern also carries
+the rectangle the whole page's mask ∩ clip (`clip`) has, computed from geometry with the page
+box as the window (`Tiling.clipRectIn`, `Tiling.edgesRect`), so the pattern is anchored as on
+the whole page (`paintAll`); `none` otherwise. -/
 def runMasks (cfg : Fill.Config) (view : Aff) (win : IRect) (pf : PageFonts) (cache : Cache)
-    (r : GlyphRun) : List (Mask × Color × Comp × Nat) × Cache :=
+    (r : GlyphRun) (clip : Content.Clip := []) (room : Nat := Clip.noLimit) :
+    List (Mask × Color × Comp × Nat × Option IRect) × Cache :=
   if !r.renderMode.paints then ([], cache) else
   match pf.source r.font with
   | .none => ([], cache)
   | some gs =>
     let (dp, cache) := runPath cfg view (pf.fonts.get r.font) (Text.fontKey r.font) gs r cache
     if dp.size = 0 then ([], cache) else
-    let fillM : List (Mask × Color × Comp × Nat) :=
+    -- the whole page's clip rectangle and clip window (in window coordinates)
+    let pc : Option (Option IRect × IRect) := cfg.page.map fun P =>
+      let c := Tiling.clipRectIn cfg view P clip
+      (c, Tiling.clipWindowIn P c)
+    let flat := !pf.isPattern r.fill.color r.fill.pattern
+    -- The fill masks and their work (counted rows plus the compositing of a flat colour).
+    let fillA : Array (Mask × Color × Comp × Nat) × Nat :=
       if TextRenderMode.fills r.renderMode then
-        let groups :=
-          if (pf.shadings.patternOf r.fill.color r.fill.pattern).isNone &&
-              (pf.tilings.tileOf r.fill.color r.fill.pattern).isNone then columnGroups dp
-          else #[dp]
-        groups.toList.map fun g =>
-          let f := fillEdgesCounted (flatten cfg win g) .nonzero win cfg
-          (f.1, r.fill.color, r.fill.alpha, f.2)
-      else []
-    let strokeM : List (Mask × Color × Comp × Nat) :=
+        let groups := if flat then columnGroups dp else #[dp]
+        -- Render work allowance (task 13.4b), checked per fill: no further group is filled once
+        -- the work of those already filled (their counted rows, plus the compositing of a flat
+        -- colour, which `paintAll` charges exactly so) exceeds `room`. Same masks, in the same
+        -- order, when it never does. Task 13.54: each group is filled within what is left of
+        -- `room` (`fillEdgesCountedR`, task 13.36): a group whose count alone exceeds it is not
+        -- rasterized (all-zero mask, the same count), and no group follows it.
+        groups.foldl (fun (acc : Array (Mask × Color × Comp × Nat) × Nat) g =>
+          if room < acc.2 then acc else
+          let f := fillEdgesCountedR (room - acc.2) (flatten cfg win g) .nonzero win cfg
+          let rr := f.1.rect.inter win
+          (acc.1.push (f.1, r.fill.color, r.fill.alpha, f.2),
+            acc.2 + f.2 + (if flat then rr.width * rr.height else 0))) (#[], 0)
+      else (#[], 0)
+    -- Task 16.9c: the page rectangle of a pattern-painted fill (one mask, the whole path).
+    let fillP : Option IRect := if flat then none else
+      pc.map fun (c, w) => Tiling.combineRect (Tiling.edgesRect (flatten cfg w dp) w) c
+    let fillM : List (Mask × Color × Comp × Nat × Option IRect) :=
+      fillA.1.toList.map fun (mk, col, a, n) => (mk, col, a, n, fillP)
+    -- Task 13.51: the stroke's outline is filled within what the fill left of `room` and its
+    -- counted steps are charged (`runStroke`); no stroke once the fill alone exceeds `room`.
+    -- Task 16.9c: a pattern-painted stroke carries the page rectangle of the stroker's outline.
+    let strokeM : List (Mask × Color × Comp × Nat × Option IRect) :=
       if TextRenderMode.strokes r.renderMode then
-        let geo := Stroke.Geo.make (Stroke.userToSub view r.stroke.ctm)
-          (Fixed.toRat r.stroke.line.width) cfg
-        let es := Stroke.strokeDPath cfg geo r.stroke.line dp
-        [(fillEdges es .nonzero win cfg, r.stroke.color, r.stroke.alpha, 0)]
+        if room < fillA.2 then [] else
+        let f := runStroke cfg view win r dp (room - fillA.2)
+        let mkp := if !pf.isPattern r.stroke.color r.stroke.pattern then none else
+          pc.map fun (c, w) => Tiling.combineRect (Tiling.edgesRect (runStrokeEdges cfg view r dp) w) c
+        [(f.1, r.stroke.color, r.stroke.alpha, f.2, mkp)]
       else []
     (fillM ++ strokeM, cache)
+
+/-- **Whole pages are untouched by task 16.9c**: without a page box (a whole page, or a buffer
+of its own), no run mask carries a page rectangle, so `paintAll` calls the pattern painters
+exactly as before. -/
+theorem runMasks_page_none (cfg : Fill.Config) (view : Aff) (win : IRect) (pf : PageFonts)
+    (cache : Cache) (r : GlyphRun) (clip : Content.Clip) (room : Nat) (h : cfg.page = none) :
+    ∀ x ∈ (runMasks cfg view win pf cache r clip room).1, x.2.2.2.2 = none := by
+  intro x hx
+  unfold runMasks at hx
+  simp only [h, Option.map_none, ite_self] at hx
+  split at hx
+  · simp at hx
+  · split at hx
+    · simp at hx
+    · split at hx
+      · simp at hx
+      · simp only [List.mem_append, List.mem_map] at hx
+        rcases hx with ⟨_, _, rfl⟩ | hx
+        · rfl
+        · revert hx
+          repeat' split
+          all_goals first
+            | (intro hx; simp only [List.mem_singleton] at hx; subst hx; rfl)
+            | (intro hx; simp at hx)
 
 /-! ## 5. Pages -/
 
@@ -1062,19 +1272,23 @@ mask whose colour is a pattern colour that `look` resolves to a loaded shading p
 7.3f: pattern-coloured text) is painted with the pattern through mask ∩ clip
 (`Shading.paintPattern`); one that `tl` resolves to a loaded tiling pattern (task 7.3h2) is
 painted with the tiling through mask ∩ clip (`Tiling.paintTilingMask`, cells by `paint`);
-every other mask with its flat colour. -/
+every other mask with its flat colour. A mask's rectangle on the whole page (`runMasks`, task
+16.9c; `none` for a whole page) goes to both pattern painters, so a window paints what the
+page does. -/
 def paintAll (cfg : Fill.Config) (m : Aff) (W H : Nat)
     (look : Color → Option (Shading.Pattern × Matrix))
     (tl : Color → Option (Tiling.Tiling × Aff × Color)) (paint : Tiling.CellPainter)
     (cm : Option Mask) (cc : Clip.ClipCache)
-    (s : Nat) (st : Clip.RState) : List (Mask × Color × Comp × Nat) → Clip.RState
+    (s : Nat) (st : Clip.RState) : List (Mask × Color × Comp × Nat × Option IRect) → Clip.RState
   | [] => { st with cache := cc, steps := st.steps + s }
-  | (mk, col, a, w) :: rest =>
+  | (mk, col, a, w, mkp) :: rest =>
     let st' := match look col with
-      | some (pat, base) => Shading.paintPattern cfg m W H st pat base (Clip.combine mk cm) a cc (s + w)
+      | some (pat, base) =>
+        Shading.paintPattern cfg m W H st pat base (Clip.combine mk cm) a cc (s + w) mkp
       | none =>
         match tl col with
-        | some (tp, pm, uc) => Tiling.paintTilingMask paint m W H st tp pm uc cm mk a cc (s + w)
+        | some (tp, pm, uc) =>
+          Tiling.paintTilingMask paint m W H st tp pm uc cm mk a cc (s + w) cfg.page mkp
         | none => Clip.paintMask W H st cm mk col a cc (s + w)
     paintAll cfg m W H look tl paint cm cc 0 st' rest
 
@@ -1101,8 +1315,9 @@ def renderItemWith (cfg : Fill.Config) (m : Aff) (W H : Nat) (stroke : Clip.Stro
       let q := Type3.renderRun cfg paint m W H (pf.fonts.get r.font) f st.rs st.t3 r clip
       { st with rs := q.1, t3 := q.2 }
     | .none =>
-    let c := Clip.clipMaskC cfg m W H st.rs.cache clip
-    let (ms, cache) := runMasks cfg m (Clip.itemWindow W H c.1) pf st.cache r
+    let c := Clip.clipMaskC cfg m W H st.rs.room st.rs.cache clip
+    let (ms, cache) :=
+      runMasks cfg m (Clip.itemWindow W H c.1) pf st.cache r clip (st.rs.room - c.2.2)
     let rs := paintAll cfg m W H (runPattern pf.shadings r) (runTiling pf.tilings r) paint
       c.1 c.2.1 c.2.2 st.rs ms
     { st with rs, cache }
@@ -1128,16 +1343,16 @@ theorem paintAll_size (cfg : Fill.Config) (m : Aff) (W H : Nat)
     (look : Color → Option (Shading.Pattern × Matrix))
     (tl : Color → Option (Tiling.Tiling × Aff × Color)) (paint : Tiling.CellPainter)
     (cm : Option Mask) (cc : Clip.ClipCache) :
-    ∀ (s : Nat) (st : Clip.RState) (l : List (Mask × Color × Comp × Nat)),
+    ∀ (s : Nat) (st : Clip.RState) (l : List (Mask × Color × Comp × Nat × Option IRect)),
       (paintAll cfg m W H look tl paint cm cc s st l).buf.size = st.buf.size
   | _, _, [] => rfl
-  | s, st, (mk, col, a, w) :: rest => by
+  | s, st, (mk, col, a, w, mkp) :: rest => by
     simp only [paintAll]
     rw [paintAll_size cfg m W H look tl paint cm cc 0 _ rest]
     split
-    · exact Shading.paintPattern_size _ _ _ _ _ _ _ _ _ _ _
+    · exact Shading.paintPattern_size _ _ _ _ _ _ _ _ _ _ _ _
     · split
-      · exact Tiling.paintTilingMask_size _ _ _ _ _ _ _ _ _ _ _ _ _
+      · exact Tiling.paintTilingMask_size _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
       · simp only [Clip.paintMask, Clip.composite_size]
 
 /-- One item preserves the buffer size, whatever the cell painter. -/
@@ -1205,44 +1420,59 @@ def painterWith (cfg : Fill.Config) (m : Aff) (W H : Nat) (paintItem : TState �
   setTx := fun st t => { st with tx := t }
   paint := paintItem
   bound := fun it => some (Clip.itemBound cfg m W H it)
+  work := fun st => st.rs.steps
+  charge := fun st n => { st with rs := { st.rs with steps := st.rs.steps + n } }
+  stop := fun st => decide (st.rs.limit < st.rs.steps)
 
 /-- **A full cell painter** (task 7.3h2) from an item painter: the cell's items (shadings
 lifted, as on the page) through the transparency driver (`Transparency.renderTx`, a fresh
 `TState` on the given buffer, the cell's own `w × h` layers and soft masks), each item painted
-by `paintItem Tc w h`. Returns the buffer and the counted work. -/
-def cellRender (cfg : Fill.Config) (paintItem : Aff → Nat → Nat → TState → DisplayItem → TState) :
-    Tiling.CellPainter := fun Tc w h b items =>
+by `paintItem pb Tc w h`, `pb` the buffer's page box (task 16.9c, `Tiling.CellPainter`).
+Returns the buffer and the counted work. -/
+def cellRender (cfg : Fill.Config)
+    (paintItem : Option IRect → Aff → Nat → Nat → TState → DisplayItem → TState) :
+    Tiling.CellPainter := fun pb Tc w h b items =>
   let st := (liftSh Transparency.maxMaskDepth items).foldl
-    (Transparency.renderTx (painterWith cfg Tc w h (paintItem Tc w h)) w h Transparency.maxMaskDepth)
+    (Transparency.renderTx (painterWith { cfg with page := pb } Tc w h (paintItem pb Tc w h)) w h
+      Transparency.maxMaskDepth)
     { rs := { buf := b } }
   (st.rs.buf, st.rs.steps)
 
 /-- **The cell painter at tiling depth `d`** (task 7.3h2): at depth `k + 1`, the cell's items
 are painted with the full item painter (`renderItemWith`: paths, text, images, shadings,
 transparency), whose own tiling patterns are painted at depth `k`; at depth 0, paths only
-(`Tiling.pathPainter`: patterns there paint mid grey). Structural recursion on the depth. -/
+(`Tiling.pathPainter`: patterns there paint mid grey). Structural recursion on the depth. The
+cell's items are painted with the buffer's page box as `Fill.Config.page` (task 16.9c: a part of
+a larger layer, mode-B tiling cells and Type 3 glyph layers cut by a window). -/
 def cellPainterD (cfg : Fill.Config) (stroke : Clip.StrokeFn) (pf : PageFonts) :
     Nat → Tiling.CellPainter
   | 0 => Tiling.pathPainter cfg
-  | k + 1 => cellRender cfg fun Tc w h => renderItemWith cfg Tc w h stroke pf (cellPainterD cfg stroke pf k)
+  | k + 1 => cellRender cfg fun pb Tc w h =>
+    renderItemWith { cfg with page := pb } Tc w h stroke pf (cellPainterD cfg stroke pf k)
 
 /-- Render one display item (`renderItemWith`, tiling cells painted at depth
-`Tiling.maxTileDepth`). -/
+`Tiling.maxTileDepth`), unless the render work allowance is spent (task 13.4b: `rs.steps >
+rs.limit`; the state is returned as it is). -/
 def renderItemG (cfg : Fill.Config) (m : Aff) (W H : Nat) (stroke : Clip.StrokeFn) (pf : PageFonts)
     (st : TState) (it : DisplayItem) : TState :=
-  renderItemWith cfg m W H stroke pf (cellPainterD cfg stroke pf Tiling.maxTileDepth) st it
+  if st.rs.limit < st.rs.steps then st else
+  renderItemWith cfg m W H stroke pf (cellPainterD { cfg with page := none } stroke pf Tiling.maxTileDepth) st it
 
 /-- One item preserves the buffer size. -/
 theorem renderItemG_size (cfg : Fill.Config) (m : Aff) (W H : Nat) (stroke : Clip.StrokeFn)
     (pf : PageFonts) (st : TState) (it : DisplayItem) :
-    (renderItemG cfg m W H stroke pf st it).rs.buf.size = st.rs.buf.size :=
-  renderItemWith_size _ _ _ _ _ _ _ _ _
+    (renderItemG cfg m W H stroke pf st it).rs.buf.size = st.rs.buf.size := by
+  unfold renderItemG; split
+  · rfl
+  · exact renderItemWith_size _ _ _ _ _ _ _ _ _
 
 /-- `renderItemG` keeps the transparency state. -/
 theorem renderItemG_tx (cfg : Fill.Config) (m : Aff) (W H : Nat) (stroke : Clip.StrokeFn)
     (pf : PageFonts) (st : TState) (it : DisplayItem) :
-    (renderItemG cfg m W H stroke pf st it).tx = st.tx :=
-  renderItemWith_tx _ _ _ _ _ _ _ _ _
+    (renderItemG cfg m W H stroke pf st it).tx = st.tx := by
+  unfold renderItemG; split
+  · rfl
+  · exact renderItemWith_tx _ _ _ _ _ _ _ _ _
 
 /-- The transparency driver's view of `TState` (task 7.3c). -/
 def painterG (cfg : Fill.Config) (m : Aff) (W H : Nat) (stroke : Clip.StrokeFn) (pf : PageFonts) :
@@ -1262,8 +1492,9 @@ theorem painterG_lawful (cfg : Fill.Config) (m : Aff) (W H : Nat) (stroke : Clip
 /-- **A cell painter keeps the cell buffer's size** (task 7.3h2; `4 · w · h` in, `4 · w · h`
 out), at every depth. -/
 theorem cellPainterD_size (cfg : Fill.Config) (stroke : Clip.StrokeFn) (pf : PageFonts) (d : Nat)
-    (Tc : Aff) (w h : Nat) (b : ByteArray) (items : DisplayList) (hb : b.size = 4 * w * h) :
-    (cellPainterD cfg stroke pf d Tc w h b items).1.size = 4 * w * h := by
+    (pb : Option IRect) (Tc : Aff) (w h : Nat) (b : ByteArray) (items : DisplayList)
+    (hb : b.size = 4 * w * h) :
+    (cellPainterD cfg stroke pf d pb Tc w h b items).1.size = 4 * w * h := by
   cases d with
   | zero =>
     simp only [cellPainterD, Tiling.pathPainter]
@@ -1272,36 +1503,154 @@ theorem cellPainterD_size (cfg : Fill.Config) (stroke : Clip.StrokeFn) (pf : Pag
     simp only [cellPainterD, cellRender]
     exact Transparency.renderTx_items_size _
       ({ buf_setBuf := fun _ _ => rfl, tx_setBuf := fun _ _ => rfl, buf_setTx := fun _ _ => rfl,
-         tx_setTx := fun _ _ => rfl, paint_size := renderItemWith_size cfg Tc w h stroke pf _,
-         paint_tx := renderItemWith_tx cfg Tc w h stroke pf _ } :
-        (painterWith cfg Tc w h (renderItemWith cfg Tc w h stroke pf (cellPainterD cfg stroke pf k))).Lawful)
+         tx_setTx := fun _ _ => rfl,
+         paint_size := renderItemWith_size { cfg with page := pb } Tc w h stroke pf _,
+         paint_tx := renderItemWith_tx { cfg with page := pb } Tc w h stroke pf _ } :
+        (painterWith { cfg with page := pb } Tc w h
+          (renderItemWith { cfg with page := pb } Tc w h stroke pf (cellPainterD cfg stroke pf k))).Lawful)
       _ _ _ _ _ (by simp [painterWith]; exact hb) rfl
 
-/-- Render a display list (paths and glyph runs) onto a white `W × H` page through `m`. -/
+/-- **The page loop** (task 13.4b): the items from index `i` on (at most `n` of them) through
+the transparency driver, stopping at the first item whose predecessors left the render work
+allowance spent (`rs.steps > rs.limit`). The remaining items are not even visited, so a stopped
+page costs nothing more. -/
+def loopTx (P : Transparency.Painter TState) (W H f : Nat) (items : Array DisplayItem) :
+    Nat → Nat → TState → TState
+  | 0, _, s => s
+  | n + 1, i, s =>
+    if s.rs.limit < s.rs.steps then s else
+    match items[i]? with
+    | none => s
+    | some it => loopTx P W H f items n (i + 1) (Transparency.renderTx P W H f s it)
+
+/-- Close the open layers of a stopped page (task 13.4b), innermost first (`groupEnd`; at most
+`n` times): the image of an incomplete page is its page buffer with the groups so far composited,
+not the buffer of an open group. -/
+def closeLayers (P : Transparency.Painter TState) (W H : Nat) : Nat → TState → TState
+  | 0, s => s
+  | n + 1, s =>
+    if (P.tx s).stack.isEmpty then s else
+    closeLayers P W H n (Transparency.renderTx P W H 0 s .groupEnd)
+
+/-- Render a display list (paths and glyph runs) onto a white `W × H` page through `m`, under
+the render work allowance `cfg.renderAllowance W H` (task 13.4b): the final state; the page is
+**incomplete** when `rs.steps > rs.limit` (`TState.exceeded`), its open layers then closed. -/
 def renderItems (cfg : Fill.Config) (m : Aff) (W H : Nat) (pf : PageFonts) (items : DisplayList)
     (stroke : Clip.StrokeFn := Clip.defaultStroke) : TState :=
-  (liftSh Transparency.maxMaskDepth items).foldl (Transparency.renderTx (painterG cfg m W H stroke pf) W H Transparency.maxMaskDepth)
-    { rs := { buf := Clip.whiteBuf W H } }
+  let its := liftSh Transparency.maxMaskDepth items
+  let P := painterG cfg m W H stroke pf
+  let s := loopTx P W H Transparency.maxMaskDepth its its.size 0
+    { rs := { buf := Clip.whiteBuf W H, limit := cfg.renderAllowance W H } }
+  if s.rs.limit < s.rs.steps then closeLayers P W H s.tx.stack.length s else s
+
+/-- The render work allowance of the state is spent (task 13.4b): the page is incomplete. -/
+def TState.exceeded (s : TState) : Bool := decide (s.rs.limit < s.rs.steps)
+
+/-- The loop keeps the driver's invariant (page-size buffer and saved backdrops). -/
+theorem loopTx_inv (P : Transparency.Painter TState) (hP : P.Lawful) (W H f : Nat)
+    (items : Array DisplayItem) : ∀ (n i : Nat) (s : TState),
+    Transparency.Inv P W H s → Transparency.Inv P W H (loopTx P W H f items n i s) := by
+  intro n
+  induction n with
+  | zero => intro i s h; exact h
+  | succ n ih =>
+    intro i s h
+    simp only [loopTx]
+    split
+    · exact h
+    · split
+      · exact h
+      · exact ih _ _ (Transparency.renderTx_inv P hP W H f s _ h)
+
+/-- Closing layers keeps the driver's invariant. -/
+theorem closeLayers_inv (P : Transparency.Painter TState) (hP : P.Lawful) (W H : Nat) :
+    ∀ (n : Nat) (s : TState), Transparency.Inv P W H s → Transparency.Inv P W H (closeLayers P W H n s) := by
+  intro n
+  induction n with
+  | zero => intro s h; exact h
+  | succ n ih =>
+    intro s h
+    simp only [closeLayers]
+    split
+    · exact h
+    · exact ih _ (Transparency.renderTx_inv P hP W H 0 s _ h)
+
+/-- A rendered page: the image (`4 · w · h` bytes) and whether the render work allowance was
+spent (task 13.4b). `exceeded` pages are **incomplete**: the pixels painted before the
+allowance ran out, with the open groups composited; nothing after that is drawn. -/
+structure PageRender where
+  /-- The pixels so far (all of them when `exceeded` is false). -/
+  image : Clip.Image
+  /-- The render work allowance was spent: the image is incomplete. -/
+  exceeded : Bool
 
 /-- **Render a page** (paths and text) at zoom `zoom` and user rotation `rot`, onto its
-CropBox (as `Clip.renderPaths`, plus glyph runs). -/
-def renderPage (page : Doc.Page) (zoom : Rat) (rot : Doc.Rotation) (pf : PageFonts)
+CropBox (as `Clip.renderPaths`, plus glyph runs), with the stop reason (task 13.4b). -/
+def renderPageR (page : Doc.Page) (zoom : Rat) (rot : Doc.Rotation) (pf : PageFonts)
     (items : DisplayList) (cfg : Fill.Config := {}) (stroke : Clip.StrokeFn := Clip.defaultStroke) :
-    Clip.Image :=
+    PageRender :=
   let r := rotAdd page.rotate rot
   let bx := Box.ofRect page.cropBox
   let sz := Clip.pageSize cfg.maxPageSide zoom r bx
-  ⟨sz.1, sz.2, (renderItems cfg (viewMatrix zoom r bx) sz.1 sz.2 pf items stroke).rs.buf⟩
+  let s := renderItems cfg (viewMatrix zoom r bx) sz.1 sz.2 pf items stroke
+  ⟨⟨sz.1, sz.2, s.rs.buf⟩, s.exceeded⟩
+
+/-- **Render a page** (paths and text): the image of `renderPageR`. **It is incomplete** when
+the render work allowance was spent (`renderPageR … .exceeded`); `renderDocPage` and
+`Api.renderPage` turn that into `limitExceeded .renderWork`. -/
+def renderPage (page : Doc.Page) (zoom : Rat) (rot : Doc.Rotation) (pf : PageFonts)
+    (items : DisplayList) (cfg : Fill.Config := {}) (stroke : Clip.StrokeFn := Clip.defaultStroke) :
+    Clip.Image :=
+  (renderPageR page zoom rot pf items cfg stroke).image
+
+/-- **Buffer shape** of a rendered page, complete or not: `4 · w · h` bytes. -/
+theorem renderPageR_size (page : Doc.Page) (zoom : Rat) (rot : Doc.Rotation) (pf : PageFonts)
+    (items : DisplayList) (cfg : Fill.Config) (stroke : Clip.StrokeFn) :
+    (renderPageR page zoom rot pf items cfg stroke).image.data.size =
+      4 * (renderPageR page zoom rot pf items cfg stroke).image.w *
+        (renderPageR page zoom rot pf items cfg stroke).image.h := by
+  simp only [renderPageR, renderItems]
+  have hP := painterG_lawful cfg (viewMatrix zoom (rotAdd page.rotate rot) (Box.ofRect page.cropBox))
+    (Clip.pageSize cfg.maxPageSide zoom (rotAdd page.rotate rot) (Box.ofRect page.cropBox)).1
+    (Clip.pageSize cfg.maxPageSide zoom (rotAdd page.rotate rot) (Box.ofRect page.cropBox)).2 stroke pf
+  generalize (Clip.pageSize cfg.maxPageSide zoom (rotAdd page.rotate rot) (Box.ofRect page.cropBox)) = sz at hP ⊢
+  generalize (viewMatrix zoom (rotAdd page.rotate rot) (Box.ofRect page.cropBox)) = m at hP ⊢
+  have h0 : Transparency.Inv (painterG cfg m sz.1 sz.2 stroke pf) sz.1 sz.2
+      ({ rs := { buf := Clip.whiteBuf sz.1 sz.2, limit := cfg.renderAllowance sz.1 sz.2 } } : TState) :=
+    ⟨by simp only [painterG, painterWith]; exact Clip.whiteBuf_size _ _,
+      by intro l hl; exact absurd hl (by simp [painterG, painterWith])⟩
+  have h1 := loopTx_inv _ hP sz.1 sz.2 Transparency.maxMaskDepth (liftSh Transparency.maxMaskDepth items)
+    (liftSh Transparency.maxMaskDepth items).size 0 _ h0
+  generalize loopTx _ _ _ _ _ _ _ _ = s at h1 ⊢
+  split
+  · exact (closeLayers_inv _ hP _ _ _ _ h1).1
+  · exact h1.1
+
+/-- **Buffer shape** of `renderItems` (any size, any items; task 16.9's windows): the buffer
+keeps `4 · W · H` bytes, also when the render work allowance stops it. -/
+theorem renderItems_size (cfg : Fill.Config) (m : Aff) (W H : Nat) (pf : PageFonts)
+    (items : DisplayList) (stroke : Clip.StrokeFn) :
+    (renderItems cfg m W H pf items stroke).rs.buf.size = 4 * W * H := by
+  simp only [renderItems]
+  have hP := painterG_lawful cfg m W H stroke pf
+  have h0 : Transparency.Inv (painterG cfg m W H stroke pf) W H
+      ({ rs := { buf := Clip.whiteBuf W H, limit := cfg.renderAllowance W H } } : TState) :=
+    ⟨by simp only [painterG, painterWith]; exact Clip.whiteBuf_size _ _,
+      by intro l hl; exact absurd hl (by simp [painterG, painterWith])⟩
+  have h1 := loopTx_inv _ hP W H Transparency.maxMaskDepth (liftSh Transparency.maxMaskDepth items)
+    (liftSh Transparency.maxMaskDepth items).size 0 _ h0
+  generalize loopTx _ _ _ _ _ _ _ _ = s at h1 ⊢
+  split
+  · exact (closeLayers_inv _ hP _ _ _ _ h1).1
+  · exact h1.1
 
 /-- **Buffer shape** of a rendered page: `4 · w · h` bytes. -/
 theorem renderPage_size (page : Doc.Page) (zoom : Rat) (rot : Doc.Rotation) (pf : PageFonts)
     (items : DisplayList) (cfg : Fill.Config) (stroke : Clip.StrokeFn) :
     (renderPage page zoom rot pf items cfg stroke).data.size =
       4 * (renderPage page zoom rot pf items cfg stroke).w *
-        (renderPage page zoom rot pf items cfg stroke).h := by
-  simp only [renderPage, renderItems]
-  exact Transparency.renderTx_items_size _ (painterG_lawful ..) _ _ _ (liftSh Transparency.maxMaskDepth items) _
-    (Clip.whiteBuf_size _ _) rfl
+        (renderPage page zoom rot pf items cfg stroke).h :=
+  renderPageR_size ..
 
 /-- The 256 one-byte advances of a font, tabulated (`tabulateWidths`). -/
 def widthTable (fi : FontInfo) : Array Fixed :=
@@ -1319,7 +1668,7 @@ the glyph layout asks for an advance per glyph, and a font's `width` may be expe
 (a simple TrueType font whose `/Widths` leave codes unknown rebuilds its 256-code table on
 every call, ~1 ms). Same advances. -/
 def tabulateWidths (t : FontTable) : FontTable :=
-  t.map fun e => match e.2.split with
+  Text.KeyTable.ofList <| t.entries.map fun e => match e.2.split with
     | .one => (e.1, tabulatedFont e.2 (widthTable e.2))
     | _ => e
 
@@ -1330,15 +1679,17 @@ def pageGeoTable (cfg : Fill.Config) (view : Aff) (items : DisplayList) : Stroke
       | .strokePath _ s _ => t.add s
       | _ => t) Transparency.maxMaskDepth { view, cfg } items
 
-/-- **Render a page of an opened document**: decode its content, build the display list with
-the fonts' advances (`Text.extractDocPage`), load the glyph programs, render. Total; charges
-`budget` for every decoded stream. Content hidden by optional content (task 9.r11a; marked
+/-- **Render a page of an opened document**, keeping the pixels of a page whose render work
+allowance was spent (task 13.4b: `PageRender.exceeded`): decode its content, build the display
+list with the fonts' advances (`Text.extractDocPage`), load the glyph programs, render. Total;
+charges `budget` for every decoded stream. Content hidden by optional content (task 9.r11a; marked
 content, XObjects and annotations with `/OC`) is not painted: under `oc` when given (a layers
-panel's state), else under the document's default configuration (`Text.docOCState`). -/
-def renderDocPage (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zoom : Rat)
+panel's state), else under the document's default configuration (`Text.docOCState`). This
+is `renderDocPagePartial` on the document as given (the object-stream window it holds). -/
+@[noinline] def renderDocPagePartialW (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zoom : Rat)
     (rot : Doc.Rotation) (budget : Filter.Budget) (cfg : Fill.Config := Fill.Config.ofLimits limits)
     (subst : Subst.SubstFonts := {}) (oc : Option Doc.OptionalContent.State := none) :
-    (Except Error Clip.Image) × Filter.Budget :=
+    (Except Error PageRender) × Filter.Budget :=
   -- Optional content (task 9.r11a): the given visibility state, else the document's default
   -- configuration; the same state for the page content, the annotations, the tiling cells and
   -- the Type 3 glyphs.
@@ -1388,9 +1739,73 @@ def renderDocPage (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zoom : Ra
     let (imgs, b) := imgs.loadInlineJPXFrom imageSource b (some view) items
     let (imgs, b) := imgs.loadInlineJPXFrom imageSource b none (tls.cellItems ++ type3Items srcs)
     let (shs, b) := Shading.loadShadings limits (Text.docSource limits doc) b (page.resources.getD []) all
-    (.ok (renderPage page zoom rot
+    (.ok (renderPageR page zoom rot
       { fonts := tabulateWidths ft.1, sources := srcs, images := imgs, shadings := shs, tilings := tls
         fallback := hailMarySource subst } items cfg (Clip.tableStroke (pageGeoTable cfg view items))), b)
+
+/-- **Render a page of an opened document**, keeping the pixels of a page whose render work
+allowance was spent (`renderDocPagePartialW`), on the document with an object-stream call window
+(`Doc.Doc.withWindow`, task 13.57: the caller's when it opened one), so that the text pass, the
+annotations and every resource loader of the render share one window and an object-stream
+container is decoded at most once per render. -/
+def renderDocPagePartial (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zoom : Rat)
+    (rot : Doc.Rotation) (budget : Filter.Budget) (cfg : Fill.Config := Fill.Config.ofLimits limits)
+    (subst : Subst.SubstFonts := {}) (oc : Option Doc.OptionalContent.State := none) :
+    (Except Error PageRender) × Filter.Budget :=
+  renderDocPagePartialW limits doc.withWindow page zoom rot budget cfg subst oc
+
+/-- **Render a page of an opened document** (as `renderDocPagePartial`), complete or an error:
+a page whose render work allowance was spent (task 13.4b) is `limitExceeded .renderWork`, the
+pixels so far being left to `renderDocPagePartial`. A page that returns `ok` is complete. -/
+def renderDocPage (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zoom : Rat)
+    (rot : Doc.Rotation) (budget : Filter.Budget) (cfg : Fill.Config := Fill.Config.ofLimits limits)
+    (subst : Subst.SubstFonts := {}) (oc : Option Doc.OptionalContent.State := none) :
+    (Except Error Clip.Image) × Filter.Budget :=
+  match renderDocPagePartial limits doc page zoom rot budget cfg subst oc with
+  | (.ok r, b) => if r.exceeded then (.error (.limitExceeded .renderWork), b) else (.ok r.image, b)
+  | (.error e, b) => (.error e, b)
+
+/-- **Buffer shape** of a page of an opened document, complete or incomplete: `4 · w · h` bytes. -/
+theorem renderDocPagePartial_size (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zoom : Rat)
+    (rot : Doc.Rotation) (budget : Filter.Budget) (cfg : Fill.Config)
+    (subst : Subst.SubstFonts) (oc : Option Doc.OptionalContent.State) (r : PageRender)
+    (b : Filter.Budget)
+    (h : renderDocPagePartial limits doc page zoom rot budget cfg subst oc = (.ok r, b)) :
+    r.image.data.size = 4 * r.image.w * r.image.h := by
+  unfold renderDocPagePartial at h
+  rw [Doc.Doc.withWindow_eq] at h
+  unfold renderDocPagePartialW at h
+  generalize Text.ocStateFor limits doc budget oc = q at h
+  obtain ⟨ocs, b0⟩ := q
+  cases hx : Text.extractDocPage limits doc page b0 {} (some ocs) with
+  | mk r0 b1 =>
+    cases r0 with
+    | error e => simp [hx] at h
+    | ok pt =>
+      simp only [hx, Prod.mk.injEq, Except.ok.injEq] at h
+      rw [← h.1]
+      exact renderPageR_size ..
+
+/-- **A page that `renderDocPage` returns has `4 · w · h` bytes** (and is complete). -/
+theorem renderDocPage_size (limits : Limits) (doc : Doc.Doc) (page : Doc.Page) (zoom : Rat)
+    (rot : Doc.Rotation) (budget : Filter.Budget) (cfg : Fill.Config)
+    (subst : Subst.SubstFonts) (oc : Option Doc.OptionalContent.State) (img : Clip.Image)
+    (b : Filter.Budget)
+    (h : renderDocPage limits doc page zoom rot budget cfg subst oc = (.ok img, b)) :
+    img.data.size = 4 * img.w * img.h := by
+  unfold renderDocPage at h
+  cases hr : renderDocPagePartial limits doc page zoom rot budget cfg subst oc with
+  | mk r b1 =>
+    rw [hr] at h
+    cases r with
+    | error e => simp at h
+    | ok r =>
+      simp only at h
+      split at h
+      · simp at h
+      · simp only [Prod.mk.injEq, Except.ok.injEq] at h
+        rw [← h.1]
+        exact renderDocPagePartial_size _ _ _ _ _ _ _ _ _ _ _ hr
 
 /-! ## 6. Checks -/
 

@@ -271,6 +271,41 @@ theorem nameRun_ext {b b' : ByteArray} (hE : Extends b b') (pos : Nat) (acc : Li
     simp only [Except.ok.injEq, Prod.mk.injEq] at h
     omega
 
+/-- A name that ends inside `b` stops at a byte of `b` that is not regular (task 13.64). -/
+theorem nameRun_stop {b : ByteArray} (pos : Nat) (acc : List UInt8) {s : List UInt8} {q : Nat}
+    (h : Lex.nameRun b pos acc = .ok (s, q)) (hq : q < b.size) :
+    Lex.isRegular b[q] = false := by
+  fun_induction Lex.nameRun b pos acc with
+  | case1 pos acc hp bb hr =>
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨-, rfl⟩ := h
+    simpa [bb] using hr
+  | case2 => simp at h
+  | case3 _ _ _ _ _ _ _ _ _ _ _ _ ih => exact ih h
+  | case4 => simp at h
+  | case5 _ _ _ _ _ _ ih => exact ih h
+  | case6 pos acc hp =>
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    omega
+
+/-- `regularFor` false because of a non-regular byte of `b` at or after `i` stays false in `b'`
+(task 13.64). -/
+theorem regularFor_false_ext {b b' : ByteArray} (hE : Extends b b') :
+    ∀ (n i : Nat), Lex.regularFor b i n = false → ∀ q, i ≤ q → (hq : q < b.size) →
+      Lex.isRegular b[q] = false → Lex.regularFor b' i n = false
+  | 0, i, h, _, _, _, _ => by simp [Lex.regularFor] at h
+  | n + 1, i, h, q, hiq, hq, hnr => by
+    unfold Lex.regularFor at h ⊢
+    by_cases hi : i < b.size
+    · simp only [hi, ↓reduceDIte, Bool.and_eq_false_iff] at h
+      simp only [hE.lt hi, ↓reduceDIte, hE.get hi, Bool.and_eq_false_iff]
+      rcases h with h | h
+      · exact Or.inl h
+      · by_cases hqi : q = i
+        · subst hqi; exact Or.inl hnr
+        · exact Or.inr (regularFor_false_ext hE n (i + 1) h q (by omega) hq hnr)
+    · omega
+
 /-- A token ending strictly inside `b` is lexed the same way in `b'`. -/
 theorem tokenOf_ext {b b' : ByteArray} (hE : Extends b b') (p : Nat) (c : UInt8)
     {t : Token} {q : Nat} (h : Lex.tokenOf b p c = .ok (some (t, q))) (hq : q < b.size) :
@@ -328,14 +363,21 @@ theorem tokenOf_ext {b b' : ByteArray} (hE : Extends b b') (p : Nat) (c : UInt8)
   split at h
   · rename_i c1 c2 c3 c4 c5 c6 c7 c8 c9
     simp only [c1, c2, c3, c4, c5, c6, c7, c8, c9, ↓reduceIte, Bool.false_eq_true]
+    split at h
+    · simp at h
+    rename_i hrf
     cases hx : Lex.nameRun b (p + 1) [] with
     | error k => simp [hx, Lex.liftAt] at h
     | ok v =>
       obtain ⟨s, q'⟩ := v
       rw [hx] at h
       simp only [Lex.liftAt, Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at h
+      have hq' : q' < b.size := by omega
+      have hrf' : Lex.regularFor b' (p + 1) (maxNameLen + 1) = false :=
+        regularFor_false_ext hE _ _ (by simpa using hrf) q'
+          (Lex.nameRun_bounds _ _ _ _ _ hx).1 hq' (nameRun_stop _ _ hx hq')
       rw [nameRun_ext hE _ _ hx (by omega)]
-      simp only [Lex.liftAt, h.1, h.2]
+      simp only [hrf', Bool.false_eq_true, ↓reduceIte, Lex.liftAt, h.1, h.2]
   · rename_i c1 c2 c3 c4 c5 c6 c7 c8 c9
     simp only [c1, c2, c3, c4, c5, c6, c7, c8, c9, ↓reduceIte, Bool.false_eq_true]
     have hrun : (Lex.readRun b (p + 1) [c]).2 = q := by
@@ -522,7 +564,8 @@ theorem parseArray_first {fuel : Nat} {b : ByteArray} {p : Nat} {acc : List PdfO
 
 /-- A successful dictionary body starts with a token ending within it. -/
 theorem parseDict_first {fuel : Nat} {b : ByteArray} {p : Nat} {acc : List (Name × PdfObject)}
-    {d : List (Name × PdfObject)} {r : Nat} (h : ObjParse.parseDict fuel b p acc = .ok (d, r)) :
+    {sn : ObjParse.KeySet} {d : List (Name × PdfObject)} {r : Nat}
+    (h : ObjParse.parseDict fuel b p acc sn = .ok (d, r)) :
     ∃ t q, Lex.next b p = .ok (some (t, q)) ∧ q ≤ r ∧ (∀ g, t ≠ .int g) := by
   unfold ObjParse.parseDict at h
   split at h
@@ -547,7 +590,7 @@ theorem parseDict_first {fuel : Nat} {b : ByteArray} {p : Nat} {acc : List (Name
           · rename_i v r1 h3
             have := ObjParse.parseObjTok_pos fuel b q t2 q2 v r1 h2'.2 h3
             split at h
-            · have := ObjParse.parseDict_pos fuel b _ _ d r h
+            · have := ObjParse.parseDict_pos fuel b _ _ _ d r h
               omega
             · simp at h
     · simp at h
@@ -579,8 +622,8 @@ theorem follow_of_parseArray {fuel : Nat} {b : ByteArray} {p : Nat} {acc : List 
 
 /-- What follows a value inside a dictionary: the rest of a successful dictionary body. -/
 theorem follow_of_parseDict {fuel : Nat} {b : ByteArray} {p : Nat}
-    {acc : List (Name × PdfObject)} {d : List (Name × PdfObject)} {r : Nat}
-    (h : ObjParse.parseDict fuel b p acc = .ok (d, r)) (hr : r < b.size) : Follow b p := by
+    {acc : List (Name × PdfObject)} {sn : ObjParse.KeySet} {d : List (Name × PdfObject)} {r : Nat}
+    (h : ObjParse.parseDict fuel b p acc sn = .ok (d, r)) (hr : r < b.size) : Follow b p := by
   obtain ⟨t, q, h1, hq, hni⟩ := parseDict_first h
   refine ⟨⟨t, q, h1, by omega⟩, fun g q' he => ?_⟩
   rw [h1] at he
@@ -619,7 +662,7 @@ theorem parseObjTok_ext {b b' : ByteArray} (hE : Extends b b') (fuel pos : Nat) 
         simp only [Except.ok.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl⟩ := h
         have := hf.1.lt
-        rw [parseDict_ext hE f q [] h1 this]
+        rw [parseDict_ext hE f q [] ∅ h1 this]
       · simp at h
 termination_by (fuel, b.size - q)
 decreasing_by all_goals (apply Prod.Lex.left; omega)
@@ -673,9 +716,10 @@ decreasing_by
 
 /-- A dictionary body ending strictly inside `b` parses the same way in `b'`. -/
 theorem parseDict_ext {b b' : ByteArray} (hE : Extends b b') (fuel pos : Nat)
-    (acc : List (Name × PdfObject)) {d : List (Name × PdfObject)} {r : Nat}
-    (h : ObjParse.parseDict fuel b pos acc = .ok (d, r)) (hr : r < b.size) :
-    ObjParse.parseDict fuel b' pos acc = .ok (d, r) := by
+    (acc : List (Name × PdfObject)) (sn : ObjParse.KeySet) {d : List (Name × PdfObject)}
+    {r : Nat}
+    (h : ObjParse.parseDict fuel b pos acc sn = .ok (d, r)) (hr : r < b.size) :
+    ObjParse.parseDict fuel b' pos acc sn = .ok (d, r) := by
   obtain ⟨t0, q0, h10, hq0, -⟩ := parseDict_first h
   have hpos := skipWs_lt_of_next h10
   rw [ObjParse.parseDict, errAt_ext hE hpos]
@@ -717,7 +761,7 @@ theorem parseDict_ext {b b' : ByteArray} (hE : Extends b b') (fuel pos : Nat)
               have := ObjParse.parseObjTok_pos fuel b q0 t2 q2 v r1 h2'.2 h3
               split at h
               · rename_i hr1
-                have := ObjParse.parseDict_pos fuel b _ _ d r h
+                have := ObjParse.parseDict_pos fuel b _ _ _ d r h
                 split
                 · rename_i e he
                   rw [next_ext hE q0 h2 (by omega)] at he
@@ -732,7 +776,7 @@ theorem parseDict_ext {b b' : ByteArray} (hE : Extends b b') (fuel pos : Nat)
                   have hf := follow_of_parseDict h hr
                   rw [parseObjTok_ext hE fuel q0 t2 q2 (skipWs_lt_of_next h2) h3 hf]
                   simp only [hr1, ↓reduceDIte]
-                  exact parseDict_ext hE fuel r1 _ h hr
+                  exact parseDict_ext hE fuel r1 _ _ h hr
               · simp at h
       · simp at h
 termination_by (fuel, b.size - pos)
@@ -792,7 +836,7 @@ theorem parseObj_dict_ext {b b' : ByteArray} (hE : Extends b b') {fuel pos : Nat
         · rename_i d' r' h2
           simp only [Except.ok.injEq, Prod.mk.injEq] at h
           obtain ⟨hd, rfl⟩ := h
-          rw [parseDict_ext hE f q [] h2 hr]
+          rw [parseDict_ext hE f q [] ∅ h2 hr]
           simp only [Except.ok.injEq, Prod.mk.injEq, and_true]
           exact hd
         · simp at h
@@ -1471,8 +1515,10 @@ theorem classifyRun_shape {run : List UInt8} {t : Token} (h : Lex.classifyRun ru
         subst h
         exact Or.inr ‹_›
       · simp at h
-    · simp only [Except.ok.injEq] at h
-      exact Or.inl h.symm
+    · split at h
+      · simp at h
+      · simp only [Except.ok.injEq] at h
+        exact Or.inl h.symm
   · simp only [Except.ok.injEq] at h
     exact Or.inl h.symm
 
@@ -1572,8 +1618,8 @@ theorem next_dictClose_last {b : ByteArray} {p q : Nat}
   · simp at h
 
 /-- A dictionary body ends with `>`. -/
-theorem parseDict_last (fuel : Nat) (b : ByteArray) (p : Nat) (acc : List (Name × PdfObject))
-    {d : List (Name × PdfObject)} {r : Nat} (h : ObjParse.parseDict fuel b p acc = .ok (d, r)) :
+theorem parseDict_last (fuel : Nat) (b : ByteArray) (p : Nat) (acc : List (Name × PdfObject)) (sn : ObjParse.KeySet)
+    {d : List (Name × PdfObject)} {r : Nat} (h : ObjParse.parseDict fuel b p acc sn = .ok (d, r)) :
     b[r - 1]? = some 62 := by
   unfold ObjParse.parseDict at h
   split at h
@@ -1593,7 +1639,7 @@ theorem parseDict_last (fuel : Nat) (b : ByteArray) (p : Nat) (acc : List (Name 
         · split at h
           · simp at h
           · split at h
-            · exact parseDict_last fuel b _ _ h
+            · exact parseDict_last fuel b _ _ _ h
             · simp at h
     · simp at h
 termination_by b.size - p
@@ -1649,7 +1695,7 @@ theorem parseXrefTable_last {limits : Limits} {b : ByteArray} {o : Nat} {sec : X
               · rename_i d' r' h2
                 simp only [Except.ok.injEq, Prod.mk.injEq] at h1
                 obtain ⟨-, rfl⟩ := h1
-                exact parseDict_last _ _ _ _ h2
+                exact parseDict_last _ _ _ _ _ h2
               · simp at h1
       · simp at h
   · simp at h

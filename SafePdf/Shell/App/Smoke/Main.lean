@@ -1,4 +1,4 @@
-import SafePdf.Shell.App.Smoke.Panels
+import SafePdf.Shell.App.Smoke.DeepZoom
 import SafePdf.Shell.Run.Tk
 
 /-!
@@ -41,6 +41,16 @@ def smoke (st : IO.Ref State) : IO Unit := do
     try smokeWorker st dir
     catch e =>
       IO.FS.writeFile ((dir : System.FilePath) / "worker.txt") s!"error: {e}\n"
+      discard <| run ["destroy", "."]
+    return
+  if s.smokeMode == "open" || s.smokeMode == "fallback" || s.smokeMode == "savewk" then
+    let name := s!"{s.smokeMode}.txt"
+    try
+      if s.smokeMode == "open" then smokeOpen st dir
+      else if s.smokeMode == "savewk" then smokeSaveWk st dir
+      else smokeFallback st dir
+    catch e =>
+      IO.FS.writeFile ((dir : System.FilePath) / name) s!"error: {e}\n"
       discard <| run ["destroy", "."]
     return
   if s.smokeMode == "nav" then smokeNav st dir; return
@@ -141,6 +151,12 @@ def smoke (st : IO.Ref State) : IO Unit := do
       IO.FS.writeFile ((dir : System.FilePath) / "interleave.txt") s!"error: {e}\n"
       discard <| run ["destroy", "."]
     return
+  if s.smokeMode == "deepzoom" then
+    try smokeDeepZoom st dir
+    catch e =>
+      IO.FS.writeFile ((dir : System.FilePath) / "deepzoom.txt") s!"error: {e}\n"
+      discard <| run ["destroy", "."]
+    return
   if s.smokeMode == "attach" then
     try smokeAttach st dir
     catch e =>
@@ -151,6 +167,12 @@ def smoke (st : IO.Ref State) : IO Unit := do
     try smokeLayers st dir
     catch e =>
       IO.FS.writeFile ((dir : System.FilePath) / "layers.txt") s!"error: {e}\n"
+      discard <| run ["destroy", "."]
+    return
+  if s.smokeMode == "notemove" then
+    try smokeNoteMove st dir
+    catch e =>
+      IO.FS.writeFile ((dir : System.FilePath) / "notemove.txt") s!"error: {e}\n"
       discard <| run ["destroy", "."]
     return
   if s.smokeMode == "noteclose" then
@@ -303,7 +325,8 @@ activation call."
 
 /-- The test hooks from this process's environment: a smoke run under `SAFEPDF_VIEWER_SMOKE=DIR`
 (mode `SAFEPDF_VIEWER_SMOKE_MODE`, the aqua mapping under `SAFEPDF_VIEWER_PLATFORM=aqua`, the
-worker deadline `SAFEPDF_WORKER_DEADLINE_MS`). -/
+worker deadline `SAFEPDF_WORKER_DEADLINE_MS`), and the in-process fallback of the development
+build under `SAFEPDF_VIEWER_TEST_FALLBACK=1` (task 13.14a's smoke case). -/
 def hooksOfEnv : IO Hooks := do
   let smokeDir ← IO.getEnv "SAFEPDF_VIEWER_SMOKE"
   let smokeMode := (← IO.getEnv "SAFEPDF_VIEWER_SMOKE_MODE").getD ""
@@ -312,7 +335,11 @@ def hooksOfEnv : IO Hooks := do
   let deadline ← if smk.isSome then
       pure ((← IO.getEnv "SAFEPDF_WORKER_DEADLINE_MS").bind String.toNat?)
     else pure none
-  return { smoke := smk, forceAqua, workerDeadlineMs := deadline, usage := testUsage }
+  -- Task 13.14a's fallback switch: `viewer-test` stands in for the development build
+  -- `viewer-dev` (`Hooks.fallback`) under `SAFEPDF_VIEWER_TEST_FALLBACK=1`.
+  let fallback := if (← IO.getEnv "SAFEPDF_VIEWER_TEST_FALLBACK") == some "1" then
+      some Fallback.InProcess.ops else none
+  return { smoke := smk, forceAqua, workerDeadlineMs := deadline, usage := testUsage, fallback }
 
 /-- The shim's test options from this process's environment (task 17.6; before task 17.4a/17.6
 `c/tk_shim.c` read them itself, so the shipped viewer did): Tk's `send` kept under
@@ -326,15 +353,65 @@ def shimOptionsOfEnv : IO Unit := do
   let trace := (← IO.getEnv "SAFEPDF_SMOKE_TRACE_ACTIVATION") == some "1"
   Shim.setTestOptions keepSend background trace
 
+/-- **Stops a worker that missed its deadline, with diagnostics** (task 13.c7; the test
+executable's `Run.Backend.stopOverdue`, the shipped backends kill plainly): with
+`abortFirstMs > 0` (`SAFEPDF_WORKER_ABORT_FIRST_MS`, set by `scripts/sanitize.sh`) `SIGABRT`
+first through the system's `kill` command, up to `abortFirstMs` ms for the worker to end — the
+sanitizer build's handler writes the stuck thread's stack into the worker's sanitizer log —
+then the plain kill (`SIGKILL`), which reaps it. With `log` (smoke mode), one line on stderr:
+the worker's process id (its sanitizer log is `worker.<pid>.log`), what it missed
+(`Worker.describeRequest`, no document content), whether it was still running, what Linux's
+`/proc` shows of it (`Worker.procInfo`) and how it ended. -/
+def stopOverdue (abortFirstMs : Nat) (log : Bool) (w : Run.WorkerProc) (what : String)
+    (waitedMs : Nat) : IO (Option UInt32) := do
+  let pid := w.child.pid
+  let before ← w.exited?
+  let proc ← if log && before.isNone then Worker.procInfo pid else pure ""
+  let mut how := "killed"
+  if before.isNone && abortFirstMs > 0 then
+    let sent ← try
+        let o ← IO.Process.output { cmd := "kill", args := #["-ABRT", toString pid] }
+        pure (o.exitCode == 0)
+      catch _ => pure false
+    if sent then
+      let deadline := (← IO.monoMsNow) + abortFirstMs
+      while (← w.exited?).isNone && (← IO.monoMsNow) < deadline do IO.sleep 5
+      how := if (← w.exited?).isNone then
+          s!"SIGABRT, still running after {abortFirstMs} ms, SIGKILL"
+        else "SIGABRT"
+    else how := "killed (kill -ABRT failed)"
+  let status ← w.kill
+  if log then
+    let state := match before with
+      | some s => s!"had already exited (status {s}) but its output had not ended"
+      | none => "was running"
+    let proc := if proc.isEmpty then "" else s!" (/proc: {proc})"
+    IO.eprintln s!"safe-pdf worker client: worker {pid} missed the deadline: no answer within \
+      {waitedMs} ms to {what}; it {state}{proc}; stopped: {how}; exit status {status}"
+  return status
+
 /-- The backend of `viewer-test` (task 17.4b): the Tk backend, whose event handler first runs
 the smoke step (`smoke`, raw `IO` in the test executable) on a `smoke` event and then hands
 every event to the viewer's handler (for `smoke` only its `syncMenus`). An exception of the
-step goes to the status line, as the viewer's `guarded` does. -/
-def backend (st : IO.Ref State) : Run.Backend :=
+step goes to the status line, as the viewer's `guarded` does. Tasks 13.14a and 13.c7, in a
+smoke run only: `SAFEPDF_VIEWER_WORKER_EXE` names another worker executable (smoke case
+`13.14a fallback switch` points it at a missing one), and a worker stopped for the deadline is
+logged and, under `SAFEPDF_WORKER_ABORT_FIRST_MS`, gets `SIGABRT` first (`stopOverdue`). -/
+def backend (st : IO.Ref State) (smokeRun : Bool := false) (workerExe : Option String := none)
+    (abortFirstMs : Nat := 0) : Run.Backend :=
   let base := Run.Tk.backend
   { base with
+    workerExe := match workerExe with
+      | some e => pure (e : System.FilePath)
+      | none => base.workerExe
+    stopOverdue := fun w what ms => stopOverdue abortFirstMs smokeRun w what ms
     setEmitHandler := fun h => base.setEmitHandler fun args => do
       if args == #["smoke"] then
+        -- Task 13.14b: while the window waits for a worker (`State.busy`, a save's `awaitUi`)
+        -- the step is put off, as the viewer's `safeHandle` does for its own events.
+        if (← st.get).busy.isSome then
+          try discard <| Run.Tk.cmd ["after", "100", "::safepdf::emit smoke"] catch _ => pure ()
+          return
         try smoke st
         catch e =>
           try inViewer (setStatus s!"error: {e}") catch _ => IO.eprintln s!"viewer: {e}"
@@ -372,7 +449,12 @@ def main (args : List String) : IO UInt32 := do
   let hooks ← hooksOfEnv
   let st ← IO.mkRef ({} : State)
   let record := (← IO.getEnv "SAFEPDF_SMOKE_TRACE") == some "1"
-  let ctx ← Run.Ctx.new (backend st) { args } record
+  let smokeRun := ((← IO.getEnv "SAFEPDF_VIEWER_SMOKE").getD "") != ""
+  let workerExe ← if smokeRun then IO.getEnv "SAFEPDF_VIEWER_WORKER_EXE" else pure none
+  let abortFirstMs ← if smokeRun then
+      pure (((← IO.getEnv "SAFEPDF_WORKER_ABORT_FIRST_MS").bind String.toNat?).getD 0)
+    else pure 0
+  let ctx ← Run.Ctx.new (backend st smokeRun workerExe abortFirstMs) { args } record
   liveCtx.set (some ctx)
   let code ← ctx.run (Viewer.program args { hooks with state := some st })
   if args.length ≤ 1 && args != ["--help"] && args != ["-h"] then refusalReport ctx args

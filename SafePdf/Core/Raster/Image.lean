@@ -174,6 +174,15 @@ placeholder). `renderImage cfg m W H tbl st src ctm fill clip : Clip.RState` pai
 item (clip mask through `Clip.clipMaskC` and its cache; inline images are decoded here,
 purely). It preserves the buffer size (`renderImage_size`) and adds at most
 `Clip.clipCost cfg W H clip + W · H + Limits.maxImagePixels` work (`renderImage_steps_le`).
+
+**Windows (task 16.9b).** A row's source position is exact at its first pixel, then stepped
+by a rounded increment, so where a row starts matters to the last bit. In a window of a page
+(`Fill.Config.page`), `renderImage` passes the whole page's clip window
+(`Tiling.itemWindowIn`, from the clip's geometry) to `place`, whose rows (`rowLoopAt`) start
+exactly at the column where the whole page's rows start and step to the window's first pixel:
+a window paints the whole page's values. `rowLoop` (a buffer of its own) anchors at the
+visited rectangle itself; Type 3 image glyphs (`Type3.placeNoFit`, task 16.9c) anchor as
+`place` does.
 -/
 
 namespace SafePdf.Core.Raster.Image
@@ -247,12 +256,42 @@ def rowBytes (w nc bpc : Nat) : Nat := (w * nc * bpc + 7) / 8
 byte. -/
 def byteOff (k bpc : Nat) : Nat := k * bpc / 8
 
+/-- `2 ^ n` without the big-number library. `Nat.pow` with a run-time exponent calls
+`lean_nat_pow` and `Nat.shiftLeft` calls `lean_nat_shiftl`; both go through GMP even for a
+small result, which showed up as 10 % of an image-heavy page (task 13.18). A 64-bit shift is
+a single instruction (`pow2_eq`). -/
+def pow2 (n : Nat) : Nat := if n < 62 then ((1 : UInt64) <<< n.toUInt64).toNat else 2 ^ n
+
+/-- `pow2` is `2 ^ n`. -/
+theorem pow2_eq (n : Nat) : pow2 n = 2 ^ n := by
+  unfold pow2
+  split
+  · rename_i h
+    rw [UInt64.toNat_shiftLeft]
+    simp only [Nat.toUInt64]
+    have h1 : n % 18446744073709551616 = n := Nat.mod_eq_of_lt (by omega)
+    have h2 : n % 64 = n := Nat.mod_eq_of_lt (by omega)
+    simp [h1, h2, Nat.one_shiftLeft]
+    exact Nat.lt_of_lt_of_le (Nat.pow_lt_pow_right (by decide : 1 < 2) h) (by decide : 2 ^ 62 ≤ 2 ^ 64)
+  · rfl
+
 /-- Sample `k` of the row starting at byte `row`, at most 8 significant bits (16-bit samples:
-the high byte). Short data reads as 0. -/
+the high byte). Short data reads as 0. The low `bpc` bits are masked
+(`x % 2 ^ bpc = x &&& (2 ^ bpc - 1)`, `sampleAt_eq`; `pow2` avoids `lean_nat_pow`, task 13.18). -/
 def sampleAt (data : ByteArray) (row k bpc : Nat) : Nat :=
   let byte := rd data (row + byteOff k bpc)
   if 8 ≤ bpc then byte
-  else (byte >>> (8 - bpc - (k * bpc) % 8)) % (2 ^ bpc)
+  else (byte >>> (8 - bpc - (k * bpc) % 8)) &&& (pow2 bpc - 1)
+
+/-- `sampleAt` with the modulus `2 ^ bpc` written out. -/
+theorem sampleAt_eq (data : ByteArray) (row k bpc : Nat) :
+    sampleAt data row k bpc =
+      if 8 ≤ bpc then rd data (row + byteOff k bpc)
+      else (rd data (row + byteOff k bpc) >>> (8 - bpc - (k * bpc) % 8)) % (2 ^ bpc) := by
+  unfold sampleAt
+  split
+  · rfl
+  · rw [pow2_eq, Nat.and_two_pow_sub_one_eq_mod]
 
 /-- **Reads stay in the image's data range.** For row `r < h` and sample `k < w · nc` of a row,
 the byte read lies before `h · rowBytes w nc bpc`, the size the data must have (shorter data
@@ -373,7 +412,8 @@ theorem samplesRows_size (data lut : ByteArray) (wn bpc nv tot stride : Nat) :
 lookup tables `lut` (`2^bits` entries per component): one normalised byte per sample, row
 by row (sample `k` of a row is component `k % nc`). -/
 def samples (data lut : ByteArray) (w h nc bpc bits : Nat) : ByteArray :=
-  samplesRows data lut (w * nc) bpc (2 ^ bits) (nc * 2 ^ bits) (rowBytes w nc bpc) h 0
+  let nv := pow2 bits
+  samplesRows data lut (w * nc) bpc nv (nc * nv) (rowBytes w nc bpc) h 0
     (ByteArray.emptyWithCapacity (w * h * nc))
 
 /-- **The sample buffer has exactly `w · h · ncomp` bytes.** -/
@@ -833,7 +873,8 @@ def Src.grey : Src :=
 /-- Append source row `y` of the sample data as RGBA (`4 · w` bytes) to `acc`. -/
 def rowRGBA (data lut : ByteArray) (w nc bpc bits : Nat) (cv : Conv) (y : Nat)
     (acc : ByteArray) : ByteArray :=
-  let smp := samplesLoop data lut bpc (2 ^ bits) (nc * 2 ^ bits) (y * rowBytes w nc bpc) (w * nc)
+  let nv := pow2 bits
+  let smp := samplesLoop data lut bpc nv (nc * nv) (y * rowBytes w nc bpc) (w * nc)
     0 0 (ByteArray.emptyWithCapacity (w * nc))
   rgbaLoop smp nc cv w 0 acc
 
@@ -1986,10 +2027,15 @@ one unit per 2³² steps of error each way), clamped to `±lim`. -/
 def toFixR (q : Rat) (lim : Int) : Int64 :=
   Int64.ofInt (max (-lim) (min lim (roundRat (q * (fone : Rat)))))
 
+/-- `2⁴⁴`, the upper clamp of `fixLen`. Out of line (`noinline`): a literal of `2³²` or more
+in a function body is parsed from its decimal string through GMP on every call
+(`scripts/check-codegen.sh`, task 13.18). -/
+@[noinline] def fixLenCap : Nat := 1 <<< 44
+
 /-- `√len2` in fixed point, clamped to `[2, 2⁴⁴]` (one device pixel in image units). -/
 def fixLen (len2 : Rat) : Int64 :=
   let s := Nat.sqrt (len2 * (fone : Rat) * (fone : Rat)).floor.toNat
-  Int64.ofNat (max 2 (min s (1 <<< 44)))
+  Int64.ofNat (max 2 (min s fixLenCap))
 
 /-! ### Per-pixel sampling -/
 
@@ -2152,28 +2198,42 @@ theorem colLoop_size (P : Plan) (cd : ByteArray) :
     simp only [colLoop]; rw [colLoop_size P cd fuel, pixel_size]
 
 /-- Paint `fuel` rows of rectangle `r` from row `y` on, through the device → image map `A`
-(page width `W`; clip mask grid origin `(cx, cy)`, width `cw`): each row's start (pixel
-centre) is evaluated exactly over `ℚ`, then stepped in fixed point. -/
-def rowLoop (P : Plan) (cd : ByteArray) (W : Nat) (A : Aff) (r : IRect) (cx cy : Int)
+(page width `W`; clip mask grid origin `(cx, cy)`, width `cw`): each row's start is evaluated
+exactly over `ℚ` at the pixel centre of the **anchor column** `ax`, then stepped in fixed point
+(`r.x0 − ax` steps to the first painted pixel). A whole page anchors at `r.x0`; a window at the
+column where the whole page's row starts (task 16.9b), so both step from the same column. -/
+def rowLoopAt (P : Plan) (cd : ByteArray) (W : Nat) (A : Aff) (r : IRect) (ax : Int) (cx cy : Int)
     (cw : Nat) : (fuel : Nat) → (y : Int) → ByteArray → ByteArray
   | 0, _, buf => buf
   | fuel + 1, y, buf =>
-    let xc : Rat := (r.x0 : Rat) + 1 / 2
+    let xc : Rat := (ax : Rat) + 1 / 2
     let yc : Rat := (y : Rat) + 1 / 2
-    let u0 := toFix (A.a * xc + A.c * yc + A.e) (1 <<< 60)
-    let v0 := toFix (A.b * xc + A.d * yc + A.f) (1 <<< 60)
+    let n := Int64.ofInt (r.x0 - ax)
+    let u0 := toFix (A.a * xc + A.c * yc + A.e) (1 <<< 60) + n * P.du
+    let v0 := toFix (A.b * xc + A.d * yc + A.f) (1 <<< 60) + n * P.dv
     let bi := 4 * (y.toNat * W + r.x0.toNat)
     let ci := Clip.offs cx cy cw r.x0 y
-    rowLoop P cd W A r cx cy cw fuel (y + 1) (colLoop P cd r.width u0 v0 bi ci buf)
+    rowLoopAt P cd W A r ax cx cy cw fuel (y + 1) (colLoop P cd r.width u0 v0 bi ci buf)
+
+/-- Rows preserve the buffer size. -/
+theorem rowLoopAt_size (P : Plan) (cd : ByteArray) (W : Nat) (A : Aff) (r : IRect) (ax : Int)
+    (cx cy : Int) (cw : Nat) :
+    ∀ (fuel : Nat) (y : Int) (buf : ByteArray),
+      (rowLoopAt P cd W A r ax cx cy cw fuel y buf).size = buf.size
+  | 0, _, _ => rfl
+  | fuel + 1, y, buf => by
+    simp only [rowLoopAt]; rw [rowLoopAt_size P cd W A r ax cx cy cw fuel, colLoop_size]
+
+/-- `rowLoopAt` anchored at the rectangle's own left column (a buffer of its own). -/
+def rowLoop (P : Plan) (cd : ByteArray) (W : Nat) (A : Aff) (r : IRect) (cx cy : Int)
+    (cw : Nat) (fuel : Nat) (y : Int) (buf : ByteArray) : ByteArray :=
+  rowLoopAt P cd W A r r.x0 cx cy cw fuel y buf
 
 /-- Rows preserve the buffer size. -/
 theorem rowLoop_size (P : Plan) (cd : ByteArray) (W : Nat) (A : Aff) (r : IRect) (cx cy : Int)
-    (cw : Nat) :
-    ∀ (fuel : Nat) (y : Int) (buf : ByteArray),
-      (rowLoop P cd W A r cx cy cw fuel y buf).size = buf.size
-  | 0, _, _ => rfl
-  | fuel + 1, y, buf => by
-    simp only [rowLoop]; rw [rowLoop_size P cd W A r cx cy cw fuel, colLoop_size]
+    (cw : Nat) (fuel : Nat) (y : Int) (buf : ByteArray) :
+    (rowLoop P cd W A r cx cy cw fuel y buf).size = buf.size :=
+  rowLoopAt_size P cd W A r r.x0 cx cy cw fuel y buf
 
 /-- Device bounding box (whole pixels) of the unit square mapped by `dev`. -/
 def deviceBox (dev : Aff) : IRect :=
@@ -2224,10 +2284,13 @@ than its device size along an axis is first **area-averaged** (`boxDown`) to `�
 samples along it (when it has at most `cap` pixels); sampling is **bilinear** for
 non-rectilinear matrices and for upscaling, except beyond 2× magnification without
 `/Interpolate`; edges of non-axis-aligned images are **anti-aliased** (`cov1`). Returns the
-buffer and the work done: device pixels visited plus source pixels averaged. -/
+buffer and the work done: device pixels visited plus source pixels averaged. `pw` (task 16.9b):
+in a window of a page, the clip window the whole page has (`Tiling.itemWindowIn`); rows then
+start stepping where the whole page's rows start (`rowLoop`). `none`: the visited rectangle's
+own left column (a whole page). -/
 def place (cap W H : Nat) (pm0 : Pixmap) (dev0 : Aff) (cm : Option Mask)
-    (rgb : Nat × Nat × Nat) (alpha : Nat) (buf : ByteArray) (smooth : Bool := true) :
-    ByteArray × Nat :=
+    (rgb : Nat × Nat × Nat) (alpha : Nat) (buf : ByteArray) (smooth : Bool := true)
+    (pw : Option IRect := none) : ByteArray × Nat :=
   let dev := if smooth then gridfit dev0 else dev0
   if dev.det = 0 then (buf, 0) else
   let down := downscales cap pm0 dev smooth
@@ -2237,24 +2300,26 @@ def place (cap W H : Nat) (pm0 : Pixmap) (dev0 : Aff) (cm : Option Mask)
     else pm0
   let A := Aff.inv dev * ⟨(pm.w : Rat), 0, 0, -(pm.h : Rat), 0, (pm.h : Rat)⟩
   let r := placeRect W H dev cm
+  let ax := match pw with | some w => ((deviceBox dev).inter w).x0 | none => r.x0
   let P := mkPlan pm dev A cm rgb alpha smooth
   let cd := match cm with | some c => c.data | none => ByteArray.empty
   let cx := match cm with | some c => c.x0 | none => 0
   let cy := match cm with | some c => c.y0 | none => 0
   let cw := match cm with | some c => c.w | none => 0
-  (rowLoop P cd W A r cx cy cw r.height r.y0 buf,
+  (rowLoopAt P cd W A r ax cx cy cw r.height r.y0 buf,
     r.width * r.height + if down then pm0.w * pm0.h else 0)
 
 /-- Placing preserves the buffer size. -/
 theorem place_size (cap W H : Nat) (pm : Pixmap) (dev : Aff) (cm : Option Mask)
-    (rgb : Nat × Nat × Nat) (alpha : Nat) (buf : ByteArray) (smooth : Bool) :
-    (place cap W H pm dev cm rgb alpha buf smooth).1.size = buf.size := by
+    (rgb : Nat × Nat × Nat) (alpha : Nat) (buf : ByteArray) (smooth : Bool)
+    (pw : Option IRect := none) :
+    (place cap W H pm dev cm rgb alpha buf smooth pw).1.size = buf.size := by
   unfold place
   generalize (if smooth = true then gridfit dev else dev) = d
   dsimp only
   split
   · rfl
-  · exact rowLoop_size _ _ _ _ _ _ _ _ _ _ _
+  · exact rowLoopAt_size ..
 
 /-- The visited rectangle lies inside the page. -/
 theorem placeRect_area_le (W H : Nat) (dev : Aff) (cm : Option Mask) :
@@ -2276,8 +2341,9 @@ theorem downscales_le (cap : Nat) (pm : Pixmap) (dev : Aff) (smooth : Bool)
 step each), whatever the image size or matrix, plus at most `cap` source pixels averaged by
 the downscale. -/
 theorem place_steps_le (cap W H : Nat) (pm : Pixmap) (dev : Aff) (cm : Option Mask)
-    (rgb : Nat × Nat × Nat) (alpha : Nat) (buf : ByteArray) (smooth : Bool) :
-    (place cap W H pm dev cm rgb alpha buf smooth).2 ≤ W * H + cap := by
+    (rgb : Nat × Nat × Nat) (alpha : Nat) (buf : ByteArray) (smooth : Bool)
+    (pw : Option IRect := none) :
+    (place cap W H pm dev cm rgb alpha buf smooth pw).2 ≤ W * H + cap := by
   unfold place
   generalize (if smooth = true then gridfit dev else dev) = d
   dsimp only
@@ -2306,16 +2372,18 @@ def inlineExt (src : ImageSource) (dev : Aff) : Option Extent :=
 the page → device matrix `m`: the clip mask from `Clip.clipMaskC` (cached), the pixmap from
 `tbl` (inline images decoded here), placed with `CTM × m` (`place`, smooth; downscale cap
 `Limits.maxImagePixels`); `fill` gives the stencil colour and the constant alpha `ca`.
-Nothing is drawn for an image that failed to decode. -/
+Nothing is drawn for an image that failed to decode. In a window of a page (`cfg.page`, task
+16.9b), the whole page's clip window (`Tiling.itemWindowIn`) anchors the rows (`place`). -/
 def renderImage (cfg : Config) (m : Aff) (W H : Nat) (tbl : ImageTable) (st : Clip.RState)
     (src : ImageSource) (ctm : Matrix) (fill : FillStyle) (clip : Clip) : Clip.RState :=
   match tbl.pixmap src (inlineExt src (Aff.ofMatrix ctm * m)) with
   | none => st
   | some pm =>
-    let c := Clip.clipMaskC cfg m W H st.cache clip
+    let c := Clip.clipMaskC cfg m W H st.room st.cache clip
     let p := place tbl.limits.maxImagePixels W H pm (Aff.ofMatrix ctm * m) c.1
-      (Clip.deviceRGB fill.color) (Clip.compByte fill.alpha) st.buf
-    { buf := p.1, cache := c.2.1, steps := st.steps + c.2.2 + p.2 }
+      (Clip.deviceRGB fill.color) (Clip.compByte fill.alpha) st.buf true
+      (cfg.page.map fun P => Tiling.itemWindowIn cfg m P clip)
+    { st with buf := p.1, cache := c.2.1, steps := st.steps + c.2.2 + p.2, smemo := none }
 
 /-- Painting an image preserves the buffer size. -/
 theorem renderImage_size (cfg : Config) (m : Aff) (W H : Nat) (tbl : ImageTable)
@@ -2323,7 +2391,7 @@ theorem renderImage_size (cfg : Config) (m : Aff) (W H : Nat) (tbl : ImageTable)
     (renderImage cfg m W H tbl st src ctm fill clip).buf.size = st.buf.size := by
   unfold renderImage; split
   · rfl
-  · exact place_size _ _ _ _ _ _ _ _ _ _
+  · exact place_size _ _ _ _ _ _ _ _ _ _ _
 
 /-- **S3 for an image item.** The counted work is at most the clip's cost plus `W · H`
 compositing steps plus `Limits.maxImagePixels` downscale reads (decoding work is bounded
@@ -2336,10 +2404,11 @@ theorem renderImage_steps_le (cfg : Config) (m : Aff) (W H : Nat) (tbl : ImageTa
   unfold renderImage; split
   · omega
   · rename_i pm _
-    have h0 := Clip.clipMaskC_steps_le cfg m W H st.cache clip
+    have h0 := Clip.clipMaskC_steps_le cfg m W H st.room st.cache clip
     have h1 := place_steps_le tbl.limits.maxImagePixels W H pm (Aff.ofMatrix ctm * m)
-      (Clip.clipMaskC cfg m W H st.cache clip).1
+      (Clip.clipMaskC cfg m W H st.room st.cache clip).1
       (Clip.deviceRGB fill.color) (Clip.compByte fill.alpha) st.buf true
+      (cfg.page.map fun P => Tiling.itemWindowIn cfg m P clip)
     simp only
     omega
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke test of the native viewer (tasks 8.2a–8.2d, 9.1–9.4, 9.5c, 9.5g, 9.6–9.9, 9.11, 9.r1, 9.r2, 9.r3, 9.r4, 9.r6, 9.r8, 9.r9, 9.r10, 9.r11b, 9.r12; docs/viewer.md). Run from the repo root.
+# Smoke test of the native viewer (tasks 8.2a–8.2d, 9.1–9.4, 9.5c, 9.5g, 9.6–9.9, 9.11, 9.r1, 9.r2, 9.r3, 9.r4, 9.r6, 9.r8, 9.r9, 9.r10, 9.r11b, 9.r12, 16.4; docs/viewer.md). Run from the repo root.
 #   scripts/viewer-smoke.sh [--no-build]
 #
 # Builds `viewer` and its test executable `viewer-test` (task 17.4a; needs Tcl/Tk development
@@ -94,6 +94,10 @@
 #      text widget, Cancel and the window's close button delete an empty new note (no icon
 #      left), save the typed text of a new one, keep a stored text; an empty highlight comment
 #      goes, the highlight stays (9.r12);
+#   16.4. moving notes and the note editor's modes (SAFEPDF_VIEWER_SMOKE_MODE=notemove): read-only
+#      on open, double-click edits, Return saves, Ctrl+Return newline, Escape discards, a
+#      click-away saves; a drag of the icon moves a note (one undo step), a highlight's comment
+#      stays its comment; Save and reopen keep the places; a saved note moves via the preview;
 #   1u. the thumbnails panel (SAFEPDF_VIEWER_SMOKE_MODE=thumbs) on generated files: view buttons
 #      per content, lazy rendering, click / keyboard / highlight following the main view, the
 #      image budget, rotation, /PageMode /UseThumbs, the toggle without an outline; and
@@ -124,7 +128,22 @@
 #      process, no event blocked while a (test-hook) slow render runs, a stalled render killed
 #      after the deadline with the status saying so, a fresh worker for the same document and
 #      for the next file, render times in-process vs through the worker; (12.2d) the page text
-#      index and links read by the worker equal the in-process ones.
+#      index and links read by the worker equal the in-process ones;
+#   16.12. deep zoom (SAFEPDF_VIEWER_SMOKE_MODE=deepzoom) on the two-page PDF and the corpus
+#      paper: at 800 % (and 600 %) the page is tiled, the visible tiles are at full resolution
+#      (each equal to the core's region render, the highlight composited per tile), scrolling
+#      brings new tiles, two tiled pages in one view stay within the photo pool, 100 % leaves
+#      no tile behind (issue #38).
+#   13.14a. the open through the worker (SAFEPDF_VIEWER_SMOKE_MODE=open): a stalled open ends
+#      after the deadline with "cannot open: the document took too long" while the window
+#      stays responsive, the next file opens, the wide-dictionary and long-path files open;
+#      the fallback switch (SAFEPDF_VIEWER_SMOKE_MODE=fallback): release `viewer` vs `viewer-dev`.
+#   13.14b. Save and the preview through the worker (SAFEPDF_VIEWER_SMOKE_MODE=savewk): a save
+#      stalled in `saveBuild` and one stalled in the fresh worker's `strictCheck` end after the
+#      deadline with a message while the window stays responsive and the file stays untouched;
+#      a successful save; the preview of a recoloured saved mark by a second worker session; a
+#      refused save (a page over the 4,096-annotation cap) leaves the file untouched; opening B
+#      while A's open is stalled opens B at once.
 # Uses $DISPLAY when an X server answers there, else `xvfb-run -a`; on macOS the viewer runs
 # natively on Tk Aqua (task 10.11, docs/viewer.md "Smoke test on macOS"). Ends with a summary of
 # the cases passed / skipped / failed. Exit 0 on success.
@@ -138,7 +157,7 @@ if [ "${1:-}" != "--no-build" ]; then
   # Task 12.2c: the viewer renders through the `worker` executable next to it. Task 17.4a: the
   # smoke steps and the drive hook live in `viewer-test`; the shipped `viewer` is checked from
   # outside (case 17.4a).
-  lake build viewer viewer-test worker
+  lake build viewer viewer-dev viewer-test worker
 fi
 # Every case drives the window through the smoke steps: `viewer-test`. `$shipped` is the
 # shipped `viewer` (case 17.4a: no test hook in it).
@@ -239,18 +258,48 @@ if [ "$platform" = aqua ] && [ "${SAFEPDF_SMOKE_FOREGROUND:-}" != 1 ]; then
 fi
 export SAFEPDF_SMOKE_BG
 
+# Time scale (task 13.c5): SAFEPDF_TIME_SCALE (a whole number, default 1) multiplies the worker
+# deadlines of the runs (SAFEPDF_WORKER_DEADLINE_MS: 4 s in 12.2c, 13.14a, 13.14b; 20 s, the
+# viewer's own default, in the others), the elapsed-time bounds derived from them and
+# run_viewer's timeouts. scripts/sanitize.sh sets it for its ASan/UBSan build, whose worker and
+# viewer run several times slower. With 1 (the release smoke) every value is the one written.
+tscale="${SAFEPDF_TIME_SCALE:-1}"
+case "$tscale" in
+  ''|*[!0-9]*|0) echo "viewer-smoke: SAFEPDF_TIME_SCALE must be a whole number >= 1, not '$tscale'" >&2; exit 2 ;;
+esac
+export SAFEPDF_TIME_SCALE="$tscale"
+if [ "$tscale" != 1 ]; then
+  export SAFEPDF_WORKER_DEADLINE_MS=$((20000 * tscale))
+  echo "viewer-smoke: time scale $tscale (worker deadlines, elapsed bounds and run timeouts multiplied)"
+fi
+# ts MS: MS times the scale.
+ts() { echo $(($1 * tscale)); }
+
 work="$(mktemp -d)"
 tcl_log="$work/tcl-errors.log"
+# Task 13.c7: SAFEPDF_SMOKE_SAVE_TXT=DIR (set by scripts/sanitize.sh) copies the runs' text state
+# files (*.txt, each under 1 MB, with their case directories) into DIR at exit, for the CI
+# artifact; the photos stay out.
+save_txt() {
+  [ -n "${SAFEPDF_SMOKE_SAVE_TXT:-}" ] || return 0
+  mkdir -p "$SAFEPDF_SMOKE_SAVE_TXT"
+  (cd "$work" && find . -name '*.txt' -size -1000k -print) | while IFS= read -r f; do
+    mkdir -p "$SAFEPDF_SMOKE_SAVE_TXT/$(dirname "$f")"
+    cp "$work/$f" "$SAFEPDF_SMOKE_SAVE_TXT/$f"
+  done
+}
 # Task 17.4b: every `viewer-test` run appends its capability monitor's refusal count and a
 # forged-grant check here (`Viewer.Smoke.refusalReport`); case "17.4b zero refusals" checks it.
 export SAFEPDF_SMOKE_REFUSALS="$work/refusals.log"
 if [ -n "${SAFEPDF_SMOKE_KEEP:-}" ]; then
   echo "viewer-smoke: keeping the outputs in $work (SAFEPDF_SMOKE_KEEP)"
+  trap 'save_txt' EXIT
 else
-  trap 'rm -rf "$work"' EXIT
+  trap 'save_txt; rm -rf "$work"' EXIT
 fi
 
-# run_viewer DIR FILE: smoke-mode run with a 60 s timeout (`viewer_timeout=S` before the call: S s). Files open in vertical scrolling
+# run_viewer DIR FILE: smoke-mode run with a 60 s timeout (`viewer_timeout=S` before the call: S s;
+# both times the time scale). Files open in vertical scrolling
 # since 9.r1; the cases written for the single-page view keep it through SAFEPDF_VIEWER_VIEW
 # (set it empty for the real default, as case 1o does).
 run_viewer() {
@@ -258,7 +307,7 @@ run_viewer() {
   local o e rc=0
   o="$(mktemp)"; e="$(mktemp)"
   SAFEPDF_VIEWER_VIEW="${SAFEPDF_VIEWER_VIEW-single}" SAFEPDF_VIEWER_SMOKE="$1" \
-    timeout "${viewer_timeout:-60}" "${wrap[@]}" "$viewer" "$2" >"$o" 2>"$e" || rc=$?
+    timeout "$(ts "${viewer_timeout:-60}")" "${wrap[@]}" "$viewer" "$2" >"$o" 2>"$e" || rc=$?
   cat "$o"; cat "$e" >&2
   grep -h 'Tcl error' "$o" "$e" >> "$tcl_log" || true
   rm -f "$o" "$e"
@@ -720,8 +769,9 @@ case_begin "1h marks"
 # green with multiply (the black marker stays black, the paper above it turns green); a click
 # selects the "world" highlight and Delete makes it white again; right button at a blank
 # point + Add note... opens the note popup, its text (Tcl metacharacters) is saved verbatim
-# and the icon is drawn where the model puts it; a click on the icon reopens the popup with
-# that text, which is edited; zoom in, rotation, page 2 (no marks) and back keep the marks
+# (the popup stays open in view mode, task 16.4) and the icon is drawn where the model puts
+# it; a click on the icon reopens the popup with that text, read-only, which is edited after
+# Edit; zoom in, rotation, page 2 (no marks) and back keep the marks
 # in place; Edit > Delete mark removes the selected note; ids are never reused.
 mkdir -p "$work/out-marks"
 SAFEPDF_SUBST_FONTS=0 SAFEPDF_VIEWER_SMOKE_MODE=marks run_viewer "$work/out-marks" "$work/text.pdf"
@@ -752,10 +802,11 @@ want = {
     "note-popup": "1",
     "marks-after-note": "2",
     "note-text-ok": "true",
-    "note-popup-after-save": "0",
+    "note-popup-after-save": "1",
     "note-icon": "true true",
     "note-popup-reopened": "1",
     "note-popup-text-ok": "true",
+    "note-reopened-state": "disabled",
     "note-edited-ok": "true",
     "zoom-safe": black + "|" + green,
     "zoom-note-icon": "true true",
@@ -991,7 +1042,7 @@ want = {
     "restored": "5 false false",
     "del-all": "4 true true true true",
     "recolour": "(some green) " + green,
-    "comment": "true 5",
+    "comment": "true 4",
     "del-safe": "true true",
     "pending": "5 true true",
     "saved": "true 4 false false true",
@@ -2169,13 +2220,15 @@ sys.exit(1 if errs else 0)
 case_begin "1t noteclose"
 # 1t. Closing a note popup without Save (task 9.r12, SAFEPDF_VIEWER_SMOKE_MODE=noteclose,
 #     `Viewer.Smoke.smokeNoteClose`) on the text PDF: a new note + Escape (focus in the text widget)
-#     -> no note, no icon; a new note + typed text + Escape -> kept with the typed text; that
-#     note saved, reopened by a click, cleared + Escape -> kept with its text, still saved; an
+#     -> no note, no icon; a new note + typed text + Escape -> kept with the typed text and
+#     shown in view mode (task 16.4; also after Save and Cancel); that note saved, reopened
+#     by a click (read-only: the clear does nothing) + Escape -> kept with its text, still
+#     saved; an
 #     empty saved note reopened + Escape -> removed, an unsaved change (`*`); an empty
 #     highlight comment + Escape -> the comment goes, the highlight stays; white space only
 #     on a selection -> removed; Cancel and the window's close button as Escape; Add note…
 #     while an empty note's popup is open removes that note; a note deleted while its popup
-#     is open closes the popup, a stale close is ignored.
+#     is open closes the popup, stale editor events are ignored.
 SAFEPDF_SUBST_FONTS=0 SAFEPDF_VIEWER_SMOKE_MODE=noteclose run_viewer "$work/out-noteclose" "$work/text.pdf" || true
 cat "$work/out-noteclose/noteclose.txt" 2>/dev/null | cut -c1-160 || true
 python3 -I -c '
@@ -2186,16 +2239,16 @@ v = dict(l.split(": ", 1) for l in lines if ": " in l)
 want = {
     "menu-open": "notes=1 icons=true popup=1  focus=.note.t",
     "menu-esc": "notes=0 icons=false popup=0 ",
-    "typed-esc": "notes=1 icons=true popup=0 typed text",
+    "typed-esc": "notes=1 icons=true popup=1 typed text",
     "saved-clear-esc": "notes=1 icons=false popup=0 typed text shown=typed text dirty=false star=false",
-    "saved-empty-before": "notes=2 icons=false popup=0  star=false",
+    "saved-empty-before": "notes=2 icons=false popup=1  star=false",
     "saved-empty-open": "1",
     "saved-empty-esc": "notes=1 icons=false popup=0 <gone> dirty=true star=true",
     "comment-open": "1 anchored=true",
     "comment-esc": "notes=1 icons=false popup=0 <gone> highlight=true",
     "selection-blank-esc": "notes=1 icons=false popup=0 <gone>",
     "cancel-empty": "notes=1 icons=false popup=0 <gone>",
-    "cancel-typed": "notes=2 icons=true popup=0 via cancel",
+    "cancel-typed": "notes=2 icons=true popup=1 via cancel",
     "wm-empty": "notes=2 icons=true popup=0 <gone>",
     "wm-typed": "notes=3 icons=true popup=0 via close",
     "switch": "notes=4 icons=true popup=1 <gone> other=true for=true",
@@ -2213,6 +2266,60 @@ if "done" not in lines: errs.append("not done: %r" % lines[-1:])
 for e in errs: print("FAIL: noteclose: %s" % e, file=sys.stderr)
 sys.exit(1 if errs else 0)
 ' "$work/out-noteclose/noteclose.txt" || fail=1
+
+case_begin "16.4 notemove"
+# 16.4. Moving notes and the note editor's modes (task 16.4, SAFEPDF_VIEWER_SMOKE_MODE=notemove,
+#     `Viewer.smokeNoteMove`) on a copy of the text PDF: a new note opens in edit (Save and
+#     Cancel); Return saves and shows view (read-only, Edit and Delete); Return in view does
+#     nothing; a double click in the text edits; Ctrl+Return inserts a newline without saving;
+#     Escape in edit discards; Edit + Save; Edit + a press on the page saves and closes; a click
+#     on the icon opens view, a double click on it edits, Escape twice closes. A press on the
+#     icon with 2 px of movement is a click (opens, nothing moved); a 60x40 px drag moves the
+#     canvas items with the pointer (move cursor) and on release moves the note by that
+#     distance in page space, one undo step (undo/redo); a highlight's comment dragged away
+#     stays its comment with a dashed leader line. Save (Overwrite) and a reopen from disk keep
+#     both places and the comment tie; the saved note (drawn by the renderer) dragged 50 px
+#     down shows a canvas icon while dragged and is rendered at its new place from the
+#     preview (paper at the old place); saved and reopened again it stays there.
+mkdir -p "$work/notemove" "$work/out-notemove"
+cp "$work/text.pdf" "$work/notemove/text.pdf"
+SAFEPDF_SUBST_FONTS=0 SAFEPDF_VIEWER_SMOKE_MODE=notemove run_viewer "$work/out-notemove" "$work/notemove/text.pdf" || true
+cat "$work/out-notemove/notemove.txt" 2>/dev/null | cut -c1-160 || true
+python3 -I -c '
+import sys
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: notemove: no notemove.txt", file=sys.stderr); sys.exit(1)
+v = dict(l.split(": ", 1) for l in lines if ": " in l)
+view, edit = "view disabled [.note.b.edit .note.b.del]", "edit normal [.note.b.cancel .note.b.save]"
+want = {
+    "new": edit,
+    "enter": view + " line one",
+    "enter-view": view + " line one",
+    "dblclick": edit,
+    "newline": edit + " 2 line one",
+    "escape": view + " line one",
+    "savebtn": view + " line one more",
+    "clickaway": "closed line one more!",
+    "reopen": view + " line one more!",
+    "icon-dblclick": edit,
+    "esc-esc": view + " closed",
+    "jitter": "true " + view + " true",
+    "dragging": "true fleur true",
+    "moved": "true true 1 true closed true",
+    "move-undo": "true",
+    "move-redo": "true",
+    "comment-moved": "true true 0 1 true",
+    "saved": "false true true true",
+    "reopened": "2 true true true true true",
+    "saved-dragging": "0 true true",
+    "saved-moved": "true true true true true 1",
+    "saved-reopened": "true true false",
+}
+errs = ["%s = %r, want %r" % (k, v.get(k), w) for k, w in want.items() if v.get(k) != w]
+if "done" not in lines: errs.append("not done: %r" % lines[-1:])
+for e in errs: print("FAIL: notemove: %s" % e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work/out-notemove/notemove.txt" || fail=1
 
 case_begin "1u thumbs"
 # 1u. Thumbnails panel (task 9.r9, SAFEPDF_VIEWER_SMOKE_MODE=thumbs, `Viewer.Smoke.smokeThumbs`) on
@@ -2720,6 +2827,9 @@ case_begin "10.10 tint"
 # joined to them (paragraph break); a selection from mid line 3 to mid line 5 draws 3 bands
 # (start glyph to line end, full line, line start to end glyph) that touch, and the paper
 # between two selected lines is tinted (a sel photo pixel with alpha there).
+# Search status (13.68): the viewer reads it once the page has settled (`hit-settled`: no render,
+# poll or deferred resize pending, bounded by 5 s times SAFEPDF_TIME_SCALE), so the late redraw
+# from the find bar's resize has happened and must have kept "hit 1/561 on page 1".
 python3 -I -c '
 import sys
 lines = b"".join(b"0 -15 Td (%s) Tj\n" % (b"safe " * 14) for _ in range(40))
@@ -2787,6 +2897,7 @@ gap = re.search(r"sel=image\((\d+) (\d+) (\d+) (\d+)\)", v.get("sel3-gap", ""))
 if not gap or int(gap.group(4)) == 0: errs.append("paper between selected lines not tinted: %r" % v.get("sel3-gap"))
 if int(hit.get("items", 0)) != 561: errs.append("search: %r hit items, want 561" % hit.get("items"))
 if "hit 1/561 on page 1" not in v.get("hit", ""): errs.append("search status: %r" % v.get("hit"))
+if not v.get("hit-settled", "").startswith("true"): errs.append("search: page not settled: %r" % v.get("hit-settled"))
 if closed != {"items": "0", "photos": "0"}: errs.append("after closing: %r" % v.get("closed"))
 if aqua and int(hit.get("photos", 99)) > 12:
     errs.append("561 hits made %r photos (one per colour and size expected)" % hit.get("photos"))
@@ -2976,11 +3087,12 @@ else cp "$work/nav.pdf" "$work/out-worker/next.pdf"; fi
 if [ ! -x "$repo/.lake/build/bin/worker" ]; then
   echo "FAIL: worker: no worker executable" >&2; fail=1
 else
-  SAFEPDF_VIEWER_SMOKE_MODE=worker SAFEPDF_WORKER_DEADLINE_MS=4000 \
+  SAFEPDF_VIEWER_SMOKE_MODE=worker SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" \
     run_viewer "$work/out-worker" "$work/two.pdf" || { echo "FAIL: worker run failed" >&2; fail=1; }
   cat "$work/out-worker/worker.txt" 2>/dev/null || true
   python3 -I -c '
-import re, sys
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
 try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
 except OSError: print("FAIL: worker: no worker.txt", file=sys.stderr); sys.exit(1)
 v = dict(l.split(": ", 1) for l in lines if ": " in l)
@@ -3007,7 +3119,7 @@ need(0 <= num("noblock", r"max-gap-ms (\d+)") < 250, "no-block: the heartbeat st
 need(0 <= num("b-event-ms", r"(\d+)") < 250, "the zoom event blocked (b): %r" % v.get("b-event-ms"))
 need("error: rendering stopped: the document took too long" in v.get("stalled", ""), "stalled page: %r" % v.get("stalled"))
 need(num("stalled", r"timeouts (\d+)") >= 1, "no timeout counted: %r" % v.get("stalled"))
-need(4000 <= num("stalled", r"elapsed-ms (\d+)") < 30000, "stalled: elapsed: %r" % v.get("stalled"))
+need(4000 * S <= num("stalled", r"elapsed-ms (\d+)") < 30000 * S, "stalled: elapsed: %r" % v.get("stalled"))
 need(0 <= num("stalled", r"max-gap-ms (\d+)") < 250, "stalled: the heartbeat stalled: %r" % v.get("stalled"))
 need("cannot render: rendering stopped: the document took too long" in v.get("stalled-status", ""), "status: %r" % v.get("stalled-status"))
 need(v.get("respawn", "").startswith("image ") and num("respawn", r"spawns (\d+)") > num("stalled", r"spawns (\d+)"),
@@ -3022,6 +3134,294 @@ sys.exit(1 if errs else 0)
 ' "$work/out-worker/worker.txt" || fail=1
 fi
 
+case_begin "16.12 deepzoom"
+# 16.12. Deep zoom with tiles (issue #38; SAFEPDF_VIEWER_SMOKE_MODE=deepzoom,
+#     `Viewer.Smoke.smokeDeepZoom`, Vertical Scrolling) on the two-page PDF and on the corpus
+#     paper of SAFEPDF_SMOKE_DEEPZOOM_PAPER (default corpus/files/arxiv-1706.03762.pdf, skipped
+#     when missing): a highlight on page 1, then 800 %: the page is tiled (its whole image above
+#     the 10 Mpx cap, no photo of it, no "zoom limited" note, the status says 800 %), every
+#     visible tile is shown (as many as `View.viewVisible` expects) at full resolution (photo
+#     size = tile size, item at the tile's place), each checked tile's image equals the core's
+#     region render of its window byte for byte, each tile photo equals that image with the
+#     highlight multiplied in at the tile's offset (`Marks.compositeAt`; some tiles show it);
+#     a scroll brings new tiles and drops those that left; a burst of scrolls cancels renders
+#     and leaves no tile render or work reservation behind; a view across pages 1 and 2 keeps
+#     both pages' tiles within the photo pool's room; page 2 (/Rotate 90 on the fixture) and
+#     600 % likewise; back at 100 % no tile, tile item or tile photo is left and the page photo
+#     is back. Every photo holds its reservation (`photoMismatch` 0), nothing is refused.
+#     Time to sharp at 800 % and the peak memory are printed.
+dzpaper="${SAFEPDF_SMOKE_DEEPZOOM_PAPER-corpus/files/arxiv-1706.03762.pdf}"
+dz_check() {
+  python3 -I -c '
+import re, sys
+name = sys.argv[2]
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: deepzoom %s: no deepzoom.txt" % name, file=sys.stderr); sys.exit(1)
+v = dict(l.split(": ", 1) for l in lines if ": " in l)
+errs = []
+def need(c, m):
+    if not c: errs.append(m)
+def n(k):
+    try: return int(v.get(k, "-1"))
+    except ValueError: return -1
+if "error" in v: errs.append("smoke step failed: %s" % v["error"])
+need("done" in lines, "the run did not finish")
+def tiled(tag, pct, marked=False, check=True):
+    need(v.get(tag + "-tiled") == "true", "%s: page not tiled" % tag)
+    need(abs(n(tag + "-zoom-pct") - pct) <= 1, "%s: zoom %s" % (tag, v.get(tag + "-zoom-pct")))
+    need("%d%%" % pct in v.get(tag + "-status", ""), "%s: status %r" % (tag, v.get(tag + "-status")))
+    need("zoom limited" not in v.get(tag + "-status", ""), "%s: zoom limited note" % tag)
+    need(n(tag + "-image-px") > n(tag + "-page-pixels") > 0, "%s: image not above the cap" % tag)
+    need(v.get(tag + "-has-photo") == "false", "%s: a whole-page photo of a tiled page" % tag)
+    need(n(tag + "-tiles") > 0 and n(tag + "-tiles-err") == 0, "%s: tiles %s, errors %s" % (tag, v.get(tag + "-tiles"), v.get(tag + "-tiles-err")))
+    need(n(tag + "-visible") == n(tag + "-visible-expected") > 0, "%s: visible tiles %s of %s" % (tag, v.get(tag + "-visible"), v.get(tag + "-visible-expected")))
+    need(n(tag + "-missing") == 0, "%s: %s tiles missing" % (tag, v.get(tag + "-missing")))
+    need(n(tag + "-items") == n(tag + "-tiles") == n(tag + "-photos"), "%s: items %s photos %s tiles %s" % (tag, v.get(tag + "-items"), v.get(tag + "-photos"), v.get(tag + "-tiles")))
+    need(n(tag + "-fullres-bad") == 0, "%s: %s tiles not at full resolution" % (tag, v.get(tag + "-fullres-bad")))
+    if check:
+        need(n(tag + "-checked") > 0, "%s: no tile checked" % tag)
+        need(n(tag + "-region-bad") == 0, "%s: %s tiles differ from the region render" % (tag, v.get(tag + "-region-bad")))
+        need(n(tag + "-photo-bad") == 0, "%s: %s tile photos differ from the composited tile" % (tag, v.get(tag + "-photo-bad")))
+    if marked: need(n(tag + "-marked") > 0, "%s: the highlight is in no tile" % tag)
+    need(0 <= n(tag + "-tile-bytes") <= n(tag + "-room"), "%s: tiles hold %s of %s" % (tag, v.get(tag + "-tile-bytes"), v.get(tag + "-room")))
+    need(0 < n(tag + "-photo-used") <= n(tag + "-photo-ceiling"), "%s: photo pool %s" % (tag, v.get(tag + "-photo-used")))
+    need(n(tag + "-mismatch") == 0, "%s: photo reservations mismatch %s" % (tag, v.get(tag + "-mismatch")))
+tiled("z800", 800, marked=True)
+tiled("scroll", 800)
+need(n("scroll-new") > 0 and n("scroll-gone") > 0, "scrolling: new %s gone %s" % (v.get("scroll-new"), v.get("scroll-gone")))
+tiled("burst", 800)
+need(n("burst-tile-jobs-end") == 0 and n("burst-pool-used-end") == 0, "burst: tile jobs %s, work pool %s left" % (v.get("burst-tile-jobs-end"), v.get("burst-pool-used-end")))
+tiled("two", 800)
+need(len([p for p in v.get("two-tile-pages", "").split(",") if p]) == 2, "two pages: tiles of pages %r" % v.get("two-tile-pages"))
+if n("pages") > 1: tiled("rot", 800)
+tiled("z600", 600)
+need(v.get("z100-tiled") == "false" and n("z100-tiles") == 0 and n("z100-items") == 0 and n("z100-photos") == 0,
+     "100 %%: tiles left: tiled %s tiles %s items %s photos %s" % (v.get("z100-tiled"), v.get("z100-tiles"), v.get("z100-items"), v.get("z100-photos")))
+need(v.get("z100-has-photo") == "true" and "tiles" not in v.get("z100-status", ""), "100 %%: page photo %s, status %r" % (v.get("z100-has-photo"), v.get("z100-status")))
+need(n("z100-mismatch") == 0, "100 %: photo reservations mismatch")
+need(0 < n("photo-peak") <= n("z800-photo-ceiling"), "photo peak %s" % v.get("photo-peak"))
+need(n("photo-refused") == 0, "photos refused: %s" % v.get("photo-refused"))
+print("deepzoom %s: time to sharp at 800 %%: %s ms; %s tiles put, %s rendered (%s ms), %s cancelled; visible at 800 %%: %s; photo peak %.1f MiB; VmHWM %.1f MiB; worker %s"
+      % (name, v.get("time-to-sharp-ms"), v.get("tiles-put"), v.get("tile-renders"), v.get("tile-render-ms"), v.get("tiles-cancelled"),
+         v.get("z800-visible"), n("photo-peak") / 1048576, n("hwm-kib") / 1024, v.get("worker")))
+for e in errs: print("FAIL: deepzoom %s: %s" % (name, e), file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$1" "$2"
+}
+mkdir -p "$work/out-deepzoom"
+SAFEPDF_VIEWER_VIEW= SAFEPDF_VIEWER_SMOKE_MODE=deepzoom run_viewer "$work/out-deepzoom" "$work/two.pdf" \
+  || { echo "FAIL: deepzoom: run failed" >&2; fail=1; }
+dz_check "$work/out-deepzoom/deepzoom.txt" two.pdf || fail=1
+if [ -n "$dzpaper" ] && [ -f "$dzpaper" ]; then
+  mkdir -p "$work/out-deepzoom-paper"
+  SAFEPDF_VIEWER_VIEW= SAFEPDF_VIEWER_SMOKE_MODE=deepzoom run_viewer "$work/out-deepzoom-paper" "$dzpaper" \
+    || { echo "FAIL: deepzoom: paper run failed" >&2; fail=1; }
+  dz_check "$work/out-deepzoom-paper/deepzoom.txt" "$(basename "$dzpaper")" || fail=1
+else
+  echo "viewer-smoke: deepzoom: no corpus paper ($dzpaper); the fixture only"
+fi
+
+case_begin "13.14a open"
+# 13.14a. The open through the document worker (SAFEPDF_VIEWER_SMOKE_MODE=open,
+#     `Viewer.smokeOpen`, deadline SAFEPDF_WORKER_DEADLINE_MS=4000): the viewer reads the file
+#     and the worker answers the document facts (no parse in the viewer process). Each open
+#     returns at once while a 10 ms Tcl heartbeat runs: (stall) workers that sleep ten minutes
+#     before `openDoc`/`docFacts`: the open event returns at once, the heartbeat's largest gap
+#     stays under 250 ms, after the deadline there is no document and the status line says
+#     "cannot open: the document took too long"; (next) the next file (as in 12.2c) opens in a
+#     fresh worker, its outline arriving asynchronously; (wide, long) the wide-dictionary and
+#     long-path adversarial files open without freezing the window.
+mkdir -p "$work/out-open"
+cp "$work/two.pdf" "$work/out-open/stall.pdf"
+cp "$work/out-worker/next.pdf" "$work/out-open/next.pdf" 2>/dev/null || cp "$work/nav.pdf" "$work/out-open/next.pdf"
+cp "$repo/Tests/adversarial/wide-dict.pdf" "$work/out-open/wide.pdf"
+cp "$repo/Tests/adversarial/long-path.pdf" "$work/out-open/long.pdf"
+if [ ! -x "$repo/.lake/build/bin/worker" ]; then
+  echo "FAIL: open: no worker executable" >&2; fail=1
+else
+  SAFEPDF_VIEWER_SMOKE_MODE=open SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" viewer_timeout=120 \
+    run_viewer "$work/out-open" "$work/two.pdf" || { echo "FAIL: open run failed" >&2; fail=1; }
+  cat "$work/out-open/open.txt" 2>/dev/null || true
+  python3 -I -c '
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: open: no open.txt", file=sys.stderr); sys.exit(1)
+v = dict(l.split(": ", 1) for l in lines if ": " in l)
+errs = []
+def need(cond, msg):
+    if not cond: errs.append(msg)
+def num(k, rx):
+    m = re.search(rx, v.get(k, ""))
+    return int(m.group(1)) if m else -1
+if "error" in v: errs.append("smoke step failed: %s" % v["error"])
+need(re.match(r"doc true pages 2 image ", v.get("open", "")), "open: %r" % v.get("open"))
+for p in ["stall", "next", "wide", "long"]:
+    need(0 <= num(p + "-event-ms", r"(\d+)") < 250, "%s: the open event blocked: %r" % (p, v.get(p + "-event-ms")))
+    need(0 <= num(p, r"max-gap-ms (\d+)") < 250, "%s: the heartbeat stalled: %r" % (p, v.get(p)))
+need(v.get("stall", "").startswith("doc false pages 0"), "stall: a document opened: %r" % v.get("stall"))
+need(4000 * S <= num("stall", r"elapsed-ms (\d+)") < 30000 * S, "stall: elapsed: %r" % v.get("stall"))
+need(num("stall", r"timeouts (\d+)") >= 1, "stall: no timeout counted: %r" % v.get("stall"))
+need("cannot open: the document took too long" in v.get("stall-status", ""), "stall status: %r" % v.get("stall-status"))
+need(re.match(r"doc true pages [1-9]\d* image \d+x\d+ outline [1-9]", v.get("next", "")), "next file: %r" % v.get("next"))
+need(num("next", r"spawns (\d+)") > num("stall", r"spawns (\d+)"), "next file: no fresh worker: %r" % v.get("next"))
+need(re.match(r"doc true pages [1-9]", v.get("wide", "")), "wide-dict: %r" % v.get("wide"))
+need("cannot open" not in v.get("wide-status", ""), "wide-dict status: %r" % v.get("wide-status"))
+need(re.match(r"doc true pages [1-9]", v.get("long", "")), "long-path: %r" % v.get("long"))
+need("cannot open" not in v.get("long-status", ""), "long-path status: %r" % v.get("long-status"))
+need("done" in lines, "the run did not finish")
+for p in ["stall", "next", "wide", "long"]: print("open: %s: %s" % (p, v.get(p)))
+for e in errs: print("FAIL: open: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work/out-open/open.txt" || fail=1
+fi
+
+case_begin "13.14b save"
+# 13.14b. Save and the preview through the document worker (SAFEPDF_VIEWER_SMOKE_MODE=savewk,
+#     `Viewer.smokeSaveWk`, deadline SAFEPDF_WORKER_DEADLINE_MS=4000) on a copy of the two-page
+#     PDF: a highlight, then Save with workers that sleep ten minutes before `saveBuild`
+#     (stall-build) and, separately, before the fresh worker's `strictCheck` (stall-check): each
+#     ends after the deadline with "the document took too long" on the status line, the 10 ms
+#     heartbeat's largest gap stays under 250 ms, the file is byte-identical to its original, no
+#     temporary file is left, the marks stay unsaved; then the save succeeds (the original bytes a
+#     prefix of the result) and the file is reopened; the saved highlight recoloured is previewed
+#     by the worker (`preview`: `bytes ++ update` rendered by a second session; the page text
+#     still from the document's session, which starts no new worker; the pixel colour changes);
+#     a page over the 4,096-annotation cap (Tests/adversarial/objstm-annots.pdf) refuses the save
+#     with a message and leaves the file untouched; opening B while A's open is stalled opens B
+#     in well under the deadline (`Worker.Session.ensureClient` abandons A's open).
+mkdir -p "$work/out-savewk"
+cp "$work/two.pdf" "$work/out-savewk/doc.pdf"
+cp "$work/two.pdf" "$work/out-savewk/doc.orig.pdf"
+cp "$repo/Tests/adversarial/objstm-annots.pdf" "$work/out-savewk/cap.pdf"
+cp "$repo/Tests/adversarial/objstm-annots.pdf" "$work/out-savewk/cap.orig.pdf"
+cp "$work/two.pdf" "$work/out-savewk/a.pdf"
+cp "$work/nav.pdf" "$work/out-savewk/b.pdf"
+if [ ! -x "$repo/.lake/build/bin/worker" ]; then
+  echo "FAIL: savewk: no worker executable" >&2; fail=1
+else
+  SAFEPDF_VIEWER_SMOKE_MODE=savewk SAFEPDF_WORKER_DEADLINE_MS="$(ts 4000)" viewer_timeout=120 \
+    run_viewer "$work/out-savewk" "$work/out-savewk/doc.pdf" || { echo "FAIL: savewk run failed" >&2; fail=1; }
+  cat "$work/out-savewk/savewk.txt" 2>/dev/null || true
+  python3 -I -c '
+import os, re, sys
+S = int(os.environ.get("SAFEPDF_TIME_SCALE", "1"))
+try: lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+except OSError: print("FAIL: savewk: no savewk.txt", file=sys.stderr); sys.exit(1)
+v = dict(l.split(": ", 1) for l in lines if ": " in l)
+errs = []
+def need(cond, msg):
+    if not cond: errs.append(msg)
+def num(k, rx):
+    m = re.search(rx, v.get(k, ""))
+    return int(m.group(1)) if m else -1
+if "error" in v: errs.append("smoke step failed: %s" % v["error"])
+need(re.match(r"doc true pages 2 image ", v.get("open", "")), "open: %r" % v.get("open"))
+for k in ["stall-build", "stall-check"]:
+    need("ok false" in v.get(k, ""), "%s: the save succeeded: %r" % (k, v.get(k)))
+    need(4000 * S <= num(k, r"elapsed-ms (\d+)") < 30000 * S, "%s: elapsed: %r" % (k, v.get(k)))
+    need(0 <= num(k, r"max-gap-ms (\d+)") < 250, "%s: the heartbeat stalled: %r" % (k, v.get(k)))
+    need("same-file true" in v.get(k, ""), "%s: the file changed: %r" % (k, v.get(k)))
+    need("tmp-files 0" in v.get(k, ""), "%s: a temporary file was left: %r" % (k, v.get(k)))
+    need("dirty true" in v.get(k, ""), "%s: the marks were marked saved: %r" % (k, v.get(k)))
+    need(v.get(k + "-status", "").startswith("cannot save to doc.pdf: the document took too long"),
+         "%s status: %r" % (k, v.get(k + "-status")))
+need(num("stall-build", r"timeouts (\d+)") >= 1, "stall-build: no timeout counted: %r" % v.get("stall-build"))
+need("ok true" in v.get("saved", "") and "same-file false" in v.get("saved", ""), "saved: %r" % v.get("saved"))
+need(v.get("saved-status", "").startswith("saved 1 new, changed or deleted mark(s)"), "saved status: %r" % v.get("saved-status"))
+need(re.match(r"doc true marks 1 saved 1 dirty false", v.get("reopened", "")), "reopened: %r" % v.get("reopened"))
+pv = v.get("preview", "")
+need("changed true previewing true prefix true" in pv, "preview: %r" % pv)
+need(num("preview", r"preview-spawns (\d+)") >= 1, "preview: no second session: %r" % pv)
+m = re.search(r"main-spawns (\d+) (\d+)", pv)
+need(m is not None and m.group(1) == m.group(2), "preview: the document session started a worker: %r" % pv)
+need("text ok" in pv, "preview: page text: %r" % pv)
+px = re.match(r"before (.+) after (.+)$", v.get("preview-px", ""))
+need(px is not None and px.group(1) != px.group(2) and "<" not in px.group(0),
+     "preview: the pixel did not change: %r" % v.get("preview-px"))
+need(re.match(r"doc true pages [1-9]", v.get("cap", "")), "cap: %r" % v.get("cap"))
+need("ok false" in v.get("refused", "") and "same-file true" in v.get("refused", "")
+     and "tmp-files 0" in v.get("refused", ""), "refused: %r" % v.get("refused"))
+need(v.get("refused-status", "").startswith("cannot save to cap.pdf: ") and "took too long" not in v.get("refused-status", ""),
+     "refused status: %r" % v.get("refused-status"))
+need("opening true" in v.get("open-a", ""), "open-a: not stalled: %r" % v.get("open-a"))
+need(re.match(r"doc true pages [1-9]", v.get("open-b", "")), "open-b: %r" % v.get("open-b"))
+need(0 <= num("open-b", r"elapsed-ms (\d+)") < 2000 * S, "open-b: B waited for A: %r" % v.get("open-b"))
+need("cannot open" not in v.get("open-b-status", ""), "open-b status: %r" % v.get("open-b-status"))
+need("done" in lines, "the run did not finish")
+for k in ["stall-build", "stall-check", "saved", "preview", "preview-px", "refused-status", "open-b"]:
+    print("savewk: %s: %s" % (k, v.get(k)))
+for e in errs: print("FAIL: savewk: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work/out-savewk/savewk.txt" || fail=1
+  # The saved file: the original bytes a prefix (C7); qpdf --check when installed.
+  cmp_prefix "$work/out-savewk/doc.orig.pdf" "$work/out-savewk/doc.pdf" \
+    || { echo "FAIL: savewk: the original bytes are not a prefix of the saved file" >&2; fail=1; }
+  if command -v qpdf >/dev/null 2>&1; then
+    qpdf --check "$work/out-savewk/doc.pdf" >/dev/null 2>&1 \
+      || { echo "FAIL: savewk: qpdf --check on the saved file" >&2; fail=1; }
+  fi
+  cmp -s "$work/out-savewk/cap.orig.pdf" "$work/out-savewk/cap.pdf" \
+    || { echo "FAIL: savewk: the refused file changed" >&2; fail=1; }
+fi
+
+case_end
+# 13.14a. The in-process fallback (ledger Decision 13.12, `Fallback`; SAFEPDF_VIEWER_SMOKE_MODE=
+#     fallback, `Viewer.smokeFallback`): the release `viewer` ignores SAFEPDF_VIEWER_WORKER=0
+#     (the worker renders, the status line says so) and, without a worker executable
+#     (SAFEPDF_VIEWER_WORKER_EXE names a missing one), opens nothing and says "cannot open: no
+#     document worker"; the development build `viewer-dev` renders in-process in both
+#     situations and always says so on the status line. The release opens parse nothing in
+#     the viewer process (`parsed false`).
+viewer_dev="$repo/.lake/build/bin/viewer-dev"
+if [ ! -x "$viewer_dev" ]; then
+  # `--no-build` after a build without it (CI builds `viewer inspect worker`).
+  skip_case "13.14a fallback switch" "viewer-dev not built (lake build viewer-dev)"
+else
+  case_begin "13.14a fallback switch"
+  # Since the Phase 17 merge the smoke steps run only in `viewer-test`: the release side is
+  # `viewer-test` as it is, the development side `viewer-test` with the fallback record that
+  # `viewer-dev` passes (SAFEPDF_VIEWER_TEST_FALLBACK=1, `Smoke.hooksOfEnv`).
+  for variant in rel-off rel-missing dev-off dev-missing; do
+    mkdir -p "$work/out-fb-$variant"
+    envs=(SAFEPDF_VIEWER_SMOKE_MODE=fallback)
+    case "$variant" in dev-*) envs+=(SAFEPDF_VIEWER_TEST_FALLBACK=1);; esac
+    case "$variant" in
+      *-off) envs+=(SAFEPDF_VIEWER_WORKER=0);;
+      *-missing) envs+=(SAFEPDF_VIEWER_WORKER_EXE="$work/no-such-worker");;
+    esac
+    ( export "${envs[@]}"
+      run_viewer "$work/out-fb-$variant" "$work/two.pdf" >/dev/null 2>&1 ) || true
+  done
+  # The real `viewer-dev` (no smoke hooks) is run from outside: with SAFEPDF_VIEWER_WORKER=0 it
+  # must start and keep running (6 s), as the shipped viewer is checked in case 17.4a.
+  rc=0
+  "${wrap[@]}" timeout 6 env SAFEPDF_VIEWER_WORKER=0 "$viewer_dev" "$work/two.pdf" >/dev/null 2>&1 || rc=$?
+  echo "fallback: viewer-dev with SAFEPDF_VIEWER_WORKER=0: exit $rc"
+  [ "$rc" = 124 ] || { echo "FAIL: fallback: viewer-dev did not keep running (exit $rc)" >&2; fail=1; }
+  python3 -I -c '
+import sys
+errs = []
+def get(variant):
+    try: lines = open("%s/out-fb-%s/fallback.txt" % (sys.argv[1], variant), encoding="utf-8").read().splitlines()
+    except OSError: errs.append("%s: no fallback.txt" % variant); return {}
+    return dict(l.split(": ", 1) for l in lines if ": " in l)
+want = {
+  "rel-off": ("doc true worker true in-process false parsed false pages 2 image ", "SAFEPDF_VIEWER_WORKER=0 ignored"),
+  "rel-missing": ("doc false worker false in-process false parsed false pages 0", "cannot open: no document worker at"),
+  "dev-off": ("doc true worker false in-process true parsed true pages 2 image ", "development build: pages render in this process"),
+  "dev-missing": ("doc true worker false in-process true parsed true pages 2 image ", "development build: no document worker at"),
+}
+for k, (state, status) in want.items():
+    v = get(k)
+    print("fallback: %s: %s | %s" % (k, v.get("state"), v.get("status")))
+    if not v.get("state", "").startswith(state): errs.append("%s: state %r" % (k, v.get("state")))
+    if status not in v.get("status", ""): errs.append("%s: status %r" % (k, v.get("status")))
+for e in errs: print("FAIL: fallback: " + e, file=sys.stderr)
+sys.exit(1 if errs else 0)
+' "$work" || fail=1
+fi
+
 case_begin "17.4a shipped viewer"
 # 17.4a. The test hooks are only in `viewer-test`: the shipped `viewer` binary contains none of
 #     the test-only variable names (control: `viewer-test` contains the first), its usage text
@@ -3030,7 +3430,9 @@ case_begin "17.4a shipped viewer"
 #     Task 17.6: nor the C shim's macOS background-mode variables (`viewer-test` sets the
 #     shim's options through `safepdf_tk_test_options`; the shim reads no environment).
 for v in SAFEPDF_VIEWER_SMOKE SAFEPDF_VIEWER_DRIVE SAFEPDF_VIEWER_SHOT SAFEPDF_VIEWER_PLATFORM \
-    SAFEPDF_WORKER_DEADLINE_MS SAFEPDF_SMOKE_FOREGROUND SAFEPDF_SMOKE_TRACE_ACTIVATION; do
+    SAFEPDF_WORKER_DEADLINE_MS SAFEPDF_SMOKE_FOREGROUND SAFEPDF_SMOKE_TRACE_ACTIVATION \
+    SAFEPDF_VIEWER_WORKER_EXE SAFEPDF_WORKER_ABORT_FIRST_MS SAFEPDF_VIEWER_TEST_FALLBACK \
+    SAFEPDF_TIME_SCALE; do
   n="$(LC_ALL=C grep -a -c "$v" "$shipped" || true)"
   echo "shipped viewer: $v: $n"
   [ "$n" = 0 ] || { echo "FAIL: the shipped viewer contains $v" >&2; fail=1; }

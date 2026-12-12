@@ -10,15 +10,19 @@ running viewer already offers (its Tk interpreter, its menus, key and mouse bind
 
     lake build viewer-test             # the viewer plus its test hooks (task 17.4a)
     scripts/viewer-corpus.sh [--no-build] [--json OUT] [--out DIR] [--timeout SEC] \
-                             [--no-session] [--no-corpus] [FILE.pdf ...]
+                             [--no-session] [--no-corpus] [--pdfjs DIR] [FILE.pdf ...]
 
 Without files it takes `corpus/files/*.pdf` (git-ignored; see `docs/corpus.md` to fetch it).
 `--json OUT` writes every number below (per file, per page, per session step) as JSON;
 `--out DIR` keeps the raw driver logs (otherwise a temporary directory is removed);
 `--timeout` is the hard limit per file (default 900 s; the driver and then the viewer are
 killed and the file counts as a crash). The exit status is 0 exactly when M8 holds under the
-thresholds below. Needs `Xvfb`, `wish` (Tk 8.6 or 9.0 — the lean-tools sandbox has Debian's
-`wish9.0`), `python3`; `qpdf` is optional (session check). A full run over the 81 corpus files
+thresholds below. `--pdfjs DIR` (task 16.6) also checks each session's saved file with pdf.js:
+DIR is an installed `pdfjs-dist` (`npm install pdfjs-dist@4.10.38` in a scratch directory
+outside the repository; nothing here is a project dependency), `node` comes from `$NODE` or
+`PATH`; without them the check is reported as skipped. Needs `Xvfb`, `wish` (Tk 8.6 or 9.0 —
+the lean-tools sandbox has Debian's `wish9.0`), `python3`; `qpdf` and `node` are optional
+(session checks). A full run over the 81 corpus files
 takes about 5 minutes on the sandbox (8 cores, one file at a time).
 
 ### How it drives the viewer
@@ -63,16 +67,37 @@ takes about 5 minutes on the sandbox (8 cores, one file at a time).
   100 pages), each on a copy in the work directory: open; click the outline entry at about a
   third of the list (`.ol.t`, `<ButtonRelease-1>` at its row; the page must change); Ctrl+F,
   a word (`arithmetic`, `airplane`, `benchmark`), Enter (F3 once if the page has several
-  hits): the status must say `hit k/n on page p`; a double click on the current (orange)
-  hit's word and Ctrl+C: the clipboard must contain the word; `h` highlights the selection
-  (status `highlighted`, the photo's paper pixel under it `255 255 152`); a right click left of
-  it, `Add note...` in the context menu, a note text with Tcl metacharacters and `ü`, Save in
-  the popup (status `note saved`); the title starts with `* `; Ctrl+S (status `saved …` to
-  `FILE-annotated.pdf`); Ctrl+W (title back to `safe-pdf`); `File > Open` the saved file: the
-  status must report ≥ 2 saved marks and, on the hit's page, the paper under the highlight is
-  yellow again (now drawn by the renderer from the appearance stream); Ctrl+W, Quit. The
-  script then runs `qpdf --check` on the saved file and checks that the original is a
-  byte-for-byte prefix of it (`cmp -n`).
+  hits): the status must say `hit k/n on page p`; the current (orange, `#ffa500`) hit's box is
+  read once the layout has settled, then the find bar is closed (since task 10.6 a press on
+  the page would close it and, at Fit page, lay the page out again under the click; the box
+  is kept relative to the page photo); a double click on the hit's word and Ctrl+C: the
+  clipboard must contain the word. **Notes (task 16.6, Phase 16):** a drag over the second
+  half of the word selects it; a right click inside the selection, `Add note...`: a note on
+  those quads opens in edit (step `quad-note`: its dashed quads are drawn); a text, Return
+  saves and the editor stays open read-only, Escape closes it (`quad-note-modes`); its icon is
+  dragged 40 × 70 px towards the middle of the window: the icon follows, the status says
+  `note moved`, one dashed leader line (`quad-note-move`). A double click on the word again
+  and `h` highlights it (status `highlighted`, the photo's paper pixel under it
+  `255 255 152`); a right click left of it, `Add note...`, a note text with Tcl
+  metacharacters and `ü`, Save in the popup (status `note saved`, step `note`); the editor
+  is read-only after Save and Escape closes it (`note-modes`); the note dragged 60 × 40 px
+  (`note-move`). A click on the highlight selects it, `Edit > Add note...` adds its comment
+  (`comment`), Return / Escape (`comment-modes`), its icon dragged 90 × 25 px: `comment moved`
+  (it stays the highlight's comment), two leader lines (`comment-move`). The title starts
+  with `* `; Ctrl+S answers the first-save question (task 9.r2) with Save As... and
+  `FILE-annotated.pdf` (`::safepdf::autoAnswer` / `autoPath`; status `saved …`); Ctrl+W (title
+  back to `SafePDF`); `File > Open` the saved file: the status must report ≥ 2 saved marks
+  and, on the hit's page, the paper under the highlight is yellow again (now drawn by the
+  renderer from the appearance stream, `reopen-marks`); and the moved notes are at their new
+  places (`reopen-moved`): 4 saved marks; the note's fill (`255 255 152`, the renderer
+  drawing the `/Text` appearance) at the new places of the point note and the quad note,
+  paper where the point note was; the comment's icon (a canvas item) where it was dropped,
+  within 3 px; two leader lines. Ctrl+W, Quit. The script then runs `qpdf --check` on the
+  saved file, checks that the original is a byte-for-byte prefix of it (`cmp -n`) and, with
+  `--pdfjs`, that pdf.js (`scripts/pdfjs-annots.mjs`) lists the two notes as `/Text` with
+  their texts and appearances at the moved icons' places (centres within 3 units) and the
+  highlight with the comment as `/Contents` and a `/Popup` whose `/Rect` is the moved 14 × 14
+  icon box (post line `pdfjs`).
 
 ### Limits of the method
 
@@ -104,7 +129,8 @@ M8 holds when, on the whole corpus at 1600×1000 in the continuous view:
    a median page < 100 ms compiled is the renderer's own milestone, not this one).
 6. **Memory bounded**: peak RSS ≤ **1 GiB** for every file (the page cache is capped at
    256 MiB / 64 entries, Tk holds the photos in view plus two).
-7. **The session passes** on the three papers (all steps above, qpdf and prefix checks).
+7. **The session passes** on the three papers (all steps above, qpdf and prefix checks; the
+   pdf.js check when `--pdfjs` is given).
 
 ## Results
 
@@ -186,6 +212,40 @@ the threshold is left at 1 GiB on purpose (see *Findings*, F1).
 
 The copied word is the whole word under the double click (the search matched its prefix).
 Save (Ctrl+S, including the strict re-parse of the result and reopening it) took 137, 233 and 165 ms.
+
+### Session with moved notes (task 16.6, M16)
+
+Run on 2026-12-05 on 760b11e plus this task's driver (`viewer` unchanged), Linux sandbox
+(aarch64, Tk 9.0, Xvfb), `scripts/viewer-corpus.sh --no-corpus --pdfjs DIR` with pdfjs-dist
+4.10.38: **3 / 3 sessions passed, every step** (qpdf --check ok, original a byte prefix, pdf.js
+ok). Before this task the session failed on all three papers, after later viewer changes it had
+not followed: the current hit is `#ffa500` (no longer `orange`), a press on the page closes the
+find bar (10.6) and, at Fit page, lays the page out again under the double click, the first
+save asks Overwrite / Save As… / Cancel (9.r2; the driver waited on the modal dialog until the
+timeout), and the empty window's title is `SafePDF`. The driver now follows them; CI's
+`viewer` job runs it with `continue-on-error`, so the breakage was not visible there.
+
+| paper | notes moved (px) | saved | reopened | pdf.js (page units) |
+|---|---|---|---|---|
+| `arxiv-2201.11903` (p9, Fit page) | quad −40, 70; point −60, 40; comment −90, 25 | 4 marks, 3,640 bytes appended | 4 saved marks; note fills at the new places, paper at the old one; comment icon where dropped; 2 leader lines | Text `[350.3 81.3 364.3 95.3]`, Text `[256.9 102.9 270.9 116.9]`, Highlight `/Contents` + Popup `[306.5 120.8 320.5 134.8]` |
+| `www.ntsb.gov-AIR2201` (p1, 125 %) | quad 40, −70; point 60, −40; comment 90, −25 | 4 marks, 4,304 bytes appended | the same | Text `[221.6 353.5 235.6 367.5]`, Text `[165.5 330.0 179.5 344.0]`, Popup `[255.7 327.5 269.7 341.5]` |
+| `arxiv-2303.08774` (p14, Fit page) | quad 40, −70; point 60, −40; comment 90, −25 | 4 marks, 3,258 bytes appended | the same | Text `[303.4 338.6 317.4 352.6]`, Text `[235.8 307.2 249.8 321.2]`, Popup `[347.2 299.1 361.2 313.1]` |
+
+Every note editor was read-only after its save and closed by Escape. Rendering page 9 of the
+saved `arxiv-2201.11903` with pdf.js (`scripts/pdfjs-annots.mjs … OUT.png 9`), MuPDF
+(`mutool draw -r 72`) and poppler (`pdftoppm -r 72`), the pixel at each moved `/Text` icon's
+fill is `255 255 152` in all three and the old place of the point note is paper
+(`255 255 255`). `mutool show` of the saved objects: both notes `/Subtype /Text /Name /Comment`
+with `/AP`, the note on text keeps its `/QuadPoints` (on the word) while its `/Rect` lies about
+50 units below them; the highlight carries `/Contents` and `/Popup`, whose `/Rect` is the 14 × 14 moved icon
+box.
+
+**Sample for the human's check** (M16 (2), Acrobat / Okular): `Tests/fixtures-write/annots/
+moved-notes.pdf`, the same session on `Tests/golden/text/latin.pdf` (search `paragraph`; the
+outline step fails there, the file has none): a note on half of "paragraph" whose icon sits
+below-right of the word, the word highlighted with a comment whose icon (its `/Popup /Rect`)
+sits right of the word, and a point note "A moved note: drag me back" below the word's left half;
+qpdf --check ok, pdf.js lists all three at those places.
 
 ### Per file
 

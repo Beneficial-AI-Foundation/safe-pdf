@@ -8,7 +8,9 @@
 // comment; the bubble's items and its dismissal by Escape; the tools' modes, pressed buttons and
 // cursors; the enabled states of the Edit commands; and the saved marks of a file written by
 // safepdf_marks_save_build (into the self-test's directory only) listed as saved when reopened.
-// Plan.md §6 Phase 11; docs/macos-design.md §1–§3. Headless like SelfTest.swift: no window, no
+// Task 16.5: the note glyph parsed as exported, the note editor's modes, notes moved by dragging
+// their icons (one undo step each), the moved places through Save and reopen.
+// Plan.md §6 Phase 11, Phase 16; docs/macos-design.md §1–§3. Headless like SelfTest.swift: no window, no
 // popover or panel is ever shown (the controllers' state is driven directly).
 
 import AppKit
@@ -97,6 +99,9 @@ extension SelfTest {
             say("marks: page 1 has no text index with 10 cells: highlight checks skipped")
         }
         noteChecks(mc, t, pv, tr, empty: empty)
+        noteGlyphChecks()
+        noteModeChecks(mc, tr, at: CGPoint(x: vis.midX + 60, y: vis.maxY - 220))
+        noteMoveChecks(mc, pv, tr, vis: vis)
         freeTextChecks(mc, pv, tr, empty: empty)
         inkChecks(mc, pv, tr, at: inkAt, dir: dir)
         undoChecks(mc, m)
@@ -203,11 +208,13 @@ extension SelfTest {
         guard let c = notes.first else { return (hl.id, nil) }
         check(sameBoxes(c.quads, hl.quads) && c.color == Int32(SAFEPDF_COLOR_RED),
               "the comment is anchored to the highlight's quads, in its colour (quads \(sameBoxes(c.quads, hl.quads)), colour \(c.color))")
-        check(mc.noteOpen == c.id && !mc.noteEditor.isShown, "the comment's editor is open (state only, headless)")
+        check(mc.noteOpen == c.id && mc.noteEditing && !mc.noteEditor.isShown,
+              "the new comment's editor is open in edit (state only, headless)")
         mc.noteSave("a comment")
         // Store.isComment: a note on exactly a highlight's quads, with text.
-        check(m.find(c.id)?.text == "a comment" && m.find(c.id)?.isComment == true && mc.noteOpen == nil,
-              "⌘Return saves the comment; it is the highlight's comment")
+        check(m.find(c.id)?.text == "a comment" && m.find(c.id)?.isComment == true && mc.noteOpen == c.id
+              && !mc.noteEditing && !mc.noteEditor.isEditing,
+              "Save stores the comment and goes back to read-only; it is the highlight's comment")
         // Comment again: the existing comment opens, nothing is added.
         mc.selectMark(page: 0, at: centreOf(hl.quads.first), openIt: false)
         let count = m.state.mark_count
@@ -222,8 +229,19 @@ extension SelfTest {
               "the Highlight button without a selection turns the tool and its pop-over on")
         check(mc.pressedTool == SAFEPDF_TOOL_HIGHLIGHT.rawValue, "the Highlight button shows pressed")
         mc.setColor(Int32(SAFEPDF_COLOR_BLUE))
-        let k2 = min(sp.cellCount - 1, k + 8)
-        let a2 = centre(sp.boxes[k + 1 <= k2 ? k + 1 : k]), z2 = centre(sp.boxes[k2])
+        // The drag starts on the first cell past the highlight that is not under its comment's
+        // icon (right of the highlight's first quad): a press on a note icon drags or opens the
+        // note and selects no text (Decisions 16.4/16.5).
+        let icon = m.find(c.id)?.rect ?? c.rect
+        func onIcon(_ b: safepdf_box) -> Bool {
+            guard let r = icon else { return false }
+            let x = (b.llx + b.urx) / 2, y = (b.lly + b.ury) / 2
+            return x >= r.llx && x <= r.urx && y >= r.lly && y <= r.ury
+        }
+        let s2 = ((k + 1)..<sp.cellCount).first { !onIcon(sp.boxes[$0]) } ?? k
+        let k2 = min(sp.cellCount - 1, s2 + 8)
+        say("marks: Highlight tool drag from cell \(s2) to \(k2) (the comment's icon covers cells \(k + 1)..<\(s2))")
+        let a2 = centre(sp.boxes[s2]), z2 = centre(sp.boxes[k2])
         let before = m.list(0).filter { $0.isHighlight }.count
         mc.pointerDown(at: a2, clicks: 1, shift: false)
         mc.pointerDragged(at: z2)
@@ -235,7 +253,8 @@ extension SelfTest {
         check(mc.markSel == nil && mc.bubbleKind == nil, "Escape dismisses the bubble")
         mc.tool(Int32(SAFEPDF_TOOL_SELECT.rawValue))
         check(mc.mode == SAFEPDF_MODE_SELECT.rawValue && mc.ui.tool == 0, "Select text turns the Highlight tool off")
-        if let extra = after.last { mc.deleteMark(extra.id) }
+        // Only a highlight the tool added is removed (never the commented one checked below).
+        if after.count == before + 1, let extra = after.last, extra.id != hl.id { mc.deleteMark(extra.id) }
 
         // Escape with only a selection: the bubble goes, nothing transient was open.
         mc.pointerDown(at: a, clicks: 2, shift: false)
@@ -280,12 +299,220 @@ extension SelfTest {
         if let id2 = mc.noteOpen {
             mc.noteCloseWithoutSave("typed, not saved")
             check(m.find(id2)?.text == "typed, not saved", "a new note's typed text is kept when it closes")
-            // Escape closes the note editor first (the topmost transient).
+            // Escape closes the note editor first (the topmost transient); it opened read-only.
             mc.openNote(id2)
+            check(mc.noteOpen == id2 && !mc.noteEditing, "a note with a text opens read-only")
             mc.noteEditor.text = "typed, not saved"
-            check(mc.escape() && mc.noteOpen == nil, "Escape closes the note editor")
+            check(mc.escape() && mc.noteOpen == nil, "Escape closes the read-only note editor")
             mc.deleteMark(id2)
         }
+    }
+
+    // MARK: notes, task 16.5: the icon's glyph, the editor's modes, moving by dragging
+
+    /// The note glyph (safepdf_marks_note_glyph, Core.Write.Annots.noteGlyph) parsed into
+    /// NSBezierPaths: one element per exported segment, at exactly the exported points, inside
+    /// the icon's box; its side is the tools' note size.
+    private static func noteGlyphChecks() {
+        guard let g = NoteIcon.glyph else {
+            check(false, "note glyph: not exported or not parsed")
+            return
+        }
+        say("marks: note glyph side \(g.side), body \(g.texts[0])")
+        check(Double(g.side) == MarksPalette.params?.note_size && g.side == 14 && g.outline > 0 && g.lineWidth > 0
+              && g.foldShade > 0 && g.foldShade < 1, "the glyph's numbers (side 14 = the note size)")
+        for (path, text, name) in [(g.body, g.texts[0], "body"), (g.fold, g.texts[1], "fold"), (g.lines, g.texts[2], "lines")] {
+            guard let segs = NoteIcon.segments(text) else {
+                check(false, "note glyph \(name): the path text does not parse")
+                continue
+            }
+            // NSBezierPath follows a closePath element with an implicit moveTo to the subpath's
+            // start, and elementCount counts it: such a move is no exported segment (an
+            // exported `M` after a `Z` is matched as usual).
+            var elems: [Int] = []
+            for i in 0..<path.elementCount {
+                if path.element(at: i) == .moveTo, i > 0, path.element(at: i - 1) == .closePath,
+                   elems.count >= segs.count || segs[elems.count].op != "M" { continue }
+                elems.append(i)
+            }
+            var same = elems.count == segs.count
+            var inside = true
+            var pts = [NSPoint](repeating: .zero, count: 3)
+            for (i, sg) in segs.enumerated() where same {
+                _ = pts.withUnsafeMutableBufferPointer { path.element(at: elems[i], associatedPoints: $0.baseAddress) }
+                // move / line: the point; curve: control 1, control 2, end; close: none
+                let want: [NSPoint] = stride(from: 0, to: sg.nums.count, by: 2).map {
+                    NSPoint(x: sg.nums[$0], y: sg.nums[$0 + 1])
+                }
+                for (k, p) in want.enumerated() {
+                    if pts[k] != p { same = false }
+                    if p.x < 0 || p.y < 0 || p.x > g.side || p.y > g.side { inside = false }
+                }
+            }
+            if !same { say("marks: note glyph \(name): \(path.elementCount) path elements, \(elems.count) matched") }
+            check(same && inside, "note glyph \(name): \(segs.count) segments parsed as exported, inside the box")
+        }
+        check(g.texts[0].hasSuffix("Z") && g.texts[1].hasSuffix("Z") && !g.texts[2].contains("Z"),
+              "the body and the fold are closed, the lines are not")
+        check(NoteIcon.segments("L 1 2") == nil && NoteIcon.segments("M 1") == nil && NoteIcon.segments("M 1 x") == nil
+              && NoteIcon.path("M 0 0 Q 1 1") == nil, "a malformed path text is refused")
+    }
+
+    /// The note editor's modes through the controller (Shell.App.Note, safepdf_marks_note_event):
+    /// a new note opens in edit; Return saves and goes back to read-only; Return and ⌘Return do
+    /// nothing read-only; a double click enters edit; ⌘Return inserts a newline; Escape discards
+    /// the edits (back to read-only, the stored text shown); Escape on the window (the topmost
+    /// transient) in edit only leaves edit; the Edit button; a click away saves and closes; a note
+    /// with a text opens read-only; Delete deletes and closes.
+    private static func noteModeChecks(_ mc: MarksController, _ tr: PageTransform, at v: CGPoint) {
+        guard let m = mc.model else { return }
+        func ev(_ e: Int32) { mc.noteEditor.report(e) }
+        mc.addNote(at: v)
+        guard let id = mc.noteOpen else {
+            check(false, "modes: Add note opened no editor")
+            return
+        }
+        check(mc.noteEditing && mc.noteEditor.isEditing && mc.noteMode == Int32(SAFEPDF_NOTE_MODE_EDIT),
+              "modes: a new note opens in edit")
+        mc.noteEditor.text = "first"
+        ev(Int32(SAFEPDF_NOTE_EV_ENTER))
+        check(m.find(id)?.text == "first" && mc.noteOpen == id && !mc.noteEditing && !mc.noteEditor.isEditing,
+              "modes: Return saves and goes back to read-only")
+        let depth = m.state.undo_depth
+        ev(Int32(SAFEPDF_NOTE_EV_ENTER))
+        ev(Int32(SAFEPDF_NOTE_EV_NEWLINE))
+        check(!mc.noteEditing && mc.noteEditor.text == "first" && m.state.undo_depth == depth,
+              "modes: Return and ⌘Return do nothing read-only")
+        ev(Int32(SAFEPDF_NOTE_EV_DOUBLE_CLICK))
+        check(mc.noteEditing && mc.noteEditor.isEditing, "modes: a double click enters edit")
+        mc.noteEditor.text = "first"
+        ev(Int32(SAFEPDF_NOTE_EV_NEWLINE))
+        check(mc.noteEditing && mc.noteEditor.text.contains("\n") && mc.noteEditor.text.count == 6
+              && m.find(id)?.text == "first",
+              "modes: ⌘Return inserts a newline, nothing is saved (\(mc.noteEditor.text.debugDescription))")
+        mc.noteEditor.text = "changed"
+        ev(Int32(SAFEPDF_NOTE_EV_ESCAPE))
+        check(!mc.noteEditing && mc.noteOpen == id && mc.noteEditor.text == "first" && m.find(id)?.text == "first",
+              "modes: Escape discards the edits and goes back to read-only")
+        ev(Int32(SAFEPDF_NOTE_EV_EDIT_BUTTON))
+        check(mc.noteEditing, "modes: the Edit button enters edit")
+        mc.noteEditor.text = "edited"
+        check(mc.escape() && mc.noteOpen == id && !mc.noteEditing && mc.noteEditor.text == "first",
+              "modes: Escape on the window in edit only leaves edit (the editor stays open)")
+        ev(Int32(SAFEPDF_NOTE_EV_DOUBLE_CLICK))
+        mc.noteEditor.text = "second"
+        ev(Int32(SAFEPDF_NOTE_EV_CLICK_AWAY))
+        check(mc.noteOpen == nil && m.find(id)?.text == "second" && !mc.noteEditor.isShown,
+              "modes: a click away in edit saves and closes")
+        mc.openNote(id)
+        check(mc.noteOpen == id && !mc.noteEditing && mc.noteEditor.text == "second",
+              "modes: a note with a text opens read-only, showing it")
+        ev(Int32(SAFEPDF_NOTE_EV_DELETE_BUTTON))
+        check(mc.noteOpen == nil && m.find(id) == nil, "modes: Delete deletes the note and closes")
+        _ = tr
+    }
+
+    /// Moving notes by dragging their icons through the pointer path (Store.moveNote): a drag
+    /// moves a point note's point by the distance dragged, in one undo step, without opening its
+    /// editor; a click on the icon opens it and moves nothing; a note on quads keeps its quads
+    /// and moves only its icon (moved, with a leader line); undo puts it back, redo moves it
+    /// again. Both stay for the save and reopen of savedChecks.
+    private static func noteMoveChecks(_ mc: MarksController, _ pv: PageViewController, _ tr: PageTransform,
+                                       vis: CGRect) {
+        guard let m = mc.model, let q = tr.page(CGPoint(x: vis.midX, y: vis.maxY - 100)) else { return }
+        _ = mc.escape()
+        guard case .success(let pn) = m.addNote(page: 0, color: Int32(SAFEPDF_COLOR_GREEN), text: "dragged",
+                                                anchor: Int32(SAFEPDF_ANCHOR_POINT),
+                                                point: CGPoint(x: q.x, y: q.y), quads: []),
+              let n0 = m.find(pn), let r0 = n0.rect, let p0 = n0.point else {
+            check(false, "move: no note to drag")
+            return
+        }
+        func centre(_ r: safepdf_box) -> CGPoint { tr.view((r.llx + r.urx) / 2, (r.lly + r.ury) / 2) }
+        func drag(from a: CGPoint, by d: CGVector) {
+            mc.pointerDown(at: a, clicks: 1, shift: false)
+            for k in 1...3 {
+                mc.pointerDragged(at: CGPoint(x: a.x + d.dx * CGFloat(k) / 3, y: a.y + d.dy * CGFloat(k) / 3))
+            }
+            mc.pointerUp(at: CGPoint(x: a.x + d.dx, y: a.y + d.dy))
+        }
+        let a = centre(r0)
+        let depth = m.state.undo_depth
+        drag(from: a, by: CGVector(dx: 30, dy: 0))
+        if let n1 = m.find(pn), let p1 = n1.point, let pa = tr.page(a), let pb = tr.page(CGPoint(x: a.x + 30, y: a.y)) {
+            let dx = CGFloat(pb.x - pa.x), dy = CGFloat(pb.y - pa.y)
+            check(near(p1.x - p0.x, dx, 1e-3) && near(p1.y - p0.y, dy, 1e-3) && m.state.undo_depth == depth + 1
+                  && mc.noteOpen == nil && mc.markSel == pn && n1.state == Int32(SAFEPDF_MARK_NEW),
+                  "move: the drag moved the note by 30 pt in one undo step (\(p1.x - p0.x), \(p1.y - p0.y); expected \(dx), \(dy); undo \(depth) -> \(m.state.undo_depth)), no editor opened")
+        } else {
+            check(false, "move: the dragged note is gone")
+        }
+        // A click on the icon (within the click slop) opens the note and moves nothing.
+        if let r1 = m.find(pn)?.rect {
+            let c1 = centre(r1)
+            let d1 = m.state.undo_depth
+            mc.pointerDown(at: c1, clicks: 1, shift: false)
+            mc.pointerDragged(at: CGPoint(x: c1.x + 1, y: c1.y))
+            mc.pointerUp(at: CGPoint(x: c1.x + 1, y: c1.y))
+            check(mc.noteOpen == pn && !mc.noteEditing && m.state.undo_depth == d1
+                  && MarksModel.sameRect(m.find(pn)?.rect, r1),
+                  "move: a click on the icon opens the note read-only and moves nothing")
+            // Task 16.c2: a press on the open note's own icon is no click-away (the popover's
+            // transient dismissal asks keepsNote); a press elsewhere is one. A second click on
+            // the icon keeps the editor open, read-only.
+            check(mc.keepsNote(at: c1) && !mc.keepsNote(at: CGPoint(x: vis.midX - 200, y: vis.maxY - 40)),
+                  "icon: a press on the open note's icon keeps its editor, a press elsewhere does not")
+            mc.pointerDown(at: c1, clicks: 1, shift: false)
+            mc.pointerUp(at: c1)
+            check(mc.noteOpen == pn && !mc.noteEditing && m.state.undo_depth == d1,
+                  "icon: a second click on the open note's icon keeps it open, read-only")
+            // A double click on the icon: the first click opens read-only, the second press
+            // (clicks 2) edits it.
+            mc.noteCloseWithoutSave(mc.noteEditor.text)
+            mc.pointerDown(at: c1, clicks: 1, shift: false)
+            mc.pointerUp(at: c1)
+            let firstOpen = mc.noteOpen == pn && !mc.noteEditing
+            mc.pointerDown(at: c1, clicks: 2, shift: false)
+            mc.pointerUp(at: c1)
+            check(firstOpen && mc.noteOpen == pn && mc.noteEditing && mc.noteEditor.isEditing
+                  && m.find(pn)?.text == "dragged" && m.state.undo_depth == d1,
+                  "icon: a double click on a note's icon opens it in edit")
+            // A double click on the icon of a closed note (its first click lost) opens it in edit.
+            mc.noteCloseWithoutSave(mc.noteEditor.text)
+            mc.pointerDown(at: c1, clicks: 2, shift: false)
+            mc.pointerUp(at: c1)
+            check(mc.noteOpen == pn && mc.noteEditing && m.find(pn)?.text == "dragged",
+                  "icon: a double click on a closed note's icon opens it in edit")
+            mc.noteCloseWithoutSave(mc.noteEditor.text)
+            check(mc.noteOpen == nil && m.find(pn)?.text == "dragged", "icon: the note closes unchanged")
+        }
+        // A note on quads: only its icon moves; its leader line.
+        guard let qa = tr.page(CGPoint(x: vis.midX - 140, y: vis.maxY - 170)),
+              let qb = tr.page(CGPoint(x: vis.midX - 80, y: vis.maxY - 160)) else { return }
+        let box = safepdf_box(llx: min(qa.x, qb.x), lly: min(qa.y, qb.y), urx: max(qa.x, qb.x), ury: max(qa.y, qb.y))
+        guard case .success(let qn) = m.addNote(page: 0, color: Int32(SAFEPDF_COLOR_PINK), text: "on quads",
+                                                anchor: Int32(SAFEPDF_ANCHOR_QUADS), point: nil, quads: [box]),
+              let qr0 = m.find(qn)?.rect else {
+            check(false, "move: no note on quads")
+            return
+        }
+        check(m.find(qn)?.iconMoved == false && m.find(qn)?.leader != nil, "move: a new note on quads is unmoved")
+        let d2 = m.state.undo_depth
+        drag(from: centre(qr0), by: CGVector(dx: 0, dy: -40))
+        if let n = m.find(qn), let qr = n.rect {
+            check(n.iconMoved && n.quads.count == 1 && MarksModel.same(n.quads[0], box) && !MarksModel.same(qr, qr0)
+                  && n.leader != nil && m.state.undo_depth == d2 + 1,
+                  "move: the note on quads keeps its quads, its icon moved (leader line), one undo step")
+        } else {
+            check(false, "move: the note on quads is gone")
+        }
+        pv.canvas.needsDisplay = true
+        mc.undoRedo(undo: true)
+        check(m.find(qn)?.iconMoved == false && MarksModel.sameRect(m.find(qn)?.rect, qr0),
+              "move: undo puts the icon back")
+        mc.undoRedo(undo: false)
+        check(m.find(qn)?.iconMoved == true, "move: redo moves it again")
+        _ = mc.escape()
     }
 
     // MARK: free text
@@ -422,6 +649,8 @@ extension SelfTest {
     private static func savedChecks(_ mc: MarksController, _ pv: PageViewController, _ doc: Document, dir: String) {
         guard let m = mc.model else { return }
         let count = m.listAll().count
+        // The notes' places (task 16.5: moved notes survive Save and reopen).
+        let places = m.listAll().filter(\.isNote).map { ($0.text, $0.rect, $0.iconMoved) }
         var r = safepdf_save_result()
         var err: UnsafeMutablePointer<CChar>? = nil
         var seed = [UInt8](repeating: 7, count: 64)
@@ -455,6 +684,16 @@ extension SelfTest {
         say("marks: saved file: \(ms.count) marks listed, states \(Set(ms.map(\.state)))")
         check(ms.count == count && ms.allSatisfy({ $0.state == Int32(SAFEPDF_MARK_SAVED) }) && m2.state.dirty == 0,
               "the saved file's \(count) marks are listed as saved (\(ms.count))")
+        let back = ms.filter(\.isNote)
+        let kept = places.allSatisfy { (text, rect, moved) in
+            back.contains { n in
+                guard n.text == text, n.iconMoved == moved, let a = n.rect, let b = rect else { return false }
+                return abs(a.llx - b.llx) < 1e-3 && abs(a.lly - b.lly) < 1e-3 && abs(a.urx - b.urx) < 1e-3
+                    && abs(a.ury - b.ury) < 1e-3
+            }
+        }
+        check(kept && places.contains { $0.2 },
+              "the notes reopen at their places, a moved note's icon moved (\(places.count) notes)")
         if let h = ms.first(where: { $0.isHighlight }) {
             _ = m2.recolor(h.id, Int32(SAFEPDF_COLOR_PINK))
             check(m2.find(h.id)?.state == Int32(SAFEPDF_MARK_SAVED_CHANGED) && mc.dirty,

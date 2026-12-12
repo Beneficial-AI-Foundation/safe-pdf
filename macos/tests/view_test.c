@@ -160,6 +160,47 @@ static void test_spreads_layout(void) {
     safepdf_free_layout(&l);
     CHECK(safepdf_view_layout(NULL, 0, &la, &l) == 0 && l.count == 0);
     safepdf_free_layout(&l);
+
+    /* Deep zoom (task 16.13, issue #38; FfiView.lean #guards): a Letter page at 800 % on a 2x
+       screen keeps the real zoom 16 (not capped), is tiled, is placed at its whole image
+       (9792 x 12672, safepdf_view_tiling's size) and carries safepdf_view_tiling's backdrop
+       zoom; at 100 % it is untiled and its backdrop zoom is its zoom. */
+    safepdf_page_geom up = { box(612, 792), 0 };
+    safepdf_layout_params ld = { SAFEPDF_SCROLL_VERTICAL, SAFEPDF_SPREAD_NONE, 0,
+                                 { SAFEPDF_ZOOM_PERCENT, 800 }, R(2, 1), 1400, 1800, 0, false };
+    safepdf_view_constants k;
+    safepdf_tiling tl;
+    CHECK(safepdf_view_get_constants(&k) == 0);
+    CHECK(safepdf_view_tiling(k.page_pixels, R(16, 1), 0, &up.box, &tl) == 0 && tl.tiled);
+    CHECK(safepdf_view_layout(&up, 1, &ld, &l) == 0 && l.count == 1 &&
+          req(l.base_zoom, 16, 1) && req(l.places[0].zoom, 16, 1) && l.places[0].tiled &&
+          !l.places[0].capped && !l.places[0].cropped && l.places[0].w == 9792 &&
+          l.places[0].h == 12672 && l.places[0].w == tl.width && l.places[0].h == tl.height &&
+          l.places[0].backdrop_zoom.num == tl.backdrop_zoom.num &&
+          l.places[0].backdrop_zoom.den == tl.backdrop_zoom.den &&
+          safepdf_rat_to_double(l.places[0].backdrop_zoom) < 16 && l.region_h > 12672);
+    safepdf_free_layout(&l);
+    /* Rotated a quarter turn: the place is the rotated image (12672 wide). */
+    ld.user_rotation = 90;
+    CHECK(safepdf_view_layout(&up, 1, &ld, &l) == 0 && l.count == 1 && l.places[0].tiled &&
+          l.places[0].w == 12672 && l.places[0].h == 9792 && l.places[0].rotation == 90);
+    safepdf_free_layout(&l);
+    ld.user_rotation = 0;
+    ld.zoom.pct = 100;
+    CHECK(safepdf_view_layout(&up, 1, &ld, &l) == 0 && l.count == 1 && !l.places[0].tiled &&
+          req(l.places[0].zoom, 2, 1) && req(l.places[0].backdrop_zoom, 2, 1) &&
+          l.places[0].w == 1224 && l.places[0].h == 1584);
+    safepdf_free_layout(&l);
+    /* 300 % at 2x (zoom 6): 3672 x 4752 > 10 Mpx, tiled; the four pages of a vertical layout
+       each keep the real zoom. */
+    safepdf_page_geom four[4];
+    for (int i = 0; i < 4; i++) four[i] = up;
+    ld.zoom.pct = 300;
+    CHECK(safepdf_view_layout(four, 4, &ld, &l) == 0 && l.count == 4);
+    for (size_t i = 0; i < l.count; i++)
+        CHECK(l.places[i].tiled && req(l.places[i].zoom, 6, 1) && l.places[i].w == 3672 &&
+              l.places[i].h == 4752);
+    safepdf_free_layout(&l);
 }
 
 static void test_zoom_choices(void) {
@@ -444,6 +485,89 @@ static void test_viewing_parity(void) {
     CHECK(safepdf_view_to_screen(R(1, 0), 0, &letter, p, &q) == -1);
 }
 
+/* Deep zoom (task 16.10): View.lean's tile #guards and FfiView.lean's. */
+static void test_tiles(void) {
+    /* Tiling: a 100 x 100 box at zoom 1 is tiled below 10000 pixels; a Letter page at 800 %
+       on a 2x screen (zoom 16) is 9792 x 12672 pixels, tiled at the 10 Mpx cap, and its
+       backdrop zoom brings it under the cap. */
+    safepdf_rat_box b100 = box(100, 100), letter = box(612, 792);
+    safepdf_tiling tl;
+    CHECK(safepdf_view_tiling(10000, R(1, 1), 0, &b100, &tl) == 0 && !tl.tiled &&
+          tl.width == 100 && tl.height == 100 && req(tl.backdrop_zoom, 1, 1) &&
+          tl.tile_side == 512);
+    CHECK(safepdf_view_tiling(9999, R(1, 1), 0, &b100, &tl) == 0 && tl.tiled);
+    CHECK(safepdf_view_tiling(10485760, R(16, 1), 0, &letter, &tl) == 0 && tl.tiled &&
+          tl.width == 9792 && tl.height == 12672);
+    safepdf_pixel_size px;
+    CHECK(safepdf_view_pixel_size(1u << 30, tl.backdrop_zoom, 0, &letter, &px) == 0 &&
+          px.width * px.height <= 10485760 && safepdf_rat_to_double(tl.backdrop_zoom) < 16);
+    CHECK(safepdf_view_tiling(10485760, R(2, 1), 90, &letter, &tl) == 0 && !tl.tiled &&
+          tl.width == 1584 && tl.height == 1224);
+    CHECK(safepdf_view_tiling(10485760, R(1, 0), 0, &letter, &tl) == -1);
+
+    safepdf_tile t[64];
+    /* A band outside the page, an empty band, side 0: no tile. */
+    safepdf_band left = { -600, 0, 500, 100 }, below = { 0, 700, 500, 100 },
+                 empty = { 10, 10, 0, 100 };
+    CHECK(safepdf_view_tiles(1000, 700, left, 512, 1, t, 64) == 0);
+    CHECK(safepdf_view_tiles(1000, 700, below, 512, 1, t, 64) == 0);
+    CHECK(safepdf_view_tiles(1000, 700, empty, 512, 1, t, 64) == 0);
+    safepdf_band small = { 10, 10, 100, 100 };
+    CHECK(safepdf_view_tiles(1000, 700, small, 0, 1, t, 64) == 0);
+    /* A band of exactly one tile; with the ring, its neighbours after it. */
+    safepdf_band one = { 0, 0, 512, 512 };
+    CHECK(safepdf_view_tiles(1000, 700, one, 512, 0, t, 64) == 1 && t[0].col == 0 &&
+          t[0].row == 0 && t[0].x == 0 && t[0].y == 0 && t[0].w == 512 && t[0].h == 512);
+    CHECK(safepdf_view_tiles(1000, 700, one, 512, 1, t, 64) == 4 &&
+          t[1].col == 1 && t[1].row == 0 && t[2].col == 0 && t[2].row == 1 &&
+          t[3].col == 1 && t[3].row == 1);
+    /* The last column and row are clipped. */
+    safepdf_band corner = { 600, 600, 10, 10 };
+    CHECK(safepdf_view_tiles(1000, 700, corner, 512, 0, t, 64) == 1 && t[0].col == 1 &&
+          t[0].row == 1 && t[0].x == 512 && t[0].y == 512 && t[0].w == 488 && t[0].h == 188);
+    /* The ring at a page corner stays inside the page (3000 x 3000, 6 x 6 tiles). */
+    safepdf_band br = { 2600, 2600, 300, 300 };
+    const uint32_t brk[4][2] = { { 5, 5 }, { 4, 4 }, { 5, 4 }, { 4, 5 } };
+    CHECK(safepdf_view_tiles(3000, 3000, br, 512, 1, t, 64) == 4);
+    for (int i = 0; i < 4; i++) CHECK(t[i].col == brk[i][0] && t[i].row == brk[i][1]);
+    CHECK(t[0].w == 440 && t[0].h == 440);
+    /* A short buffer: the count is still returned, only `max` tiles written. */
+    t[1].col = 99;
+    CHECK(safepdf_view_tiles(3000, 3000, br, 512, 1, t, 1) == 4 && t[0].col == 5 &&
+          t[1].col == 99);
+    CHECK(safepdf_view_tiles(3000, 3000, br, 512, 1, NULL, 0) == 4);
+    CHECK(safepdf_view_tiles(3000, 3000, br, 512, 1, NULL, 4) == -1);
+    /* 1600 x 1000 view at 800 % on a 2x screen: 12 visible tiles (columns 9-12, rows 5-7)
+       then 18 ring tiles, at most 7 * 5 = 35; every tile inside the page, no key twice,
+       every pixel of the band in exactly one tile (sampled every 7 pixels). */
+    safepdf_band view = { 4992, 2992, 1600, 1000 };
+    int64_t n = safepdf_view_tiles(9792, 12672, view, 512, 1, t, 64);
+    CHECK(n == 30);
+    if (n == 30) {
+        for (int i = 0; i < 12; i++)
+            CHECK(t[i].col == 9 + (uint32_t)(i % 4) && t[i].row == 5 + (uint32_t)(i / 4));
+        int ok = 1;
+        for (int i = 0; i < 30; i++) {
+            if (!(t[i].w > 0 && t[i].h > 0 && t[i].x + t[i].w <= 9792 &&
+                  t[i].y + t[i].h <= 12672 && t[i].x == 512u * t[i].col &&
+                  t[i].y == 512u * t[i].row)) ok = 0;
+            for (int j = 0; j < i; j++)
+                if (t[i].col == t[j].col && t[i].row == t[j].row) ok = 0;
+        }
+        CHECK(ok);
+        int covered = 1;
+        for (int64_t y = view.y; y < view.y + view.h; y += 7)
+            for (int64_t x = view.x; x < view.x + view.w; x += 7) {
+                int hits = 0;
+                for (int i = 0; i < 30; i++)
+                    if ((uint64_t)x >= t[i].x && (uint64_t)x < t[i].x + t[i].w &&
+                        (uint64_t)y >= t[i].y && (uint64_t)y < t[i].y + t[i].h) hits++;
+                if (hits != 1) covered = 0;
+            }
+        CHECK(covered);
+    }
+}
+
 int main(void) {
     /* Before safepdf_view_init every call fails cleanly. */
     safepdf_rat z;
@@ -458,6 +582,7 @@ int main(void) {
     test_zoom_choices();
     test_chrome();
     test_viewing_parity();
+    test_tiles();
     printf("view_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

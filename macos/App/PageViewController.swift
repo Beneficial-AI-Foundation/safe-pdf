@@ -131,8 +131,6 @@ final class PageViewController: NSViewController {
     private var wheelY = WheelAxis()
     /// The transient status pill over the page area.
     let pill = StatusPill()
-    /// Whether the current page's zoom was capped in the last layout (the pill says so once).
-    private var wasCapped = false
     /// Non-zero while the viewer itself lays out and scrolls (a new layout moves the clip view
     /// on the way): the current-page rule waits until the view is where the viewer puts it.
     private var holdCurrent = 0
@@ -217,6 +215,12 @@ final class PageViewController: NSViewController {
             let text = PageText.of(labels: doc.labels, page: page, pages: doc.pageCount)
             self.pill.show("\(text): cannot render: \(error)")
         }
+        // Task 13.32: a page stopped by the render work allowance (Viewer.partialText).
+        canvas.onRenderPartial = { [weak self] page in
+            guard let self, let doc = self.canvas.document else { return }
+            let text = PageText.of(labels: doc.labels, page: page, pages: doc.pageCount)
+            self.pill.show("\(text): page drawn partly: render work limit reached")
+        }
     }
 
     /// The page area's visible size in points (below the toolbar's inset), as the layout's
@@ -250,7 +254,6 @@ final class PageViewController: NSViewController {
         wheelX = WheelAxis()
         wheelY = WheelAxis()
         ownTop = nil
-        wasCapped = false
         pill.fadeOut(animated: false)
         text.reset(doc)
         canvas.setDocument(doc, canvas: canvasSize)
@@ -280,7 +283,6 @@ final class PageViewController: NSViewController {
         laidOutWidth = canvasSize.width
         updateMagnificationRange()
         apply(target)
-        noteCap()
         onViewChange?()
         if !notes.isEmpty { pill.show(notes.joined(separator: "; ")) }
     }
@@ -301,7 +303,6 @@ final class PageViewController: NSViewController {
         laidOutWidth = canvasSize.width
         updateMagnificationRange()
         apply(target)
-        noteCap()
         onViewChange?()
     }
 
@@ -355,7 +356,6 @@ final class PageViewController: NSViewController {
             canvas.relayout(canvas: canvasSize)
             laidOutWidth = canvasSize.width
             updateMagnificationRange()
-            noteCap()
         }
         apply(target, animated: slide)
         onViewChange?()
@@ -428,7 +428,6 @@ final class PageViewController: NSViewController {
         laidOutWidth = canvasSize.width
         updateMagnificationRange()
         apply(.top)
-        noteCap()
         onViewChange?()
     }
 
@@ -610,29 +609,17 @@ final class PageViewController: NSViewController {
     }
 
     /// The zoom percentage shown for the current page (Viewer.showStatus): the chosen
-    /// percentage, or the zoom the page came out at (a fit mode, or a capped page).
+    /// percentage, or the zoom the page came out at (a fit mode). Since task 16.13 (issue #38)
+    /// the zoom is never capped: a page above the pixel cap is tiled at the real zoom, and no
+    /// "zoom limited" note is shown.
     var shownPct: UInt32? {
         let p = canvas.currentPage
         if let pl = canvas.place(ofPage: p) {
             let c = canvas.zoomChoice
-            if c.kind == SAFEPDF_ZOOM_PERCENT.rawValue && !pl.capped { return c.pct }
+            if c.kind == SAFEPDF_ZOOM_PERCENT.rawValue { return c.pct }
             return ZoomModel.zoomPct(pl.zoom, scaling: canvas.scaling)
         }
         return canvas.shownPct
-    }
-
-    /// The status note of a capped page (Viewer.showStatus), nil when the page is not capped.
-    var capNote: String? {
-        guard let pl = canvas.place(ofPage: canvas.currentPage), pl.capped, let k = ZoomModel.constants
-        else { return nil }
-        return "zoom limited to \(k.page_pixels / 1_048_576) Mpx per page"
-    }
-
-    /// Shows the cap note when the current page's zoom became capped.
-    private func noteCap() {
-        let note = capNote
-        if let note, !wasCapped { pill.show(note) }
-        wasCapped = note != nil
     }
 
     // MARK: page-at-a-time scrolling (task 11.3c2, Viewer.wheel)
@@ -731,7 +718,6 @@ final class PageViewController: NSViewController {
         updateMagnificationRange()
         let target = before.flatMap { canvas.point(of: $0) } ?? anchor.doc
         scrollClip(to: CGPoint(x: target.x - anchor.offset.x, y: target.y - anchor.offset.y), own: true)
-        noteCap()
         onViewChange?()
     }
 
@@ -777,7 +763,8 @@ final class PageViewController: NSViewController {
     /// The end of a pinch: the magnified zoom becomes a quantised percentage (View.quant,
     /// View.zoomPct), the pages are laid out and rendered sharp at it, and the point under the
     /// pinch stays in place. Until the sharp renders come the canvas draws the old images scaled;
-    /// each swap cross-fades.
+    /// each swap cross-fades. A page that ends above the pixel cap (e.g. past 300 % at 2x) is
+    /// tiled: its tiles cross-fade over its scaled backdrop (task 16.13).
     @objc private func magnifyEnded(_ note: Notification) {
         let loc = scrollView.lastMagnifyLocation
         commitMagnification(anchor: loc.map { pointerAnchor(window: $0) } ?? centreAnchor())

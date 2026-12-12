@@ -1,4 +1,7 @@
+import Std.Data.TreeMap
+import Std.Data.TreeSet
 import SafePdf.Shell.App.Marks
+import SafePdf.Shell.App.Xfdf
 import SafePdf.Shell.Views.Common
 import SafePdf.Core.Write.Annots
 import SafePdf.Core.Doc.Nav
@@ -8,7 +11,7 @@ import Std.Time.DateTime.Timestamp
 import SafePdf.Shell.App.Ops
 
 /-!
-# Saving marks into the PDF (task 9.5c; Plan.md §4 S8/C7, §6 Phase 9 "Persistence — annotations inside the PDF", §10 `SafePdf/Shell/`)
+# Saving marks into the PDF (task 9.5c; Plan.md §4 S8/C7, §6 Phase 9 "Persistence — annotations inside the PDF", §6 Phase 16 "Notes UX", §10 `SafePdf/Shell/`)
 
 The Tk-free save flow of the viewer (unverified shell code; the pure parts are checked by
 `#guard`s). The viewer (`Viewer.save`) asks the questions; this module converts, writes,
@@ -25,6 +28,22 @@ checks and stores.
   notes are `/Text` annotations with `/QuadPoints` for their anchor (rule A2). Files saved by
   older builds (9.5c: the comment as a separate `/Text`) are still read; their comment note is
   moved into the highlight on the next save (its `/Text` reference removed).
+* **Moved notes** (task 16.2, Decisions 16.1(a)): a `/Text` note's `/Rect` is its icon box
+  wherever the reader dragged it (`Mark.iconBox`); a highlight's comment has no icon of its
+  own in the file, so a moved comment's icon box is written as its **popup's `/Rect`**
+  (`Core.Write.Annots.Mark.popupRect`; unmoved: the highlight's rect, as before), where
+  pdf.js and Acrobat open the popup. Read back (`iconFromRect`): a `/Text` note with quads
+  gets `icon := none` when its `/Rect`'s upper-left corner is within `tol` of the default
+  place on the page (`Marks.homeCorner` on `pageBox`), else that corner; a comment likewise
+  from its popup's `/Rect` (`Marks.iconFromPopup`), and `none` when the popup's `/Rect` is the
+  highlight's own or not an icon-sized box (another writer's popup window).
+  Files from before Phase 16 thus read back unmoved: their 20-unit icon has the same
+  upper-left corner as the default 14-unit one (only an icon clamped at the right or bottom
+  page edge reads back as an explicit corner 6 units off, which `iconBox` places inside the
+  page just the same), and their popups have the highlight's rect. `edits` supersedes a saved
+  note or highlight whose note or comment icon box differs from the file's by more than
+  `tol` (and leaves unmoved ones alone, whatever icon size the file has); `verify` compares
+  icon boxes (`sameMark`).
 * **Free text and ink** (task 9.9): free text becomes `/FreeText` (rules A12/A13: `/Contents`,
   `/DA` with the font size and colour, the box `Core.Write.Annots.freeTextBox` at its
   upper-left corner, a Helvetica appearance), ink becomes `/Ink` (rules A14/A15: `/InkList`
@@ -45,7 +64,11 @@ checks and stores.
   is gone (deleted, or a comment now written into its highlight) is **removed** from its
   page's `/Annots` together with its popup. Unchanged marks are not written again. Marks
   stored as direct dictionaries in `/Annots` (not written by us) cannot be changed: Save
-  refuses with a message.
+  refuses with a message. The plan (`edits`, `normalize`), the read-back (`marksOf`) and its
+  check (`verify`) look marks up in ordered indexes built once and collect their output in
+  arrays, `O(n log n)` in the marks (task 13.40, fuzz finding F4: they were cubic in the marks
+  of a page); the scan-based definitions are kept as `editsSpec`, `normalizeSpec`,
+  `marksOfSpec` and `verifySpec`, and guards check that both agree.
 * **Preview** (`preview`): while saved marks are edited, the viewer renders the document as
   the next save would write it with only those edits (no additions — new marks are drawn
   by the viewer itself), built in memory by the same writer and reopened strictly, so a
@@ -54,9 +77,15 @@ checks and stores.
   (S8; the writer guarantees it, C7, and it is checked again here), must reopen through the
   **strict** parser (`Api.openBytes` with `allowRepair := false`), and reading the marks back
   (`readMarks`) must give every mark of the store (`sameMark`: page, kind, colour, text, quads
-  and icon box within 1/500 of a unit — the writer rounds coordinates to 1/1000; a comment
-  note takes its highlight's colour), each written id exactly once, and no deleted id. Only
-  then is the file written.
+  and icon box, so a moved icon's place, within 1/500 of a unit — the writer rounds
+  coordinates to 1/1000; a comment note takes its highlight's colour), each written id
+  exactly once, and no deleted id. Only then is the file written. Before the writer runs, the
+  readers' cap (task 13.42, rule A16 of `Core.Write.Annots`: a page that gains annotations
+  must end with at most `Annot.maxAnnots`) is checked on the plan
+  (`Write.Annots.editCapProblem`) and a save past it is refused with `Write.Annots.capText`;
+  the viewers already refuse the add that would pass it (`Marks.Store.overCap`), and the
+  writer refuses it again. The read-back check stays the last line of defence (a page of the
+  host already above the cap: a changed mark past the cap).
 * **Fresh AES IVs** (task 12.4, `Core.Write.Encrypt` rule E3'): every save of an encrypted
   document takes fresh bytes from the operating system (`freshSeed`: 32 bytes of
   `/dev/urandom` followed by 32 bytes of Lean's `IO.getRandomBytes` — libuv's `uv_random`,
@@ -115,10 +144,11 @@ checks and stores.
   boxes of its `/QuadPoints`, and when it has a non-empty `/Contents` also its comment: a note
   with that text anchored to the same quads, in the highlight's colour, with the id `CID`
   from its popup's `/NM` (a popup without one — files written by Core directly — gets a
-  fresh id after every other id of the file, in scan order); `/Subtype /Text` → a note with
-  `/Contents`, anchored to its `/QuadPoints` when it has any (rule A2 of 9.5b), else to the
-  upper-left corner of its `/Rect`; the colour is the palette colour nearest to `/C`
-  (`nearestColor`).
+  fresh id after every other id of the file, in scan order) and its icon place from the
+  popup's `/Rect` (task 16.2); `/Subtype /Text` → a note with `/Contents`, anchored to its
+  `/QuadPoints` when it has any (rule A2 of 9.5b; the icon place from `/Rect`, task 16.2),
+  else to the upper-left corner of its `/Rect`; the colour is the palette colour nearest to
+  `/C` (`nearestColor`).
 -/
 
 namespace SafePdf.Shell.App.Save
@@ -170,6 +200,9 @@ def nowDate : IO String := do
 
 /-! ## Marks → Core mark records -/
 
+/-- A page-space box as a writer rectangle. -/
+def rectOfBox (b : Box) : Write.Annots.Rect := ⟨b.llx, b.lly, b.urx, b.ury⟩
+
 /-- A page-space box as a writer quad (upper-left, upper-right, lower-left, lower-right). -/
 def quadOf (b : Box) : Write.Annots.Quad := Write.Annots.Quad.ofBox b.llx b.lly b.urx b.ury
 
@@ -185,11 +218,13 @@ def toCore (pb : Box) (date : String) (m : Mark) (comment : Option Mark := none)
     else some { page := m.page, kind := .highlight, quads := qs.map quadOf,
                 rect := ⟨0, 0, 0, 0⟩, color := m.color.unit, id := m.id, date,
                 contents := (comment.map (·.text)).getD "",
-                commentId := comment.map (·.id) }
+                commentId := comment.map (·.id),
+                popupRect := comment.bind fun n =>
+                  if n.iconMoved then (n.iconBox pb).map rectOfBox else none }
   | .note t _ =>
     (m.iconBox pb).map fun ib =>
       { page := m.page, kind := .note, quads := m.quads.map quadOf,
-        rect := ⟨ib.llx, ib.lly, ib.urx, ib.ury⟩, color := m.color.unit, contents := t,
+        rect := rectOfBox ib, color := m.color.unit, contents := t,
         id := m.id, date }
   | .freeText t p sz c =>
     some { page := m.page, kind := .freeText, quads := [], rect := ⟨p.x, p.y, p.x, p.y⟩,
@@ -205,6 +240,9 @@ def pageBox (doc : Doc.Doc) (i : Nat) : Option Box :=
   doc.pages[i]?.map fun p => Box.ofRect p.cropBox
 
 /-! ## Reading marks back -/
+
+/-- US Letter, the page box when a page has none (it always has one in a document we read). -/
+def letterBox : Box := ⟨0, 0, 612, 792⟩
 
 /-- The palette colour nearest to `/C` components `cs` (yellow when `/C` is not three
 numbers). -/
@@ -249,17 +287,45 @@ def boxesOf : List Rat → List Box
 
 #guard boxesOf [100, 708, 166, 708, 100, 698, 166, 698, 1, 2] == [⟨100, 698, 166, 708⟩]
 
+/-- Tolerance of the read-back comparison (the writer rounds to 1/1000). -/
+def tol : Rat := 1 / 500
+
+/-- Two lists of numbers agree within `tol`. -/
+def close (a b : List Rat) : Bool :=
+  a.length == b.length && (a.zip b).all fun (x, y) => x - y ≤ tol && y - x ≤ tol
+
+/-- A box as four numbers. -/
+def boxNums (b : Box) : List Rat := [b.llx, b.lly, b.urx, b.ury]
+
+/-- The numbers of a note's icon box on page box `pb` (empty for other marks). -/
+def iconNums (pb : Box) (m : Mark) : List Rat := ((m.iconBox pb).map boxNums).getD []
+
+/-- **The icon place of a note on the quads `qs`** read back from the box `r` its icon was
+saved at (a `/Text` note's `/Rect`, a highlight comment's popup `/Rect`; task 16.2): see
+`Marks.iconFromBox` (the default place within `tol` gives `none`). -/
+def iconFromRect (pb : Box) (qs : List Box) (r : Box) : Option Pt := Marks.iconFromBox pb qs r
+
+#guard Marks.placeTol == tol
+
+#guard iconFromRect ⟨0, 0, 612, 792⟩ [⟨100, 686, 111, 696⟩] ⟨111, 682, 125, 696⟩ == none
+-- An older file's 20-unit icon on the same corner reads back unmoved.
+#guard iconFromRect ⟨0, 0, 612, 792⟩ [⟨100, 686, 111, 696⟩] ⟨111, 676, 131, 696⟩ == none
+#guard iconFromRect ⟨0, 0, 612, 792⟩ [⟨100, 686, 111, 696⟩] ⟨111.001, 681.999, 125, 696.001⟩ ==
+  none
+#guard iconFromRect ⟨0, 0, 612, 792⟩ [⟨100, 686, 111, 696⟩] ⟨200, 300, 214, 314⟩ ==
+  some ⟨200, 314⟩
+
 /-- The text of a text-string value (empty when it is not a string). -/
 def textOf (o : PdfObject) : String :=
   match o with
-  | .string bs => Api.textString bs
+  | .string bs => Api.textStringOf bs
   | _ => ""
 
 /-- The mark of one annotation dictionary `ad` on page `page`, when it is one of ours. -/
 def markOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (ad : Dict) : Option Mark := do
   let get := Doc.Nav.getL doc limits ad
   let nmStr ← match get "NM" with
-    | .string bs => some (Api.textString bs)
+    | .string bs => some (Api.textStringOf bs)
     | _ => none
   let id ← Marks.idOfNm nmStr
   let nums (o : PdfObject) : List Rat := match o with
@@ -277,12 +343,15 @@ def markOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (ad : Dict) : Option M
         let r ← Doc.rectOf (get "Rect")
         let b := Box.ofRect r
         some ⟨id, page, color, .note text (.point ⟨b.llx, b.ury⟩)⟩
-      else some ⟨id, page, color, .note text (.quads quads)⟩
+      else
+        let icon := (Doc.rectOf (get "Rect")).bind fun r =>
+          iconFromRect ((pageBox doc page).getD letterBox) quads (Box.ofRect r)
+        some ⟨id, page, color, .note text (.quads quads icon)⟩
     else if n == Name.ofString "FreeText" then
       let r ← Doc.rectOf (get "Rect")
       let b := Box.ofRect r
       let da := match get "DA" with
-        | .string bs => Annot.parseDA bs
+        | .string bs => Annot.parseDA (byteList bs)
         | _ => {}
       some ⟨id, page, .yellow, .freeText (textOf (get "Contents")) ⟨b.llx, b.ury⟩
         (max 1 (roundNat da.size)) (rgbOf da.color)⟩
@@ -315,9 +384,20 @@ structure Entry where
   comment : String := ""
   /-- The comment note's id from the popup's `/NM` (rule A11). -/
   commentId : Option Nat := none
+  /-- Where the reader moved the comment's icon (task 16.2): from the popup's `/Rect`
+  (`Marks.iconFromPopup`); `none` when the popup is at the highlight's own `/Rect` (unmoved,
+  and every file written before Phase 16), is not an icon-sized box, or is on the default
+  place. -/
+  commentIcon : Option Pt := none
   /-- `/CreationDate`, kept when the annotation is superseded. -/
   created : String := ""
   deriving Inhabited
+
+/-- The comment note of a highlight's entry `e`, with id `cid`: its text, anchored to the
+highlight's quads, its icon where the popup's `/Rect` puts it (`Entry.commentIcon`), in the
+highlight's colour. -/
+def Entry.commentMark (e : Entry) (cid : Nat) : Mark :=
+  ⟨cid, e.mark.page, e.mark.color, .note e.comment (.quads e.mark.quads e.commentIcon)⟩
 
 /-- The comment id in a popup `/NM` `safepdf-mark-ID-popup-CID` (rule A11). -/
 def commentIdOf (id : Nat) (popupNm : String) : Option Nat :=
@@ -335,36 +415,69 @@ def entryOf (doc : Doc.Doc) (limits : Limits) (page : Nat) (a : PdfObject) : Opt
     | .ref n g => some (n, g)
     | _ => none
   let created := match Doc.Nav.getL doc limits ad "CreationDate" with
-    | .string bs => String.fromUTF8? ⟨bs.toArray⟩ |>.getD ""
+    | .string bs => String.fromUTF8? bs |>.getD ""
     | _ => ""
   if !m.isHighlight then return { mark := m, ref, created }
   let popup := match Doc.Nav.raw ad "Popup" with
     | some (.ref n g) => some (n, g)
     | _ => none
-  let popNm := match Doc.Nav.raw ad "Popup" with
+  let popDict : Option Dict := match Doc.Nav.raw ad "Popup" with
     | some o => match Doc.Nav.res doc limits o with
-      | .dict pd => textOf (Doc.Nav.getL doc limits pd "NM")
-      | _ => ""
+      | .dict pd => some pd
+      | _ => none
+    | none => none
+  let popNm := match popDict with
+    | some pd => textOf (Doc.Nav.getL doc limits pd "NM")
     | none => ""
+  let rectAt (d : Dict) : Option Box := (Doc.rectOf (Doc.Nav.getL doc limits d "Rect")).map Box.ofRect
+  let commentIcon := (popDict.bind rectAt).bind fun pr =>
+    Marks.iconFromPopup ((pageBox doc page).getD letterBox) m.quads pr (rectAt ad)
   return { mark := m, ref, popup, comment := textOf (Doc.Nav.getL doc limits ad "Contents"),
-           commentId := commentIdOf m.id popNm, created }
+           commentId := commentIdOf m.id popNm, commentIcon, created }
 
-/-- **Our annotations in `doc`**, page by page in `/Annots` order (see the module doc). -/
+/-- **Our annotations in `doc`**, page by page in `/Annots` order (see the module doc). The
+scan runs on the document with a fresh object-stream call window (`Doc.Doc.withWindow`, task
+13.53; equal to `doc`), so a container over its share of the document's cache is decoded once
+for the whole scan, not once per annotation. The windowed document is passed to `scanOn` as an
+argument (task 13.66, the 13.28 closure rule: a `let` captured by the per-page closure may be
+rebuilt per page). -/
 def scan (doc : Doc.Doc) (limits : Limits) : List Entry :=
-  (List.range doc.pages.size).flatMap fun i =>
-    match doc.pages[i]? with
-    | none => []
-    | some p =>
-      match Doc.Nav.fetchDict doc limits p.num p.gen with
+  scanOn doc.withWindow limits
+where
+  /-- The scan on the document it is given. Not inlined, so that the windowed document is made
+  once, before the call. -/
+  @[noinline] scanOn (doc : Doc.Doc) (limits : Limits) : List Entry :=
+    (List.range doc.pages.size).flatMap fun i =>
+      match doc.pages[i]? with
       | none => []
-      | some pd =>
-        match Doc.Nav.getL doc limits pd "Annots" with
-        | .array xs => (xs.take Annot.maxAnnots).filterMap (entryOf doc limits i)
-        | _ => []
+      | some p =>
+        match Doc.Nav.fetchDict doc limits p.num p.gen with
+        | none => []
+        | some pd =>
+          match Doc.Nav.getL doc limits pd "Annots" with
+          | .array xs => (xs.take Annot.maxAnnots).filterMap (entryOf doc limits i)
+          | _ => []
 
 /-- The marks of scanned entries: each highlight followed by its comment note (rule A11;
-comments without an id get fresh ids after every other id, in order). -/
+comments without an id get fresh ids after every other id, in order). Linear (task 13.40: the
+marks are pushed onto an array, not appended to the end of a list per entry); `marksOfSpec` is
+the list-append definition it agrees with. -/
 def marksOf (es : List Entry) : List Mark :=
+  let top := es.foldl (fun t e => max t (max e.mark.id (e.commentId.getD 0))) 0
+  let step (acc : Array Mark × Nat) (e : Entry) : Array Mark × Nat :=
+    let (ms, next) := acc
+    if e.mark.isNote || e.comment.isEmpty then (ms.push e.mark, next)
+    else
+      let (cid, next) := match e.commentId with
+        | some c => (c, next)
+        | none => (next, next + 1)
+      ((ms.push e.mark).push (e.commentMark cid),
+        next)
+  (es.foldl step (#[], top + 1)).1.toList
+
+/-- The specification of `marksOf` (the original definition, quadratic: one list append per
+entry). Kept for the equality guards. -/
+def marksOfSpec (es : List Entry) : List Mark :=
   let top := es.foldl (fun t e => max t (max e.mark.id (e.commentId.getD 0))) 0
   let step (acc : List Mark × Nat) (e : Entry) : List Mark × Nat :=
     let (ms, next) := acc
@@ -373,7 +486,7 @@ def marksOf (es : List Entry) : List Mark :=
       let (cid, next) := match e.commentId with
         | some c => (c, next)
         | none => (next, next + 1)
-      (ms ++ [e.mark, ⟨cid, e.mark.page, e.mark.color, .note e.comment (.quads e.mark.quads)⟩],
+      (ms ++ [e.mark, e.commentMark cid],
         next)
   (es.foldl step ([], top + 1)).1
 
@@ -381,16 +494,6 @@ def marksOf (es : List Entry) : List Mark :=
 def readMarks (doc : Doc.Doc) (limits : Limits) : List Mark := marksOf (scan doc limits)
 
 /-! ## Checks -/
-
-/-- Tolerance of the read-back comparison (the writer rounds to 1/1000). -/
-def tol : Rat := 1 / 500
-
-/-- Two lists of numbers agree within `tol`. -/
-def close (a b : List Rat) : Bool :=
-  a.length == b.length && (a.zip b).all fun (x, y) => x - y ≤ tol && y - x ≤ tol
-
-/-- A box as four numbers. -/
-def boxNums (b : Box) : List Rat := [b.llx, b.lly, b.urx, b.ury]
 
 /-- The numbers of free text or ink that the writer rounds (position; stroke points), and
 those it keeps exactly (size, thickness, opacity, colour bytes). -/
@@ -408,14 +511,42 @@ def sameMark (pb : Box) (m got : Mark) : Bool :=
   m.id == got.id && m.page == got.page && m.color == got.color && m.isNote == got.isNote &&
   m.isEditor == got.isEditor &&
   m.text == got.text && close m.quadPoints got.quadPoints &&
-  close ((m.iconBox pb).map boxNums |>.getD []) ((got.iconBox pb).map boxNums |>.getD []) &&
+  close (iconNums pb m) (iconNums pb got) &&
   close (editorNums m.kind).1 (editorNums got.kind).1 &&
   (editorNums m.kind).2 == (editorNums got.kind).2
 
+/-- The read-back marks by id (task 13.40): the first mark with each id and how many marks
+carry it. -/
+def gotIndex (got : List Mark) : Std.TreeMap Nat (Mark × Nat) compare :=
+  got.foldl (fun t g =>
+    match t.get? g.id with
+    | some (f, k) => t.insert g.id (f, k + 1)
+    | none => t.insert g.id (g, 1)) ∅
+
 /-- The first problem of a read-back: `got` must contain every mark of `want` (`sameMark`),
 the ones in `fresh` (the ids just written) exactly once, and none of `gone` (the ids just
-deleted). `none` when all is well. -/
+deleted). `none` when all is well. `O(n log n)` (task 13.40: `got` and `fresh` are indexed by
+id once instead of scanned per mark); `verifySpec` is the scan-based definition it agrees
+with. -/
 def verify (box : Nat → Option Box) (want : List Mark) (fresh : List Nat) (got : List Mark)
+    (gone : List Nat := []) : Option String :=
+  let ix := gotIndex got
+  let freshIds : Std.TreeSet Nat compare := fresh.foldl (fun t i => t.insert i) ∅
+  (gone.findSome? fun id =>
+    if ix.contains id then some s!"deleted mark {id} is still in the written file"
+    else none) <|>
+  want.findSome? fun m =>
+    match ix.get? m.id with
+    | none => some s!"mark {m.id} is missing after the write"
+    | some (g, k) =>
+      if freshIds.contains m.id && k != 1 then
+        some s!"mark {m.id} is in the written file {k} times"
+      else if sameMark ((box m.page).getD ⟨0, 0, 612, 792⟩) m g then none
+      else some s!"mark {m.id} reads back differently"
+
+/-- The specification of `verify` (the original definition, quadratic: `got` filtered and
+`fresh` scanned per mark). Kept for the equality guards. -/
+def verifySpec (box : Nat → Option Box) (want : List Mark) (fresh : List Nat) (got : List Mark)
     (gone : List Nat := []) : Option String :=
   (gone.findSome? fun id =>
     if got.any (·.id == id) then some s!"deleted mark {id} is still in the written file"
@@ -746,9 +877,50 @@ structure Outcome where
 def isPrefix (pre bs : ByteArray) : Bool :=
   pre.size ≤ bs.size && (bs.extract 0 pre.size).data == pre.data
 
+/-! ### Ordered indexes of the store and the file (task 13.40)
+
+`normalize` and `edits` used to look up, for every mark, the highlights of the store, each
+highlight's comment (`Store.commentOf`, itself a scan of the store) and the file's entries by
+list scans, and to append to the end of lists: cubic in the marks of a page (fuzz finding F4).
+They now look marks up in ordered trees built once (`O(log n)` per lookup in the worst case;
+no hash maps, whose keys a document could choose to collide): the comments through
+`Xfdf.CommentIndex` (task 13.28: `noteOnKey` of a note's page and quads to the newest such
+note, an id to its first mark — exactly `Store.commentOf`), the file's entries and the store's
+marks by `kindKey` (id and whether it is a note), and they collect their output in arrays.
+`normalizeSpec` and `editsSpec` are the scan-based definitions they agree with (guards at the
+end of this section; the `writer` fuzz target compares them on random stores and files). -/
+
+/-- An id with the note flag, as one natural number (injective): the key of "the entry or mark
+with this id and of this note-ness" that `edits` matches the file's entries and the store's
+marks by. -/
+def kindKey (id : Nat) (isNote : Bool) : Nat := 2 * id + (if isNote then 1 else 0)
+
+/-- The colours `normalize` gives to comment notes: `[c, p]` maps to the colour of the first
+non-note mark of the store (store order) on page `p` whose comment (`Store.commentOf`) has id
+`c`. -/
+def commentColors (ix : Xfdf.CommentIndex) (store : Store) :
+    Std.TreeMap (List Nat) Color compare :=
+  store.marks.foldl (fun t h =>
+    if h.isNote then t
+    else match ix.commentOf h with
+      | some c =>
+        let k := [c.id, h.page]
+        if t.contains k then t else t.insert k h.color
+      | none => t) ∅
+
 /-- The store as Save writes it: a comment note takes its highlight's colour (the popup
-form has none of its own). -/
+form has none of its own). `O(n log n)` (task 13.40); `normalizeSpec` is the scan-based
+definition. -/
 def normalize (store : Store) : List Mark :=
+  let colors := commentColors (Xfdf.CommentIndex.ofStore store) store
+  store.marks.toList.map fun m =>
+    match colors.get? [m.id, m.page] with
+    | some c => { m with color := c }
+    | none => m
+
+/-- The specification of `normalize` (the original definition, cubic: for every mark a scan of
+the highlights, each with `Store.commentOf`). Kept for the equality guards. -/
+def normalizeSpec (store : Store) : List Mark :=
   let hs := store.marks.toList.filter (!·.isNote)
   store.marks.toList.map fun m =>
     match hs.find? fun h => h.page == m.page && ((store.commentOf h).map (·.id)) == some m.id with
@@ -766,8 +938,78 @@ structure Plan where
   gone : List Nat := []
 
 /-- **The edits that bring the file `doc` (its entries `file`) to the store** (see the module
-doc); with `adds := false` only the changes of saved marks (the preview). -/
+doc); with `adds := false` only the changes of saved marks (the preview). `O(n log n)` in the
+marks and entries (task 13.40: comments, folded notes, the file's entries and the kept marks
+are looked up in ordered indexes built once; the edit lists are collected in arrays);
+`editsSpec` is the scan-based definition it agrees with, errors included. -/
 def edits (doc : Doc.Doc) (file : List Entry) (store : Store) (date : String)
+    (adds : Bool := true) : Except String Plan := do
+  let ms := store.marks.toList
+  let ix := Xfdf.CommentIndex.ofStore store
+  -- the ids of the comment notes (written into their highlights, not on their own)
+  let folded : Std.TreeSet Nat compare := ms.foldl (fun t m =>
+    if m.isNote then t
+    else match ix.commentOf m with
+      | some c => t.insert c.id
+      | none => t) ∅
+  -- the first entry of the file with each id and note-ness
+  let fileIx : Std.TreeMap Nat Entry compare := file.foldl (fun t e =>
+    let k := kindKey e.mark.id e.mark.isNote
+    if t.contains k then t else t.insert k e) ∅
+  let mut addsA : Array Write.Annots.Mark := #[]
+  let mut supsA : Array Write.Annots.SupMark := #[]
+  let mut writtenA : Array Nat := #[]
+  for m in ms do
+    if m.isNote && folded.contains m.id then continue
+    let some pb := pageBox doc m.page
+      | throw s!"mark {m.id}: page {m.page + 1} is not in the document"
+    let comment := if m.isNote then none else ix.commentOf m
+    let some c := toCore pb date m comment
+      | throw s!"mark {m.id} cannot be written (no quads or icon)"
+    match fileIx.get? (kindKey m.id m.isNote) with
+    | none =>
+      if adds then
+        addsA := addsA.push c
+        writtenA := writtenA.push m.id
+        if let some n := comment then writtenA := writtenA.push n.id
+    | some e =>
+      let fileComment := if e.comment.isEmpty then none else some (e.commentId, e.comment)
+      let wantComment := comment.map fun n => (some n.id, n.text)
+      -- Task 16.2: a moved icon (the note's, or the comment's popup) is a change too.
+      let iconSame := if m.isNote then close (iconNums pb e.mark) (iconNums pb m)
+        else match comment with
+          | some n => close (iconNums pb (e.commentMark n.id)) (iconNums pb n)
+          | none => true
+      let same := if m.isEditor then e.mark.kind.same m.kind
+        else e.mark.color == m.color && e.mark.text == m.text &&
+          (m.isNote || fileComment == wantComment) && iconSame
+      if !same then
+        let some ref := e.ref
+          | throw s!"mark {m.id} is stored directly in the page's /Annots and cannot be changed"
+        supsA := supsA.push ⟨{ c with created := e.created }, ref, e.popup⟩
+        writtenA := writtenA.push m.id
+        if let some n := comment then writtenA := writtenA.push n.id
+  -- Our annotations whose mark is gone (deleted, or a comment now in its highlight).
+  let kept : Std.TreeSet Nat compare := ms.foldl (fun t m =>
+    if m.isNote && folded.contains m.id then t else t.insert (kindKey m.id m.isNote)) ∅
+  let ids : Std.TreeSet Nat compare := ms.foldl (fun t m => t.insert m.id) ∅
+  let mut removesA : Array (Nat × Nat × Nat) := #[]
+  let mut goneA : Array Nat := #[]
+  for e in file do
+    if !kept.contains (kindKey e.mark.id e.mark.isNote) then
+      let some ref := e.ref
+        | throw s!"mark {e.mark.id} is stored directly in the page's /Annots and cannot be deleted"
+      removesA := (Write.Annots.removeMark e.mark.page ref e.popup).foldl Array.push removesA
+      if !ids.contains e.mark.id then goneA := goneA.push e.mark.id
+      if let some c := e.commentId then
+        if !ids.contains c then goneA := goneA.push c
+  return { edits := { adds := addsA.toList, sups := supsA.toList, removes := removesA.toList },
+           written := writtenA.toList, gone := goneA.toList }
+
+/-- The specification of `edits` (the original definition: `Store.commentOf` and scans of the
+store and the file per mark, list appends per edit; cubic in the marks of a page). Kept for
+the equality guards. -/
+def editsSpec (doc : Doc.Doc) (file : List Entry) (store : Store) (date : String)
     (adds : Bool := true) : Except String Plan := do
   let ms := store.marks.toList
   let comments := ms.filterMap fun m => if m.isNote then none else store.commentOf m
@@ -791,9 +1033,15 @@ def edits (doc : Doc.Doc) (file : List Entry) (store : Store) (date : String)
     | some e =>
       let fileComment := if e.comment.isEmpty then none else some (e.commentId, e.comment)
       let wantComment := comment.map fun n => (some n.id, n.text)
+      -- A moved note or comment icon (task 16.2) is a change; an unmoved one is not, even
+      -- when the file holds an older 20-unit icon (both sides are placed by `iconBox`).
+      let iconSame := if m.isNote then close (iconNums pb e.mark) (iconNums pb m)
+        else match comment with
+          | some n => close (iconNums pb (e.commentMark n.id)) (iconNums pb n)
+          | none => true
       let same := if m.isEditor then e.mark.kind.same m.kind
         else e.mark.color == m.color && e.mark.text == m.text &&
-          (m.isNote || fileComment == wantComment)
+          (m.isNote || fileComment == wantComment) && iconSame
       if !same then
         let some ref := e.ref
           | throw s!"mark {m.id} is stored directly in the page's /Annots and cannot be changed"
@@ -820,6 +1068,112 @@ def edits (doc : Doc.Doc) (file : List Entry) (store : Store) (date : String)
 /-- Whether an edit set changes nothing. -/
 def Plan.isEmpty (p : Plan) : Bool :=
   p.edits.adds.isEmpty && p.edits.sups.isEmpty && p.edits.removes.isEmpty
+
+/-! ### Task 13.40: the indexed versions agree with the scan-based definitions -/
+
+/-- A two-page document (a Letter page and a 300 × 400 page; for `pageBox` in the guards below): objects `1 …` are
+the catalog, the page tree and two pages, with a classic cross-reference table. -/
+private def guardDoc : Option Doc.Doc :=
+  let bodies := ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>"]
+  let (body, offs) := bodies.foldl (fun (s, offs) b =>
+    (s ++ s!"{offs.length + 1} 0 obj\n{b}\nendobj\n", offs ++ [s.utf8ByteSize])) ("%PDF-1.7\n", [])
+  let xref := String.join (offs.map fun o => s!"{pad 10 o} 00000 n \n")
+  let pdf := body ++ s!"xref\n0 5\n0000000000 65535 f \n{xref}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{body.utf8ByteSize}\n%%EOF\n"
+  match Api.openBytes pdf.toUTF8 { allowRepair := false } with
+  | .ok d => some d.doc
+  | .error _ => none
+
+/-- A plan as text (edits, ids written, ids deleted), or the error: what the guards compare. -/
+private def planText (p : Except String Plan) : String :=
+  match p with
+  | .ok pl => s!"ok {reprStr pl.edits} {pl.written} {pl.gone}"
+  | .error e => s!"error {e}"
+
+/-- Two boxes for the guards. -/
+private def ga : Box := ⟨100, 698, 166, 708⟩
+private def gb : Box := ⟨100, 600, 200, 612⟩
+
+/-- Stores that exercise the comment lookup and the matching with the file: comments, older
+notes on the same quads, an empty newest note, a comment before its highlight, two highlights
+over the same quads (on one page and on two), point notes, free text and ink, duplicate ids, a
+mark on a page that is not in the document, a highlight without quads. -/
+private def guardStores : List Store :=
+  let m (id page : Nat) (c : Color) (k : Marks.Kind) : Mark := ⟨id, page, c, k⟩
+  let base := [m 1 0 .yellow (.highlight [ga]), m 2 0 .green (.note "comment" (.quads [ga] none)),
+    m 3 0 .blue (.note "free" (.point ⟨10, 20⟩)), m 4 1 .red (.highlight [ga, gb]),
+    m 5 1 .pink (.note "c4" (.quads [ga, gb] none)), m 6 0 .yellow (.freeText "ft" ⟨5, 6⟩ 12 (1, 2, 3)),
+    m 7 1 .yellow (.ink [[⟨1, 2⟩, ⟨3, 4⟩]] 2 50 (9, 9, 9))]
+  let st (ms : List Mark) : Store := { marks := ms.toArray, nextId := 100 }
+  [st [], st base, st base.reverse,
+    -- an older and a newer note on the same quads; then an empty newest one
+    st (base ++ [m 8 0 .red (.note "newer" (.quads [ga] none))]),
+    st (base ++ [m 8 0 .red (.note "newer" (.quads [ga] none)), m 9 0 .red (.note "" (.quads [ga] none))]),
+    -- two highlights over the same quads, on the same page and on another page
+    st (base ++ [m 10 0 .pink (.highlight [ga]), m 11 1 .green (.highlight [ga]),
+      m 12 1 .blue (.note "on 1" (.quads [ga] none))]),
+    -- duplicate ids (a highlight and a note with id 1; two notes with id 2)
+    st (base ++ [m 1 0 .red (.note "dup" (.quads [gb] none)), m 2 1 .blue (.note "dup2" (.quads [ga] none))]),
+    st (base ++ [m 20 0 .yellow (.highlight [gb]), m 20 0 .green (.note "self" (.quads [gb] none))]),
+    -- task 16.2: a moved comment icon and a moved quad-note icon
+    st (base.map fun x => if x.id == 2 then m 2 0 .green (.note "comment" (.quads [ga] (some ⟨300, 500⟩)))
+      else if x.id == 5 then m 5 1 .pink (.note "c4" (.quads [ga, gb] (some ⟨40, 50⟩))) else x),
+    -- a page out of range, a highlight without quads
+    st (base ++ [m 30 5 .yellow (.highlight [ga])]),
+    st (base ++ [m 31 0 .yellow (.highlight [])])]
+
+/-- Files for the guards (scanned entries; no document needed): our annotations with the same,
+other or no colour and comment, directly stored ones (`ref := none`), entries whose mark is
+gone, comment ids of gone and kept notes, and an entry twice. -/
+private def guardFiles : List (List Entry) :=
+  let m (id page : Nat) (c : Color) (k : Marks.Kind) : Mark := ⟨id, page, c, k⟩
+  let e (mk : Mark) (r : Nat) (comment := "") (cid : Option Nat := none) : Entry :=
+    { mark := mk, ref := some (r, 0), popup := if comment.isEmpty then none else some (r + 1, 0),
+      comment, commentId := cid, created := "D:2026" }
+  let same := [e (m 1 0 .yellow (.highlight [ga])) 10 "comment" (some 2),
+    e (m 3 0 .blue (.note "free" (.point ⟨10, 20⟩))) 12, e (m 6 0 .yellow (.freeText "ft" ⟨5, 6⟩ 12 (1, 2, 3))) 14]
+  [[], same,
+    -- recoloured, other text, other comment, moved free text
+    [e (m 1 0 .red (.highlight [ga])) 10, e (m 3 0 .blue (.note "old" (.point ⟨1, 2⟩))) 12,
+      e (m 4 1 .red (.highlight [ga, gb])) 16 "other" (some 5), e (m 6 0 .yellow (.freeText "ft" ⟨0, 6⟩ 12 (1, 2, 3))) 14],
+    -- gone marks, a comment note saved on its own (older format), comment ids gone and kept
+    same ++ [e (m 40 0 .yellow (.highlight [gb])) 20 "gone" (some 41), e (m 2 0 .green (.note "comment" (.quads [ga] none))) 22,
+      e (m 42 1 .blue (.highlight [gb])) 24 "kept" (some 3), e (m 43 0 .yellow (.highlight [gb])) 26 "" none],
+    -- task 16.2: the comment's icon saved moved
+    [{ e (m 1 0 .yellow (.highlight [ga])) 10 "comment" (some 2) with commentIcon := some ⟨300, 500⟩ }],
+    -- an entry twice; a directly stored one that is kept unchanged
+    same ++ same ++ [{ mark := m 7 1 .yellow (.ink [[⟨1, 2⟩, ⟨3, 4⟩]] 2 50 (9, 9, 9)), ref := none }],
+    -- a directly stored one that would have to change, and one that would have to go
+    [{ mark := m 1 0 .green (.highlight [ga]), ref := none }],
+    [{ mark := m 50 0 .green (.highlight [ga]), ref := none }]]
+
+#guard guardDoc.isSome
+
+#guard guardStores.all fun s => reprStr (normalize s) == reprStr (normalizeSpec s)
+
+#guard match guardDoc with
+  | none => false
+  | some d => guardStores.all fun s => guardFiles.all fun f =>
+    [true, false].all fun a =>
+      planText (edits d f s "D:1" a) == planText (editsSpec d f s "D:1" a)
+
+-- the read-back of scanned entries: the files above, with and without comment ids
+#guard guardFiles.all fun f =>
+  reprStr (marksOf f) == reprStr (marksOfSpec f) &&
+  reprStr (marksOf (f.map fun e => { e with commentId := none })) ==
+    reprStr (marksOfSpec (f.map fun e => { e with commentId := none }))
+
+-- the read-back check: complete, missing, duplicated, deleted and differing marks
+#guard
+  let box : Nat → Option Box := fun p => if p < 2 then some ⟨0, 0, 612, 792⟩ else none
+  guardStores.all fun s => guardStores.all fun g =>
+    let want := normalize s
+    let got := normalize g
+    let ids := want.map (·.id)
+    [([], []), (ids, []), (ids.take 2, ids.drop 3), ([1, 2, 99], [1, 4, 99]), ([], [5, 6])].all
+      fun (fresh, gone) => verify box want fresh got gone == verifySpec box want fresh got gone &&
+        verify box want fresh (got ++ got) gone == verifySpec box want fresh (got ++ got) gone
 
 /-! ## Protection policy (task 12.4) -/
 
@@ -996,12 +1350,17 @@ def freshSeed : IO ByteArray := do
     throw (IO.userError "no randomness from the operating system")
   return parts.foldl (· ++ ·) ByteArray.empty
 
-/-- The IV seed for saving `doc`: fresh randomness (`freshSeed`) when it is encrypted, empty
-otherwise (nothing uses it); an error when an encrypted document gets no randomness. -/
-def seedFor (doc : Doc.Doc) : IO (Except String ByteArray) := do
-  if doc.file.crypt.isNone then return .ok ByteArray.empty
+/-- The IV seed for saving a document that is `encrypted` or not (task 13.14b: the GUIs know
+it from the document worker's facts, without a parse): fresh randomness (`freshSeed`) when it
+is encrypted, empty otherwise (nothing uses it); an error when an encrypted document gets no
+randomness. -/
+def seedOf (encrypted : Bool) : IO (Except String ByteArray) := do
+  if !encrypted then return .ok ByteArray.empty
   try return .ok (← freshSeed)
   catch e => return .error s!"cannot save an encrypted document: {oneLine (toString e)}"
+
+/-- The IV seed for saving `doc` (`seedOf` of whether it is encrypted). -/
+def seedFor (doc : Doc.Doc) : IO (Except String ByteArray) := seedOf doc.file.crypt.isSome
 
 /-! ## The expected output size (task 12.3b) -/
 
@@ -1035,28 +1394,47 @@ def outputEstimate (doc : Doc.Doc) (store : Store) : Nat :=
   let (s, _) := (s.addHighlight 0 .yellow [⟨100, 698, 166, 708⟩]).getD (s, 0)
   updateEstimate s == 65536 + 16384 + 96 * 4
 
-/-- The bytes Save would write for the store's changes (`bytes` unchanged when there are
-none), checked as described in the module doc; an error message otherwise (also the
-protection policy's refusal, task 12.4). `ivSeed` feeds the AES IVs (`seedFor`). Also returns
-the marks read back and the number of marks written or deleted. -/
-def build (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String)
-    (ivSeed : ByteArray) : Except String (ByteArray × List Mark × Nat) := do
+/-- **The check of a Save's output** `out` (task 13.13b: the tail of `build`, also the worker's
+`strictCheck`, run in a fresh worker on `bytes ++ update`): `out` must reopen through the
+strict parser, and the marks read back (`readMarks`) must pass `verify` against the store
+(`written`, `gone`: the ids the plan wrote and deleted). Returns the marks read back. -/
+def checkOutput (limits : Limits) (out : ByteArray) (store : Store) (written gone : List Nat) :
+    Except String (List Mark) := do
+  let d ← match Api.openBytes out { limits, allowRepair := false } with
+    | .ok d => pure d
+    | .error e => throw s!"the result does not reopen strictly: {e.message}"
+  let got := readMarks d.doc limits
+  match verify (pageBox d.doc) (normalize store) written got gone with
+  | some msg => throw msg
+  | none => return got
+
+/-- **`build` with its plan** (task 13.13b; the worker's `saveBuild` answers the plan's
+`written` and `gone` ids with the update): the bytes, the marks read back and the plan. -/
+def buildPlan (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String)
+    (ivSeed : ByteArray) : Except String (ByteArray × List Mark × Plan) := do
   let plan ← edits doc (scan doc limits) store date
   let orig := doc.file.bytes
   if !plan.isEmpty then
     if let some why := refusal (protection doc limits) then throw why
+    if let some (p, n) := Write.Annots.editCapProblem limits doc plan.edits then
+      throw (Write.Annots.capText p n)
   let out ← if plan.isEmpty then pure orig
     else match Write.Annots.writeEdits limits doc plan.edits ivSeed with
       | .ok b => pure b
       | .error e => throw (renderError e)
   if !isPrefix orig out then throw "internal: the original bytes are not a prefix of the result"
-  let d ← match Api.openBytes out { limits, allowRepair := false } with
-    | .ok d => pure d
-    | .error e => throw s!"the result does not reopen strictly: {e.message}"
-  let got := readMarks d.doc limits
-  match verify (pageBox d.doc) (normalize store) plan.written got plan.gone with
-  | some msg => throw msg
-  | none => return (out, got, plan.written.length + plan.gone.length)
+  let got ← checkOutput limits out store plan.written plan.gone
+  return (out, got, plan)
+
+/-- The bytes Save would write for the store's changes (`bytes` unchanged when there are
+none), checked as described in the module doc; an error message otherwise (also the
+protection policy's refusal, task 12.4). `ivSeed` feeds the AES IVs (`seedFor`). Also returns
+the marks read back and the number of marks written or deleted. (`buildPlan` and
+`checkOutput`, task 13.13b.) -/
+def build (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String)
+    (ivSeed : ByteArray) : Except String (ByteArray × List Mark × Nat) := do
+  let (out, got, plan) ← buildPlan limits doc store date ivSeed
+  return (out, got, plan.written.length + plan.gone.length)
 
 /-- **`build` now**: with the current date (`nowDate`) and a fresh IV seed (`seedFor`). -/
 def buildNow (limits : Limits) (doc : Doc.Doc) (store : Store) :
@@ -1072,6 +1450,8 @@ def preview (limits : Limits) (doc : Doc.Doc) (store : Store) (date : String) :
     Except String (Option Doc.Doc) := do
   let plan ← edits doc (scan doc limits) store date (adds := false)
   if plan.isEmpty then return none
+  if let some (p, n) := Write.Annots.editCapProblem limits doc plan.edits then
+    throw (Write.Annots.capText p n)
   let out ← match Write.Annots.writeEdits limits doc plan.edits with
     | .ok b => pure b
     | .error e => throw (renderError e)

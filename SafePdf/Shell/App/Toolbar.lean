@@ -659,7 +659,8 @@ theorem Mode.of_toolClick_twice (u : Bubble.Ui) (h : Mode.of u = .select) :
 elsewhere (Plan.md §6 Phase 10). The selection bubble is not one of them: it belongs to the
 selection, which Escape and a click on the page clear (task 9.8). -/
 inductive Transient where
-  /-- The note popup `.note` (a toplevel; closing it follows 9.r12: `noteDone … close`). -/
+  /-- The note popup `.note` (a toplevel; Escape and a click-away go to the note editor's mode
+  machine, `Note.step`, task 16.4: in edit mode Escape only leaves edit mode). -/
   | note
   /-- The edit bubble's colour picker (canvas items on `.c`). -/
   | picker

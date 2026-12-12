@@ -144,8 +144,9 @@ def GState.strokeStyle (g : GState) : StrokeStyle :=
 /-- One element of a text-showing operator: a string, or a `TJ` adjustment in thousandths of
 text space (positive moves left/down). `Tj` is a single `str`. -/
 inductive TextPart where
-  /-- Bytes of a string operand (character codes, decoded by the font in Phase 6). -/
-  | str (bytes : List UInt8)
+  /-- Bytes of a string operand (character codes, decoded by the font in Phase 6), packed as
+  the operand's payload (task 13.67c: no per-byte list for a huge shown string). -/
+  | str (bytes : ByteArray)
   /-- A `TJ` number. -/
   | adjust (thousandths : Fixed)
   deriving DecidableEq, Repr, Inhabited
@@ -265,10 +266,11 @@ inductive DisplayItem where
   mask's contents automatically. -/
   | softMask (id : Nat) (info : SoftMaskInfo) (items : Array DisplayItem)
   /-- Start of a marked-content sequence with an `/ActualText` entry (task 6.8d, ISO 32000-2
-  §14.9.4): `text` is the entry's raw string (a PDF text string, decoded by its consumer). The
-  glyphs shown up to the matching `actualTextEnd` are replaced by these characters in text
-  extraction (as MuPDF's structured-text device); painting ignores the item. -/
-  | actualTextBegin (text : List UInt8)
+  §14.9.4): `text` is the entry's raw string (a PDF text string, decoded by its consumer), the
+  packed payload itself (task 13.69). The glyphs shown up to the matching `actualTextEnd` are
+  replaced by these characters in text extraction (as MuPDF's structured-text device); painting
+  ignores the item. -/
+  | actualTextBegin (text : ByteArray)
   /-- End of the innermost open `/ActualText` sequence (the `EMC` matching an
   `actualTextBegin`). -/
   | actualTextEnd
@@ -376,7 +378,7 @@ private def sampleRun : GlyphRun :=
   { font := { name := Name.ofString "F1", size := Fixed.ofInt 12 }, tm := Matrix.translate (Fixed.ofInt 72)
       (Fixed.ofInt 700), ctm := Matrix.identity, charSpacing := Fixed.zero,
     wordSpacing := Fixed.zero, horizScaling := Fixed.ofInt 100, rise := Fixed.zero,
-    renderMode := .fill, parts := [.str "Hi".toUTF8.toList, .adjust (Fixed.ofInt (-250))],
+    renderMode := .fill, parts := [.str "Hi".toUTF8, .adjust (Fixed.ofInt (-250))],
     fill := ({} : GState).fillStyle, stroke := ({} : GState).strokeStyle }
 
 #guard ((Paint.fill .nonzero).items sampleSquare {}).map DisplayItem.kind == ["fillPath"]
@@ -407,7 +409,7 @@ private def sampleRun : GlyphRun :=
 #guard (DisplayItem.groupBegin {}).kind == "groupBegin"
 #guard DisplayItem.groupEnd.kind == "groupEnd"
 #guard (DisplayItem.softMask 3 { kind := .luminosity } #[.groupEnd]).kind == "softMask"
-#guard (DisplayItem.actualTextBegin [46]).kind == "actualTextBegin"
+#guard (DisplayItem.actualTextBegin [46].toByteArray).kind == "actualTextBegin"
 #guard DisplayItem.actualTextEnd.kind == "actualTextEnd"
 #guard ({ ({} : GState) with blendMode := .multiply, softMask := some 4 }).fillStyle.smask
     == some 4

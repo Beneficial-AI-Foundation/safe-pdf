@@ -65,6 +65,13 @@ import UniformTypeIdentifiers
     private var skips: [String] = []
     /// `async on`: commands return without waiting for their renders (the non-blocking checks).
     private var noWait = false
+    /// `heartbeat on` (task 13.49): a 20 ms timer on the main run loop; the longest gap between
+    /// its ticks is how long the main thread was kept from handling events (the Tk smoke's
+    /// heartbeat, 12.2c).
+    private var heartbeat: Timer?
+    private var beatLast = 0.0
+    private var beatMaxGap = 0.0
+    private var beats = 0
 
     private var pages: PageViewController { wc.pages }
     private var canvas: PageCanvasView { wc.pages.canvas }
@@ -96,6 +103,12 @@ import UniformTypeIdentifiers
         wc.sidebar.onExternalLink = { [weak self] uri in
             self?.pendingOutlineURI = uri
             self?.say("  outline: external address asked: \(uri)")
+        }
+        // An open's error (task 13.49: the window's asynchronous open) is recorded, never shown
+        // as a sheet headless.
+        wc.onOpenError = { [weak self] _, detail in
+            self?.vars["error"] = detail
+            self?.say("  open error: \(detail)")
         }
         canvas.onRender = { [weak self] res in self?.rendered(res) }
         NotificationCenter.default.addObserver(self, selector: #selector(willClose(_:)),
@@ -150,9 +163,10 @@ import UniformTypeIdentifiers
     }
 
     /// Everything the last step started has finished: renders, the sidebar's panels, text
-    /// indexes, a search, the marks preview.
+    /// indexes, a search, the marks preview, an open or a save (task 13.49: both run off the main
+    /// thread).
     private var idle: Bool {
-        canvas.pendingCount == 0 && wc.sidebar.pending == 0 && !pages.text.find.searching
+        !wc.busy && canvas.pendingCount == 0 && wc.sidebar.pending == 0 && !pages.text.find.searching
             && pages.text.store.pendingCount == 0
             && (pages.marks.model.map { pages.marks.preview.isCurrent($0) && !pages.marks.preview.busy } ?? true)
     }
@@ -161,6 +175,44 @@ import UniformTypeIdentifiers
         if noWait { return }
         pump(limit) { idle }
         if !idle { say("  (still busy after \(Int(limit)) s)") }
+    }
+
+    /// Task 13.49: an open or a save the step started runs off the main thread. Waits for it
+    /// (not with `async on`) and records `done_ms`: from `t0` (the step's start) to its end.
+    private func waitWorker(since t0: Double) {
+        if !noWait { pump(60) { !wc.busy } }
+        vars["done_ms"] = String(format: "%.1f", Core.nowMs() - t0)
+    }
+
+    /// `heartbeat on|off` (task 13.49): on starts the timer; off lets a last tick land (closing a
+    /// gap still open), stops it and stores `heartbeat_gap` (ms) and `heartbeat_ticks`.
+    private func heartbeatCommand(_ on: Bool) {
+        if on {
+            heartbeat?.invalidate()
+            beatLast = Core.nowMs()
+            beatMaxGap = 0
+            beats = 0
+            let t = Timer(timeInterval: 0.02, repeats: true) { [weak self] _ in
+                // Scheduled on the main run loop (below): this runs on the main thread.
+                MainActor.assumeIsolated { self?.beat() }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            heartbeat = t
+            return
+        }
+        pump(0.1) { false }
+        heartbeat?.invalidate()
+        heartbeat = nil
+        vars["heartbeat_gap"] = String(format: "%.0f", beatMaxGap)
+        vars["heartbeat_ticks"] = String(beats)
+        say(String(format: "  heartbeat: %d ticks, longest gap %.0f ms", beats, beatMaxGap))
+    }
+
+    private func beat() {
+        let now = Core.nowMs()
+        beatMaxGap = max(beatMaxGap, now - beatLast)
+        beatLast = now
+        beats += 1
     }
 
     /// Runs `body` as a user action and records its time on the main thread.
@@ -356,6 +408,8 @@ import UniformTypeIdentifiers
         case "remember": if a.count == 2 { vars[a[0]] = value(a[1]); say("  \(a[0]) = \(vars[a[0]] ?? "")") }
         case "async": noWait = a.first == "on"
         case "open-nowait": noWait = true; open(rest(line, after: 1)); noWait = false
+        case "open-start": openStart(rest(line, after: 1))
+        case "heartbeat": heartbeatCommand(a.first == "on")
         case "skip": skips.append(rest(line, after: 1)); say("  SKIP: \(rest(line, after: 1))")
         default: check(false, "unknown command \(op)")
         }
@@ -383,8 +437,14 @@ import UniformTypeIdentifiers
         renderErrors = [:]
         openToFirst = nil
         openStarted = Core.nowMs()
+        vars["error"] = ""
         let before = wc.pdf
         timed("open") { wc.open(URL(fileURLWithPath: path)) }
+        // Task 13.49: the open runs off the main thread (DocumentWindowController.load). Waits
+        // for it even with `async on` (the steps after an open need its document); `done_ms`
+        // is the open's own time, `last_ms` the main thread's.
+        pump(60) { wc.opening == nil }
+        vars["done_ms"] = String(format: "%.1f", Core.nowMs() - openStarted)
         waitIdle()
         // The page labels arrive after the open (Document.loadLabels).
         pump(0.2) { false }
@@ -401,9 +461,17 @@ import UniformTypeIdentifiers
         }
     }
 
+    /// `open-start PATH` (task 13.49): starts the window's open and returns at once, without
+    /// waiting for it (a later `open` supersedes it; `wait` waits for it).
+    private func openStart(_ path: String) {
+        vars["error"] = ""
+        timed("open-start") { wc.open(URL(fileURLWithPath: path)) }
+        say("  opening: \(wc.opening?.lastPathComponent ?? "-")")
+    }
+
     private func openError(_ path: String) {
-        // The open path of DocumentWindowController.load: Document(url:) and its error text (the
-        // window shows it as a sheet; never shown headless).
+        // The blocking open, Document(url:), and its error text (the window's asynchronous open
+        // gives the same text, task 13.49: `open` records it as `error`; never a sheet headless).
         do {
             _ = try Document(url: URL(fileURLWithPath: path))
             vars["error"] = ""
@@ -436,6 +504,8 @@ import UniformTypeIdentifiers
     /// was answered without "cancelled" — and no willClose was posted, the session posts it, so
     /// the controller's windowWillClose runs as in the app. Sets `closed`.
     private func settleClose(_ mark: (closes: Int, pills: Int, asked: Int), should: Bool?) {
+        // Task 13.49: a save the unsaved-marks question started runs off the main thread.
+        if !noWait { pump(60) { !wc.busy } }
         pump(0.05) { false }
         var emulated = false
         if wc.pdf != nil, willCloses == mark.closes, let w = wc.window {
@@ -455,7 +525,7 @@ import UniformTypeIdentifiers
     private func quit() {
         var go: Bool? = nil
         timed("quit") { wc.confirmQuit { go = $0 } }
-        pump(5) { go != nil }
+        pump(60) { go != nil } // task 13.49: a save asked for runs off the main thread
         vars["quit"] = go == true ? "1" : "0"
         say("  quit goes on: \(go.map(String.init) ?? "no answer")")
     }
@@ -466,10 +536,12 @@ import UniformTypeIdentifiers
         guard let id = commandIds[Self.norm(name)] else { check(false, "no command \(name)"); return }
         var ran = false
         let mark = closeMark()
+        let t0 = Core.nowMs()
         timed("command \(name)") { ran = wc.run(id) }
         if id == Commands.id(SAFEPDF_CMD_CLOSE), ran { settleClose(mark, should: nil) }
         vars["ran"] = ran ? "1" : "0"
         if mustRun { check(ran, "command \(name) did not run (disabled)") } else { say("  ran: \(ran)") }
+        waitWorker(since: t0)
         waitIdle()
     }
 
@@ -522,6 +594,7 @@ import UniformTypeIdentifiers
     /// does: the item, its validation and its action), else the page view's keys (keyDown).
     private func key(_ spec: String) {
         guard let (chars, flags) = keySpec(spec) else { check(false, "bad key \(spec)"); return }
+        let t0 = Core.nowMs()
         if let item = menuItem(chars, flags) {
             let enabled = wc.validateMenuItem(item)
             vars["via"] = "menu:\(item.title)"
@@ -555,6 +628,7 @@ import UniformTypeIdentifiers
             timed("key \(spec)") { canvas.keyDown(with: ev) }
             vars["ran"] = "1"
         }
+        waitWorker(since: t0)
         wc.updateChrome()
         waitIdle()
     }
@@ -1211,6 +1285,8 @@ import UniformTypeIdentifiers
         case "asked": return dialogs.asked.last.map { "\($0.title) [\($0.keys.joined(separator: " "))] \($0.message)" } ?? ""
         case "asked-count": return String(dialogs.asked.count)
         case "maxblock": return String(format: "%.0f", maxBlockMs)
+        case "busy": return wc.busy ? "1" : "0" // task 13.49: an open or save in flight
+        case "opening": return wc.opening?.lastPathComponent ?? ""
         case "policy": return NSApp.activationPolicy() == .prohibited ? "prohibited" : "other"
         case "visible-windows": return String(NSApp.windows.filter(\.isVisible).count)
         case "cursor": return String(pages.text.cursor)

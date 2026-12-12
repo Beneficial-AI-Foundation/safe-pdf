@@ -1,9 +1,11 @@
 # safe-pdf vs. DARPA SafeDocs — the guarantees, side by side
 
-What each effort guarantees, and on what evidence. safe-pdf status as of 2026-11-23
-(milestones M0–M8 met their exit criteria in [progress.md](../progress.md); M9's
-Acrobat/Okular clause is open). Revised 2026-11-30: the rows on writes (annotations are
-saved into the PDF), broken-file repair (C4) and rendering faithfulness (M7).
+What each effort guarantees, and on what evidence. safe-pdf status as of 2026-12-05
+(milestones M0–M12 met their exit criteria in [progress.md](../progress.md); Phase 13 is in
+progress). Revised 2026-11-30: the rows on writes (annotations are saved into the PDF),
+broken-file repair (C4) and rendering faithfulness (M7). Revised 2026-12-05 (task 13.21): the
+memory-safety row says what is proven, what CI enforces and what is only exercised
+([safety.md](safety.md) §2.2).
 [Plan.md](../Plan.md) §2 already credits SafeDocs for the subset-first strategy and the
 format-description starting point; this compares the *guarantees*.
 
@@ -32,12 +34,12 @@ Legend: ✓ held today (with the evidence named) · ◐ partial / in progress ·
 
 | Guarantee | SafeDocs | safe-pdf | safe-pdf evidence today |
 |---|---|---|---|
-| Memory safety | ✓-by-construction: generated code in memory-safe style; trusts the DaeDaLus compiler + host-language runtime; no machine-checked proof | Machine-checked by Lean's type system; no `unsafe`, no FFI, no `partial`, no panics in the core | ✓ CI hygiene guard + `#print axioms` audit (only `propext`/`Classical.choice`/`Quot.sound`) |
+| Memory safety | ✓-by-construction: generated code in memory-safe style; trusts the DaeDaLus compiler + host-language runtime; no machine-checked proof | Lean's safe fragment with proof-carrying indexing; premises enforced by CI on the built environment (no `unsafe`, `partial`, `@[extern]`, `@[implemented_by]` or extra axiom in the strict modules); the Lean→C toolchain exercised by an assertions build, our C by sanitizers; trusts the Lean compiler and runtime | ✓ environment scan of every definition and theorem of the strict modules and `#print axioms` audit (only `propext`/`Classical.choice`/`Quot.sound`), guard tested on planted violations; assertions build and sanitizer jobs in CI |
 | Termination on **arbitrary** input | — (the xref/object-stream driver around the generated parsers is hand-written; the language's semantics are paper semantics) | Machine-checked: every core function total; xref `/Prev` chains, object streams, page tree, form recursion all carry proven measures | ✓ `Spec.XrefTerm.loadChain_terminates` (no fuel), `openFile_cycle`; Bogk-style cyclic files rejected in < 0.01 ms (M2) — first machine-checked proof that PDF xref resolution terminates |
-| Resource bounds (decompression bombs, DoS) | — | Proven output and work bounds; document-wide decode budget; exceeding a limit returns `Error.limitExceeded` | ✓ `decodeStream_size_le`, `flateDecodeW_steps_le`, `lzwDecode_size_le`, `loadChainB_cost`; 37-bomb suite, all rejected within limits (M3) |
+| Resource bounds (decompression bombs, DoS) | — | Proven on modelled steps and bytes: output and work bounds, a decode budget per call, a render work allowance; exceeding a limit returns `Error.limitExceeded`; wall-clock time measured (scaling suite, adversarial time budgets, long-input fuzzing) and contained by the worker's deadline | ✓ `decodeStream_size_le`, `flateDecodeW_steps_le`, `lzwDecode_size_le`, `loadChainB_cost`; 37-bomb suite, all rejected within limits (M3) |
 | Unambiguous interpretation | Addressed at the *format* level: deterministic spec language, Arlington model, safe-subset definition | Proven at the *file* level: one winner per object id across incremental updates, newest-revision-wins | ✓ `Spec/Unambiguous.lean` (tasks 2.5, 2.12) |
 | Spec ↔ implementation | Parser *generated from* the spec; the generator is trusted, not verified | Denotational spec and efficient implementation are separate artifacts with machine-checked equivalence per layer (C5) | ✓ lexer + objects (`LexEquiv`, `ObjEquiv`, round-trip `parse (print o) = o`, M1); interpreter (`step_iff_exec`, `steps_iff_runOps`, M5) |
-| Functional correctness evidence | Empirical: red team found zero defects (only PDF parser so) | Theorems plus fuzzing plus differential testing | ✓ objects 71,854/71,854 agree with qpdf; page count/boxes 2,450/2,450 pages agree (M4); text similarity 0.974 vs MuPDF (M6 target 0.98, open) |
+| Functional correctness evidence | Empirical: red team found zero defects (only PDF parser so) | Theorems plus fuzzing plus differential testing | ✓ objects 71,854/71,854 agree with qpdf; page count/boxes 2,450/2,450 pages agree (M4); text similarity 0.9949 vs MuPDF (M6 met) |
 | No ambient authority / conservative writes | — (ordinary programs in a host language) | The core's type contains no `IO`: cannot touch network, filesystem, processes. The only write is an explicit save of the user's annotations: the core writer emits `bytes ++ update` (an incremental update), saved to a new file or over the opened one after the user confirms; the original bytes are never rewritten (XFDF is import/export only) | ✓ compiler-checked (S4); C7 proven per writer rule (`c7`, `c7Value'`, `c7Update`), result strictly re-parsed before writing (S8) |
 | Failure behavior | Parse errors reported | Structured `Error` values, page-local failure, `repaired := true` flag, proven structured cycle errors | ✓ S7; `Error.cycle` theorems (2.13) |
 | Broken-file repair | — | Lenient path proven total and bounded; a successful strict parse always wins; C4 as first sketched is false (`Tests/golden/xref/repair-diff.pdf`), so agreement with the strict parser is proven under explicit hypotheses | ✓ totality + bounds (2.6); C4 with hypotheses (`Spec/RepairAgree*.lean`) |

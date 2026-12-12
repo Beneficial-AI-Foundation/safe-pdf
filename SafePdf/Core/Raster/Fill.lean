@@ -40,7 +40,7 @@ curves).
    (`fillEdgesCountedSpec`, section 5); the filler in use (`fillEdgesCounted`, section 6, tasks
    7.2f/7.2j) computes the same bytes either from all crossings bucketed by sample row (small
    masks: glyphs) or with 64-bit active edges whose crossing order is carried across sample
-   rows (insertion sort, `mergeSort` fallback), with one reused `UInt32` accumulator; cubics
+   rows (insertion sort, radix-sort fallback), with one reused `UInt32` accumulator; cubics
    are flattened by exact forward differences (`cubicFD_eq`), and `ofContentPath` maps points
    with 64-bit integers when the matrix allows (`IAff`); the fillers and the point mapping are
    tested byte-for-byte against their references (suite `raster-fill-spec`).
@@ -64,12 +64,22 @@ curves).
   per row; every active-edge list has at most `E` edges, `rowLoop_inv`) is
   `≤ h · (S · E + w + 1)`, with `h`, `w` the mask height and width (at most the clip window's).
   The per-sample-row ordering of the crossings (≤ `E` elements; reference: `mergeSort`; fast
-  filler: insertion sort with a swap budget `8·E + 64`, then `mergeSort`, or for the bucketed
-  path an insertion sort of at most 64 crossings) is `O(E log E)` by its algorithm; that factor
+  filler: insertion sort with a swap budget `2·E + 64`, then a stable radix sort, `O(E)` per
+  sample row (task 13.36), or for the bucketed path an insertion sort of at most 64 crossings)
   is not part of the counted steps. The fast filler proves the same bound (`rowLoopF_inv`,
   `fillRows_spec`), and its counted steps equal the reference's (tested).
+* **Work allowance** (task 13.36): `fillEdgesCountedR room` computes the fast filler's counted
+  steps in one `O(E)` pass (`fastSteps`) and skips the rasterization (all-zero mask, same
+  count) when they exceed `room`; `fillEdgesCountedR_steps_le` is the bound above,
+  `fillEdgesCountedR_eq` says it is `fillEdgesCounted` whenever `room` covers that bound.
+  The page renderer passes what is left of its allowance (`Clip.renderItem`, `Clip.clipMaskK`).
 * **Forward differences** (`cubicFD_eq`, from `bezNum_d3`, `bezNum_fd0`): the flattener's
   vertices, computed by additions only, are exactly those of `cubicLoop` (`bezAt`).
+* **64-bit paths without big integers** (task 13.19): `@[csimp]` lemmas make the compiler run
+  `toSub`, `bezAt`, `cubicFD` and `IAff.ofAff?` as `toSubW`, `bezAtW`, `cubicFDW` (wrapping
+  `Int64` forward differences, exact by `bezNum_bound`) and `IAff.ofAffW?` (lcm through the
+  64-bit `gcdW`), each equal to the exact definition (`toSub_eq_toSubW`, `bezAt_eq_bezAtW`,
+  `cubicFD_eq_cubicFDW`, `ofAff?_eq_ofAffW?`; `Spec/FixedFast.lean`).
 * **Buffer shape**: `fillEdges_size` — the coverage buffer has exactly `w · h` bytes; every
   write is a `ByteArray.push` or a bounds-checked `Array.modify` (no `!` indexing).
 
@@ -261,6 +271,84 @@ theorem roundDivI_err (a d : Int) (hd : 0 < d) :
   have : 2 * d * q = 2 * (q * d) := by grind
   constructor <;> omega
 
+/-! ### 64-bit kernels (task 13.19)
+
+`roundDivW` is `roundDivI` in `Int64` (`roundDivW_toInt`, for `|a|, d ≤ 2⁶⁰`); `bezNumW` is
+`bezNum` with wrapping arithmetic, which is `Int64.ofInt` of the exact value (`bezNumW_ofInt`:
+`Int64.ofInt` is a ring homomorphism), hence exact whenever the exact value is in range:
+`bezNum_bound` bounds it by `n³ · M` for `k ≤ n` and control values within `±M`. The fast
+definitions `toSubW`, `bezAtW` and `cubicFDW` below use them under a range guard, with the
+exact definition as the fallback, and `@[csimp]` lemmas make the compiler use them. -/
+
+/-- `roundDivI a d` in 64 bits (`roundDivW_toInt`). -/
+@[inline] def roundDivW (a d : Int64) : Int64 := Content.fdivW (2 * a + d) (2 * d)
+
+/-- `roundDivW` is `roundDivI` for `|a| ≤ 2⁶⁰` and `0 < d ≤ 2⁶⁰`. -/
+theorem roundDivW_toInt (a d : Int64) (ha : a.toInt.natAbs ≤ 2 ^ 60) (hd : 0 < d.toInt)
+    (hd2 : d.toInt ≤ 2 ^ 60) : (roundDivW a d).toInt = roundDivI a.toInt d.toInt := by
+  have b1 : -2 ^ 63 ≤ 2 * a.toInt ∧ 2 * a.toInt < 2 ^ 63 := by omega
+  have b2 : -2 ^ 63 < 2 * a.toInt + d.toInt ∧ 2 * a.toInt + d.toInt < 2 ^ 63 := by omega
+  have b3 : -2 ^ 63 ≤ 2 * d.toInt ∧ 2 * d.toInt < 2 ^ 63 := by omega
+  have b4 : 0 < 2 * d.toInt := by omega
+  have t2 : (2 : Int64).toInt = 2 := by decide
+  have e1 : (2 * a).toInt = 2 * a.toInt := by
+    rw [Int64.toInt_mul, t2]; exact Content.bmod64 b1.1 b1.2
+  have e2 : (2 * a + d).toInt = 2 * a.toInt + d.toInt := by
+    rw [Int64.toInt_add, e1]; exact Content.bmod64 (Int.le_of_lt b2.1) b2.2
+  have e3 : (2 * d).toInt = 2 * d.toInt := by
+    rw [Int64.toInt_mul, t2]; exact Content.bmod64 b3.1 b3.2
+  unfold roundDivW roundDivI
+  rw [Content.fdivW_toInt _ _ (by rw [e3]; exact b4) (by rw [e2]; exact b2.1), e2, e3]
+
+/-- `bezNum` with wrapping 64-bit arithmetic. -/
+@[inline] def bezNumW (n k p0 p1 p2 p3 : Int64) : Int64 :=
+  let j := n - k
+  j * j * j * p0 + 3 * j * j * k * p1 + 3 * j * k * k * p2 + k * k * k * p3
+
+/-- `bezNumW` is `Int64.ofInt` of `bezNum` (both sides wrap modulo `2⁶⁴`). -/
+theorem bezNumW_ofInt (n k : Nat) (p0 p1 p2 p3 : Int) :
+    bezNumW (Int64.ofInt n) (Int64.ofInt k) (Int64.ofInt p0) (Int64.ofInt p1) (Int64.ofInt p2)
+      (Int64.ofInt p3) = Int64.ofInt (bezNum n k p0 p1 p2 p3) := by
+  simp only [bezNumW, bezNum, Int64.ofInt_add, Int64.ofInt_mul, Int64.ofInt_sub]
+  rfl
+
+/-- `c · p` lies within `±c · M` for `c ≥ 0` and `|p| ≤ M`. -/
+theorem mul_within {c p M : Int} (hc : 0 ≤ c) (h1 : -M ≤ p) (h2 : p ≤ M) :
+    -(c * M) ≤ c * p ∧ c * p ≤ c * M := by
+  refine ⟨?_, Int.mul_le_mul_of_nonneg_left h2 hc⟩
+  have := Int.mul_le_mul_of_nonneg_left h1 hc
+  rw [Int.mul_neg] at this; exact this
+
+/-- **Range of the subdivision numerators**: for `k ≤ n` and control values within `±M`,
+`|bezNum n k p₀ p₁ p₂ p₃| ≤ n³ · M` (the Bernstein weights are non-negative and sum to `n³`). -/
+theorem bezNum_bound (n k : Nat) (hk : k ≤ n) (M p0 p1 p2 p3 : Int)
+    (h0 : p0.natAbs ≤ M.toNat) (h1 : p1.natAbs ≤ M.toNat) (h2 : p2.natAbs ≤ M.toNat)
+    (h3 : p3.natAbs ≤ M.toNat) (hM : 0 ≤ M) :
+    -((n : Int) * n * n * M) ≤ bezNum n k p0 p1 p2 p3 ∧
+      bezNum n k p0 p1 p2 p3 ≤ (n : Int) * n * n * M := by
+  have hj : (0 : Int) ≤ (n : Int) - k := by omega
+  generalize hJ : (n : Int) - k = j at hj
+  have hK : (0 : Int) ≤ k := Int.natCast_nonneg k
+  have hn : (n : Int) = j + k := by omega
+  have c0 : 0 ≤ j * j * j := Int.mul_nonneg (Int.mul_nonneg hj hj) hj
+  have c1 : 0 ≤ 3 * j * j * (k : Int) :=
+    Int.mul_nonneg (Int.mul_nonneg (Int.mul_nonneg (by decide) hj) hj) hK
+  have c2 : 0 ≤ 3 * j * (k : Int) * k :=
+    Int.mul_nonneg (Int.mul_nonneg (Int.mul_nonneg (by decide) hj) hK) hK
+  have c3 : 0 ≤ (k : Int) * k * k := Int.mul_nonneg (Int.mul_nonneg hK hK) hK
+  have w0 := mul_within (p := p0) (M := M) c0 (by omega) (by omega)
+  have w1 := mul_within (p := p1) (M := M) c1 (by omega) (by omega)
+  have w2 := mul_within (p := p2) (M := M) c2 (by omega) (by omega)
+  have w3 := mul_within (p := p3) (M := M) c3 (by omega) (by omega)
+  have hsum : (n : Int) * n * n * M =
+      j * j * j * M + 3 * j * j * k * M + 3 * j * k * k * M + k * k * k * M := by
+    rw [hn]; grind
+  have hb : bezNum n k p0 p1 p2 p3 =
+      j * j * j * p0 + 3 * j * j * k * p1 + 3 * j * k * k * p2 + k * k * k * p3 := by
+    unfold bezNum; rw [hJ]
+  rw [hb, hsum]
+  omega
+
 /-! ## 3. Device paths in subpixel fixed point -/
 
 /-- Subpixel units per pixel (8 fractional bits). -/
@@ -295,6 +383,32 @@ def clampCoord (v : Int) (lim : Int := (Limits.default.coordLimit : Int)) : Int 
 
 /-- A rational pixel coordinate in subpixel units, rounded to nearest (halves up). -/
 def toSub (q : Rat) : Int := roundDivI (q.num * subUnit) (q.den : Int)
+
+/-- `toSub` in 64 bits when the numerator and the denominator are unboxed (`fits31`), else
+`toSub` (`toSub_eq_toSubW`, task 13.19). -/
+def toSubW (q : Rat) : Int :=
+  if Content.fits31 q.num && q.den ≤ 2147483647 then
+    (roundDivW (q.num.toInt64 * 256) (q.den : Int).toInt64).toInt
+  else toSub q
+
+/-- **The compiler runs `toSub` as `toSubW`**: they are equal. -/
+@[csimp] theorem toSub_eq_toSubW : @toSub = @toSubW := by
+  funext q
+  unfold toSubW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq, Content.fits31_iff] at h
+    have hp := q.den_pos
+    have hn := Content.toInt64_toInt (v := q.num) (by omega) (by omega)
+    have hd := Content.toInt64_toInt (v := (q.den : Int)) (by omega) (by omega)
+    have b1 : -2 ^ 63 ≤ q.num * 256 ∧ q.num * 256 < 2 ^ 63 := by omega
+    have hm : (q.num.toInt64 * 256).toInt = q.num * 256 := by
+      rw [Int64.toInt_mul, hn, show (256 : Int64).toInt = 256 by decide]
+      exact Content.bmod64 b1.1 b1.2
+    have r := roundDivW_toInt (q.num.toInt64 * 256) (q.den : Int).toInt64
+      (by rw [hm]; omega) (by rw [hd]; omega) (by rw [hd]; omega)
+    rw [r, hm, hd]; rfl
+  · rfl
 
 /-- A device point (pixels, exact) in subpixel units clamped to `±lim`. -/
 def FPt.ofPt (p : Pt) (lim : Int := (Limits.default.coordLimit : Int)) : FPt :=
@@ -382,13 +496,35 @@ structure Config where
   maxPageSide : Nat := Limits.default.maxPageSide
   /-- `Limits.clipCacheSize`: cached clip masks per page. -/
   clipCacheSize : Nat := Limits.default.clipCacheSize
+  /-- `Limits.renderStepFactor`: render work allowance per page pixel (task 13.4b). -/
+  renderStepFactor : Nat := Limits.default.renderStepFactor
+  /-- `Limits.renderStepFloor`: floor of the render work allowance (task 13.4b). -/
+  renderStepFloor : Nat := Limits.default.renderStepFloor
+  /-- **Page box** of the buffer (task 16.9b, issue #38): `none` when the buffer is the whole
+  page (and for every buffer of its own: tiling cells, Type 3 glyphs); `some P` when the buffer
+  is a window of a larger page render, `P` the page's pixel box `[0, W) × [0, H)` in the
+  buffer's coordinates (`⟨−x, −y, W − x, H − y⟩` for the window whose top-left corner is page
+  pixel `(x, y)`). The painters whose output depends on where their painted rectangle starts
+  (images, axial and radial shadings, tiling-pattern instance origins) then start from the
+  rectangle the whole page would paint, so a window is the same crop of the whole render. -/
+  page : Option IRect := none
   deriving Repr, Inhabited
 
 /-- The raster configuration with the caps of `l` (tolerance and sampling from `base`). -/
 def Config.ofLimits (l : Limits) (base : Config := {}) : Config :=
   { base with curveSegCap := l.curveSegCap, coordLimit := l.coordLimit,
               arcSegCap := l.arcSegCap, maxDashSteps := l.maxDashSteps,
-              maxPageSide := l.maxPageSide, clipCacheSize := l.clipCacheSize }
+              maxPageSide := l.maxPageSide, clipCacheSize := l.clipCacheSize,
+              renderStepFactor := l.renderStepFactor, renderStepFloor := l.renderStepFloor }
+
+/-- The render work allowance in counted steps of a `W × H` pixel page (task 13.4b), as
+`Limits.renderAllowance`: `max renderStepFloor (renderStepFactor · W · H)`. -/
+def Config.renderAllowance (cfg : Config) (W H : Nat) : Nat :=
+  max cfg.renderStepFloor (cfg.renderStepFactor * (W * H))
+
+/-- `Config.ofLimits` computes the allowance of `Limits.renderAllowance`. -/
+theorem Config.ofLimits_renderAllowance (l : Limits) (base : Config) (W H : Nat) :
+    (Config.ofLimits l base).renderAllowance W H = l.renderAllowance W H := rfl
 
 /-- The effective chord cap per cubic: `max 1 curveSegCap`. -/
 def Config.segCap (cfg : Config) : Nat := max 1 cfg.curveSegCap
@@ -448,6 +584,76 @@ def IAff.ofAff? (m : Aff) : Option IAff :=
       (f * 1000000).toInt64, ((dm : Int) * 1000000).toInt64⟩
   else none
 
+/-- `Nat.gcd` by Euclid's algorithm on `UInt64` with fuel; `0` when the fuel runs out
+(`gcdW_eq`; 96 steps suffice for 64-bit inputs). Task 13.19: `lean_nat_gcd` goes through GMP
+even for small arguments. -/
+def gcdW : Nat → UInt64 → UInt64 → UInt64
+  | 0, _, _ => 0
+  | f + 1, a, b => if b = 0 then a else gcdW f b (a % b)
+
+/-- `gcdW` computes `Nat.gcd` whenever it returns a non-zero value. -/
+theorem gcdW_eq : ∀ (f : Nat) (a b : UInt64), gcdW f a b ≠ 0 →
+    (gcdW f a b).toNat = Nat.gcd a.toNat b.toNat
+  | 0, _, _, h => absurd rfl h
+  | f + 1, a, b, h => by
+    simp only [gcdW] at h ⊢
+    split
+    · next hb => subst hb; simp
+    · next hb =>
+      simp only [hb, ↓reduceIte] at h
+      rw [gcdW_eq f b (a % b) h, UInt64.toNat_mod, Nat.gcd_comm a.toNat b.toNat,
+        Nat.gcd_rec b.toNat a.toNat, Nat.gcd_comm]
+
+/-- `Nat.lcm a b`, with the gcd in 64 bits when `a, b < 2³²` (`lcmW_eq`). -/
+def lcmW (a b : Nat) : Nat :=
+  if a ≤ 4294967295 && b ≤ 4294967295 then
+    let g := gcdW 96 a.toUInt64 b.toUInt64
+    if g = 0 then Nat.lcm a b else a * (b / g.toNat)
+  else Nat.lcm a b
+
+/-- `lcmW` is `Nat.lcm`. -/
+theorem lcmW_eq (a b : Nat) : lcmW a b = Nat.lcm a b := by
+  unfold lcmW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only
+    split
+    · rfl
+    · next hg =>
+      have ha : a.toUInt64.toNat = a := by simp; omega
+      have hb : b.toUInt64.toNat = b := by simp; omega
+      rw [gcdW_eq 96 _ _ hg, ha, hb, Nat.lcm, Nat.mul_div_assoc _ (Nat.gcd_dvd_right a b)]
+  · rfl
+
+/-- `(e · 10⁶).toInt64` is `e.toInt64 · 10⁶` (both wrap modulo `2⁶⁴`). -/
+theorem toInt64_mul_scale (e : Int) : (e * 1000000).toInt64 = e.toInt64 * 1000000 := by
+  show Int64.ofInt _ = Int64.ofInt _ * _
+  rw [Int64.ofInt_mul]; rfl
+
+/-- `IAff.ofAff?` without big-number work (task 13.19): the lcm through `lcmW`, the scaled
+translations and the denominator multiplied by `10⁶` in 64 bits (`ofAff?_eq_ofAffW?`). -/
+def IAff.ofAffW? (m : Aff) : Option IAff :=
+  let dm : Nat := lcmW m.a.den (lcmW m.b.den (lcmW m.c.den (lcmW m.d.den
+    (lcmW m.e.den m.f.den))))
+  let sc := fun (q : Rat) => q.num * ((dm / q.den : Nat) : Int)
+  let a := sc m.a
+  let b := sc m.b
+  let c := sc m.c
+  let d := sc m.d
+  let e := sc m.e
+  let f := sc m.f
+  if 0 < dm && dm ≤ 1048576 && absLe a 1048576 && absLe b 1048576 && absLe c 1048576 &&
+      absLe d 1048576 && absLe e 1073741824 && absLe f 1073741824 then
+    some ⟨a.toInt64, b.toInt64, c.toInt64, d.toInt64, e.toInt64 * 1000000,
+      f.toInt64 * 1000000, (dm : Int).toInt64 * 1000000⟩
+  else none
+
+/-- **The compiler runs `IAff.ofAff?` as `IAff.ofAffW?`**: they are equal. -/
+@[csimp] theorem ofAff?_eq_ofAffW? : @IAff.ofAff? = @IAff.ofAffW? := by
+  funext m
+  simp only [IAff.ofAff?, IAff.ofAffW?, lcmW_eq, toInt64_mul_scale]
+
 /-- `toSub (N / D)` for `D > 0`: `round(256·N / D)`, halves up, computed as
 `256·⌊N/D⌋ + ⌊(512·r + D) / (2·D)⌋` with `r = N mod D` (no overflow for `|N| < 2⁶²`,
 `D ≤ 2⁴⁰`). -/
@@ -456,6 +662,11 @@ def IAff.ofAff? (m : Aff) : Option IAff :=
   let r := n - q * den
   256 * q + (512 * r + den) / (2 * den)
 
+/-- `2³⁶`, the bound on raw point coordinates of the 64-bit path of `FPt.ofPoint`. Out of line
+(`noinline`): a literal of `2³²` or more in a function body is parsed from its decimal string
+through GMP on every call (`scripts/check-codegen.sh`, task 13.18). -/
+@[noinline] def ptCap36 : Nat := 68719476736
+
 /-- A page point through `m` in subpixel units clamped to `±lim`: the 64-bit path when `im`
 is available and `|X|, |Y| ≤ 2³⁶` (then `|N| ≤ 2⁵⁸`), else the exact `Rat` path
 (`FPt.ofPt`). Both compute `toSub` of the same rational, so they agree (tested,
@@ -463,7 +674,7 @@ suite `raster-fill-spec`). -/
 def FPt.ofPoint (lim : Int) (m : Aff) (im : Option IAff) (p : Content.Point) : FPt :=
   match im with
   | some i =>
-    if absLe p.x.raw 68719476736 && absLe p.y.raw 68719476736 then
+    if absLe p.x.raw ptCap36 && absLe p.y.raw ptCap36 then
       let X := p.x.raw.toInt64
       let Y := p.y.raw.toInt64
       ⟨clampCoord (IAff.sub (i.a * X + i.c * Y + i.e) i.den).toInt lim,
@@ -551,6 +762,76 @@ def flatness (p0 p1 p2 p3 : FPt) : Nat :=
 def bezAt (n k : Nat) (p0 p1 p2 p3 : FPt) : FPt :=
   let d : Int := (n : Int) * n * n
   ⟨roundDivI (bezNum n k p0.x p1.x p2.x p3.x) d, roundDivI (bezNum n k p0.y p1.y p2.y p3.y) d⟩
+
+/-- `|v| ≤ 2³⁰`, the range of the 64-bit Bézier kernels (`coordLimit` by default). -/
+@[inline] def fits30 (v : Int) : Bool := absLe v 1073741824
+
+/-- The guard of the 64-bit Bézier kernels: `0 < n ≤ 512` (so `n³ ≤ 2²⁷`) and every control
+coordinate within `±2³⁰`; then every subdivision numerator `bezNum n k` with `k ≤ n` is within
+`±2⁵⁷` (`bezNum_bound`). -/
+@[inline] def bezOk (n : Nat) (p0 p1 p2 p3 : FPt) : Bool :=
+  0 < n && n ≤ 512 && fits30 p0.x && fits30 p1.x && fits30 p2.x && fits30 p3.x &&
+    fits30 p0.y && fits30 p1.y && fits30 p2.y && fits30 p3.y
+
+/-- One rounded subdivision coordinate in 64 bits: `roundDivI (bezNum n k …) n³`. -/
+@[inline] def bezCoordW (N K D : Int64) (a b c d : Int) : Int :=
+  (roundDivW (bezNumW N K a.toInt64 b.toInt64 c.toInt64 d.toInt64) D).toInt
+
+/-- Under `bezOk`, `n ≤ 512` and `k ≤ n`, the 64-bit coordinate is exact. -/
+theorem bezCoordW_eq (n k : Nat) (hn0 : 0 < n) (hn : n ≤ 512) (hk : k ≤ n) (a b c d : Int)
+    (ha : a.natAbs ≤ 1073741824) (hb : b.natAbs ≤ 1073741824) (hc : c.natAbs ≤ 1073741824)
+    (hd : d.natAbs ≤ 1073741824) :
+    bezCoordW (n : Int).toInt64 (k : Int).toInt64 ((n : Int) * n * n).toInt64 a b c d =
+      roundDivI (bezNum n k a b c d) ((n : Int) * n * n) := by
+  have hB := bezNum_bound n k hk 1073741824 a b c d ha hb hc hd (by decide)
+  have hn3 : (n : Int) * n * n ≤ 134217728 := by
+    have h1 : (n : Int) ≤ 512 := by omega
+    have h0 : (0 : Int) ≤ n := by omega
+    have := Int.mul_le_mul (Int.mul_le_mul h1 h1 h0 (by decide)) h1 h0 (by decide)
+    exact this
+  have hn3p : 0 < (n : Int) * n * n := by
+    have h0 : (0 : Int) < n := by omega
+    exact Int.mul_pos (Int.mul_pos h0 h0) h0
+  have hM : (n : Int) * n * n * 1073741824 ≤ 144115188075855872 := by omega
+  have hD : ((n : Int) * n * n).toInt64.toInt = (n : Int) * n * n :=
+    Content.toInt64_toInt (by omega) (by omega)
+  have hN : bezNumW (n : Int).toInt64 (k : Int).toInt64 a.toInt64 b.toInt64 c.toInt64 d.toInt64 =
+      Int64.ofInt (bezNum n k a b c d) := bezNumW_ofInt n k a b c d
+  have hV : (Int64.ofInt (bezNum n k a b c d)).toInt = bezNum n k a b c d := by
+    rw [Int64.toInt_ofInt]; exact Content.bmod64 (by omega) (by omega)
+  unfold bezCoordW
+  rw [hN, roundDivW_toInt _ _ (by rw [hV]; omega) (by rw [hD]; exact hn3p) (by rw [hD]; omega),
+    hV, hD]
+
+/-- `bezAt` in 64 bits under `bezOk` and `k ≤ n`, else `bezAt` (`bezAt_eq_bezAtW`). -/
+def bezAtW (n k : Nat) (p0 p1 p2 p3 : FPt) : FPt :=
+  if bezOk n p0 p1 p2 p3 && k ≤ n then
+    let N : Int64 := (n : Int).toInt64
+    let K : Int64 := (k : Int).toInt64
+    let D : Int64 := ((n : Int) * n * n).toInt64
+    ⟨bezCoordW N K D p0.x p1.x p2.x p3.x, bezCoordW N K D p0.y p1.y p2.y p3.y⟩
+  else bezAt n k p0 p1 p2 p3
+
+/-- `bezOk` unpacked. -/
+theorem bezOk_iff {n : Nat} {p0 p1 p2 p3 : FPt} : bezOk n p0 p1 p2 p3 = true ↔
+    0 < n ∧ n ≤ 512 ∧ p0.x.natAbs ≤ 1073741824 ∧ p1.x.natAbs ≤ 1073741824 ∧
+      p2.x.natAbs ≤ 1073741824 ∧ p3.x.natAbs ≤ 1073741824 ∧ p0.y.natAbs ≤ 1073741824 ∧
+      p1.y.natAbs ≤ 1073741824 ∧ p2.y.natAbs ≤ 1073741824 ∧ p3.y.natAbs ≤ 1073741824 := by
+  simp only [bezOk, fits30, absLe, Bool.and_eq_true, decide_eq_true_eq, and_assoc]
+
+/-- **The compiler runs `bezAt` as `bezAtW`** (also inside the stroker): they are equal. -/
+@[csimp] theorem bezAt_eq_bezAtW : @bezAt = @bezAtW := by
+  funext n k p0 p1 p2 p3
+  unfold bezAtW
+  split
+  · next h =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨h, hk⟩ := h
+    obtain ⟨hn0, hn, a0, a1, a2, a3, b0, b1, b2, b3⟩ := bezOk_iff.mp h
+    simp only
+    rw [bezCoordW_eq n k hn0 hn hk _ _ _ _ a0 a1 a2 a3, bezCoordW_eq n k hn0 hn hk _ _ _ _ b0 b1 b2 b3]
+    rfl
+  · rfl
 
 /-- Emit the chords `B((k−1)/n) → B(k/n)` for the remaining `fuel` steps; the last point is
 `p3` exactly. -/
@@ -663,6 +944,134 @@ theorem cubicFD_eq (n : Nat) (p0 p1 p2 p3 : FPt) (es : Array Edge) :
   have hy := bezNum_fd0 n p0.y p1.y p2.y p3.y
   refine cubicLoopFD_eq n p0 p1 p2 p3 n 0 p0 es _ _ _ _ _ _ ?_ ?_ ?_ ?_ ?_ ?_ <;>
     (try simp only [Nat.zero_add]) <;> omega
+
+/-- `cubicLoopFD` with the forward differences in wrapping 64-bit arithmetic (task 13.19);
+exact under `bezOk` (`cubicLoopFDW_eq`): the differences are `Int64.ofInt` of the exact ones,
+and each rounded vertex numerator `bezNum n k` (`k ≤ n`) is in range. -/
+def cubicLoopFDW (n : Nat) (p3 : FPt) (d : Int64) :
+    (fuel k : Nat) → FPt → (fx d1x d2x d3x fy d1y d2y d3y : Int64) → Array Edge → Array Edge
+  | 0, _, _, _, _, _, _, _, _, _, _, es => es
+  | fuel + 1, k, prev, fx, d1x, d2x, d3x, fy, d1y, d2y, d3y, es =>
+    let fx := fx + d1x
+    let fy := fy + d1y
+    let q : FPt := if k = n then p3 else ⟨(roundDivW fx d).toInt, (roundDivW fy d).toInt⟩
+    cubicLoopFDW n p3 d fuel (k + 1) q fx (d1x + d2x) (d2x + d3x) d3x fy (d1y + d2y) (d2y + d3y)
+      d3y (pushLine es prev q)
+
+/-- `Int64.ofInt` turns an exact sum into the wrapping one. -/
+theorem ofInt_add_eq {X Y Z : Int} (h : X + Y = Z) :
+    Int64.ofInt X + Int64.ofInt Y = Int64.ofInt Z := by
+  rw [← Int64.ofInt_add, h]
+
+/-- The rounded vertex in 64 bits from the wrapped numerator and `n³` (`bezCoordW_eq`). -/
+theorem roundDivW_bez (n k : Nat) (hn0 : 0 < n) (hn : n ≤ 512) (hk : k ≤ n) (a b c d : Int)
+    (ha : a.natAbs ≤ 1073741824) (hb : b.natAbs ≤ 1073741824) (hc : c.natAbs ≤ 1073741824)
+    (hd : d.natAbs ≤ 1073741824) :
+    (roundDivW (Int64.ofInt (bezNum n k a b c d)) (Int64.ofInt ((n : Int) * n * n))).toInt =
+      roundDivI (bezNum n k a b c d) ((n : Int) * n * n) := by
+  have h := bezCoordW_eq n k hn0 hn hk a b c d ha hb hc hd
+  unfold bezCoordW at h
+  rw [show bezNumW (n : Int).toInt64 (k : Int).toInt64 a.toInt64 b.toInt64 c.toInt64 d.toInt64 =
+      Int64.ofInt (bezNum n k a b c d) from bezNumW_ofInt n k a b c d] at h
+  exact h
+
+/-- **The 64-bit forward differences are exact**: started with `Int64.ofInt` of the differences
+of `bezNum` at `m` (with `m + fuel ≤ n` and `bezOk`), `cubicLoopFDW` emits exactly the edges of
+`cubicLoop` from vertex `m + 1` on. -/
+theorem cubicLoopFDW_eq (n : Nat) (p0 p1 p2 p3 : FPt) (hok : bezOk n p0 p1 p2 p3 = true) :
+    ∀ fuel m prev es (fx d1x d2x fy d1y d2y : Int), m + fuel ≤ n →
+    fx = bezNum n m p0.x p1.x p2.x p3.x →
+    d1x = bezNum n (m + 1) p0.x p1.x p2.x p3.x - bezNum n m p0.x p1.x p2.x p3.x →
+    d2x = bezNum n (m + 2) p0.x p1.x p2.x p3.x - 2 * bezNum n (m + 1) p0.x p1.x p2.x p3.x +
+      bezNum n m p0.x p1.x p2.x p3.x →
+    fy = bezNum n m p0.y p1.y p2.y p3.y →
+    d1y = bezNum n (m + 1) p0.y p1.y p2.y p3.y - bezNum n m p0.y p1.y p2.y p3.y →
+    d2y = bezNum n (m + 2) p0.y p1.y p2.y p3.y - 2 * bezNum n (m + 1) p0.y p1.y p2.y p3.y +
+      bezNum n m p0.y p1.y p2.y p3.y →
+    cubicLoopFDW n p3 (Int64.ofInt ((n : Int) * n * n)) fuel (m + 1) prev (Int64.ofInt fx)
+        (Int64.ofInt d1x) (Int64.ofInt d2x) (Int64.ofInt (6 * (p3.x - p0.x + 3 * (p1.x - p2.x))))
+        (Int64.ofInt fy) (Int64.ofInt d1y) (Int64.ofInt d2y)
+        (Int64.ofInt (6 * (p3.y - p0.y + 3 * (p1.y - p2.y)))) es =
+      cubicLoop n p0 p1 p2 p3 fuel (m + 1) prev es
+  | 0, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ => rfl
+  | fuel + 1, m, prev, es, fx, d1x, d2x, fy, d1y, d2y, hm, hf, h1, h2, hfy, h1y, h2y => by
+    obtain ⟨hn0, hn, a0, a1, a2, a3, b0, b1, b2, b3⟩ := bezOk_iff.mp hok
+    simp only [cubicLoopFDW, cubicLoop]
+    have t3x := bezNum_d3 n m p0.x p1.x p2.x p3.x
+    have t3y := bezNum_d3 n m p0.y p1.y p2.y p3.y
+    have ex : Int64.ofInt fx + Int64.ofInt d1x =
+        Int64.ofInt (bezNum n (m + 1) p0.x p1.x p2.x p3.x) := ofInt_add_eq (by omega)
+    have ey : Int64.ofInt fy + Int64.ofInt d1y =
+        Int64.ofInt (bezNum n (m + 1) p0.y p1.y p2.y p3.y) := ofInt_add_eq (by omega)
+    have hq : (if m + 1 = n then p3 else
+        (⟨(roundDivW (Int64.ofInt fx + Int64.ofInt d1x) (Int64.ofInt ((n : Int) * n * n))).toInt,
+          (roundDivW (Int64.ofInt fy + Int64.ofInt d1y) (Int64.ofInt ((n : Int) * n * n))).toInt⟩ :
+          FPt)) = (if m + 1 = n then p3 else bezAt n (m + 1) p0 p1 p2 p3) := by
+      rw [ex, ey, roundDivW_bez n (m + 1) hn0 hn (by omega) _ _ _ _ a0 a1 a2 a3,
+        roundDivW_bez n (m + 1) hn0 hn (by omega) _ _ _ _ b0 b1 b2 b3]
+      rfl
+    rw [hq, ex, ey,
+      ofInt_add_eq (Z := bezNum n (m + 1 + 1) p0.x p1.x p2.x p3.x -
+        bezNum n (m + 1) p0.x p1.x p2.x p3.x) (by simp only [Nat.add_assoc, Nat.reduceAdd]; omega),
+      ofInt_add_eq (Z := bezNum n (m + 1 + 2) p0.x p1.x p2.x p3.x -
+        2 * bezNum n (m + 1 + 1) p0.x p1.x p2.x p3.x + bezNum n (m + 1) p0.x p1.x p2.x p3.x)
+        (by simp only [Nat.add_assoc, Nat.reduceAdd]; omega),
+      ofInt_add_eq (Z := bezNum n (m + 1 + 1) p0.y p1.y p2.y p3.y -
+        bezNum n (m + 1) p0.y p1.y p2.y p3.y) (by simp only [Nat.add_assoc, Nat.reduceAdd]; omega),
+      ofInt_add_eq (Z := bezNum n (m + 1 + 2) p0.y p1.y p2.y p3.y -
+        2 * bezNum n (m + 1 + 1) p0.y p1.y p2.y p3.y + bezNum n (m + 1) p0.y p1.y p2.y p3.y)
+        (by simp only [Nat.add_assoc, Nat.reduceAdd]; omega)]
+    exact cubicLoopFDW_eq n p0 p1 p2 p3 hok fuel (m + 1) _ _ _ _ _ _ _ _ (by omega) rfl rfl rfl
+      rfl rfl rfl
+
+/-- `cubicFD` in 64-bit arithmetic under `bezOk`, else `cubicFD` (`cubicFD_eq_cubicFDW`). -/
+def cubicFDW (n : Nat) (p0 p1 p2 p3 : FPt) (es : Array Edge) : Array Edge :=
+  if bezOk n p0 p1 p2 p3 then
+    let N : Int64 := (n : Int).toInt64
+    let x0 := p0.x.toInt64
+    let x1 := p1.x.toInt64
+    let x2 := p2.x.toInt64
+    let x3 := p3.x.toInt64
+    let y0 := p0.y.toInt64
+    let y1 := p1.y.toInt64
+    let y2 := p2.y.toInt64
+    let y3 := p3.y.toInt64
+    let ax := x0 - 2 * x1 + x2
+    let cx := x3 - x0 + 3 * (x1 - x2)
+    let ay := y0 - 2 * y1 + y2
+    let cy := y3 - y0 + 3 * (y1 - y2)
+    cubicLoopFDW n p3 (N * N * N) n 1 p0
+      (N * N * N * x0) (3 * (N * N) * (x1 - x0) + 3 * N * ax + cx) (6 * N * ax + 6 * cx) (6 * cx)
+      (N * N * N * y0) (3 * (N * N) * (y1 - y0) + 3 * N * ay + cy) (6 * N * ay + 6 * cy) (6 * cy)
+      es
+  else cubicFD n p0 p1 p2 p3 es
+
+/-- **The compiler runs `cubicFD` as `cubicFDW`**: they are equal. -/
+@[csimp] theorem cubicFD_eq_cubicFDW : @cubicFD = @cubicFDW := by
+  funext n p0 p1 p2 p3 es
+  unfold cubicFDW
+  split
+  · next hok =>
+    rw [cubicFD_eq]
+    have hx := bezNum_fd0 n p0.x p1.x p2.x p3.x
+    have hy := bezNum_fd0 n p0.y p1.y p2.y p3.y
+    have h := cubicLoopFDW_eq n p0 p1 p2 p3 hok n 0 p0 es
+      ((n : Int) * n * n * p0.x)
+      (3 * ((n : Int) * n) * (p1.x - p0.x) + 3 * (n : Int) * (p0.x - 2 * p1.x + p2.x) +
+        (p3.x - p0.x + 3 * (p1.x - p2.x)))
+      (6 * (n : Int) * (p0.x - 2 * p1.x + p2.x) + 6 * (p3.x - p0.x + 3 * (p1.x - p2.x)))
+      ((n : Int) * n * n * p0.y)
+      (3 * ((n : Int) * n) * (p1.y - p0.y) + 3 * (n : Int) * (p0.y - 2 * p1.y + p2.y) +
+        (p3.y - p0.y + 3 * (p1.y - p2.y)))
+      (6 * (n : Int) * (p0.y - 2 * p1.y + p2.y) + 6 * (p3.y - p0.y + 3 * (p1.y - p2.y)))
+      (by omega) (by omega) (by simp only [Nat.zero_add]; omega)
+      (by simp only [Nat.zero_add]; omega) (by omega) (by simp only [Nat.zero_add]; omega)
+      (by simp only [Nat.zero_add]; omega)
+    rw [Nat.zero_add] at h
+    rw [← h]
+    simp only [Int64.ofInt_add, Int64.ofInt_mul, Int64.ofInt_sub]
+    rfl
+  · rfl
 
 /-- Flatten one cubic into at most `cfg.segCap` edges. -/
 def flattenCubic (cfg : Config) (clip : IRect) (es : Array Edge) (p0 p1 p2 p3 : FPt) :
@@ -1047,8 +1456,9 @@ most `2²⁰` crossings and at most 64 per sample row — every glyph, most smal
 * the active edges live in one array (`AEdge`, all fields `Int64`, so no big-integer
   arithmetic: under the fast-path guard `fastOK` every product stays below `2⁶³`) whose order
   is carried from sample row to sample row and repaired by an **insertion sort** (`sortAct`,
-  one tail-recursive loop, linear on the nearly sorted input; a swap budget of `8·n + 64` per
-  sample row falls back to `Array.mergeSort`, so the worst case stays `O(n log n)`); finished
+  one tail-recursive loop, linear on the nearly sorted input; a swap budget of `2·n + 64` per
+  sample row falls back to the stable radix sort `radixAct`, so the worst case is `O(n)`;
+  task 13.36, was `8·n + 64` and `Array.mergeSort`); finished
   edges are dropped in place (`keepLive`);
 * an edge that does not cross the current sample row stays in the array (flag `on` false,
   stale `cx`) and the sweep skips it, so the sweep sees exactly the reference's sorted
@@ -1089,12 +1499,22 @@ def AEdge.ofEdge (e : Edge) : AEdge :=
   ⟨e.x0.toInt64, e.y0.toInt64, e.y1.toInt64, (e.x1 - e.x0).toInt64, (e.y1 - e.y0).toInt64,
     e.wind.toInt64, e.x0.toInt64, false⟩
 
+/-- The crossing of the edge with sample row `ys` when `on` (`Edge.xAt` in 64 bits), else its
+stale `cx`. A separate function, so that `AEdge.atRow` has one constructor site after it
+(task 13.36: with the branches inline the compiler built the edge in each branch and only one of
+them updated it in place). -/
+@[noinline] def AEdge.crossX (ys : Int64) (on : Bool) (e : AEdge) : Int64 :=
+  if on then (if e.dx == 0 then e.x0 else e.x0 + fdiv64 ((ys - e.y0) * e.dx) e.dy) else e.cx
+
 /-- The edge's crossing with sample row `ys` (`Edge.xAt` in 64 bits), if it crosses it (a
-non-crossing edge keeps its stale `cx`, so the sort order stays nearly right). -/
-@[inline] def AEdge.atRow (ys : Int64) (e : AEdge) : AEdge :=
+non-crossing edge keeps its stale `cx`, so the sort order stays nearly right).
+
+Not inlined (task 13.36): inlined into `crossAll`, the compiler tested the edge for sharing
+before `Array.modify` had cleared its slot, so the test always failed and every crossing
+allocated a fresh edge; as a function it receives the edge unshared and updates it in place. -/
+@[noinline] def AEdge.atRow (ys : Int64) (e : AEdge) : AEdge :=
   let on := e.y0 ≤ ys && ys < e.y1
-  let cx := if on then (if e.dx == 0 then e.x0 else e.x0 + fdiv64 ((ys - e.y0) * e.dx) e.dy)
-    else e.cx
+  let cx := AEdge.crossX ys on e
   -- one constructor site, so the compiled code updates the edge in place (task 7.2j)
   { e with cx := cx, on := on }
 
@@ -1108,10 +1528,139 @@ private theorem crossAll_size (ys : Int64) : ∀ fuel i (a : Array AEdge),
   | 0, _, _ => rfl
   | fuel + 1, i, a => by simp only [crossAll]; rw [crossAll_size]; simp
 
+/-! ### Radix fallback for the crossing order (task 13.36)
+
+When the insertion sort's swap budget runs out (many edges crossing each other between two
+sample rows — e.g. a long zig-zag path, whose crossing order changes by `Θ(E²)` swaps per
+sample row) the active edges are ordered by a **stable LSD radix sort** on the crossing `cx`.
+One pass finds the range `[mn, mx]` of the crossings; edge `i` of `n` gets the packed key
+`(cx − mn)·2^ib + i` with `2^ib > n` (a small `Nat`: under the fast-path guard `fastOK`
+crossings lie within `±2³⁰`). The keys start in index order, so stable counting-sort passes
+over the digits of the crossing part only (8-bit digits, 11-bit for `n ≥ 1024`, starting at bit
+`ib`) sort them by crossing and, for equal crossings, by position; then the edges are gathered
+in key order. The number of passes depends on the crossings' span only (two for a page under
+2048 px wide at 11 bits), not on `n`. This is exactly the order of the
+former fallback (`Array.mergeSort` with `≤`, also stable), in `O(n + 2^b)` per pass instead of
+`O(n log n)` with an allocation per merge (the `mergeSort` fallback was 60 % of the wall time
+of a 125,000-segment fill). Checked against `Array.mergeSort` below. -/
+
+/-- Smallest and largest crossing of `a[i …]`, widened from `(mn, mx)`. -/
+def cxRange (a : Array AEdge) : (fuel i : Nat) → Int64 → Int64 → Int64 × Int64
+  | 0, _, mn, mx => (mn, mx)
+  | fuel + 1, i, mn, mx =>
+    if h : i < a.size then cxRange a fuel (i + 1) (min mn a[i].cx) (max mx a[i].cx)
+    else (mn, mx)
+
+/-- Append the packed keys `(cx − mn)·sc + i` of the edges `a[i …]` (`sc = 2^ib`; `cx − mn`
+as an unsigned 64-bit difference, exact for `mn ≤ cx`). A product, not `<<<`: `Nat.shiftLeft`
+goes through GMP even for small values, `Nat.mul` has a fast path. -/
+def rKeys (a : Array AEdge) (mn : Int64) (sc : Nat) : (fuel i : Nat) → Array Nat → Array Nat
+  | 0, _, ks => ks
+  | fuel + 1, i, ks =>
+    if h : i < a.size then
+      rKeys a mn sc fuel (i + 1) (ks.push ((a[i].cx.toUInt64 - mn.toUInt64).toNat * sc + i))
+    else ks
+
+/-- Count the keys `ks[i …]` per digit `(v >>> sh) &&& msk` (`c[d + 1]` counts digit `d`). -/
+def rCount (msk sh : Nat) (ks : Array Nat) : (fuel i : Nat) → Array Nat → Array Nat
+  | 0, _, c => c
+  | fuel + 1, i, c =>
+    if h : i < ks.size then
+      rCount msk sh ks fuel (i + 1) (c.modify (((ks[i] >>> sh) &&& msk) + 1) (· + 1))
+    else c
+
+/-- Running sums `c[i] += c[i − 1]` for `i = i₀ …` (digit starts; `runSums` of the counting
+sort `ySort`, which is defined further down). -/
+def rSums : (fuel i : Nat) → Nat → Array Nat → Array Nat
+  | 0, _, _, c => c
+  | fuel + 1, i, prev, c =>
+    let v := prev + c.getD i 0
+    rSums fuel (i + 1) v (c.setIfInBounds i v)
+
+/-- Place the keys `ks[i …]` at their digit's next free slot (`c[d]`), in order (stable). -/
+def rScatter (msk sh : Nat) (ks : Array Nat) :
+    (fuel i : Nat) → Array Nat → Array Nat → Array Nat
+  | 0, _, _, out => out
+  | fuel + 1, i, c, out =>
+    if h : i < ks.size then
+      let v := ks[i]
+      let d := (v >>> sh) &&& msk
+      let p := c.getD d 0
+      rScatter msk sh ks fuel (i + 1) (c.setIfInBounds d (p + 1)) (out.setIfInBounds p v)
+    else out
+
+/-- One stable counting-sort pass of the keys on the digit `(v >>> sh) &&& msk`
+(`msk = 2^b − 1`). -/
+def rPass (msk sh : Nat) (ks : Array Nat) : Array Nat :=
+  let c := rCount msk sh ks ks.size 0 (Array.replicate (msk + 2) 0)
+  rScatter msk sh ks ks.size 0 (rSums (msk + 2) 0 0 c) (Array.replicate ks.size 0)
+
+/-- The passes for the digits at `sh, sh + b, …` while the largest key `vmax` has bits at or
+above `sh`. -/
+def rPasses (b msk vmax : Nat) : (fuel sh : Nat) → Array Nat → Array Nat
+  | 0, _, ks => ks
+  | fuel + 1, sh, ks =>
+    if vmax >>> sh == 0 then ks else rPasses b msk vmax fuel (sh + b) (rPass msk sh ks)
+
+/-- Gather the edges in key order: slot `i` gets `a[ks[i] &&& im]` (`im = 2^ib − 1`). -/
+def rGather (a : Array AEdge) (im : Nat) (ks : Array Nat) :
+    (fuel i : Nat) → Array AEdge → Array AEdge
+  | 0, _, out => out
+  | fuel + 1, i, out =>
+    if h : i < ks.size then
+      rGather a im ks fuel (i + 1) (out.setIfInBounds i (a.getD (ks[i] &&& im) default))
+    else out
+
+private theorem rGather_size (a : Array AEdge) (im : Nat) (ks : Array Nat) :
+    ∀ fuel i (out : Array AEdge), (rGather a im ks fuel i out).size = out.size
+  | 0, _, _ => rfl
+  | fuel + 1, i, out => by
+    simp only [rGather]
+    split
+    · rw [rGather_size]; simp
+    · rfl
+
+/-- **Stable radix sort of the active edges by crossing** (task 13.36; see above). -/
+def radixAct (a : Array AEdge) : Array AEdge :=
+  match a[0]? with
+  | none => a
+  | some e =>
+    let n := a.size
+    let r := cxRange a n 0 e.cx e.cx
+    let mn := r.1
+    let ib := Nat.log2 n + 1
+    let sc := 2 ^ ib
+    let vmax := (r.2.toUInt64 - mn.toUInt64).toNat * sc
+    let b := if n < 1024 then 8 else 11
+    let ks := rPasses b (2 ^ b - 1) vmax 64 ib
+      (rKeys a mn sc n 0 (Array.emptyWithCapacity n))
+    rGather a (sc - 1) ks n 0 (Array.replicate n default)
+
+/-- The radix sort keeps every active edge. -/
+theorem radixAct_size (a : Array AEdge) : (radixAct a).size = a.size := by
+  simp only [radixAct]
+  split
+  · rfl
+  · rw [rGather_size]; simp
+
+-- `radixAct` is the stable sort by crossing: the same order as `Array.mergeSort` with `≤`
+-- (crossings with many ties, negative values, a span beyond 2³², 8- and 11-bit digits; `x0`
+-- tags the input order).
+#guard
+  let mk (n m : Nat) (sc : Int64) : Array AEdge := (Array.range n).map fun i =>
+    { x0 := i.toInt64, y0 := 0, y1 := 1, dx := 0, dy := 1, wind := 1,
+      cx := ((i * 7919 + 13) % m).toInt64 * sc - (m / 2).toInt64 * sc, on := true }
+  let ok (a : Array AEdge) : Bool :=
+    (radixAct a).map (fun e => (e.cx, e.x0)) ==
+      (a.mergeSort (fun x y => x.cx ≤ y.cx)).map (fun e => (e.cx, e.x0))
+  ok (mk 0 1 1) && ok (mk 1 1 1) && ok (mk 700 37 1) && ok (mk 700 1000 3) &&
+    ok (mk 500 90 50000000) && ok (mk 300 300 (-1)) && ok (mk 3000 501 7) && ok (mk 1500 3 1)
+
 /-- Insertion sort of the active edges by crossing (task 7.2j: one tail-recursive loop, no
 intermediate pairs). Element `i` is being inserted and sits at position `j`; it is swapped
 left while its left neighbour has a larger crossing, spending one unit of the swap budget
-`bud` per swap; when the budget runs out the array is finished with `Array.mergeSort`. With
+`bud` per swap; when the budget runs out the array is sorted by `radixAct` (task 13.36;
+was `Array.mergeSort`: the same order). With
 `fuel ≥ size + bud + 1` the loop always ends by itself (each step inserts an element or
 spends a swap). -/
 def insSort : (fuel : Nat) → (a : Array AEdge) → (i j bud : Nat) → Array AEdge
@@ -1123,7 +1672,7 @@ def insSort : (fuel : Nat) → (a : Array AEdge) → (i j bud : Nat) → Array A
       | j' + 1, hj =>
         if a[j' + 1].cx < a[j'].cx then
           match bud with
-          | 0 => a.mergeSort (fun x y => x.cx ≤ y.cx)
+          | 0 => radixAct a
           | bud' + 1 => insSort fuel (a.swapIfInBounds j' (j' + 1)) i j' bud'
         else insSort fuel a (i + 1) (i + 1) bud
     else a
@@ -1138,7 +1687,7 @@ private theorem insSort_size : ∀ fuel (a : Array AEdge) i j bud,
       · exact insSort_size fuel a _ _ _
       · split
         · split
-          · exact Array.size_mergeSort
+          · exact radixAct_size a
           · rw [insSort_size]; simp
         · exact insSort_size fuel a _ _ _
     · rfl
@@ -1150,10 +1699,11 @@ def sortedFrom (a : Array AEdge) : (fuel i : Nat) → Int64 → Bool
     if h : i < a.size then prev ≤ a[i].cx && sortedFrom a fuel (i + 1) a[i].cx else true
 
 /-- Sort the active edges by crossing: insertion sort (the order of the previous sample row
-is nearly right) with a swap budget of `8·n + 64`, falling back to `Array.mergeSort` when it
-runs out, so the worst case stays `O(n log n)`. -/
+is nearly right) with a swap budget of `2·n + 64`, falling back to the stable radix sort
+`radixAct` when it runs out, so the worst case is `O(n)` per sample row (task 13.36; until then
+the budget was `8·n + 64` and the fallback `Array.mergeSort`, `O(n log n)`). -/
 def sortAct (a : Array AEdge) : Array AEdge :=
-  insSort (9 * a.size + 66) a 0 0 (8 * a.size + 64)
+  insSort (3 * a.size + 66) a 0 0 (2 * a.size + 64)
 
 /-- Sorting keeps every active edge: `sortAct` preserves the array size. -/
 theorem sortAct_size (a : Array AEdge) : (sortAct a).size = a.size := insSort_size _ _ _ _ _
@@ -1304,10 +1854,13 @@ def rowStepF (eo : Bool) (es : Array AEdge) (S w : Nat) (lim bx : Int64) (r : In
   let top := r * 256
   let ev := activateF es (top + 256) es.size st.idx st.act
   let act := keepLive top ev.2.size ev.2 0 0
+  -- the count is read before the sample loop, so `act` is not kept shared across it (else the
+  -- loop's first `crossAll` copies the array and every edge, each pixel row; task 13.36)
+  let n := act.size
   let sa := sampleLoopF eo S lim bx top S 0 act st.acc
   let pr := pushRowF (256 * S).toUInt32 w 0 0 sa.2 st.out
   { idx := ev.1, act := sa.1, acc := pr.1, out := pr.2,
-    steps := st.steps + (S * act.size + w + 1) }
+    steps := st.steps + (S * n + w + 1) }
 
 /-- Rasterize `fuel` pixel rows starting at row `r` — `rowLoop`, fast. -/
 def rowLoopF (eo : Bool) (es : Array AEdge) (S w : Nat) (lim bx : Int64) :
@@ -1749,6 +2302,145 @@ theorem fillEdgesCounted_steps_le (edges : Array Edge) (rule : FillRule) (clip :
   simp only [fillEdgesCounted]
   exact (fillRows_spec rule edges cfg.samples (maskRect edges clip)).2
 
+/-! ### Filling within a work allowance (task 13.36)
+
+`fillEdgesCounted` always rasterizes the whole mask, and its counted work
+`h · (w + 1) + S · Σₑ rowsₑ` (on both fast paths: `rowsₑ` = the pixel rows on which edge `e`
+is active, `⌊y0/256⌋ ≤ r < ⌈y1/256⌉` inside the mask) can be far above what the page has left
+of its render work allowance (13.4b): one filled zig-zag of 10⁶ segments over a letter page
+counts about 4·10⁸ steps against an allowance of 6.2·10⁷. The page is then over its allowance
+anyway, so its time was wasted. `fillEdgesCountedR room` computes that count first, in one pass
+over the edges (`activeRows`, `O(E)`), and when it exceeds `room` returns an all-zero mask of the
+same rectangle with that count, without rasterizing; otherwise it is `fillEdgesCounted`. So
+the counted steps are the same either way (tested), the bound `fillEdgesCountedR_steps_le` is
+`fillEdgesCounted_steps_le`'s, and with `room` at least that bound it is `fillEdgesCounted`
+(`fillEdgesCountedR_eq`). Inputs outside the fast-path guard `fastOK` are never cut. -/
+
+/-- `Σ` over the edges `es[i …]` of the pixel rows of the mask (top row `ym`, `h = hI` rows)
+on which the active-edge rasterizer has them active (`⌊y0/256⌋ ≤ r < ⌈y1/256⌉`, as `scanB`'s
+`act`), added to `acc`. -/
+def activeRows (h : Nat) (hI ym : Int64) (es : Array Edge) : (fuel i : Nat) → Nat → Nat
+  | 0, _, acc => acc
+  | fuel + 1, i, acc =>
+    if hi : i < es.size then
+      let e := es[i]
+      let lo := max (e.y0.toInt64 >>> 8) ym
+      let up := min ((e.y1.toInt64 + 255) >>> 8) (ym + hI)
+      activeRows h hI ym es fuel (i + 1)
+        (acc + if lo < up then min h (up - lo).toUInt64.toNat else 0)
+    else acc
+
+private theorem activeRows_le (h : Nat) (hI ym : Int64) (es : Array Edge) :
+    ∀ fuel i acc, activeRows h hI ym es fuel i acc ≤ acc + fuel * h
+  | 0, _, _ => by simp [activeRows]
+  | fuel + 1, i, acc => by
+    simp only [activeRows]
+    split
+    · refine Nat.le_trans (activeRows_le h hI ym es fuel _ _) ?_
+      rw [Nat.succ_mul]; split <;> omega
+    · rw [Nat.succ_mul]; omega
+
+/-- The counted work of the fast rasterizer on the mask rectangle `rc`, computed without
+rasterizing: `h · (w + 1) + S · Σₑ rowsₑ` (see above; equal to the counted steps of both fast
+paths, tested). -/
+def fastSteps (es : Array Edge) (S : Nat) (rc : Int × Int × Nat × Nat) : Nat :=
+  rc.2.2.2 * (rc.2.2.1 + 1) +
+    S * activeRows rc.2.2.2 rc.2.2.2.toInt64 rc.2.1.toInt64 es es.size 0 0
+
+/-- `fastSteps` is within the rasterizer's bound `h · (S · E + w + 1)`. -/
+theorem fastSteps_le (es : Array Edge) (S : Nat) (rc : Int × Int × Nat × Nat) :
+    fastSteps es S rc ≤ rc.2.2.2 * (S * es.size + rc.2.2.1 + 1) := by
+  simp only [fastSteps]
+  have ha := activeRows_le rc.2.2.2 rc.2.2.2.toInt64 rc.2.1.toInt64 es es.size 0 0
+  generalize activeRows rc.2.2.2 rc.2.2.2.toInt64 rc.2.1.toInt64 es es.size 0 0 = A at ha ⊢
+  have h1 : S * A ≤ S * (es.size * rc.2.2.2) := Nat.mul_le_mul_left _ (by omega)
+  have h2 : S * (es.size * rc.2.2.2) = rc.2.2.2 * (S * es.size) := by
+    rw [Nat.mul_comm rc.2.2.2, Nat.mul_assoc]
+  rw [Nat.mul_add, Nat.mul_add, Nat.mul_add, Nat.mul_one]
+  omega
+
+/-- `fillRows` within the allowance `room`: under `fastOK`, when the counted work `fastSteps`
+exceeds `room`, an all-zero buffer of `h · w` bytes with that count (nothing rasterized);
+otherwise `fillRows`. -/
+def fillRowsR (room : Nat) (rule : FillRule) (es : Array Edge) (S : Nat)
+    (rc : Int × Int × Nat × Nat) : ByteArray × Nat :=
+  if fastOK es rc then
+    let n := fastSteps es S rc
+    if room < n then (ByteArray.mk (Array.replicate (rc.2.2.2 * rc.2.2.1) 0), n)
+    else fillRows rule es S rc
+  else fillRows rule es S rc
+
+/-- `fillRowsR` writes exactly `h · w` bytes and counts at most `h · (S · E + w + 1)` steps
+(as `fillRows_spec`). -/
+theorem fillRowsR_spec (room : Nat) (rule : FillRule) (es : Array Edge) (S : Nat)
+    (rc : Int × Int × Nat × Nat) :
+    (fillRowsR room rule es S rc).1.size = rc.2.2.2 * rc.2.2.1 ∧
+      (fillRowsR room rule es S rc).2 ≤ rc.2.2.2 * (S * es.size + rc.2.2.1 + 1) := by
+  simp only [fillRowsR]
+  split
+  · split
+    · exact ⟨by simp [ByteArray.size], fastSteps_le es S rc⟩
+    · exact fillRows_spec rule es S rc
+  · exact fillRows_spec rule es S rc
+
+/-- With `room` at least the bound `h · (S · E + w + 1)`, `fillRowsR` is `fillRows`. -/
+theorem fillRowsR_eq (room : Nat) (rule : FillRule) (es : Array Edge) (S : Nat)
+    (rc : Int × Int × Nat × Nat) (h : rc.2.2.2 * (S * es.size + rc.2.2.1 + 1) ≤ room) :
+    fillRowsR room rule es S rc = fillRows rule es S rc := by
+  have := fastSteps_le es S rc
+  simp only [fillRowsR]
+  split
+  · have hn : ¬ room < fastSteps es S rc := by omega
+    simp only [hn, ite_false]
+  · rfl
+
+/-- **Coverage rasterizer within a work allowance** (task 13.36): `fillEdgesCounted`, except
+that a fill whose counted work exceeds `room` is not rasterized (all-zero mask over the same
+rectangle, the same count; see above). -/
+def fillEdgesCountedR (room : Nat) (edges : Array Edge) (rule : FillRule) (clip : IRect)
+    (cfg : Config := {}) : Mask × Nat :=
+  let S := cfg.samples
+  let rc := maskRect edges clip
+  let st := fillRowsR room rule edges S rc
+  ({ x0 := rc.1, y0 := rc.2.1, w := rc.2.2.1, h := rc.2.2.2, data := st.1 }, st.2)
+
+/-- `fillEdgesCountedR` covers the same rectangle as `fillEdgesCounted`. -/
+theorem fillEdgesCountedR_rect (room : Nat) (edges : Array Edge) (rule : FillRule)
+    (clip : IRect) (cfg : Config) :
+    (fillEdgesCountedR room edges rule clip cfg).1.w = (fillEdgesCounted edges rule clip cfg).1.w ∧
+      (fillEdgesCountedR room edges rule clip cfg).1.h =
+        (fillEdgesCounted edges rule clip cfg).1.h :=
+  ⟨rfl, rfl⟩
+
+/-- **Buffer shape** within an allowance: exactly `w · h` bytes. -/
+theorem fillEdgesCountedR_size (room : Nat) (edges : Array Edge) (rule : FillRule)
+    (clip : IRect) (cfg : Config) :
+    (fillEdgesCountedR room edges rule clip cfg).1.data.size =
+      (fillEdgesCountedR room edges rule clip cfg).1.w *
+        (fillEdgesCountedR room edges rule clip cfg).1.h := by
+  simp only [fillEdgesCountedR]
+  rw [(fillRowsR_spec room rule _ cfg.samples _).1, Nat.mul_comm]
+
+/-- **S3 work bound within an allowance**: the bound of `fillEdgesCounted_steps_le`. -/
+theorem fillEdgesCountedR_steps_le (room : Nat) (edges : Array Edge) (rule : FillRule)
+    (clip : IRect) (cfg : Config) :
+    (fillEdgesCountedR room edges rule clip cfg).2 ≤
+      (fillEdgesCountedR room edges rule clip cfg).1.h *
+        (cfg.samples * edges.size + (fillEdgesCountedR room edges rule clip cfg).1.w + 1) := by
+  simp only [fillEdgesCountedR]
+  exact (fillRowsR_spec room rule edges cfg.samples (maskRect edges clip)).2
+
+/-- **No change within the allowance**: when `room` covers the bound of
+`fillEdgesCounted_steps_le`, `fillEdgesCountedR room` is `fillEdgesCounted`. -/
+theorem fillEdgesCountedR_eq (room : Nat) (edges : Array Edge) (rule : FillRule) (clip : IRect)
+    (cfg : Config)
+    (h : (fillEdgesCounted edges rule clip cfg).1.h *
+        (cfg.samples * edges.size + (fillEdgesCounted edges rule clip cfg).1.w + 1) ≤ room) :
+    fillEdgesCountedR room edges rule clip cfg = fillEdgesCounted edges rule clip cfg := by
+  simp only [fillEdgesCounted] at h
+  simp only [fillEdgesCountedR, fillEdgesCounted]
+  rw [fillRowsR_eq room rule edges cfg.samples (maskRect edges clip) h]
+
 /-- **Fill a device path**: flatten then rasterize. -/
 def fillDPath (p : DPath) (rule : FillRule) (clip : IRect) (cfg : Config := {}) : Mask :=
   fillEdges (flatten cfg clip p) rule clip cfg
@@ -1803,5 +2495,25 @@ private def win : IRect := ⟨0, 0, 20, 20⟩
   let cfg := Config.ofLimits { curveSegCap := 16 }
   let p : DPath := #[.moveTo ⟨0, 0⟩, .curveTo ⟨0, 100000⟩ ⟨100000, 100000⟩ ⟨100000, 0⟩]
   (flatten cfg win p).size ≤ 17 && (flatten {} win p).size > 17
+-- Task 13.36: `fastSteps` is the counted work of the fast rasterizer (a small star on the
+-- bucketed path, a 300-point zig-zag with up to ~130 crossings per sample row on the
+-- active-edge path, both clipped by a window that cuts edges at both ends), and
+-- `fillEdgesCountedR` cuts exactly when that work exceeds `room` (else it is the plain fill).
+#guard
+  let zig : DPath := (#[DSeg.moveTo (px 2 2)] ++ ((List.range 300).map fun j =>
+    DSeg.lineTo ⟨(2 + ((j * 37) % 90 : Nat)) * 256 + 17, (2 + ((j * 53) % 110 : Nat)) * 256 + 91⟩).toArray).push
+      .closePath
+  let star := poly [(10, 1), (13, 18), (1, 7), (19, 7), (6, 18)]
+  let w2 : IRect := ⟨-3, 5, 70, 100⟩
+  [(zig, w2, Config.mk 26 4 512 1073741824 64 100000 16384 16 128 1048576 none),
+   (zig, win, {}), (star, win, {}), (star, w2, { vSamples := 5 }), (zig, w2, { vSamples := 3 })].all
+    fun (p, w, cfg) =>
+      let es := flatten cfg w p
+      let rc := maskRect es w
+      let f := fillEdgesCounted es .nonzero w cfg
+      fastOK es rc && fastSteps es cfg.samples rc == f.2 &&
+        (fillEdgesCountedR f.2 es .nonzero w cfg).1.data == f.1.data &&
+        (fillEdgesCountedR (f.2 - 1) es .evenOdd w cfg).2 == f.2 &&
+        (fillEdgesCountedR (f.2 - 1) es .evenOdd w cfg).1.data.toList.all (· == 0)
 
 end SafePdf.Core.Raster.Fill

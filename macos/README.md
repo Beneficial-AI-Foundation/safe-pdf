@@ -13,9 +13,9 @@ a header is silent the text says so. When this text and a header differ, the hea
 
 | Header | Implementation | Role | Test program |
 |---|---|---|---|
-| `safepdf_core.h` | `safepdf_core.c` | Document layer over the confined worker: open, reference counting, page geometry, open settings, asynchronous requests (render, page index, links, outline, labels, attachments, attachment bytes, layers), cancel; the sidebar's rules (11.3d2); the test-only in-process render | `tests/core_test.c` (144 checks) |
+| `safepdf_core.h` | `safepdf_core.c` | Document layer over the confined worker: open, reference counting, page geometry, open settings, asynchronous requests (render, page index, links, outline, labels, attachments, attachment bytes, layers), cancel; the sidebar's rules (11.3d2); the test-only in-process render; opens through the worker's facts and the asynchronous open (13.15); partial pages (13.32) | `tests/core_test.c` (161 checks) |
 | `safepdf_view.h` | `safepdf_view.c` | View and chrome logic: zoom, rotation, re-anchoring, spreads and layout, zoom and view-mode drop-downs, page field, commands, menus, key table, toolbar, enabled states, cursor; wheel step, page text, history, page → screen (11.3c2) | `tests/view_test.c` (314) |
-| `safepdf_marks.h` | `safepdf_marks.c` | Marks store (highlight, note, free text, ink) with undo/redo, Save (incremental update bytes), XFDF import and export, dialog texts; tool, bubble and pop-over rules (11.3e1); the preview, status texts and dialog helpers (11.3e2) | `tests/marks_test.c` (148) |
+| `safepdf_marks.h` | `safepdf_marks.c` | Marks store (highlight, note, free text, ink) with undo/redo, Save (incremental update bytes), XFDF import and export, dialog texts; tool, bubble and pop-over rules (11.3e1); the preview, status texts and dialog helpers (11.3e2); stores from open documents, Save and preview through the workers (13.15); note moves, the note editor's mode machine and the note icon's geometry (16.5) | `tests/marks_test.c` (173 on 2026-12-11; more since 16.5) |
 | `safepdf_select.h` | `safepdf_select.c` | Text selection, copy and search over a page's index; pointer, links and the search allowance (11.3d1) | `tests/select_test.c` (70) |
 
 The Lean side is `SafePdf/Shell/Ffi.lean`, `Ffi/V2.lean`, `Ffi/Flat.lean`, `Ffi/Sidebar.lean`,
@@ -43,22 +43,29 @@ out of Lean objects; nothing with a theorem or `#guard` is reimplemented in C.
 * View: the header sends other threads to core's rules (`safepdf_thread_enter` /
   `safepdf_thread_exit`). It says nothing more about concurrent calls.
 * Marks: a store is locked on every call, so it may be used from several threads. The header asks
-  that each such thread be registered with `safepdf_thread_enter`. `safepdf_marks_preview` works on
-  a snapshot taken under the lock (its objects marked thread-shared first), so it may run on a
-  background thread while the GUI edits.
+  that each such thread be registered with `safepdf_thread_enter`. `safepdf_marks_preview` and
+  (task 13.15) `safepdf_marks_save_build` work on a snapshot taken under the lock (its objects
+  marked thread-shared first), so they may run on a background thread while the GUI edits.
 * Select: a page handle is immutable; any thread may call and use handles concurrently.
 * Completion callbacks of core requests: see the next section.
 
 ### Requests, callbacks and dispatch queues (core)
 
 * A document (`safepdf_document`) comes from `safepdf_doc_open_file` (capped read, at most
-  `Limits.maxInputBytes + 1` bytes) or `safepdf_doc_open_bytes` (the buffer is copied). Both parse
-  in this process, so page count, sizes, geometry, open settings, the repaired and encrypted flags
-  and `safepdf_doc_bytes` are synchronous. Each document gets its own confined `worker` process,
-  spawned on the first request and sent the bytes, never the path.
+  `Limits.maxInputBytes + 1` bytes) or `safepdf_doc_open_bytes` (the buffer is copied). Neither
+  parses in this process (task 13.15): each document gets its own confined `worker` process, sent
+  the bytes (never the path), and the open blocks until the worker has answered `info` and
+  `docFacts`, each within the deadline (a stalled worker: "the document took too long (…)"; a
+  document that does not open: the worker's message). Page count, sizes, geometry, open settings,
+  the repaired and encrypted flags, thumbnails and the layers toggle are then synchronous, answered
+  from those facts. `safepdf_doc_open_file_async` runs the same open on a global queue and calls
+  back exactly once on the caller's queue.
 * `safepdf_open_options` (NULL means all defaults): `worker_path`, `deadline_ms` (0 means 20000),
-  `strict` (the repair path never runs), `test_stall_ms` (tests only: the worker sleeps before
-  each render).
+  `strict` (the repair path never runs), and for tests only `test_stall_ms` / `test_stall_on`
+  (the worker sleeps before the named requests; default: renders) and `test_zero_render_work`
+  (every page with content is drawn partly). An open with NULL options reads the same test settings
+  from `SAFEPDF_TEST_WORKER_STALL_MS`, `SAFEPDF_TEST_WORKER_STALL_ON`, `SAFEPDF_TEST_DEADLINE_MS` and
+  `SAFEPDF_TEST_ZERO_RENDER_WORK` (the smoke sessions of the app).
 * Every `safepdf_doc_<request>` call returns a request id greater than 0 and later calls its
   callback exactly once, on the dispatch queue the caller passed (`dispatch_async_f`). A call with
   a NULL document, queue or callback returns 0 and never calls back.
@@ -69,11 +76,12 @@ out of Lean objects; nothing with a theorem or `#guard` is reimplemented in C.
   A callback never receives the document, so it can run after the document is gone.
 * Callbacks run outside Lean, on the caller's queue, and may call the API again (for example to
   submit the next request).
-* Worker requests are render, page index, links and outline: they have priorities
-  (`SAFEPDF_PRIO_CURRENT` 0, `SAFEPDF_PRIO_VISIBLE` 1, `SAFEPDF_PRIO_THUMBNAIL` 2; oldest first among
-  equals), cancel and a deadline. Page labels, attachments, attachment bytes and layers are
-  computed in this process on a Lean task, because the worker protocol has no request for them;
-  they take no priority. `safepdf_doc_raise` makes a queued worker request more urgent.
+* Worker requests are render, page index, links, outline and attachment bytes: they have
+  priorities (`SAFEPDF_PRIO_CURRENT` 0, `SAFEPDF_PRIO_VISIBLE` 1, `SAFEPDF_PRIO_THUMBNAIL` 2; oldest
+  first among equals; attachment bytes take 0), cancel and a deadline. Page labels, the attachments
+  list and layers are answered from the open-time facts on a Lean task; they take no priority.
+  `safepdf_doc_raise` makes a queued worker request more urgent. A render whose page the worker
+  stopped at the render work allowance arrives with `safepdf_image.partial` set (task 13.32).
 * `safepdf_layers_toggle` is synchronous (0, or -1 with `*error`).
 * The view, marks, select and sidebar functions are synchronous; they take no queue and call no
   callback.
@@ -89,7 +97,7 @@ out of Lean objects; nothing with a theorem or `#guard` is reimplemented in C.
   stopped)". A crashed worker gives "the document worker stopped: ...". The next request spawns a
   fresh worker and sends the bytes again.
 * `safepdf_doc_release` drops one reference. The last one closes the document: queued requests are
-  cancelled, a request in flight is stopped, in-process requests that have not started are
+  cancelled, a request in flight is stopped, fact requests that have not started are
   cancelled, and the call blocks until every outstanding request's callback has been enqueued (not
   run), so it may be called from a callback's own queue. Then the handle is freed.
 * **Known gap** (ledger, task 11.3a1; the header does not mention it): release can block for up to
@@ -177,16 +185,19 @@ a line says otherwise.
 | `safepdf_init` | Initialise the Lean runtime and the core's modules; 0 on success; idempotent |
 | `safepdf_thread_enter` / `safepdf_thread_exit` | Register / unregister a non-main thread (optional: threads register on their first call) |
 | `safepdf_set_worker_path` | Default worker executable for later opens (copied; NULL clears); 0 on success |
-| `safepdf_doc_open_file` | Open a PDF path through the capped read; NULL with `*error` on failure |
-| `safepdf_doc_open_bytes` | Open a PDF from a buffer (copied); NULL with `*error` on failure |
+| `safepdf_doc_open_file` | Open a PDF path through the capped read and the worker (`info`, `docFacts`; blocks, each within the deadline); NULL with `*error` on failure |
+| `safepdf_doc_open_bytes` | Open a PDF from a buffer (copied), as above; NULL with `*error` on failure |
+| `safepdf_doc_open_file_async` | `safepdf_doc_open_file` on a global queue; calls back exactly once on the caller's queue with the document or the error (task 13.15); 0 submitted, -1 refused |
+| `safepdf_doc_byte_count` | The number of bytes the document was opened from (the changed-on-disk check's read cap) |
 | `safepdf_doc_retain` / `safepdf_doc_release` | Add / drop a reference; the last release closes the document (cancels, drains, blocks until callbacks are enqueued) |
 | `safepdf_doc_page_count` | Number of pages (synchronous) |
 | `safepdf_doc_page_size` | Displayed size in points (CropBox with `/Rotate`); -1 out of range |
 | `safepdf_doc_page_geom` | The effective CropBox as exact rationals and `/Rotate` in degrees (for `safepdf_view_layout`); -1 on a bad page or a coordinate beyond 64 bits |
 | `safepdf_doc_is_repaired` / `safepdf_doc_is_encrypted` | Nonzero when the file opened only through repair / is encrypted (empty user password) |
 | `safepdf_doc_open_settings` / `safepdf_free_open_settings` | The open settings (`Core.Doc.OpenSettings.read`, `View.modesOf`, `Links.jumpOf`, `Toolbar.zoomChoiceOf`): `/PageLayout` as view modes, `/Direction /R2L`, `/PageMode`, `/NonFullScreenPageMode`, the open destination and its zoom, the viewer preferences, the window title (`/DisplayDocTitle`), and the notes of what was not honoured; 0 / -1 |
-| `safepdf_doc_bytes` | A copy of the bytes the document was opened from (the marks store is created from them); free with `safepdf_free_bytes` |
+| `safepdf_doc_bytes` | A copy of the bytes the document was opened from; free with `safepdf_free_bytes` |
 | `safepdf_doc_render` | Render a page at `zoom_num/zoom_den` px/pt with an extra clockwise rotation (quarter turns) under a layers state (NULL: default). Worker |
+| `safepdf_doc_render_region` | Render the window (x, y, w, h) of a page's image at that zoom and rotation (task 16.11; a window inside the uncropped page, at most 2²⁰ px), byte-equal to the same crop of `safepdf_doc_render`; the worker keeps the last prepared page, so the tiles of one view prepare once. Same callback, priorities, cancel and deadline. Worker |
 | `safepdf_doc_page_index` | The selection and search index of a page under a layers state. Worker |
 | `safepdf_doc_links` | The links of a page. Worker |
 | `safepdf_doc_outline` | The outline. Worker |
@@ -231,7 +242,9 @@ and `has_stream`. The list also carries `icons` (`safepdf_attachment_icon`: page
 | `safepdf_view_pct_zoom` / `safepdf_view_zoom_pct` | Percentage → quantised zoom at a screen scale, and back (rounded) |
 | `safepdf_view_step_in` / `safepdf_view_step_out` | Zoom In / Out on the effective zoom: 1 with the step, 0 at the end of the range (theorems `stepInZ_gt`, `stepOutZ_lt`) |
 | `safepdf_view_fit_zoom` | The zoom fitting a box into a canvas less the margin (width only optional), quantised, in [1/16, 8] |
-| `safepdf_view_cap_zoom` | A zoom lowered so the page image has at most N pixels (`View.capZoom`), with whether it was lowered |
+| `safepdf_view_cap_zoom` | A zoom lowered so the page image has at most N pixels (`View.capZoom`), with whether it was lowered; since 16.13 the layout no longer lowers the zoom (deep zoom is tiled) |
+| `safepdf_view_tiling` | Whether a page at a zoom is tiled (its whole image above N pixels, `View.tiled`), its uncropped image size, the backdrop zoom (`View.backdropZoom`) and the tile side (task 16.10) |
+| `safepdf_view_tiles` | The 512-pixel grid tiles of a page image that meet a band (viewport minus the page's place) plus a ring, visible first, clipped to the page (`View.tilesFor`: inside, covering, disjoint, bounded count); returns the total, writes at most `max` (task 16.10) |
 | `safepdf_view_pixel_size` | Screen and rendered pixel sizes of a box at a zoom, and whether the renderer crops it |
 | `safepdf_view_rotation` | Quarter-turn steps and the displayed size of a box at a rotation |
 | `safepdf_view_reanchor` | Where the page point shown at `q` lies after a zoom / rotation change (C2; theorem `reanchor_self`) |
@@ -239,7 +252,7 @@ and `has_stream`. The list also carries `icons` (`safepdf_attachment_icon`: page
 | `safepdf_view_zoom_presets` / `safepdf_free_zoom_presets` | The zoom drop-down (`ZoomChoice.presets`) |
 | `safepdf_view_zoom_label` / `safepdf_view_zoom_parse` | A zoom choice's label; a key ("auto", "150", …) to a choice |
 | `safepdf_view_zoom_with` | A zoom choice's zoom for a page in a canvas (Automatic Zoom: page width when portrait, else page fit, capped) |
-| `safepdf_view_layout` / `safepdf_free_layout` | Lay out the pages as the Tk viewer (`Viewer.computeLayout`): places, render zoom and rotation, capped / cropped flags |
+| `safepdf_view_layout` / `safepdf_free_layout` | Lay out the pages as the Tk viewer (`Viewer.computeLayout`) at the real zoom: places, zoom and rotation, cropped flag, and (16.13) the tiled flag and backdrop zoom of a page above the pixel cap (`capped` is always false) |
 | `safepdf_view_pages_in_band` / `safepdf_free_page_band` | Visible pages of a band and the wanted ones (one more each side) |
 | `safepdf_view_page_at` | The page at (or nearest) a scroll-region point and the scroll tops that show it |
 | `safepdf_view_view_choices` / `safepdf_free_view_choices` | The view-mode drop-down (`Toolbar.ViewChoice`) |
@@ -263,21 +276,26 @@ and `has_stream`. The list also carries `icons` (`safepdf_attachment_icon`: page
 | Function | Contract |
 |---|---|
 | `safepdf_marks_init` | Initialise the marks module (calls `safepdf_init`); 0; idempotent |
-| `safepdf_marks_create` | The store of a PDF's bytes, its saved marks listed as saved; NULL with `*error` |
+| `safepdf_marks_create_doc` | The store of an open document (task 13.15: the worker's open-time facts), its saved marks listed as saved; keeps a reference to the document; NULL with `*error` |
+| `safepdf_marks_create` | The store of a PDF's bytes: opens them through a worker (default options), then `safepdf_marks_create_doc`; NULL with `*error` |
 | `safepdf_marks_retain` / `safepdf_marks_release` | Add / drop a reference |
 | `safepdf_marks_get_state` | Counts, dirty flag, undo / redo availability |
-| `safepdf_marks_list` / `safepdf_marks_list_all` / `safepdf_free_mark_list` | The marks of a page / of every page |
+| `safepdf_marks_list` / `safepdf_marks_list_all` / `safepdf_free_mark_list` | The marks of a page / of every page (16.5: a note on text says whether its icon was moved, `icon_moved`, and gives its leader line's ends) |
 | `safepdf_marks_hit_at` | The topmost mark under a page point (note icons first); 0 none |
 | `safepdf_marks_note_anchor` | Where a new note anchors (`Marks.noteAnchor`: the clicked point, the selection's quads, or none) |
 | `safepdf_marks_note_close` | What closing a note popup without Save does: keep, save the text shown, or delete |
+| `safepdf_marks_note_event` / `safepdf_free_note_step` | One step of the note editor (`Note.step`, 16.5): an event (`SAFEPDF_NOTE_EV_*`: open, double click, Edit, Return, Save, ⌘Return, Escape, Cancel, click away, close, Delete, changed) with the editor's text in; the new mode and the effects (save, delete, reload, newline, close, open, raise, view, edit) out, which the caller carries out in order. The store keeps the mode; its marks are not changed |
+| `safepdf_marks_note_mode` | The note editor's mode (closed, view, edit) and the note it shows |
+| `safepdf_marks_note_glyph` / `safepdf_free_note_glyph` | The note icon's geometry (`Core.Write.Annots.noteGlyph`, 16.5): its side (14), outline and line widths, ink colour, fold shade, and the body, fold and text lines as path texts (`M`, `L`, `C`, `Z`, y up) |
 | `safepdf_marks_add_highlight` / `_add_note` / `_add_comment` / `_add_free_text` / `_add_ink` / `_add_stroke` | Add a mark (each one undo step; a comment reuses a highlight's existing note; a stroke joins a drawing) |
 | `safepdf_marks_set_text` / `_recolor` / `_set_rgb` / `_set_size` / `_set_opacity` / `_translate` | Edit a mark; `merge` joins the current slider drag's undo step |
-| `safepdf_marks_seal` | Close the open merge step (slider released) |
+| `safepdf_marks_move_note` | Move a note by the distance its icon was dragged (`Store.moveNote`, 16.5): a point note its point, a note on text only its icon (its quads and its highlight stay); dropped back on the default place it is unmoved again; `merge` after a `seal` on the press makes the drag one undo step |
+| `safepdf_marks_seal` | Close the open merge step (slider released; a note icon pressed) |
 | `safepdf_marks_begin_group` / `safepdf_marks_end_group` | The edits between them are one undo step (11.6a: Paste re-creates a cut mark — a highlight and its comment, a drawing's strokes) |
 | `safepdf_marks_delete` | Delete a mark (a highlight's comment goes with it) |
 | `safepdf_marks_undo` / `safepdf_marks_redo` | One step; -1 "nothing to undo" / "nothing to redo" |
 | `safepdf_marks_output_estimate` | Upper bound of the saved file's size |
-| `safepdf_marks_save_build` / `safepdf_free_save_result` | Build the incremental update Save writes (64 fresh bytes needed for an encrypted file); `SAFEPDF_SAVE_OK` or an error code |
+| `safepdf_marks_save_build` / `safepdf_free_save_result` | Build the file Save writes: the update from the document's worker (`saveBuild`), appended to the opened bytes, strictly checked by a fresh worker (`strictCheck`), task 13.15; blocks, each wait within the deadline; 64 fresh bytes needed for an encrypted file; `SAFEPDF_SAVE_OK` or an error code |
 | `safepdf_marks_disk_state` | Whether the file on disk still holds the bytes the store came from |
 | `safepdf_marks_save_route` | Save's route (`Save.route`) |
 | `safepdf_marks_overwrite_question` / `_changed_question` / `_unsaved_question` | The dialogs' texts |
@@ -291,7 +309,7 @@ and `has_stream`. The list also carries `icons` (`safepdf_attachment_icon`: page
 | `safepdf_marks_bubble_layout` | A bubble's size and buttons with their commands and tooltips |
 | `safepdf_marks_bubble_place` | Where a bubble goes for the selection rectangles (`Bubble.place`, theorem `place_inside`; y down) |
 | `safepdf_marks_escape_closes` | What Escape closes among the open transients (`Toolbar.onEscape`: the topmost) |
-| `safepdf_marks_preview` | The preview bytes (`Save.preview`): the document with only the changes of saved marks applied, empty when none; runs on a snapshot |
+| `safepdf_marks_preview` | The preview bytes (`Save.preview` in the document's worker, task 13.15): the opened bytes followed by the update with only the changes of saved marks, empty when none; runs on a snapshot |
 | `safepdf_marks_output_ceiling` | The save / export output ceiling (`Budget.ceilings.poolBytes`, 192 MiB) |
 | `safepdf_marks_saved_status` / `safepdf_marks_import_status` | The status after a save / an import |
 | `safepdf_marks_xfdf_target` | `STEM.xfdf` next to the PDF |
@@ -344,15 +362,17 @@ Lean's runtime libraries, and print `NAME: N checks, 0 failures`.
 
 | Command | What it does |
 |---|---|
-| `macos/tests/run.sh` | `macos/build.sh`, `lake build worker`, then `core_test WORKER Tests/golden`: open, open settings on generated three-page files, page geometry (`tree.pdf` CropBoxes and `/Rotate` against `tree.pdf.expected`), async worker render byte-equal to the in-process render (`safepdf_test_render_sync`, rotations 0–3), cancel (queued and in flight), release with pending requests, the 700 ms deadline against a 3 s stall and respawn, strict mode, the sidebar rules, error paths |
+| `macos/tests/run.sh` | `macos/build.sh`, `lake build worker`, then `core_test WORKER Tests/golden`: open, open settings on generated three-page files, page geometry (`tree.pdf` CropBoxes and `/Rotate` against `tree.pdf.expected`), async worker render byte-equal to the in-process render (`safepdf_test_render_sync`, rotations 0–3), cancel (queued and in flight), release with pending requests, the 700 ms deadline against a 3 s stall and respawn, a stalled open (`openDoc`, `docFacts`: fails at the deadline; the asynchronous open returns at once), a partial page (zero render work allowance), strict mode, the sidebar rules, error paths |
 | `macos/tests/run_view.sh` | builds `safepdf_view.c` with the core shim, runs `view_test` (zoom, layout, drop-downs, commands, menus, keys, toolbar, cursors, the not-initialised failures, wheel steps, page text, history, page → screen) |
-| `macos/tests/run_marks.sh` | runs `marks_test` on three goldens (plain, AES-128, RC4-128), writes `saved.pdf` and `export.xfdf` under `macos/build/marks-test/`, then `lake build inspect`, runs `inspect` on `saved.pdf`, and runs `qpdf --check` on it when `qpdf` is installed (skipped with a message otherwise) |
+| `macos/tests/run_marks.sh` | builds the worker, runs `marks_test` on three goldens (plain, AES-128, RC4-128) through it (stores, saves and previews through the workers; a save stalled in `saveBuild` or `strictCheck` fails at the deadline), writes `saved.pdf` and `export.xfdf` under `macos/build/marks-test/`, then `lake build inspect`, runs `inspect` on `saved.pdf`, and runs `qpdf --check` on it when `qpdf` is installed (skipped with a message otherwise) |
 | `macos/tests/run_select.sh` | runs `select_test WORKER Tests/golden` (selection, copy, search, Find Next/Previous steps, pointer and links, the allowance) |
 | `macos/tests/run_all.sh` | compiles `tests/all_headers.c` (all four headers, `-Wall -Wextra -Werror`), runs the four scripts above in turn, then lists the global symbols the four `safepdf_*.o` objects define (`nm -g -U`) and fails on a duplicate. Prints one summary line; exit status is non-zero on any failure |
 
 Counts on 2026-11-24 (task 11.3f, `macos/tests/run_all.sh`): `core_test: 144 checks, 0 failures`, `view_test: 314 checks, 0
 failures`, `marks_test: 148 checks, 0 failures`, `select_test: 70 checks, 0 failures`, `no duplicate
-global symbols (193 defined in 4 objects)`, `run_all.sh: ok`.
+global symbols (193 defined in 4 objects)`, `run_all.sh: ok`. Task 13.15 brings `core_test` to 161 and `marks_test` to
+173 checks (counted on Linux against a stand-in for libdispatch, with the worker stall hook of
+task 13.14a simulated; the `macos` CI job is the reference).
 
 `lake build macosFfi` is also a step of the Linux CI `build` job, so the `#guard`s of
 `FfiView.lean`, `FfiMarks.lean`, `FfiSelect.lean` and `Ffi/Flat.lean` run there. Since task 11.4 the
@@ -426,7 +446,16 @@ Swift sees the C API through `module.modulemap`: one Clang module, `SafePdfC`, m
   Command-MouseWheel binding).
 * **Pinch**: live magnification (the bitmap scales during the gesture), committed to a quantised
   zoom at the gesture's end; smart magnify (two-finger double tap) is ignored. The sharp render
-  cross-fades over the scaled image.
+  cross-fades over the scaled image. No tiles are asked for during the gesture.
+* **Deep zoom (16.13, issue #38)**: pages are laid out at the real zoom up to 800 %. A page whose
+  image would exceed the 10 Mpx per-page cap is *tiled*: the canvas draws its whole-page render at
+  the capped (backdrop) zoom scaled up to the page, and over it, pixel for pixel, the 512-pixel
+  tiles (`safepdf_view_tiles`) meeting the visible band plus a one-tile ring, rendered at the real
+  zoom through `safepdf_doc_render_region`; the current page's render first, then its tiles, the
+  visible tiles before the ring. Tiles that leave band and ring are cancelled; tiles live in a
+  cache of at most 128 MiB next to the page cache (tiles not wanted go first, then the least
+  recently wanted); a change of layers or of the rendering source keeps them as stand-ins until
+  re-rendered. Each tile in view cross-fades in. There is no "zoom limited" note any more.
 * **Rotation**: quarter turns clockwise and counter-clockwise, re-anchored as zoom.
 * **View modes**: the view-mode drop-down's four choices (page or vertical scrolling, with or
   without two-page spreads) with odd / even spreads and `/Direction /R2L` mirroring; in the page scroll mode only the
@@ -443,7 +472,7 @@ Swift sees the C API through `module.modulemap`: one Clang module, `SafePdfC`, m
   honoured goes to the status pill.
 * **Window and status**: title = document name with the proxy icon, subtitle `page k/n · zoom`
   (page labels as in Tk); the transient status pill (bottom centre, 4 s, then fades) shows notes
-  and errors (the 10 Mpx per-page cap, open-settings notes, render errors); a titlebar accessory
+  and errors (open-settings notes, render errors); a titlebar accessory
   flags repaired and encrypted files.
 
 ## Text (11.3d1)
@@ -532,8 +561,31 @@ it. A document's `/PageMode /FullScreen` enters full screen on open with the not
   five highlight colours and Comment (plus Copy, a native addition); on a selected highlight the
   edit bubble offers its colour (the picker), Comment and Delete. Placement is `Bubble.place`.
 * **Notes**: Add comment anchors by `Marks.noteAnchor` (the clicked point, or the selection's
-  quads); the note editor is an `NSPopover` with Delete, Cancel and Save (⌘Return); closing it
-  without Save follows `safepdf_marks_note_close`.
+  quads). **The icon** (16.5) is the rounded sticky note of Decisions 16.1(b): 14 × 14 page
+  units, a rounded square in the note's colour with its upper-right corner folded (the fold in
+  the colour times the fold shade), outlined `#3b3b44`, two dark text lines. `NoteIcon` parses
+  the paths of `safepdf_marks_note_glyph` into `NSBezierPath`s (no second copy of the
+  geometry in Swift), so it matches the Tk icon and the saved appearance the renderer paints
+  for saved notes; a comment's icon is always drawn by the view. A note on text shows its quads
+  dashed and, once its icon was moved, a dashed leader line from the first quad to the icon.
+  **Moving** (16.5): a press on a note's icon (`noteIconAt`: the icon box only; a press on its
+  quads still selects text) seals the history; past `TextController.clickSlop` the icon (with
+  its leader line) follows the pointer, and on release `safepdf_marks_move_note` moves the note
+  by the distance dragged in page space — one undo step, the note selected, the status "note
+  moved (⌘Z puts it back)"; an open editor follows the icon. A release within the slop is a
+  click: the note is selected and its editor opens. **The editor** (16.5) is an `NSPopover`
+  driven by `safepdf_marks_note_event` (the mode lives in the store): it opens **read-only**
+  (the text selectable; buttons Edit and Delete), a just-created note opens in **edit**
+  (buttons Save and Cancel). A double click in the read-only text or Edit enters edit; in
+  edit, **Return** or Save saves and goes back to read-only (the editor stays open), **⌘Return**
+  inserts a newline; Escape or ⌘. in edit discards the edits (back to read-only; a new note
+  follows 9.r12), read-only it closes the editor; Cancel is Escape; a click away (the
+  popover's transient close, 10.6) saves an edit and closes (a note left blank is deleted);
+  Delete removes the note (a highlight's comment goes, the highlight stays). The popover has
+  no close button; the smoke session's `note-close` sends the close event (9.r12,
+  `Store.onUnsavedClose`). A double click on a note's **icon** is not handled specially (Tk
+  opens the note in edit): the first click opens the editor read-only, the second press is a
+  click away for the popover and closes it.
 * **Edit**: a click on a mark selects it; free text and drawings move by dragging; a double click
   edits a text box in place (Escape or a click elsewhere commits); a drawing session's strokes are
   one mark; a slider drag is one undo step. Delete removes the selected mark (a highlight's comment
@@ -633,7 +685,10 @@ pages 1 to 10 at 2x, the real scroll view and page canvas at 1x and 2x backing, 
 * `SelfTestNav.swift` (11.3c2): the current-page rule after Last page, every view-mode choice with
   its spreads, right to left, Next / Previous by spreads, the wheel and Space / Up turning pages in
   the page scroll mode, the page field (Return, an invalid entry), back / forward, the subtitle
-  with the document's page labels, the 10 Mpx cap pill, the titlebar flags, and open settings on
+  with the document's page labels, deep zoom (16.13: at 800 % the page is tiled at the real zoom,
+  tiles asked for the visible band and its ring only, cached and drawn at full resolution, the
+  tile cache within its bound, new tiles after scrolling, a pinch from 200 % to 400 % ending
+  tiled with cross-fades, no "zoom limited" note), the titlebar flags, and open settings on
   generated files written to `DIR/opensettings/` (the files of the Tk smoke case 1s);
 * `SelfTestText.swift` (11.3d1): selection by drag, double / triple click and shift-click, the
   accent-coloured bands, Select All and Copy (onto a private pasteboard), the cursor, Find Next /
@@ -648,7 +703,11 @@ pages 1 to 10 at 2x, the real scroll view and page canvas at 1x and 2x backing, 
   of a generated `oc.pdf`, the page modes' panels, and the identity line;
 * `SelfTestMarks.swift` (11.3e1): highlights through the real pointer path and the bubble, the
   picker, comments and notes, free text, ink, undo / redo, the tools and cursors, the Edit
-  commands' states, saved marks listed after a reopen;
+  commands' states, saved marks listed after a reopen; since 16.5 the note glyph (parsed paths
+  as exported, inside the box), the note editor's modes (read-only first, double click, Return,
+  ⌘Return, Escape, Edit, click away, Delete), moving notes by their icons through the pointer
+  path (one undo step, a click opens read-only, a note on text keeps its quads with a leader
+  line, undo / redo) and the moved places after Save and reopen;
 * `SelfTestSave.swift` (11.3e2, 11.3f): Save on a copy in `DIR/save/` through the real controller
   with scripted dialogs (overwrite question, C7 prefix, reopen keeping the view, a second save
   appending, the preview after deleting a saved highlight — pixels — and, 11.3f, the thumbnails

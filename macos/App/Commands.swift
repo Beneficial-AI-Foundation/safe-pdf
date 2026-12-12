@@ -35,6 +35,13 @@ enum Commands {
         id(SAFEPDF_CMD_EXPORT_XFDF),
     ]
 
+    /// Commands disabled while an open or a save is in flight (task 13.49: both run off the
+    /// main thread; DocumentWindowController.isEnabled).
+    static let waitForWorker: Set<Int> = [
+        id(SAFEPDF_CMD_OPEN_FILE), id(SAFEPDF_CMD_SAVE), id(SAFEPDF_CMD_SAVE_AS),
+        id(SAFEPDF_CMD_IMPORT_XFDF), id(SAFEPDF_CMD_EXPORT_XFDF),
+    ]
+
     /// The task that implements a command not implemented yet (nil when implemented).
     static func pendingTask(_ cmd: Int) -> String? {
         if implemented.contains(cmd) { return nil }

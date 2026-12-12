@@ -1,10 +1,12 @@
+import Std.Data.TreeSet
+import Std.Data.TreeMap
 import SafePdf.Shell.App.Marks
 import SafePdf.Core.Annot
 import SafePdf.Shell.Read
 import SafePdf.Shell.App.Ops
 
 /-!
-# XFDF import and export of user marks (tasks 9.5d, 9.11; Plan.md §6 Phase 9 "Persistence — annotations inside the PDF", §10 `SafePdf/Shell/`)
+# XFDF import and export of user marks (tasks 9.5d, 9.11, 16.2; Plan.md §6 Phase 9 "Persistence — annotations inside the PDF", §6 Phase 16 "Notes UX", §10 `SafePdf/Shell/`)
 
 XFDF (ISO 19444-1, the XML form of FDF) is the interchange format Acrobat, Okular, Foxit and
 others read and write for annotations. In safe-pdf it is **import/export only**: the store
@@ -38,11 +40,18 @@ shrinking index), checked by `#guard`s and the suite `Tests/Xfdf.lean`.
   annotation attributes `page`, `rect`, `color`, `name`, `flags`, `date`, `opacity`;
   `highlight` `coords`; `text` `icon`) as written by Adobe's "XML Forms Data Format
   Specification" 3.0 examples.
-* A note's `rect` is its icon box inside the page box (`Mark.rect`, as Save writes the
-  `/Rect`). A note anchored to a selection keeps its quads in a `coords` attribute on the
+* A note anchored at a point has as `rect` the `Marks.noteSize` square whose upper-left
+  corner is that point (`exportRect`), **not** moved into the page box (task 13.41, finding
+  F1): the import reads the point back from `rect`'s upper-left corner, so a note within 20 pt
+  of the right or bottom edge (or off the page, from another tool's file) comes back at the same
+  point and a re-import finds it. Only the icon's display is clamped (`Mark.iconBox`, the
+  viewer and Save's `/Rect`). A note anchored to a selection has its icon box inside the page
+  box (`Mark.rect`, as Save writes the `/Rect`): only other viewers place the note by it, since
+  the anchor itself travels in `coords`. Such a note keeps its quads in a `coords` attribute on the
   `<text>` element — not part of the `text` element in ISO 19444-1, ignored by other readers,
   read back by us — exactly as 9.5b keeps them in a non-standard `/QuadPoints` on the `/Text`
-  annotation.
+  annotation. A **moved** note (task 16.2, Decisions 16.1(a)) is exported the same way: its
+  `rect` is the icon box at the place the reader dragged it to.
 * **A highlight's comment** (`Marks.Store.commentOf`: the newest note anchored to exactly its
   quads, with a text; task 9.8) is exported in the standard form (task 9.11): `<contents>` of
   the `<highlight>`, followed by a `<popup>` whose `name` is `safepdf-mark-ID-popup-CID` — the
@@ -51,7 +60,9 @@ shrinking index), checked by `#guard`s and the suite `Tests/Xfdf.lean`.
   the PDF, the comment has no colour of its own: it is the highlight's (`Save.normalize`).
   Every other note (an empty one, an older note on the same quads, a note on a selection
   without highlight) stays a `<text>` element. (9.5d exported the comment as a separate
-  `<text>` with `coords`; such files are still imported, below.) Export → import is the
+  `<text>` with `coords`; such files are still imported, below.) The popup's `rect` is the
+  highlight's, or — for a comment whose icon the reader moved (task 16.2) — the icon box at
+  its new place, as Save writes the popup's `/Rect` into the PDF. Export → import is the
   identity on the marks as Save stores them (`Save.normalize`: a comment in its highlight's
   colour), ids included.
 * **Free text and ink** (task 9.9), in the elements ISO 19444-1 defines for them:
@@ -86,12 +97,15 @@ with the character position. Over the tree, `<xfdf>` (any namespace prefix) →
   comment note in the highlight's colour anchored to the same quads (that is how Acrobat,
   Okular, Foxit and we since 9.11 store a highlight's comment); its id comes from a `<popup>`
   child named `NAME-popup-CID` (`NAME` the highlight's `name`, ours), else it gets a fresh
-  one.
+  one; its icon place (task 16.2) from the `<popup>`'s `rect` (`Marks.iconFromPopup`):
+  unmoved when that is the highlight's own `rect`, not an icon-sized box (the popup windows
+  Acrobat and Foxit place, often in the margin) or its upper-left corner is on the default
+  place (on the page box `readXfdf` is given, US Letter by default), else that corner.
 * `<text page rect [color] [name] [coords]>` → a note with the text of `<contents>` (or the
   plain text of `<contents-richtext>`: text nodes, `<p>`/`<div>` ended by a line break,
   `<br/>` a line break), anchored to `coords` when present (ours; 9.5d's form of a
-  highlight's comment is such a note on the highlight's quads), else to the upper-left
-  corner of `rect`. A `<text inreplyto=…>` is a reply in another tool's comment thread and
+  highlight's comment is such a note on the highlight's quads; the icon place from `rect`
+  as for a popup, task 16.2), else to the upper-left corner of `rect`. A `<text inreplyto=…>` is a reply in another tool's comment thread and
   is skipped.
 * `color` maps to the nearest PDF.js palette colour (`nearest`; the same squared distance and
   tie-break as `Save.nearestColor`, in bytes instead of units); missing or malformed: yellow.
@@ -108,7 +122,7 @@ with the character position. Over the tree, `<xfdf>` (any namespace prefix) →
   `Report.ignored`.
 
 **Into the store** (`importItems`): a mark equal to one already in the store (page, colour,
-kind, text, quads) is not added again (re-importing a file is idempotent); a mark named
+kind, text, quads; points and icon places within `Marks.placeTol`) is not added again (re-importing a file is idempotent); a mark named
 `safepdf-mark-ID` keeps its id when `ID` is at least the store's `nextId` before the import
 (never used in this store, so the "ids are never reused" rule of `Marks.Store` holds and a
 saved id can never be taken over) and no earlier item of the import took it, otherwise it
@@ -714,12 +728,28 @@ def daText (size : Nat) (c : Marks.Rgb) : String :=
 /-- One stroke as a `<gesture>` text: `x,y;x,y;…`. -/
 def gestureXml (st : List Pt) : String := ";".intercalate (st.map fun p => numsXml [p.x, p.y])
 
+/-- The `rect` the export writes for mark `m` on a page with page box `pb`: for a note anchored
+at a point `p`, the `Marks.noteSize` square with upper-left corner `p`, unclamped (task 13.41:
+`itemsOf` reads `p` back from the upper-left corner, so export → import keeps the point, F1);
+otherwise `Mark.rect` (a quad note's icon box inside `pb`, its anchor travels in `coords`). -/
+def exportRect (pb : Box) (m : Mark) : Option Box :=
+  match m.kind with
+  | .note _ (.point p) => some ⟨p.x, p.y - Marks.noteSize, p.x + Marks.noteSize, p.y⟩
+  | _ => m.rect pb
+
+-- A note clicked within 14 pt (the icon's side since task 16.1(b)) of the right or bottom
+-- edge keeps its point; the icon the viewer and Save draw is still moved inside the page box.
+#guard exportRect letter ⟨1, 0, .yellow, .note "" (.point ⟨605, 10⟩)⟩ == some ⟨605, -4, 619, 10⟩ &&
+  Mark.iconBox letter ⟨1, 0, .yellow, .note "" (.point ⟨605, 10⟩)⟩ == some ⟨598, 0, 612, 14⟩
+#guard exportRect letter ⟨1, 0, .yellow, .note "" (.quads [⟨600, 5, 611, 10⟩] none)⟩ ==
+  some ⟨598, 0, 612, 14⟩
+
 /-- The XFDF element of mark `m` on a page with page box `pb`, dated `date`; `none` for a
 highlight without quads. A highlight's `comment` (`Store.commentOf`) goes into its element as
-`<contents>` and a `<popup>` named `popupName` (task 9.11). -/
+`<contents>` and a `<popup>` named `popupName` (task 9.11). The `rect` is `exportRect`. -/
 def markXml (pb : Box) (date : String) (m : Mark) (comment : Option Mark := none) :
     Option String :=
-  (m.rect pb).map fun r =>
+  (exportRect pb m).map fun r =>
     let common := [("page", toString m.page), ("rect", boxXml r), ("color", m.color.hex),
       ("name", m.nm), ("flags", "print")] ++ (if date.isEmpty then [] else [("date", date)])
     let coords := if m.quads.isEmpty then [] else [("coords", numsXml m.quadPoints)]
@@ -728,8 +758,10 @@ def markXml (pb : Box) (date : String) (m : Mark) (comment : Option Mark := none
       let start := "<highlight" ++ attrsXml (common ++ [("opacity", "1")] ++ coords)
       match comment with
       | some c =>
+        -- A moved comment's place is its popup's rect (task 16.2), as in the PDF.
+        let pr := if c.iconMoved then (c.iconBox pb).getD r else r
         start ++ "><contents>" ++ escape false c.text ++ "</contents><popup" ++
-          attrsXml [("page", toString m.page), ("rect", boxXml r), ("name", popupName m c.id),
+          attrsXml [("page", toString m.page), ("rect", boxXml pr), ("name", popupName m c.id),
             ("open", "no")] ++ "/></highlight>"
       | none => start ++ "/>"
     | .note t _ =>
@@ -760,12 +792,145 @@ def exportEstimate (s : Store) : Nat :=
       | .ink ss _ _ _ => (0, ss.foldl (fun k st => k + st.length) 0)
     n + 2048 + 6 * t + 48 * p) 0
 
+/-! ### Ordered keys (task 13.28)
+
+Export and import look marks up by content (page, colour, kind) and by id. A list scan per
+mark is quadratic, a hash set can be collided by chosen input, so both use ordered trees over
+`List Int` keys (`O(log n)` per operation in the worst case). A key is an injective
+flattening of the value: every list is length-prefixed, every constructor tagged, a rational
+is its numerator and denominator (rationals are stored reduced, so this is exact). -/
+
+/-- An ordered set of keys. -/
+abbrev KeySet := Std.TreeSet (List Int) compare
+
+/-- A rational as numerator and denominator. -/
+def ratKey (q : Rat) : List Int := [q.num, (q.den : Int)]
+
+/-- A box as four rationals. -/
+def boxKey (b : Box) : List Int := ratKey b.llx ++ ratKey b.lly ++ ratKey b.urx ++ ratKey b.ury
+
+/-- A point as two rationals. -/
+def ptKey (p : Pt) : List Int := ratKey p.x ++ ratKey p.y
+
+/-- A list, length first. -/
+def listKey {α : Type} (f : α → List Int) (xs : List α) : List Int :=
+  (xs.length : Int) :: xs.flatMap f
+
+/-- A text as the code points of its characters, length first. -/
+def textKey (t : String) : List Int := listKey (fun c => [(c.toNat : Int)]) t.toList
+
+/-- A palette colour. -/
+def colorKey : Color → Int
+  | .yellow => 0
+  | .green => 1
+  | .blue => 2
+  | .pink => 3
+  | .red => 4
+
+/-- A key of the quads of a highlight or note. -/
+def quadsKey (qs : List Box) : List Int := listKey boxKey qs
+
+/-- The `Marks.placeTol` cell of a coordinate: `⌊500 · q⌋`. Two coordinates within
+`placeTol` (`1/500`) lie in the same or adjacent cells. -/
+def cellOf (q : Rat) : Int := (q * 500).floor
+
+/-- The cells a point is looked up in: its own (`home`) or its own and the eight around it
+(every point within `placeTol` of it lies in one of them). -/
+def ptCells (p : Pt) (home : Bool) : List (List Int) :=
+  let cx := cellOf p.x
+  let cy := cellOf p.y
+  if home then [[cx, cy]]
+  else [-1, 0, 1].flatMap fun dx => [-1, 0, 1].map fun dy => [cx + dx, cy + dy]
+
+/-- The keys of a kind (task 13.28; task 16.2's tolerance): tag and all fields, a note's point
+and icon place as their `placeTol` cells (`ptCells`): the one key a mark is filed under
+(`home`), or every key a mark within `kindEq` of it can be filed under. -/
+def kindKeys (k : Kind) (home : Bool) : List (List Int) :=
+  match k with
+  | .highlight qs => [0 :: quadsKey qs]
+  | .note t (.quads qs none) => [1 :: 0 :: textKey t ++ quadsKey qs ++ [0]]
+  | .note t (.quads qs (some p)) =>
+    (ptCells p home).map fun c => 1 :: 0 :: textKey t ++ quadsKey qs ++ 1 :: c
+  | .note t (.point p) => (ptCells p home).map fun c => 1 :: 1 :: textKey t ++ c
+  | .freeText t p z (r, g, b) => [2 :: textKey t ++ ptKey p ++ [(z : Int), r, g, b]]
+  | .ink ss w o (r, g, b) =>
+    [3 :: listKey (listKey ptKey) ss ++ [(w : Int), o, r, g, b]]
+
+/-- The content keys of a mark (page, colour, kind; the id is not part of them): `home` the
+key it is filed under, else the keys to look a mark of the same content up under. -/
+def contentKeys (m : Mark) (home : Bool) : List (List Int) :=
+  (kindKeys m.kind home).map fun k => (m.page : Int) :: colorKey m.color :: k
+
+/-- The content index of the import (task 13.28): marks filed under their home key. A mark
+`sameContent` as `m` is filed under one of `contentKeys m false` (equal fields, and points and
+icon places within `placeTol`, hence in adjacent cells), so the duplicate test looks in those
+buckets only and compares with `sameContent` there. -/
+abbrev ContentIndex := Std.TreeMap (List Int) (List Mark) compare
+
+/-- Files `m` under its home key. -/
+def ContentIndex.add (ix : ContentIndex) (m : Mark) : ContentIndex :=
+  (contentKeys m true).foldl (fun ix k => ix.insert k (m :: (ix.getD k []))) ix
+
+/-- The key of "a note of page `page` anchored to exactly `qs`" (`Store.noteOn`). -/
+def noteOnKey (page : Nat) (qs : List Box) : List Int := (page : Int) :: quadsKey qs
+
+/-- `Store.commentOf` for every highlight at once: the ids of the comment notes. `Store.noteOn`
+takes the newest (last) note on the highlight's page anchored to exactly its quads, then the
+first mark with that id, and `commentOf` drops an empty text. The index maps `noteOnKey` to the
+newest note's id (a later note replaces an earlier one) and an id to its first mark, so the
+lookup of each highlight is `O(log n)` instead of a scan of all marks. -/
+structure CommentIndex where
+  /-- `noteOnKey` of a note's page and quads to the id of the newest such note. -/
+  byAnchor : Std.TreeMap (List Int) Nat compare
+  /-- An id to the first mark with it (`Store.find?`). -/
+  byId : Std.TreeMap Nat Mark compare
+
+/-- Builds the `CommentIndex` of a store in one pass over its marks. -/
+def CommentIndex.ofStore (s : Store) : CommentIndex where
+  byAnchor := s.marks.foldl (fun t m =>
+    match m.kind with
+    | .note _ (.quads qs _) => t.insert (noteOnKey m.page qs) m.id
+    | _ => t) ∅
+  byId := s.marks.foldl (fun t m => if t.contains m.id then t else t.insert m.id m) ∅
+
+/-- `Store.commentOf h` from the index. -/
+def CommentIndex.commentOf (ix : CommentIndex) (h : Mark) : Option Mark :=
+  if h.isNote || h.quads.isEmpty then none
+  else
+    match (ix.byAnchor.get? (noteOnKey h.page h.quads)).bind ix.byId.get? with
+    | some n => if n.text.isEmpty then none else some n
+    | none => none
+
+/-- The XFDF document of `ms` (creation order), given the comment lookup `cm` (`commentOf`). -/
+def xfdfOf (cm : Mark → Option Mark) (ms : List Mark) (box : Nat → Option Box) (date : String)
+    (href : Option String) : String :=
+  let head := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" ++
+    "<xfdf xmlns=\"http://ns.adobe.com/xfdf/\" xml:space=\"preserve\">\n" ++
+    (match href with
+     | some h => "<f" ++ attrsXml [("href", h)] ++ "/>\n"
+     | none => "")
+  let commentIds : Std.TreeSet Nat compare :=
+    ms.foldl (fun t m => match cm m with | some c => t.insert c.id | none => t) ∅
+  let annots := ms.filterMap fun m =>
+    if m.isNote && commentIds.contains m.id then none
+    else markXml ((box m.page).getD letter) date m (cm m)
+  head ++ String.join ("<annots>\n" :: (annots.map (· ++ "\n")) ++ ["</annots>\n</xfdf>\n"])
+
 /-- **Export**: the XFDF document of every mark of `s` (creation order; a highlight's comment
 inside the highlight's element, not on its own); `box` gives page boxes for note icons (US
 Letter when `none`), `date` the `date` attribute (omitted when empty), `href` the PDF's file
-name for `<f href=…/>`. -/
+name for `<f href=…/>`. Linear up to the logarithm of the ordered indexes (task 13.28:
+`CommentIndex` replaces a scan of the store per highlight, the pieces are joined once);
+`toXfdfSpec` is the scan-based definition it agrees with. -/
 def toXfdf (s : Store) (box : Nat → Option Box) (date : String) (href : Option String := none) :
     String :=
+  let ix := CommentIndex.ofStore s
+  xfdfOf ix.commentOf s.marks.toList box date href
+
+/-- The specification of `toXfdf` (the original scan-based definition, quadratic): the comment
+of a highlight is `Store.commentOf`. Kept for the equality guards. -/
+def toXfdfSpec (s : Store) (box : Nat → Option Box) (date : String)
+    (href : Option String := none) : String :=
   let head := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" ++
     "<xfdf xmlns=\"http://ns.adobe.com/xfdf/\" xml:space=\"preserve\">\n" ++
     (match href with
@@ -782,7 +947,7 @@ def toXfdf (s : Store) (box : Nat → Option Box) (date : String) (href : Option
 #guard
   let s : Store := {}
   let (s, h) := (s.addHighlight 0 .yellow [⟨100, 698, 166, 708⟩, ⟨100, 686, 111, 696⟩]).getD (s, 0)
-  let (s, _) := s.addNote 0 .yellow "a <comment> & \"more\" é 😀" (.quads [⟨100, 698, 166, 708⟩])
+  let (s, _) := s.addNote 0 .yellow "a <comment> & \"more\" é 😀" (.quads [⟨100, 698, 166, 708⟩] none)
   let (s, _) := s.addNote 1 .green (String.ofList (List.replicate 300 '<')) (.point ⟨300, 400⟩)
   h > 0 && (toXfdf s (fun _ => some letter) "D:20261123000000Z" (some "paper.pdf")).utf8ByteSize ≤
     exportEstimate s
@@ -878,9 +1043,16 @@ def natAttr (as : List (String × String)) (k : String) (scale : Rat) (lo hi d :
   | some q => max lo (min hi ((q * scale + 1 / 2).floor.toNat))
   | none => d
 
-/-- The marks of one annotation element (`ln` its local name), or why it is skipped. -/
-def itemsOf (lim : Limits) (pages : Option Nat) (ln : String) (as : List (String × String))
-    (cs : List Node) : Except String (List Item) := do
+/-- The `rect` attribute as a box (`left,bottom,right,top`, corners in any order). -/
+def rectAttr (as : List (String × String)) : Option Box :=
+  match (attr as "rect").bind nums with
+  | some [x1, y1, x2, y2] => some ⟨min x1 x2, min y1 y2, max x1 x2, max y1 y2⟩
+  | _ => none
+
+/-- The marks of one annotation element (`ln` its local name), or why it is skipped; `boxes`
+gives page boxes for note icon places (task 16.2; US Letter when `none`). -/
+def itemsOf (lim : Limits) (pages : Option Nat) (boxes : Nat → Option Box) (ln : String)
+    (as : List (String × String)) (cs : List Node) : Except String (List Item) := do
   let color := ((attr as "color").bind parseColor).map nearest |>.getD .yellow
   let name := attr as "name"
   if ln == "highlight" then
@@ -888,23 +1060,27 @@ def itemsOf (lim : Limits) (pages : Option Nat) (ln : String) (as : List (String
     let some quads ← coordsOf as | throw "no coords"
     let hl : Item := { name, page, color, kind := .highlight quads }
     let t := (contentsOf lim cs).getD ""
-    -- The comment's id from our popup name (`popupName`), when there is one.
-    let cname := cs.findSome? fun
-      | .elem n pas _ =>
-        if localName n == "popup" then
-          ((name.bind fun h => (attr pas "name").bind (commentIdOf h))).map
-            (Marks.nmPrefix ++ toString ·)
-        else none
+    let popup := cs.findSome? fun
+      | .elem n pas _ => if localName n == "popup" then some pas else none
       | .text _ => none
+    -- The comment's id from our popup name (`popupName`), when there is one.
+    let cname := popup.bind fun pas =>
+      ((name.bind fun h => (attr pas "name").bind (commentIdOf h))).map
+        (Marks.nmPrefix ++ toString ·)
+    -- Its icon place from the popup's rect (task 16.2): none when the popup is at the
+    -- highlight's rect (unmoved; files before Phase 16) or on the default place.
+    let icon := (popup.bind rectAttr).bind fun pr =>
+      Marks.iconFromPopup ((boxes page).getD letter) quads pr (rectAttr as)
     pure (if t.isEmpty then [hl]
-      else [hl, { name := cname, page, color, kind := .note t (.quads quads) }])
+      else [hl, { name := cname, page, color, kind := .note t (.quads quads icon) }])
   else if ln == "text" then
     if (attr as "inreplyto").isSome then throw "reply to another annotation (inreplyto)"
     let page ← pageOf as pages
     let some r := attr as "rect" | throw "no rect"
     let some [x1, y1, x2, y2] := nums r | throw "rect is not 4 numbers"
+    let b : Box := ⟨min x1 x2, min y1 y2, max x1 x2, max y1 y2⟩
     let anchor : Anchor := match ← coordsOf as with
-      | some qs => .quads qs
+      | some qs => .quads qs (Marks.iconFromBox ((boxes page).getD letter) qs b)
       | none => .point ⟨min x1 x2, max y1 y2⟩
     pure [{ name, page, color, kind := .note ((contentsOf lim cs).getD "") anchor }]
   else if ln == "freetext" then
@@ -939,7 +1115,8 @@ def itemsOf (lim : Limits) (pages : Option Nat) (ln : String) (as : List (String
   else throw "unsupported annotation type"
 
 /-- Adds the annotation element `n` of `<annots>` to the report. -/
-def annotStep (lim : Limits) (pages : Option Nat) (r : Report) (n : Node) : Report :=
+def annotStep (lim : Limits) (pages : Option Nat) (boxes : Nat → Option Box) (r : Report)
+    (n : Node) : Report :=
   match n with
   | .text _ => r
   | .elem name as cs =>
@@ -948,12 +1125,13 @@ def annotStep (lim : Limits) (pages : Option Nat) (r : Report) (n : Node) : Repo
       { r with skipped := if r.skippedCount < maxReport then ⟨ln, why⟩ :: r.skipped else r.skipped,
                skippedCount := r.skippedCount + 1 }
     if r.count ≥ lim.maxMarks then skip "too many marks"
-    else match itemsOf lim pages ln as cs with
+    else match itemsOf lim pages boxes ln as cs with
       | .ok its => { r with items := its.reverse ++ r.items, count := r.count + its.length }
       | .error why => skip why
 
 /-- The report of an XFDF tree (`root` must be `xfdf`). -/
-def readTree (lim : Limits) (pages : Option Nat) (root : Node) : Except Error Report :=
+def readTree (lim : Limits) (pages : Option Nat) (boxes : Nat → Option Box) (root : Node) :
+    Except Error Report :=
   match root with
   | .text _ => .error (.notXfdf "")
   | .elem n _ cs =>
@@ -963,21 +1141,29 @@ def readTree (lim : Limits) (pages : Option Nat) (root : Node) : Except Error Re
         | .text _ => r
         | .elem m _ kids =>
           let lm := localName m
-          if lm == "annots" then kids.foldl (annotStep lim pages) r
+          if lm == "annots" then kids.foldl (annotStep lim pages boxes) r
           else if lm == "f" || lm == "ids" then r
           else { r with ignored := r.ignored + 1 }) ({} : Report)
       .ok { r with items := r.items.reverse, skipped := r.skipped.reverse }
 
 /-- **Import**: the marks of the XFDF document `bytes` (pages checked against `pages` when
-given) and what was skipped, or why the input is refused. -/
-def readXfdf (lim : Limits) (bytes : ByteArray) (pages : Option Nat := none) :
-    Except Error Report :=
-  (parse lim bytes).bind (readTree lim pages)
+given; `boxes` the page boxes that place note icons, US Letter when `none`, as `toXfdf`) and
+what was skipped, or why the input is refused. -/
+def readXfdf (lim : Limits) (bytes : ByteArray) (pages : Option Nat := none)
+    (boxes : Nat → Option Box := fun _ => none) : Except Error Report :=
+  (parse lim bytes).bind (readTree lim pages boxes)
 
-/-- Whether two anchors are equal. -/
+/-- Whether two optional icon places agree (`Marks.nearPt`). -/
+def iconEq : Option Pt → Option Pt → Bool
+  | some p, some q => Marks.nearPt p q
+  | none, none => true
+  | _, _ => false
+
+/-- Whether two anchors are equal: the same quads and icon place, or the same point (points
+and icon places within `Marks.placeTol`: export rounds a non-decimal coordinate to 10⁻⁶). -/
 def anchorEq : Anchor → Anchor → Bool
-  | .quads a, .quads b => a == b
-  | .point p, .point q => p == q
+  | .quads a i, .quads b j => a == b && iconEq i j
+  | .point p, .point q => Marks.nearPt p q
   | _, _ => false
 
 /-- Whether two kinds are equal (text, quads, anchor; free text and ink: `Kind.same`). -/
@@ -992,8 +1178,45 @@ def sameContent (a b : Mark) : Bool :=
 
 /-- **Into the store** (see the module doc): the store, the ids of the added marks (in item
 order), and the number of items already present. The added marks follow the old ones in id
-order. -/
+order.
+
+Task 13.28: the duplicate test and the id test are ordered-tree lookups that mirror the store
+as it grows: `seen` files every mark of the store under its home content key
+(`ContentIndex`; since the Phase 16 merge points and icon places are keyed by their
+`placeTol` cell and looked up in the adjacent cells, then compared with `sameContent`, so the
+test is `s.marks.any (sameContent m)`) and `taken` holds the ids of every mark
+(`taken.contains id ↔ s.marks.any (·.id == id)`); each added mark is inserted into both.
+Adding a restored mark pushes it directly: `Store.restore` filters the store by id first, which
+removes nothing here because the id is not `taken`. `importItemsSpec` is the scan-based
+definition this agrees with. -/
 def importItems (s : Store) (items : List Item) : Store × List Nat × Nat :=
+  let old := s.marks.size
+  let next0 := s.nextId
+  let seen0 : ContentIndex := s.marks.foldl (fun t m => t.add m) ∅
+  let taken0 : Std.TreeSet Nat compare := s.marks.foldl (fun t m => t.insert m.id) ∅
+  let (s, ids, dups, _, _) := items.foldl (fun (s, ids, dups, seen, taken) it =>
+    let m : Mark := ⟨0, it.page, it.color, it.kind⟩
+    if (contentKeys m false).any (fun k => (seen.getD k []).any (sameContent m)) then
+      (s, ids, dups + 1, seen, taken)
+    else
+      match it.name.bind Marks.idOfNm with
+      | some id =>
+        if id ≥ next0 && !taken.contains id then
+          ({ s with marks := s.marks.push { m with id }, nextId := max s.nextId (id + 1) },
+            id :: ids, dups, seen.add m, taken.insert id)
+        else
+          let (s, id) := s.add it.page it.color it.kind
+          (s, id :: ids, dups, seen.add m, taken.insert id)
+      | none =>
+        let (s, id) := s.add it.page it.color it.kind
+        (s, id :: ids, dups, seen.add m, taken.insert id))
+    (s, ([] : List Nat), 0, seen0, taken0)
+  let added := (s.marks.extract old s.marks.size).toList.mergeSort (·.id ≤ ·.id)
+  ({ s with marks := s.marks.extract 0 old ++ added.toArray }, ids.reverse, dups)
+
+/-- The specification of `importItems` (the original definition: each test scans the store,
+quadratic). Kept for the equality guards. -/
+def importItemsSpec (s : Store) (items : List Item) : Store × List Nat × Nat :=
   let old := s.marks.size
   let next0 := s.nextId
   let (s, ids, dups) := items.foldl (fun (s, ids, dups) it =>
@@ -1014,29 +1237,30 @@ def importItems (s : Store) (items : List Item) : Store × List Nat × Nat :=
 (`Shell.Read.readFile`, task 12.1: at most `lim.maxBytes + 1` bytes through a handle, so a
 file that grows while it is read is still refused); an error message for the status bar
 otherwise. -/
-def readFile (lim : Limits) (path : String) (pages : Option Nat := none) :
-    IO (Except String Report) := do
+def readFile (lim : Limits) (path : String) (pages : Option Nat := none)
+    (boxes : Nat → Option Box := fun _ => none) : IO (Except String Report) := do
   try
     match ← Shell.Read.readFile path lim.maxBytes .inputBytes with
     | .error _ =>
       -- The size for the message: the file system's, at least the bytes the read saw.
       let size ← try pure (← System.FilePath.metadata path).byteSize.toNat catch _ => pure 0
       return .error (Error.tooLarge (max size (lim.maxBytes + 1)) lim.maxBytes).message
-    | .ok bytes => return (readXfdf lim bytes pages).mapError Error.message
+    | .ok bytes => return (readXfdf lim bytes pages boxes).mapError Error.message
   catch e => return .error s!"cannot read {path}: {e}"
 
 /-- **`readFile` on the effect layer** (task 17.4b, Plan.md §6 "Phase 17 — Capability
 theorems"): the file of the grant `g` (an open dialog's answer) through `Op.readFile` with the
-cap `lim.maxBytes`; its size for the too-large message through `Op.query .size`. -/
-def readGrant (lim : Limits) (g : Effect.Grant) (pages : Option Nat := none) :
-    Effect.App (Except String Report) :=
+cap `lim.maxBytes`; its size for the too-large message through `Op.query .size`; `boxes` as
+in `readXfdf` (task 16.4). -/
+def readGrant (lim : Limits) (g : Effect.Grant) (pages : Option Nat := none)
+    (boxes : Nat → Option Box := fun _ => none) : Effect.App (Except String Report) :=
   Effect.App.tryCatch (do
       match ← Effect.App.perform (.readFile g lim.maxBytes .inputBytes) with
       | .error _ =>
         let size : Nat ← Effect.App.tryCatch (Effect.App.perform (.query .size g.path))
           fun _ => pure 0
         return .error (Error.tooLarge (max size (lim.maxBytes + 1)) lim.maxBytes).message
-      | .ok bytes => return (readXfdf lim bytes pages).mapError Error.message)
+      | .ok bytes => return (readXfdf lim bytes pages boxes).mapError Error.message)
     fun e => return .error s!"cannot read {g.path}: {e}"
 
 /-! ## Checks -/
@@ -1121,7 +1345,7 @@ private def sample : Store :=
   let (s, _) := (s.addHighlight 0 .yellow [q1, q2]).getD (s, 0)
   let (s, _) := s.addNote 0 .yellow "Grüße <&> \"x\" 'y'\n\ttab\r😀 𝔸" (.point ⟨300, 400⟩)
   let (s, _) := (s.addHighlight 2 .green [q2]).getD (s, 0)
-  let (s, _) := s.addNote 2 .green "comment" (.quads [q2])
+  let (s, _) := s.addNote 2 .green "comment" (.quads [q2] none)
   let (s, _) := (s.addHighlight 1 .red [⟨1 / 3, 2, 3, 4⟩]).getD (s, 0)
   let (s, _) := s.addNote 1 .pink "" (.point ⟨10, 700⟩)
   s
@@ -1181,15 +1405,44 @@ private def roundTrip (s : Store) : Option Store :=
   | some r => (r.find? 4).any (fun m => m.color == .green && m.text == "comment") &&
     sameMarks r (sample.remove 5)
   | none => false
+-- Moved notes (task 16.2) round-trip: a point note's new point, a selection note's icon (its
+-- `rect`), a comment's icon (its popup's `rect`); unmoved ones come back unmoved.
+private def moved : Store :=
+  let s := (sample.remove 5).addNote 0 .blue "on a selection" (.quads [⟨200, 500, 250, 510⟩] none) |>.1
+  ((s.moveNote pb 2 (1 / 3) 7).moveNote pb 4 50 (-20)).moveNote pb 7 10 30
+
+#guard match roundTrip moved with
+  | some s => sameMarks s moved && ((s.find? 4).map Mark.iconMoved) == some true &&
+    ((s.find? 4).bind (Mark.iconBox pb)) == some ⟨161, 662, 175, 676⟩ &&
+    ((s.find? 7).bind (Mark.iconBox pb)) == some ⟨260, 526, 274, 540⟩ &&
+    ((s.find? 3).bind s.commentOf).map (·.id) == some 4 &&
+    ((s.find? 2).bind (Mark.iconBox pb)).map (·.llx) == some (300333333 / 1000000) &&
+    ((s.find? 1).map Mark.iconMoved) == some false
+  | none => false
+#guard (toXfdf moved (fun _ => some pb) "").splitOn "\n" |>.any (·.endsWith
+  "<contents>comment</contents><popup page=\"2\" rect=\"161,662,175,676\" name=\"safepdf-mark-3-popup-4\" open=\"no\"/></highlight>")
+#guard (toXfdf moved (fun _ => some pb) "").splitOn "\n" |>.any (·.startsWith
+  "<text page=\"0\" rect=\"260,526,274,540\" color=\"#80EBFF\" name=\"safepdf-mark-7\"")
+-- Re-importing moved notes adds nothing (icon places compared within `placeTol`).
+#guard match readXfdf {} (toXfdf moved (fun _ => some pb) "").toUTF8 with
+  | .ok r => (importItems moved r.items).2.1.isEmpty
+  | .error _ => false
+-- The page box places the icons: a quad note clamped at the right edge of an A4 page comes back
+-- unmoved when the importer is given that page box.
+#guard let a4 : Box := ⟨0, 0, 595, 842⟩
+  let s := (({} : Store).addNote 0 .yellow "edge" (.quads [⟨500, 800, 590, 810⟩] none)).1
+  match readXfdf {} (toXfdf s (fun _ => some a4) "").toUTF8 (boxes := fun _ => some a4) with
+  | .ok r => sameMarks (importItems {} r.items).1 s
+  | .error _ => false
 -- An older note on the same quads stays a `<text>`; the comment is still the newest note
 -- after the round trip (marks come back in id order).
-#guard let s := ((({} : Store).addNote 0 .yellow "older" (.quads [q1])).1.add 0 .yellow
-      (.highlight [q1])).1.addNote 0 .yellow "newest" (.quads [q1]) |>.1
+#guard let s := ((({} : Store).addNote 0 .yellow "older" (.quads [q1] none)).1.add 0 .yellow
+      (.highlight [q1])).1.addNote 0 .yellow "newest" (.quads [q1] none) |>.1
   match roundTrip s with
   | some r => sameMarks r s && ((r.find? 2).bind r.commentOf).map (·.id) == some 3
   | none => false
 -- A comment created before its highlight (lower id) keeps its id too.
-#guard let s := (((({} : Store).addNote 0 .yellow "first" (.quads [q1])).1.add 0 .yellow
+#guard let s := (((({} : Store).addNote 0 .yellow "first" (.quads [q1] none)).1.add 0 .yellow
       (.highlight [q1])).1)
   match roundTrip s with
   | some r => r.marks.toList.map (·.id) == [1, 2] && (r.find? 1).any (·.text == "first")
@@ -1213,6 +1466,28 @@ private def roundTrip (s : Store) : Option Store :=
     let (s, ids, _) := importItems base r.items
     ids == [3, 4, 5, 6, 7] && s.nextId == 8
   | .error _ => false
+/-- Point notes whose icon box is not inside the page box (task 13.41, finding F1): within
+20 pt of the right edge, of the bottom edge, both, and off the page (another tool's file). -/
+private def edgeNotes : Store :=
+  let s : Store := {}
+  let (s, _) := s.addNote 0 .yellow "right" (.point ⟨600, 400⟩)
+  let (s, _) := s.addNote 0 .green "bottom" (.point ⟨300, 7.5⟩)
+  let (s, _) := s.addNote 0 .yellow "corner" (.point ⟨605, 5⟩)
+  let (s, _) := s.addNote 1 .blue "off" (.point ⟨700, 120⟩)
+  let (s, _) := s.addNote 1 .pink "" (.point ⟨-71.5, 900⟩)
+  s
+
+-- They come back at the same points, and re-importing the export adds nothing (F1).
+#guard match roundTrip edgeNotes with
+  | some s => sameMarks s edgeNotes
+  | none => false
+#guard match readXfdf {} (toXfdf edgeNotes (fun _ => some pb) "").toUTF8 with
+  | .ok r => let (s, ids, dups) := importItems edgeNotes r.items
+    ids.isEmpty && dups == 5 && s.marks.size == 5
+  | .error _ => false
+#guard (toXfdf edgeNotes (fun _ => some pb) "").splitOn "\n" |>.contains
+  ("<text page=\"0\" rect=\"600,386,614,400\" color=\"#FFFF98\" name=\"safepdf-mark-1\" " ++
+   "flags=\"print\" icon=\"Comment\"><contents>right</contents></text>")
 -- Ids at or above `nextId` are kept; a duplicate id in the file gets a fresh one.
 #guard let x := "<xfdf><annots><highlight page='0' coords='0,1,1,1,0,0,1,0' name='safepdf-mark-9'/>" ++
     "<highlight page='0' coords='0,2,1,2,0,0,1,0' name='safepdf-mark-9'/></annots></xfdf>"
@@ -1234,7 +1509,8 @@ private def roundTrip (s : Store) : Option Store :=
     r.skipped.map (·.element) == ["text", "ink", "highlight", "highlight", "text"] &&
     (match r.items with
      | [h, n] => h.page == 3 && h.color == .yellow && n.name == none &&
-        kindEq n.kind (.note "Nice" (.quads [⟨1, 2, 3, 4⟩]))
+        -- Another tool's popup window (not an icon-sized box) does not move the icon.
+        kindEq n.kind (.note "Nice" (.quads [⟨1, 2, 3, 4⟩] none))
      | _ => false)
   | .error _ => false
 #guard (readXfdf {} "<fdf/>".toUTF8) matches .error (.notXfdf "fdf")
@@ -1264,5 +1540,51 @@ def importStatus (name : String) (added dups skipped : Nat) (first : Option (Str
 #guard importStatus "a.xfdf" 3 1 0 none == "a.xfdf: 3 imported, 1 already present, 0 skipped"
 #guard importStatus "a.xfdf" 0 0 2 (some ("ink", "no page")) ==
   "a.xfdf: 0 imported, 0 already present, 2 skipped (first skipped: <ink>: no page)"
+
+/-! ### Task 13.28: the ordered-index versions agree with the scan-based definitions -/
+
+/-- Stores that exercise the comment lookup: comments, older notes on the same quads, an empty
+newest note, a comment before its highlight, free text and ink. -/
+private def indexStores : List Store :=
+  let older := ((({} : Store).addNote 0 .yellow "older" (.quads [q1] none)).1.add 0 .yellow
+    (.highlight [q1])).1.addNote 0 .yellow "newest" (.quads [q1] none) |>.1
+  let emptyNewest := older.addNote 0 .yellow "" (.quads [q1] none) |>.1
+  let before := ((({} : Store).addNote 0 .yellow "first" (.quads [q1] none)).1.add 0 .yellow
+    (.highlight [q1])).1
+  [{}, sample, sample.remove 5, sampleEd, older, emptyNewest, before, edgeNotes,
+    sample.remove 4, (sample.remove 3).addNote 2 .green "comment" (.quads [q2] none) |>.1]
+
+#guard indexStores.all fun s =>
+  toXfdf s (fun _ => some pb) "D:1" (some "a&b.pdf") ==
+    toXfdfSpec s (fun _ => some pb) "D:1" (some "a&b.pdf") &&
+  toXfdf s (fun _ => none) "" none == toXfdfSpec s (fun _ => none) "" none
+
+/-- Whether two results of an import agree: marks (ids, content), next id, added ids, duplicates. -/
+private def sameImport (a b : Store × List Nat × Nat) : Bool :=
+  sameMarks a.1 b.1 && a.1.nextId == b.1.nextId && a.2.1 == b.2.1 && a.2.2 == b.2.2
+
+-- Importing each store's export, twice over, into each store: duplicates, kept ids, taken ids
+-- and fresh ids all come out as with the scans.
+#guard indexStores.all fun src =>
+  match readXfdf {} (toXfdf src (fun _ => some pb) "").toUTF8 with
+  | .ok r => indexStores.all fun base =>
+    sameImport (importItems base r.items) (importItemsSpec base r.items) &&
+    sameImport (importItems base (r.items ++ r.items)) (importItemsSpec base (r.items ++ r.items)) &&
+    sameImport (importItems base (r.items.reverse ++ r.items))
+      (importItemsSpec base (r.items.reverse ++ r.items))
+  | .error _ => false
+
+-- Items that take the same id twice, a name below the store's next id, a point note that
+-- differs only in its position, free text equal but for the colour.
+#guard
+  let it (n : Option String) (pg : Nat) (k : Kind) : Item := { name := n, page := pg, color := .yellow, kind := k }
+  let items := [it (some "safepdf-mark-50") 0 (.highlight [q1]), it (some "safepdf-mark-50") 0 (.highlight [q2]),
+    it (some "safepdf-mark-2") 0 (.highlight [q2]), it none 0 (.note "a" (.point ⟨1, 2⟩)),
+    it none 0 (.note "a" (.point ⟨1, 3⟩)), it none 0 (.note "a" (.point ⟨1, 2⟩)),
+    it (some "safepdf-mark-51") 1 (.freeText "t" ⟨1, 2⟩ 10 (0, 0, 0)),
+    it (some "safepdf-mark-51") 1 (.freeText "t" ⟨1, 2⟩ 10 (0, 0, 1)),
+    it (some "safepdf-mark-9") 1 (.ink [[⟨1, 2⟩]] 1 100 (0, 0, 0)),
+    it (some "safepdf-mark-9") 1 (.ink [[⟨1, 2⟩]] 1 100 (0, 0, 0))]
+  indexStores.all fun base => sameImport (importItems base items) (importItemsSpec base items)
 
 end SafePdf.Shell.App.Xfdf

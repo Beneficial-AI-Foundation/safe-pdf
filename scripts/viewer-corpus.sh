@@ -3,7 +3,7 @@
 # Run from the repo root.
 #
 #   scripts/viewer-corpus.sh [--no-build] [--json OUT] [--out DIR] [--timeout SEC]
-#                            [--no-session] [--no-corpus] [FILE.pdf ...]
+#                            [--no-session] [--no-corpus] [--pdfjs DIR] [FILE.pdf ...]
 #
 # 1. Corpus pass: for every PDF (default: corpus/files/*.pdf) the compiled viewer is started
 #    under its own Xvfb (window 1600x1000, continuous mode: SAFEPDF_VIEWER_VIEW=continuous) and
@@ -17,12 +17,16 @@
 #    texts) each one created. Per file: opened, pages, per-page time-to-display, events over
 #    5 s (hangs), exit status, peak RSS (VmHWM). Hard timeout per file (--timeout, default 900 s).
 # 2. Session on three papers (outline, encrypted NTSB, long): open, outline jump, search a word
-#    and go to the hit, double-click it and copy, highlight, add a note, Save, close, reopen the
-#    saved file and check the marks are back, close, quit; then qpdf --check and the byte prefix
-#    of the saved file.
+#    and go to the hit, double-click it and copy, a note on half of the hit (quads), highlight,
+#    a note left of it (a point), the highlight's comment, each note's editor read-only after
+#    its save and closed by Escape, each note dragged by its icon (task 16.6), Save (As), close,
+#    reopen the saved file and check the marks are back with the notes at their new places,
+#    close, quit; then qpdf --check and the byte prefix of the saved file, and with --pdfjs DIR
+#    (an installed pdfjs-dist, see scripts/pdfjs-annots.mjs; node from $NODE or PATH) what
+#    pdf.js reads: the two /Text notes and the comment's /Popup at the moved places.
 # Output: a table and a summary on stdout; --json OUT writes everything as JSON; --out DIR keeps
 # the raw driver logs (default: a temporary directory, removed at the end).
-# Needs: the viewer's test executable (lake build viewer-test), Xvfb, wish (Tk 8.6/9.0), python3; qpdf optional.
+# Needs: the viewer's test executable (lake build viewer-test), Xvfb, wish (Tk 8.6/9.0), python3; qpdf, node optional.
 # Exit status: 0 when M8 holds under the thresholds of docs/viewer-corpus.md, else 1. Task 17.4b
 # adds the threshold zero_refusals: every viewer run reports its capability monitor at exit
 # (SAFEPDF_SMOKE_REFUSALS) with no refusal and a forged grant refused.
@@ -32,7 +36,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(dirname "$here")"
 cd "$repo"
 
-build=1 json="" outdir="" timeout_s=900 do_session=1 do_corpus=1
+build=1 json="" outdir="" timeout_s=900 do_session=1 do_corpus=1 pdfjs=""
 files=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -42,7 +46,8 @@ while [ $# -gt 0 ]; do
     --timeout) timeout_s="$2"; shift ;;
     --no-session) do_session=0 ;;
     --no-corpus) do_corpus=0 ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    --pdfjs) pdfjs="$2"; shift ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) files+=("$1") ;;
   esac
   shift
@@ -187,6 +192,52 @@ v {
   }
   proc ::tk_getOpenFile {args} { return $::m85::path }
   set ::safepdf::autoAnswer {}
+  # The current search hit's box: orange (#ffa500 since task 10.10), a stippled rectangle on
+  # X11 or a translucent photo ::safepdf::tint_ffa500_* where the canvas has no stipples.
+  proc ::m85::curHit {} {
+    foreach i [.c find withtag hit] {
+      switch -- [.c type $i] {
+        rectangle {
+          if {[string tolower [.c itemcget $i -fill]] in {orange #ffa500}} { return [.c bbox $i] }
+        }
+        image {
+          if {[string match *tint_ffa500_* [.c itemcget $i -image]]} { return [.c bbox $i] }
+        }
+      }
+    }
+    return {}
+  }
+  # Whether a render is pending, page index P's place on the canvas and its photo's width.
+  proc ::m85::place {p} {
+    set w 0
+    catch {set w [image width ::safepdf::pg$p]}
+    list [::m85::busy] [.c coords p$p] $w
+  }
+  # The note editor (task 16.4): closed, view (read-only) or edit.
+  proc ::m85::noteState {} {
+    if {![winfo exists .note.t]} { return closed }
+    if {[.note.t cget -state] eq "disabled"} { return view }
+    return edit
+  }
+  # The canvas box of note ID's icon (items tagged note and mID; {} when it is not drawn as a
+  # canvas item: a saved note's icon is drawn by the renderer, a comment's by the viewer).
+  proc ::m85::iconBox {id} { .c bbox "note&&m$id" }
+  # The ids of the notes whose icons are canvas items.
+  proc ::m85::noteIds {} {
+    set r {}
+    foreach i [.c find withtag note] {
+      foreach t [.c gettags $i] { if {[regexp {^m(\d+)$} $t -> k] && $k ni $r} { lappend r $k } }
+    }
+    return $r
+  }
+  # The dashed quads of note ID (canvas rectangles; a note anchored to text quads has them).
+  proc ::m85::dashed {id} {
+    set n 0
+    foreach i [.c find withtag m$id] {
+      if {[.c type $i] eq "rectangle" && [.c itemcget $i -dash] ne ""} { incr n }
+    }
+    return $n
+  }
 }
 # open PATH: File > Open with the dialog answered; returns the event time in microseconds.
 proc vopen {path} {
@@ -279,6 +330,104 @@ proc check {name cond detail} {
   rec step $name [expr {$cond ? "ok" : "FAIL"}] $detail
   if {!$cond} { set ::ok 0 }
 }
+# Event times for the note steps: each press 2 s after the previous one (never a double click
+# unless meant).
+set tm 20000000
+proc tick {} { incr ::tm 2000 }
+# A press at window (X, Y), motion in four steps to (X + DX, Y + DY), the release there; returns
+# the status line after the release.
+proc dragWin {x y dx dy} {
+  set t [tick]
+  v [list event generate .c <ButtonPress-1> -x $x -y $y -time $t]
+  for {set i 1} {$i <= 4} {incr i} {
+    v [list event generate .c <Motion> -x [expr {$x + $dx * $i / 4}] -y [expr {$y + $dy * $i / 4}] \
+      -state 256 -time [expr {$t + 50 * $i}]]
+  }
+  set ex [expr {$x + $dx}]; set ey [expr {$y + $dy}]
+  v "[list event generate .c <ButtonRelease-1> -x $ex -y $ey -state 256 -time [expr {$t + 300}]]; update; .status cget -text"
+}
+# Key KEY in the note editor's text (the editor's bindings: Return saves, Escape).
+proc noteKey {key} {
+  v [list focus -force .note.t]
+  v update
+  v "[list event generate .note.t <$key>]; update; .status cget -text"
+}
+# Saves the open note editor's text with Return (task 16.4: the editor stays open read-only),
+# then Escape closes it. Records step NAME: saved, read-only after the save, closed after Escape.
+proc noteReturnEscape {name} {
+  set sst [noteKey Key-Return]
+  set m1 [v ::m85::noteState]
+  noteKey Key-Escape
+  set m2 [v ::m85::noteState]
+  check $name [expr {[string match "*note saved*" $sst] && $m1 eq "view" && $m2 eq "closed"}] \
+    "$sst; after Return: $m1; after Escape: $m2"
+}
+# Drags the icon of note ID (on page index P) by about (|DX|, |DY|) pixels towards the middle of
+# the canvas window; records step NAME (the icon follows, the status says moved; with LEADERS,
+# the number of dashed leader lines wanted after the move) and returns the icon's new box
+# (fracBox; {} on failure).
+proc moveNote {name id p dx dy leaders} {
+  set b0 [v [list ::m85::iconBox $id]]
+  if {[llength $b0] != 4} { check $name 0 "the icon of note $id is not drawn"; return {} }
+  lassign $b0 a0 b0y a1 b1y
+  lassign [winOf [expr {($a0 + $a1) / 2.0}] [expr {($b0y + $b1y) / 2.0}]] wx wy
+  if {$wx > [v {winfo width .c}] / 2} { set dx [expr {-$dx}] }
+  if {$wy > [v {winfo height .c}] / 2} { set dy [expr {-$dy}] }
+  set st [dragWin $wx $wy $dx $dy]
+  set b1 [v [list ::m85::iconBox $id]]
+  set nl [v {llength [.c find withtag leader]}]
+  set moved 0
+  if {[llength $b1] == 4} {
+    lassign $b1 c0 d0 c1 d1
+    set moved [expr {abs($c0 - $a0 - $dx) <= 3 && abs($d0 - $b0y - $dy) <= 3}]
+  }
+  check $name [expr {$moved && [string match "*moved*" $st] && $nl == $leaders}] \
+    "dragged ($dx, $dy) px: icon $b0 -> $b1; $nl leader line(s); $st"
+  if {!$moved} { return {} }
+  return [fracBox $p $b1]
+}
+# Canvas box B relative to page index P's photo, as fractions of the photo's size (the zoom
+# may differ after reopening: Fit page follows the window's height, which the find bar
+# changes).
+proc fracBox {p b} {
+  lassign [v [list .c coords p$p]] ix iy
+  set w [v [list image width ::safepdf::pg$p]]; set h [v [list image height ::safepdf::pg$p]]
+  lassign $b x0 y0 x1 y1
+  list [expr {($x0 - $ix) / double($w)}] [expr {($y0 - $iy) / double($h)}] \
+    [expr {($x1 - $ix) / double($w)}] [expr {($y1 - $iy) / double($h)}]
+}
+# Waits until no render is pending and page index P's place has stayed the same for 300 ms
+# (at most 30 s).
+proc settle {p} {
+  set prev {}
+  set t [now]
+  while {[now] - $t < 30000000} {
+    v update
+    lassign [v [list ::m85::place $p]] busy pc pw
+    if {!$busy && [list $pc $pw] eq $prev} return
+    set prev [list $pc $pw]
+    after 300
+  }
+}
+# Fraction box F (fracBox) as canvas coordinates now.
+proc canvasBox {p f} {
+  lassign [v [list .c coords p$p]] ix iy
+  lassign [photoBox $p $f] a b c d
+  list [expr {$a + $ix}] [expr {$b + $iy}] [expr {$c + $ix}] [expr {$d + $iy}]
+}
+# Fraction box F (fracBox) as pixels of page index P's photo now.
+proc photoBox {p f} {
+  set w [v [list image width ::safepdf::pg$p]]; set h [v [list image height ::safepdf::pg$p]]
+  lassign $f a b c d
+  list [expr {$a * $w}] [expr {$b * $h}] [expr {$c * $w}] [expr {$d * $h}]
+}
+# The lightest pixel inside the middle of icon box F (fracBox of page P): the note's fill
+# where the renderer drew the icon, paper where it did not.
+proc iconPixel {p f} {
+  lassign [photoBox $p $f] x0 y0 x1 y1
+  set mx [expr {($x1 - $x0) / 4.0}]; set my [expr {($y1 - $y0) / 4.0}]
+  pixelAt $p [expr {$x0 + $mx}] [expr {$y0 + $my}] [expr {$x1 - $mx}] [expr {$y1 - $my}]
+}
 set dt [vopen $file]
 set st [status]
 lassign [v ::m85::cur] cur n
@@ -330,16 +479,26 @@ regexp {on page (\d+)} $fst -> hp
 waitPage [expr {$hp - 1}] $t 60000000
 check search [regexp {hit \d+/\d+ on page} $fst] "[ms [expr {[now] - $t}]] ms; $fst"
 # The current hit (orange) box; a double click on it selects the word, Ctrl+C copies.
-# Let the layout settle (the find bar changes the canvas size) before reading the box; the
-# bar stays open until the marks are made.
-v update
-set hb {}
-foreach i [v {.c find withtag hit}] {
-  set f [v [list .c itemcget $i -fill]]
-  set o [v [list .c itemcget $i -outline]]
-  if {$f eq "orange" || $o eq "orange"} { set hb [v [list .c bbox $i]]; break }
+# Let the layout settle (the find bar changes the canvas size; with Fit page also the zoom,
+# and the page is laid out again and rendered later) before reading the box. Then the find
+# bar is closed before the first click: since task 10.6 a press on the page closes it (a
+# transient), which would lay the page out again under the double click. The box is kept
+# relative to the page's photo (fracBox) and found again after the bar has gone.
+set p [expr {$hp - 1}]
+settle $p
+set hb [v ::m85::curHit]
+if {[llength $hb] == 4} {
+  set hbf [fracBox $p $hb]
+  v {::safepdf::hideFind; update}
+  settle $p
+  set hb [canvasBox $p $hbf]
 }
 set copied ""
+# Task 16.6: the notes made below, their icon boxes after the move (fracBox; the point note's
+# also before it), for the checks after reopening.
+set qbox {}; set nbox0 {}; set nbox {}; set cbox {}
+set qtext "Quad note on $word"
+set ctext "Comment on $word"
 if {[llength $hb] == 4} {
   lassign $hb x0 y0 x1 y1
   set cx [expr {($x0 + $x1) / 2.0}]; set cy [expr {($y0 + $y1) / 2.0}]
@@ -357,14 +516,43 @@ if {[llength $hb] == 4} {
   catch {set copied [v {clipboard get}]}
   set w0 [string tolower [lindex [split $word] 0]]
   check select-copy [expr {[string first $w0 [string tolower $copied]] >= 0}] "clipboard \"$copied\"; $sst"
-  # Highlight the selection (key h), then a note at a point left of the hit.
+  # Task 16.6, a note on text (anchored to quads): select the second half of the hit by a drag,
+  # right click inside the selection, Add note...; Return saves (the editor stays open
+  # read-only), Escape closes it; then its icon is dragged away (the quads stay, a dashed
+  # leader line joins them). The first half stays clear for the double click below.
+  lassign [winOf [expr {$cx + 1}] $cy] ax ay
+  lassign [winOf [expr {$x1 - 1}] $cy] bx by
+  dragWin $ax $ay [expr {$bx - $ax}] 0
+  set nsel [v {llength [.c find withtag sel]}]
+  lassign [winOf [expr {($cx + $x1) / 2.0}] $cy] qx qy
+  v [list event generate .c <ButtonPress-3> -x $qx -y $qy]
+  v {.pop unpost; catch {grab release [grab current]}}
+  v {.pop invoke {Add note...}}
+  v {update idletasks}
+  set qid {}
+  if {[v ::m85::noteState] eq "edit"} {
+    set qid [v {set ::safepdf::noteId}]
+    v [list .note.t insert end $qtext]
+  }
+  set nq [expr {$qid eq "" ? 0 : [v [list ::m85::dashed $qid]]}]
+  check quad-note [expr {$qid ne "" && $nsel > 0 && $nq > 0}] \
+    "selection items $nsel; note \"$qid\" opened in edit; its dashed quads: $nq"
+  if {$qid ne ""} {
+    noteReturnEscape quad-note-modes
+    set qbox [moveNote quad-note-move $qid $p 40 70 1]
+  }
+  # Highlight the word (a double click again, key h), then a note at a point left of the hit.
+  set t2 [tick]
+  v [list event generate .c <ButtonPress-1> -x $wx -y $wy -time $t2]
+  v [list event generate .c <ButtonRelease-1> -x $wx -y $wy -time [expr {$t2 + 10}]]
+  v [list event generate .c <ButtonPress-1> -x $wx -y $wy -time [expr {$t2 + 60}]]
+  v [list event generate .c <ButtonRelease-1> -x $wx -y $wy -time [expr {$t2 + 70}]]
   set hst [v {focus -force .c; update; event generate .c <Key-h>; .status cget -text}]
   set marks [v {llength [.c find withtag mark]}]
   # The hit box relative to its page photo (the page may sit elsewhere after reopening).
-  lassign [v [list .c coords p[expr {$hp - 1}]]] ix iy
-  set rb [list [expr {$x0 - $ix}] [expr {$y0 - $iy}] [expr {$x1 - $ix}] [expr {$y1 - $iy}]]
-  set pxBefore [pixelAt [expr {$hp - 1}] {*}$rb]
-  check highlight [expr {[string match "*highlighted*" $hst] && [yellowish $pxBefore]}] "$hst; pixel $pxBefore; box $hb on [v [list .c coords p[expr {$hp - 1}]]]"
+  set rb [fracBox $p $hb]
+  set pxBefore [pixelAt $p {*}[photoBox $p $rb]]
+  check highlight [expr {[string match "*highlighted*" $hst] && [yellowish $pxBefore]}] "$hst; pixel $pxBefore; box $hb on [v [list .c coords p$p]]"
   lassign [winOf [expr {max(5, $x0 - 40)}] $cy] nx ny
   v [list event generate .c <ButtonPress-3> -x $nx -y $ny]
   # Not in smoke mode the context menu is posted with a grab: unpost it, invoke the entry.
@@ -372,31 +560,77 @@ if {[llength $hb] == 4} {
   v {.pop invoke {Add note...}}
   v {update idletasks}
   set noted [v {winfo exists .note.t}]
+  set nid {}
   if {$noted} {
+    set nid [v {set ::safepdf::noteId}]
     v [list .note.t insert end $notetext]
     set nst [v {.note.b.save invoke; .status cget -text}]
   } else {
     set nst [status]
   }
   check note [expr {$noted && [string match "*note saved*" $nst]}] $nst
+  # Task 16.6: after Save the editor stays open read-only (task 16.4); Escape closes it. Then
+  # the note is dragged by its icon.
+  if {$noted} {
+    set m1 [v ::m85::noteState]
+    v {focus -force .note.t; update}
+    v {event generate .note.t <Key-Escape>; update}
+    set m2 [v ::m85::noteState]
+    check note-modes [expr {$m1 eq "view" && $m2 eq "closed"}] "after Save: $m1; after Escape: $m2"
+    set b [v [list ::m85::iconBox $nid]]
+    if {[llength $b] == 4} { set nbox0 [fracBox $p $b] }
+    set nbox [moveNote note-move $nid $p 60 40 [expr {$qbox eq "" ? 0 : 1}]]
+  }
+  # Task 16.6, the highlight's comment: a click on the highlight selects it, Edit > Add note...
+  # adds its comment (anchored to its quads); Return, Escape; its icon is dragged away (it
+  # stays the highlight's comment: the status says so, and a second leader line is drawn).
+  lassign [winOf [expr {$x0 + 2}] $cy] hx hy
+  set t2 [tick]
+  v [list event generate .c <ButtonPress-1> -x $hx -y $hy -time $t2]
+  set selst [v "[list event generate .c <ButtonRelease-1> -x $hx -y $hy -time [expr {$t2 + 10}]]; update; .status cget -text"]
+  v {.menubar.edit invoke {Add note...}}
+  v {update idletasks}
+  set cid {}
+  if {[v ::m85::noteState] eq "edit"} {
+    set cid [v {set ::safepdf::noteId}]
+    v [list .note.t insert end $ctext]
+  }
+  check comment [expr {$cid ne "" && [string match "*selected*" $selst] && [v [list ::m85::dashed $cid]] > 0}] \
+    "click on the highlight: $selst; comment \"$cid\" opened in edit"
+  if {$cid ne ""} {
+    noteReturnEscape comment-modes
+    set cbox [moveNote comment-move $cid $p 90 25 [expr {($qbox eq "" ? 0 : 1) + 1}]]
+    if {![string match "*comment moved*" [status]]} { check comment-tie 0 "status \"[status]\"" }
+  }
+  foreach {k b} [list quad $qbox point $nbox point0 $nbox0 comment $cbox] { rec notebox $k $p {*}$b }
+  rec notetext quad $qtext
+  rec notetext point $notetext
+  rec notetext comment $ctext
 } else {
   check select-copy 0 "no current hit box"
 }
 v {::safepdf::hideFind; update}
 set title [v {wm title .}]
 check unsaved-mark [string match "\\* *" $title] "title \"$title\""
-# Save (Ctrl+S): FILE-annotated.pdf, then the viewer opens it.
+# Save (Ctrl+S): since task 9.r2 the first save into the opened file asks Overwrite / Save
+# As... / Cancel; the driver answers Save As... and FILE-annotated.pdf in the Save As dialog
+# (::safepdf::autoAnswer, ::safepdf::autoPath), so the original stays a byte prefix of the
+# saved file; then the viewer opens the saved file.
+set target [file rootname $file]-annotated.pdf
 v {set ::safepdf::lastAsk {}}
+v [list set ::safepdf::autoAnswer saveas]
+v [list set ::safepdf::autoPath $target]
 set t [now]
 set sst [v {focus -force .c; update; event generate .c <Control-Key-s>; .status cget -text}]
 set saved [string match "saved *" $sst]
 rec save_ms [ms [expr {[now] - $t}]]
+v {set ::safepdf::autoAnswer {}; set ::safepdf::autoPath {}}
 check save $saved "$sst; asked \"[v {set ::safepdf::lastAsk}]\""
-set target [file rootname $file]-annotated.pdf
 # Close (Ctrl+W; unsaved marks are discarded if the save failed), reopen the saved file.
 v {set ::safepdf::autoAnswer no}
 v {focus -force .c; update; event generate .c <Control-Key-w>}
-check close [string equal [v {wm title .}] safe-pdf] "title \"[v {wm title .}]\""
+# The window title without a document: SafePDF (Menu.appName; safe-pdf before task 10.1b).
+check close [expr {[v {wm title .}] in {SafePDF safe-pdf}}] "title \"[v {wm title .}]\""
 v {set ::safepdf::autoAnswer {}}
 if {$saved} {
   set dt [vopen $target]
@@ -407,9 +641,29 @@ if {$saved} {
   # (Go > Next page until the hit's page: page labels make Ctrl+G ambiguous.)
   set t [now]
   for {set k 1} {$k < $hp} {incr k} { v {.menubar.go invoke {Next page}} }
-  waitPage [expr {$hp - 1}] $t 60000000
-  set pxAfter [pixelAt [expr {$hp - 1}] {*}$rb]
-  check reopen-marks [expr {$nm >= 2 && [yellowish $pxAfter]}] "[ms $dt] ms; $nm saved marks; pixel at the highlight $pxAfter (before save $pxBefore); page at [v [list .c coords p[expr {$hp - 1}]]]; $rst"
+  waitPage $p $t 60000000
+  set pxAfter [pixelAt $p {*}[photoBox $p $rb]]
+  check reopen-marks [expr {$nm >= 2 && [yellowish $pxAfter]}] "[ms $dt] ms; $nm saved marks; pixel at the highlight $pxAfter (before save $pxBefore); page at [v [list .c coords p$p]]; $rst"
+  # Task 16.6: the moved notes are back at their new places. The two notes are /Text
+  # annotations whose icons the renderer draws from their appearance streams: the note's fill
+  # at the new place, paper where the point note was before its move. The comment's icon is a
+  # canvas item again at its moved place (the highlight's /Popup /Rect), and both notes on
+  # quads have their leader lines.
+  if {$nbox ne "" && $qbox ne "" && $cbox ne ""} {
+    set pxN [iconPixel $p $nbox]
+    set pxN0 [iconPixel $p $nbox0]
+    set pxQ [iconPixel $p $qbox]
+    set ids [v ::m85::noteIds]
+    set cb {}
+    if {[llength $ids] == 1} { set cb [photoBox $p [fracBox $p [v [list ::m85::iconBox [lindex $ids 0]]]]] }
+    set cok [expr {[llength $cb] == 4}]
+    if {$cok} {
+      foreach a $cb b [photoBox $p $cbox] { if {abs($a - $b) > 3} { set cok 0 } }
+    }
+    set nl [v {llength [.c find withtag leader]}]
+    check reopen-moved [expr {$nm >= 4 && [yellowish $pxN] && ![yellowish $pxN0] && [yellowish $pxQ] && $cok && $nl == 2}] \
+      "$nm saved marks; note fill at its new place $pxN, at its old place $pxN0; quad note fill $pxQ; comment icon $cb (moved to [photoBox $p $cbox]); $nl leader line(s)"
+  }
   v {focus -force .c; update; event generate .c <Control-Key-w>}
 }
 rec target $target
@@ -421,6 +675,85 @@ rec result [expr {$ok ? "ok" : "FAIL"}]
 close $fh
 exit 0
 TCL
+
+# ---------------------------------------------------------------------------------------------
+# The pdf.js check of a session's saved file (--pdfjs, task 16.6): LOG (the driver's records
+# `notebox KIND PAGE f0 f1 f2 f3`, the icon boxes after the moves as fractions of the page
+# photo, y down, and `notetext KIND TEXT`) against what scripts/pdfjs-annots.mjs printed. The
+# two notes must be /Text annotations with their texts and appearances whose /Rect has the
+# moved icon's centre (within 3 units); the highlight must carry the comment as /Contents and a
+# /Popup whose /Rect is the moved icon box (14 x 14, same centre). Prints "ok (...)" or
+# "FAIL ...".
+cat > "$work/pdfjs-check.py" <<'PY'
+import json, re, sys
+
+log, out = sys.argv[1], sys.argv[2]
+boxes, texts = {}, {}
+for line in open(log, encoding="utf-8", errors="replace"):
+    r = line.rstrip("\n").split("\t")
+    if r[0] == "notebox" and len(r) == 7:
+        boxes[r[1]] = (int(r[2]), [float(x) for x in r[3:]])
+    elif r[0] == "notetext" and len(r) >= 3:
+        texts[r[1]] = "\t".join(r[2:])
+views, annots = {}, []
+for line in open(out, encoding="utf-8", errors="replace"):
+    m = re.match(r"page (\d+): view=([-0-9.,]+)$", line.strip())
+    if m:
+        views[int(m.group(1))] = [float(x) for x in m.group(2).split(",")]
+        continue
+    m = re.match(r"page (\d+): (\w+) id=(\S+) .*?rect=([-0-9.,]*) hasAppearance=(\w+) "
+                 r'contents=("(?:[^"\\]|\\.)*")(.*)$', line.strip())
+    if m:
+        pr = re.search(r"popupRef=(\S+)", m.group(7))
+        annots.append({"page": int(m.group(1)), "type": m.group(2), "id": m.group(3),
+                       "rect": [float(x) for x in m.group(4).split(",") if x],
+                       "ap": m.group(5) == "true", "contents": json.loads(m.group(6)),
+                       "popup": pr.group(1) if pr else None})
+errs, got = [], []
+if set(boxes) < {"quad", "point", "comment"}:
+    print("FAIL the session made no moved notes to check")
+    sys.exit(0)
+
+
+def centre_of(kind):
+    page, f = boxes[kind]
+    x0, y0, x1, y1 = views.get(page + 1, [0, 0, 0, 0])
+    w, h = x1 - x0, y1 - y0
+    return page + 1, ((x0 + w * (f[0] + f[2]) / 2), (y1 - h * (f[1] + f[3]) / 2))
+
+
+def near(rect, c):
+    return len(rect) == 4 and abs((rect[0] + rect[2]) / 2 - c[0]) <= 3 and abs((rect[1] + rect[3]) / 2 - c[1]) <= 3
+
+
+def fmt(rect):
+    return "[" + " ".join("%.1f" % v for v in rect) + "]"
+
+
+for kind in ("point", "quad"):
+    page, c = centre_of(kind)
+    a = [x for x in annots if x["page"] == page and x["type"] == "Text" and x["contents"] == texts.get(kind)]
+    if len(a) != 1:
+        errs.append("%s note: %d /Text with its contents on page %d" % (kind, len(a), page))
+    elif not (a[0]["ap"] and near(a[0]["rect"], c)):
+        errs.append("%s note: /Rect %s (appearance %s), moved icon centre (%.1f, %.1f)" % (kind, fmt(a[0]["rect"]), a[0]["ap"], *c))
+    else:
+        got.append("%s Text %s" % (kind, fmt(a[0]["rect"])))
+page, c = centre_of("comment")
+hs = [x for x in annots if x["page"] == page and x["type"] == "Highlight" and x["contents"] == texts.get("comment")]
+pops = {x["id"]: x for x in annots if x["type"] == "Popup"}
+if len(hs) != 1:
+    errs.append("comment: %d /Highlight with its /Contents on page %d" % (len(hs), page))
+elif hs[0]["popup"] not in pops:
+    errs.append("comment: the highlight's /Popup %s is not listed" % hs[0]["popup"])
+else:
+    r = pops[hs[0]["popup"]]["rect"]
+    if not (near(r, c) and abs(r[2] - r[0] - 14) <= 0.5 and abs(r[3] - r[1] - 14) <= 0.5):
+        errs.append("comment: /Popup /Rect %s, moved icon centre (%.1f, %.1f)" % (fmt(r), *c))
+    else:
+        got.append("Highlight /Contents + Popup %s" % fmt(r))
+print(("FAIL " + "; ".join(errs)) if errs else "ok (" + "; ".join(got) + ")")
+PY
 
 # ---------------------------------------------------------------------------------------------
 # start_x: starts Xvfb on a free display (sets $disp, $xvfb_pid).
@@ -535,6 +868,13 @@ if [ "$do_session" = 1 ]; then
         if cmp -s -n "$osz" "$work/session/$name.pdf" "$saved"; then echo -e "prefix\tok"
         else echo -e "prefix\tFAIL"; fi
         echo -e "saved_bytes\t$(stat -c %s "$saved") (original $osz)"
+        if [ -n "$pdfjs" ]; then
+          if command -v "${NODE:-node}" >/dev/null && [ -f "$pdfjs/legacy/build/pdf.mjs" ]; then
+            if "${NODE:-node}" "$here/pdfjs-annots.mjs" "$pdfjs" "$saved" >"$saved.pdfjs" 2>"$saved.pdfjs.err"; then
+              echo -e "pdfjs\t$(python3 -I "$work/pdfjs-check.py" "$work/session/$name.log" "$saved.pdfjs")"
+            else echo -e "pdfjs\tFAIL node: $(tail -n 1 "$saved.pdfjs.err")"; fi
+          else echo -e "pdfjs\tskipped (no node or no pdfjs-dist in $pdfjs)"; fi
+        fi
       else
         echo -e "saved_file\tnone"
       fi

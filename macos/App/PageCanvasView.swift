@@ -10,6 +10,13 @@
 // page's spread is laid out). The current page is set by the page view controller (the Tk
 // viewer's rule: the page it went to, else the page under the window centre). Keys the menu cannot carry (plain letters, Home/End, arrows,
 // space) are handled here, through the exported key table, while the canvas is first responder.
+//
+// Deep zoom (task 16.13, issue #38; progress.md Decisions 16.8): pages are laid out at the real
+// zoom. A page whose image would exceed the pixel cap is tiled: its whole-page render at the
+// capped (backdrop) zoom is drawn scaled up, and the 512-pixel tiles meeting the visible band
+// plus a one-tile ring (safepdf_view_tiles) are rendered at the real zoom through
+// safepdf_doc_render_region and drawn over it pixel for pixel, from a tile cache bounded at
+// 128 MiB next to the page cache.
 
 import AppKit
 import SafePdfC
@@ -24,15 +31,46 @@ final class LayoutHolder {
 }
 
 /// A laid-out page: rectangle in scroll-region pixels, the render key and the exact view
-/// parameters (for re-anchoring).
+/// parameters (for re-anchoring). A *tiled* page (task 16.13, issue #38: its image at the
+/// layout's zoom exceeds the pixel cap) is laid out at the real zoom too; its whole-page render
+/// (`key`) is the backdrop at the capped zoom, drawn scaled up, and its visible part is drawn
+/// from tiles rendered at `tileKey`.
 struct PagePlace {
     let page: Int
     let pixels: CGRect
-    let key: ZoomKey?       // nil: the zoom does not fit the render call (not rendered)
-    let zoom: safepdf_rat   // pixels per page unit (the base zoom, capped per page)
+    let key: ZoomKey?       // the whole-page render (a tiled page's backdrop); nil: not rendered
+    let zoom: safepdf_rat   // pixels per page unit (the layout's zoom, never capped)
     let rotation: UInt32    // degrees: page /Rotate + user rotation
-    let capped: Bool
+    let capped: Bool        // always false since 16.13 (safepdf_place.capped)
     let cropped: Bool
+    let tiled: Bool         // View.tiled: drawn from tiles over the backdrop
+    let tileKey: ZoomKey?   // a tiled page's tile render key (its zoom); nil when not tiled
+    let backdropScale: CGFloat // zoom / backdrop zoom: how much the backdrop is scaled up (1: untiled)
+}
+
+/// A tile's place in the tile cache (Decisions 16.8 (b)): the page, its tile render key (zoom
+/// and rotation) and the grid cell. The layers state and the rendering source are the cache
+/// entry's generation.
+struct TileKey: Hashable {
+    let page: Int
+    let key: ZoomKey
+    let col: UInt32
+    let row: UInt32
+}
+
+/// A cached tile: its image (w x h pixels) and rectangle in page-image pixels, the render
+/// generation it was made under and when it was last wanted.
+struct TileEntry {
+    let image: CGImage
+    let x: UInt64
+    let y: UInt64
+    let w: UInt64
+    let h: UInt64
+    let gen: Int
+    var used: UInt64
+
+    /// Bytes the image holds.
+    var bytes: Int { image.bytesPerRow * image.height }
 }
 
 /// Who handles the pointer on the pages (task 11.3d1: selection, links, the cursor). Points
@@ -71,8 +109,36 @@ final class PageCanvasView: NSView {
     private var placeOf: [Int: Int] = [:]
     private var cache: [Int: (key: ZoomKey, image: CGImage)] = [:]
     private var inflight: [Int: (key: ZoomKey, id: safepdf_request_id)] = [:]
+    /// The tile cache of tiled pages (task 16.13, Decisions 16.8 (b), (f)): at most
+    /// `tileCacheBytes`; tiles out of the wanted band and ring go first, then the least
+    /// recently wanted.
+    private var tiles: [TileKey: TileEntry] = [:]
+    private var tileInflight: [TileKey: (id: safepdf_request_id, gen: Int)] = [:]
+    /// The render generation of tiles: a change of the layers state or of the rendering source
+    /// makes older tiles stale stand-ins (drawn until their replacement comes).
+    private var tileGen = 0
+    private var tileClock: UInt64 = 0
+    /// The tiles wanted by the last update (current page first; per page the visible tiles,
+    /// then the ring), within the cache's bound.
+    private var wantedTileKeys: Set<TileKey> = []
+    /// Bytes held by the tile cache (the self-test reads it).
+    private(set) var tileBytes = 0
+    /// The tile cache's bound: 128 MiB (Decisions 16.8 (f)), next to the page cache.
+    static let tileCacheBytes = 128 << 20
+    /// Per tiled page: the band (page-image pixels) and the tiles wanted for it by the last
+    /// update, visible first, then the ring (the self-test reads them).
+    private(set) var tileBands: [Int: safepdf_band] = [:]
+    private(set) var wantedTiles: [Int: [safepdf_tile]] = [:]
+    /// Tiles drawn by the last `draw(_:)`, and how many of them were drawn pixel for pixel
+    /// (image size equal to the tile's, at the layout's backing scale; the self-test reads them).
+    private(set) var drawnTiles = 0
+    private(set) var drawnTilesExact = 0
     /// The last render error per page (the status pill shows it, task 11.3c2).
     private(set) var errors: [Int: String] = [:]
+    /// The pages whose image shown was stopped by the render work allowance, with its zoom key
+    /// (task 13.32; the Tk viewer's `partialKeys`): the image stays and that key is not
+    /// rendered again while it is shown.
+    private(set) var partialPages: [Int: ZoomKey] = [:]
     private(set) var currentPage = 0
     /// The view modes (every open starts with continuous vertical scrolling, no spreads).
     var modes = ViewModes.start
@@ -90,6 +156,9 @@ final class PageCanvasView: NSView {
     var onCurrentPageChange: ((Int) -> Void)?
     /// Called with a page and its render error (the status pill shows it).
     var onRenderError: ((Int, String) -> Void)?
+    /// Called with a page whose render the worker stopped at the render work allowance (task
+    /// 13.32: the status pill says "page drawn partly: render work limit reached").
+    var onRenderPartial: ((Int) -> Void)?
     /// Called when a layout cannot be computed (the window shows it as a sheet).
     var onError: ((String) -> Void)?
     /// Called just before a sharp render replaces a scaled (stale-zoom) image of a page in
@@ -133,8 +202,19 @@ final class PageCanvasView: NSView {
         return ZoomModel.zoomPct(z, scaling: scaling)
     }
 
-    /// Requests in flight (the self-test waits for zero).
-    var pendingCount: Int { inflight.count }
+    /// Requests in flight, pages and tiles (the self-test waits for zero).
+    var pendingCount: Int { inflight.count + tileInflight.count }
+
+    /// Tile requests in flight.
+    var pendingTiles: Int { tileInflight.count }
+
+    /// The cached tile of `page` at its current tile key and grid cell (col, row), under the
+    /// current layers state (nil: none yet).
+    func tileImage(page: Int, col: UInt32, row: UInt32) -> CGImage? {
+        guard let i = placeOf[page], let tk = places[i].tileKey,
+              let e = tiles[TileKey(page: page, key: tk, col: col, row: row)], e.gen == tileGen else { return nil }
+        return e.image
+    }
 
     /// Sharp renders that replaced a scaled image (the self-test counts them).
     private(set) var sharpSwaps = 0
@@ -144,11 +224,19 @@ final class PageCanvasView: NSView {
     func setDocument(_ doc: Document?, canvas: CGSize) {
         if let h = renderHandle {
             for (_, r) in inflight { safepdf_doc_cancel(h, r.id) }
+            for (_, r) in tileInflight { safepdf_doc_cancel(h, r.id) }
         }
         renderSource = nil
         inflight.removeAll()
         cache.removeAll()
+        tileInflight.removeAll()
+        tiles.removeAll()
+        tileBytes = 0
+        wantedTileKeys = []
+        tileBands = [:]
+        wantedTiles = [:]
         errors.removeAll()
+        partialPages.removeAll()
         document = doc
         currentPage = 0
         zoomChoice = ZoomModel.auto
@@ -188,20 +276,27 @@ final class PageCanvasView: NSView {
         let extra = (userRotation / 90) % 4
         var ps: [PagePlace] = []
         var index: [Int: Int] = [:]
+        /// The render key of a zoom (nil: it does not fit the render call).
+        func renderKey(_ z: safepdf_rat) -> ZoomKey? {
+            guard z.num > 0, z.den > 0, let n = UInt32(exactly: z.num), let d = UInt32(exactly: z.den)
+            else { return nil }
+            return ZoomKey(num: n, den: d, rotation: extra)
+        }
         if let raw = holder.raw.places {
             for i in 0..<holder.raw.count {
                 let p = raw[i]
-                var key: ZoomKey? = nil
-                if p.zoom.num > 0, p.zoom.den > 0, let n = UInt32(exactly: p.zoom.num),
-                   let d = UInt32(exactly: p.zoom.den) {
-                    key = ZoomKey(num: n, den: d, rotation: extra)
-                }
+                // A tiled page's whole-page render is its backdrop (at most the pixel cap).
+                let key = p.tiled ? renderKey(p.backdrop_zoom) : renderKey(p.zoom)
+                let bz = ZoomModel.double(p.backdrop_zoom)
+                let scale = p.tiled && bz > 0 ? CGFloat(ZoomModel.double(p.zoom) / bz) : 1
                 index[p.page] = ps.count
                 ps.append(PagePlace(page: p.page,
                                     pixels: CGRect(x: Double(p.x), y: Double(p.y), width: Double(p.w),
                                                    height: Double(p.h)),
                                     key: key, zoom: p.zoom, rotation: p.rotation,
-                                    capped: p.capped, cropped: p.cropped))
+                                    capped: p.capped, cropped: p.cropped, tiled: p.tiled,
+                                    tileKey: p.tiled ? renderKey(p.zoom) : nil,
+                                    backdropScale: scale.isFinite && scale > 0 ? scale : 1))
             }
         }
         layout = holder
@@ -299,7 +394,7 @@ final class PageCanvasView: NSView {
 
     /// Requests renders for the pages meeting `visible` (plus one each side, View.wantedPages),
     /// cancels requests for pages no longer wanted and drops far-away images. The current page
-    /// is rendered first.
+    /// is rendered first. Tiled pages also get their tiles for `visible` (`updateTiles`).
     func updateRenders(visible: NSRect) {
         guard let doc = document, let holder = layout else { return }
         let b = laidOutBacking
@@ -309,6 +404,8 @@ final class PageCanvasView: NSView {
         guard safepdf_view_pages_in_band(&holder.raw, top, bottom, &band) == 0 else { return }
         var wanted: [Int] = []
         if let w = band.wanted { for i in 0..<band.wanted_count { wanted.append(w[i]) } }
+        var shown: [Int] = []
+        if let v = band.visible { for i in 0..<band.visible_count { shown.append(v[i]) } }
         safepdf_free_page_band(&band)
 
         let wantedSet = Set(wanted)
@@ -317,13 +414,183 @@ final class PageCanvasView: NSView {
             safepdf_doc_cancel(h, r.id)
             inflight[page] = nil
         }
-        for page in wanted {
-            let prio = page == currentPage ? Int32(SAFEPDF_PRIO_CURRENT) : Int32(SAFEPDF_PRIO_VISIBLE)
-            request(page, doc: doc, priority: prio)
-        }
         if let lo = wanted.min(), let hi = wanted.max() {
-            for page in cache.keys where page < lo - 2 || page > hi + 2 { cache[page] = nil }
+            for page in cache.keys where page < lo - 2 || page > hi + 2 {
+                cache[page] = nil
+                partialPages[page] = nil
+            }
+            for (k, e) in tiles where k.page < lo - 2 || k.page > hi + 2 {
+                tiles[k] = nil
+                tileBytes -= e.bytes
+            }
         }
+        // The current page first, then the tiles in view, then the other pages (Decisions 16.8 (b)).
+        for page in wanted where page == currentPage {
+            request(page, doc: doc, priority: Int32(SAFEPDF_PRIO_CURRENT))
+        }
+        updateTiles(visible: visible, pages: shown, doc: doc)
+        for page in wanted where page != currentPage {
+            request(page, doc: doc, priority: Int32(SAFEPDF_PRIO_VISIBLE))
+        }
+    }
+
+    // MARK: tiles (task 16.13, issue #38; Decisions 16.8 (b), (c), (f))
+
+    /// Pixels of a point coordinate at the layout's backing scale, rounded down (`up`: up), as a
+    /// signed 64-bit value (clamped: Swift's Int64(Double) traps on huge or non-finite values).
+    private func devicePixels(_ v: CGFloat, up: Bool = false) -> Int64 {
+        let p = (v * laidOutBacking).rounded(up ? .up : .down)
+        guard p.isFinite else { return 0 }
+        return Int64(max(-9e15, min(9e15, p)))
+    }
+
+    /// Requests the tiles of the tiled pages among `pages` (the pages meeting `visible`) for the
+    /// band `visible` covers plus a one-tile ring (View.tilesFor through safepdf_view_tiles):
+    /// the current page first, each page's visible tiles before its ring, at most
+    /// `tileCacheBytes` of them (the ring is dropped first). Requests no longer wanted are
+    /// cancelled. During a live pinch nothing changes: the canvas is scaled as it is, and the
+    /// tiles for the zoom the pinch ends at are asked for after its commit.
+    ///
+    /// Every tile goes at the visible priority, in that order (the worker answers equal
+    /// priorities oldest first): the worker kills a priority-0 request in flight for 250 ms
+    /// when a priority-0 one 100 ms newer comes (Worker.Client, "the user moved on"), so tiles
+    /// revealed at priority 0 while the user scrolls would keep killing a slow page's
+    /// preparation. The current page's whole-page render (priority 0) still comes first.
+    private func updateTiles(visible: NSRect, pages: [Int], doc: Document) {
+        if let sv = enclosingScrollView, sv.magnification != 1 { return }
+        let h = renderHandle ?? doc.handle
+        let side = ZoomModel.tileSide
+        let x0 = devicePixels(visible.minX), y0 = devicePixels(visible.minY)
+        let x1 = devicePixels(visible.maxX, up: true), y1 = devicePixels(visible.maxY, up: true)
+        var visibleTiles: [(TileKey, safepdf_tile)] = []
+        var ringTiles: [(TileKey, safepdf_tile)] = []
+        var bands: [Int: safepdf_band] = [:]
+        var lists: [Int: [safepdf_tile]] = [:]
+        let order = pages.filter { $0 == currentPage } + pages.filter { $0 != currentPage }
+        for page in order {
+            guard let i = placeOf[page], places[i].tiled, let tk = places[i].tileKey else { continue }
+            let pl = places[i]
+            // The visible part in page-image pixels (View.pageBand): viewport less the place.
+            let band = safepdf_band(x: x0 - Int64(pl.pixels.minX), y: y0 - Int64(pl.pixels.minY),
+                                    w: max(0, x1 - x0), h: max(0, y1 - y0))
+            guard let ts = ZoomModel.tiles(width: UInt64(pl.pixels.width), height: UInt64(pl.pixels.height),
+                                           band: band, side: side, ring: 1) else { continue }
+            bands[page] = band
+            for t in ts {
+                let key = TileKey(page: page, key: tk, col: t.col, row: t.row)
+                let seen = Int64(t.x) < band.x + band.w && Int64(t.x + t.w) > band.x &&
+                    Int64(t.y) < band.y + band.h && Int64(t.y + t.h) > band.y
+                if seen { visibleTiles.append((key, t)) } else { ringTiles.append((key, t)) }
+            }
+        }
+        // Within the cache's bound (4 bytes a pixel), the ring dropped first.
+        var want: [(TileKey, safepdf_tile)] = []
+        var bytes = 0
+        for item in visibleTiles + ringTiles {
+            let b = 4 * Int(item.1.w) * Int(item.1.h)
+            if bytes + b > Self.tileCacheBytes { continue }
+            bytes += b
+            want.append(item)
+            lists[item.0.page, default: []].append(item.1)
+        }
+        wantedTileKeys = Set(want.map { $0.0 })
+        tileBands = bands
+        wantedTiles = lists
+        for (k, r) in tileInflight where !wantedTileKeys.contains(k) || r.gen != tileGen {
+            safepdf_doc_cancel(h, r.id)
+            tileInflight[k] = nil
+        }
+        tileClock += 1
+        let gen = tileGen
+        let prio = Int32(SAFEPDF_PRIO_VISIBLE)
+        for (k, t) in want {
+            if let e = tiles[k] {
+                tiles[k]?.used = tileClock
+                if e.gen == gen { continue }
+            }
+            if tileInflight[k] != nil { continue }
+            let x = t.x, y = t.y, w = t.w, hh = t.h
+            let id = Rendering.submitRegion(handle: h, layers: doc.layers, page: k.page, key: k.key,
+                                            x: x, y: y, w: w, h: hh, priority: prio) { [weak self] res in
+                self?.tileDone(k, x: x, y: y, w: w, h: hh, gen: gen, res)
+            }
+            if id != 0 { tileInflight[k] = (id, gen) }
+        }
+    }
+
+    /// A tile render came back: kept when it is of the current generation (replacing a stale
+    /// stand-in of its cell), the cache trimmed to its bound, the tile's rectangle redrawn — a
+    /// tile in view cross-fades over the scaled backdrop under it.
+    private func tileDone(_ k: TileKey, x: UInt64, y: UInt64, w: UInt64, h: UInt64, gen: Int,
+                          _ res: RenderResult) {
+        if tileInflight[k]?.id == res.id { tileInflight[k] = nil }
+        if let image = res.image {
+            guard gen == tileGen else { return }
+            if let old = tiles[k] { tileBytes -= old.bytes }
+            let e = TileEntry(image: image, x: x, y: y, w: w, h: h, gen: gen, used: tileClock)
+            tiles[k] = e
+            tileBytes += e.bytes
+            trimTiles()
+            guard let i = placeOf[k.page], places[i].tileKey == k.key, tiles[k] != nil else { return }
+            errors[k.page] = nil
+            let r = tileRect(places[i], x: x, y: y, w: w, h: h)
+            if r.intersects(visibleRect) {
+                sharpSwaps += 1
+                onSharpSwap?()
+            }
+            setNeedsDisplay(r)
+        } else if let e = res.error {
+            errors[k.page] = e
+            NSLog("SafePDF: page %d, tile %u,%u: %@", k.page + 1, k.col, k.row, e)
+            onRenderError?(k.page, e)
+        }
+    }
+
+    /// Drops tiles until the cache holds at most `tileCacheBytes`: first those not wanted (or
+    /// stale), then the least recently wanted.
+    private func trimTiles() {
+        guard tileBytes > Self.tileCacheBytes else { return }
+        let gen = tileGen
+        let order = tiles.sorted { a, b in
+            let wa = a.value.gen == gen && wantedTileKeys.contains(a.key)
+            let wb = b.value.gen == gen && wantedTileKeys.contains(b.key)
+            if wa != wb { return !wa }
+            return a.value.used < b.value.used
+        }
+        for (k, e) in order {
+            if tileBytes <= Self.tileCacheBytes { break }
+            tiles[k] = nil
+            tileBytes -= e.bytes
+        }
+    }
+
+    /// A tile's rectangle in view points.
+    private func tileRect(_ place: PagePlace, x: UInt64, y: UInt64, w: UInt64, h: UInt64) -> NSRect {
+        let b = laidOutBacking
+        return NSRect(x: (place.pixels.minX + CGFloat(x)) / b, y: (place.pixels.minY + CGFloat(y)) / b,
+                      width: CGFloat(w) / b, height: CGFloat(h) / b)
+    }
+
+    /// Draws the cached tiles of a tiled page at its tile key over its backdrop, each pixel for
+    /// pixel into its rectangle (a stale tile, of an older layers state or rendering source,
+    /// stands in until its replacement comes).
+    private func drawTiles(_ place: PagePlace, page r: NSRect, dirty: NSRect, in cg: CGContext) {
+        guard let tk = place.tileKey else { return }
+        let b = laidOutBacking
+        cg.saveGState()
+        cg.clip(to: r)
+        for (k, e) in tiles where k.page == place.page && k.key == tk {
+            let tr = tileRect(place, x: e.x, y: e.y, w: e.w, h: e.h)
+            guard tr.intersects(dirty) else { continue }
+            cg.saveGState()
+            cg.translateBy(x: tr.minX, y: tr.maxY)
+            cg.scaleBy(x: 1, y: -1)
+            cg.draw(e.image, in: CGRect(origin: .zero, size: tr.size))
+            cg.restoreGState()
+            drawnTiles += 1
+            if e.image.width == Int(e.w) && e.image.height == Int(e.h) && b == backing { drawnTilesExact += 1 }
+        }
+        cg.restoreGState()
     }
 
     private func request(_ page: Int, doc: Document, priority: Int32) {
@@ -355,7 +622,9 @@ final class PageCanvasView: NSView {
                 }
                 cache[res.page] = (res.key, image)
                 errors[res.page] = nil
+                partialPages[res.page] = res.partial ? res.key : nil
                 if let r = rect(ofPage: res.page) { setNeedsDisplay(r) }
+                if res.partial { onRenderPartial?(res.page) }
             }
         } else if let e = res.error {
             errors[res.page] = e
@@ -368,18 +637,24 @@ final class PageCanvasView: NSView {
     /// The document's layers state changed (task 11.3d2, the layers panel; Viewer.applyLayers):
     /// running renders are stale and cancelled; the images shown stay, drawn as scaled stand-ins
     /// (their key no longer matches), until the renders under the new state replace them
-    /// (cross-faded). Returns the number of renders requested again.
+    /// (cross-faded). Tiles likewise: those cached become stale stand-ins (a new generation)
+    /// until their re-renders replace them. Returns the number of renders requested again
+    /// (pages and tiles).
     @discardableResult
     func layersChanged() -> Int {
         guard document != nil, let h = renderHandle else { return 0 }
         for (_, r) in inflight { safepdf_doc_cancel(h, r.id) }
         inflight.removeAll()
+        for (_, r) in tileInflight { safepdf_doc_cancel(h, r.id) }
+        tileInflight.removeAll()
+        tileGen += 1
         for (page, entry) in cache {
             cache[page] = (ZoomKey(num: 0, den: 1, rotation: entry.key.rotation), entry.image)
         }
         errors.removeAll()
+        partialPages.removeAll()
         updateRenders(visible: visibleRect)
-        return inflight.count
+        return inflight.count + tileInflight.count
     }
 
     /// The pages are rendered from `source` from now on (task 11.3e2, Viewer.updatePreview: a
@@ -392,7 +667,9 @@ final class PageCanvasView: NSView {
         if source === renderSource { return 0 }
         if let h = renderHandle {
             for (_, r) in inflight { safepdf_doc_cancel(h, r.id) }
+            for (_, r) in tileInflight { safepdf_doc_cancel(h, r.id) }
         }
+        tileInflight.removeAll()
         renderSource = source
         onRenderSource?(source)
         return layersChanged()
@@ -402,6 +679,10 @@ final class PageCanvasView: NSView {
         guard let cg = NSGraphicsContext.current?.cgContext else { return }
         cg.interpolationQuality = .high
         let b = laidOutBacking
+        drawnTiles = 0
+        drawnTilesExact = 0
+        // Per page, bottom to top: the white paper, the page image (a tiled page's backdrop,
+        // scaled up), the tiles of a tiled page, the overlays, the frame.
         for place in places {
             guard let r = rect(ofPage: place.page), r.intersects(dirtyRect) else { continue }
             // The paper stays white in dark mode (docs/macos-design.md §2).
@@ -413,9 +694,12 @@ final class PageCanvasView: NSView {
                 var target = r
                 if entry.key == place.key {
                     // At the current zoom the image is drawn pixel for pixel (a cropped page's
-                    // image is smaller than its place).
-                    target.size = CGSize(width: CGFloat(entry.image.width) / b,
-                                         height: CGFloat(entry.image.height) / b)
+                    // image is smaller than its place); a tiled page's backdrop is scaled up by
+                    // zoom / backdrop zoom from the page's top-left, as the tiles are placed
+                    // (PDF.js's detail view: no white while tiles come, Decisions 16.8 (c)).
+                    let s = place.tiled ? place.backdropScale : 1
+                    target.size = CGSize(width: CGFloat(entry.image.width) * s / b,
+                                         height: CGFloat(entry.image.height) * s / b)
                 }
                 cg.saveGState()
                 cg.clip(to: r)
@@ -424,6 +708,7 @@ final class PageCanvasView: NSView {
                 cg.draw(entry.image, in: CGRect(origin: .zero, size: target.size))
                 cg.restoreGState()
             }
+            if place.tiled { drawTiles(place, page: r, dirty: dirtyRect, in: cg) }
             drawOverlay?(place.page)
             NSColor.separatorColor.setStroke()
             let frame = NSBezierPath(rect: r.insetBy(dx: -0.5, dy: -0.5))

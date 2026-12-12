@@ -8,6 +8,12 @@
  * Headless: no window, no AppKit. Every callback runs on a private serial dispatch queue and
  * signals a semaphore the main thread waits on (with a timeout, so a lost callback fails the
  * test instead of hanging it). Exit status 0 iff every check passed.
+ *
+ * Task 13.15: an open parses only in the worker; test_stalled_open checks that a worker
+ * stalled in its open or its facts fails the open at the deadline (synchronously and through
+ * safepdf_doc_open_file_async, which returns at once). The stalls use the worker hook's request
+ * names (`--test-stall-ms` with the request kinds of task 13.14a: openDoc, docFacts). Task
+ * 13.32: test_partial renders with a zero render work allowance (safepdf_image.partial).
  */
 #include "../safepdf_core.h"
 
@@ -166,6 +172,131 @@ static void test_render_equal(void) {
     safepdf_doc_render(d, 9999, 1, 1, 0, NULL, 0, q, on_image, &r);
     CHECK(wait_for(&r, 30000) == 0 && r.status == SAFEPDF_STATUS_ERROR, "bad page -> error (%s)", r.error);
     CHECK(safepdf_doc_render(NULL, 0, 1, 1, 0, NULL, 0, q, on_image, &r) == 0, "NULL doc -> 0");
+    safepdf_doc_release(d);
+}
+
+/* Renders the whole of `page` through the worker (NULL on failure). */
+static safepdf_image *render_whole(safepdf_document *d, size_t page, uint32_t num, uint32_t den,
+                                   unsigned rot) {
+    reply r;
+    reply_init(&r);
+    safepdf_doc_render(d, page, num, den, rot, NULL, SAFEPDF_PRIO_CURRENT, q, on_image, &r);
+    if (wait_for(&r, 30000) != 0 || r.status != SAFEPDF_STATUS_OK) return NULL;
+    return r.result;
+}
+
+/* Requests the window (x, y, w, h) and waits for its callback; the reply's status and image. */
+static safepdf_image *region(safepdf_document *d, size_t page, uint32_t num, uint32_t den,
+                             unsigned rot, uint64_t x, uint64_t y, uint64_t w, uint64_t h,
+                             int prio, reply *r) {
+    reply_init(r);
+    safepdf_request_id id = safepdf_doc_render_region(d, page, num, den, rot, x, y, w, h, NULL,
+                                                      prio, q, on_image, r);
+    CHECK(id > 0, "region id");
+    CHECK(wait_for(r, 30000) == 0 && r->calls == 1 && r->id == id, "region callback");
+    return r->status == SAFEPDF_STATUS_OK ? r->result : NULL;
+}
+
+/* Whether `t` is the window (x, y) of `whole`, `t`'s size. */
+static int is_crop(const safepdf_image *whole, const safepdf_image *t, uint64_t x, uint64_t y) {
+    if (x + t->width > whole->width || y + t->height > whole->height) return 0;
+    for (size_t j = 0; j < t->height; j++)
+        if (memcmp(t->rgba + j * t->stride, whole->rgba + (y + j) * whole->stride + 4 * x,
+                   4 * t->width) != 0)
+            return 0;
+    return 1;
+}
+
+/* ---- task 16.11: region renders (tiles of safepdf_view_tiles' grid) equal the crop of the
+   whole render; refused windows; cancel ---- */
+static void test_region(void) {
+    safepdf_document *d = open_golden("text/latin.pdf", NULL);
+    CHECK(d != NULL, "open latin.pdf");
+    if (!d) return;
+    for (unsigned rot = 0; rot < 2; rot++) {
+        safepdf_image *whole = render_whole(d, 0, 2, 1, rot);
+        CHECK(whole != NULL, "whole render at 200 %% rot %u", rot);
+        if (!whole) continue;
+        /* Every 512-pixel tile of the page image (the last row and column clipped), as
+           safepdf_view_tiles lays them out. */
+        int tiles = 0, equal = 0, sized = 0;
+        for (uint64_t y = 0; y < whole->height; y += 512)
+            for (uint64_t x = 0; x < whole->width; x += 512) {
+                uint64_t w = whole->width - x < 512 ? whole->width - x : 512;
+                uint64_t h = whole->height - y < 512 ? whole->height - y : 512;
+                reply r;
+                safepdf_image *t = region(d, 0, 2, 1, rot, x, y, w, h, SAFEPDF_PRIO_CURRENT, &r);
+                tiles++;
+                if (t) {
+                    sized += t->width == w && t->height == h && t->stride == 4 * w;
+                    equal += is_crop(whole, t, x, y);
+                } else {
+                    printf("region (%llu, %llu, %llu, %llu) rot %u: status %d (%s)\n",
+                           (unsigned long long)x, (unsigned long long)y, (unsigned long long)w,
+                           (unsigned long long)h, rot, r.status, r.error);
+                }
+                safepdf_free_image(t);
+            }
+        CHECK(tiles > 4 && sized == tiles, "rot %u: %d of %d tiles have the asked size", rot,
+              sized, tiles);
+        CHECK(tiles > 4 && equal == tiles, "rot %u: %d of %d tiles equal the crop of the whole render",
+              rot, equal, tiles);
+        printf("region latin.pdf p0 at 2/1 rot %u: %zux%zu, %d tiles == crop\n", rot,
+               whole->width, whole->height, equal);
+
+        /* Refused: past the page (right, below), too large, empty. */
+        reply r;
+        CHECK(region(d, 0, 2, 1, rot, whole->width - 10, 0, 20, 20, 0, &r) == NULL &&
+                  r.status == SAFEPDF_STATUS_ERROR && strstr(r.error, "outside") != NULL,
+              "a window past the right edge -> error (%s)", r.error);
+        CHECK(region(d, 0, 2, 1, rot, 0, whole->height, 1, 1, 0, &r) == NULL &&
+                  r.status == SAFEPDF_STATUS_ERROR,
+              "a window below the page -> error (%s)", r.error);
+        CHECK(region(d, 0, 2, 1, rot, 0, 0, 1025, 1024, 0, &r) == NULL &&
+                  r.status == SAFEPDF_STATUS_ERROR,
+              "a window of 1025 x 1024 pixels -> error (%s)", r.error);
+        CHECK(region(d, 0, 2, 1, rot, 0, 0, UINT64_MAX, UINT64_MAX, 0, &r) == NULL &&
+                  r.status == SAFEPDF_STATUS_ERROR,
+              "a huge window -> error (%s)", r.error);
+        CHECK(region(d, 0, 2, 1, rot, 0, 0, 0, 10, 0, &r) == NULL &&
+                  r.status == SAFEPDF_STATUS_ERROR,
+              "an empty window -> error (%s)", r.error);
+        /* 2^20 pixels is the largest window. */
+        safepdf_image *big = region(d, 0, 2, 1, rot, 0, 0, 1024, 1024, 0, &r);
+        CHECK(big != NULL && big->width == 1024 && big->height == 1024 && is_crop(whole, big, 0, 0),
+              "a 1024 x 1024 window equals the crop (%s)", r.error);
+        safepdf_free_image(big);
+        safepdf_free_image(whole);
+    }
+    /* Bad arguments, as for a render. */
+    reply r;
+    CHECK(region(d, 0, 0, 1, 0, 0, 0, 8, 8, 0, &r) == NULL && r.status == SAFEPDF_STATUS_ERROR,
+          "zero zoom -> error (%s)", r.error);
+    CHECK(region(d, 9999, 1, 1, 0, 0, 0, 8, 8, 0, &r) == NULL && r.status == SAFEPDF_STATUS_ERROR,
+          "bad page -> error (%s)", r.error);
+    CHECK(region(d, 0, 1, 1, 4, 0, 0, 8, 8, 0, &r) == NULL && r.status == SAFEPDF_STATUS_ERROR,
+          "rotation 4 -> error (%s)", r.error);
+    CHECK(safepdf_doc_render_region(NULL, 0, 1, 1, 0, 0, 0, 8, 8, NULL, 0, q, on_image, &r) == 0,
+          "NULL doc -> 0");
+    CHECK(safepdf_doc_render_region(d, 0, 1, 1, 0, 0, 0, 8, 8, NULL, 0, q, NULL, &r) == 0,
+          "NULL callback -> 0");
+    safepdf_doc_release(d);
+
+    /* Cancel: a stalled region (the worker sleeps before each render) is cancelled. */
+    safepdf_open_options o = { .deadline_ms = 20000, .test_stall_ms = 3000 };
+    d = open_golden("text/latin.pdf", &o);
+    CHECK(d != NULL, "open latin.pdf with a stall");
+    if (!d) return;
+    reply a;
+    reply_init(&a);
+    double t0 = now_ms();
+    safepdf_request_id ia = safepdf_doc_render_region(d, 0, 1, 1, 0, 0, 0, 256, 256, NULL,
+                                                      SAFEPDF_PRIO_CURRENT, q, on_image, &a);
+    usleep(400 * 1000);
+    safepdf_doc_cancel(d, ia);
+    CHECK(wait_for(&a, 10000) == 0 && a.status == SAFEPDF_STATUS_CANCELLED && a.calls == 1,
+          "a cancelled region -> CANCELLED (status %d)", a.status);
+    CHECK(now_ms() - t0 < 2500, "cancel did not wait for the stalled region (%.0f ms)", now_ms() - t0);
     safepdf_doc_release(d);
 }
 
@@ -521,6 +652,87 @@ static void test_deadline(void) {
     safepdf_doc_release(d);
 }
 
+/* ---- task 13.15: a stalled open fails at the deadline; the asynchronous open returns at once ---- */
+typedef struct {
+    dispatch_semaphore_t done;
+    safepdf_document *doc;
+    char error[512];
+    int calls;
+} opened;
+
+static void on_open(void *ctx, safepdf_document *doc, const char *err) {
+    opened *o = ctx;
+    o->doc = doc;
+    o->calls++;
+    if (err) snprintf(o->error, sizeof o->error, "%s", err);
+    dispatch_semaphore_signal(o->done);
+}
+
+static void test_stalled_open(void) {
+    char *p = path_of("text/latin.pdf");
+    const char *kinds[] = { "openDoc", "docFacts" };
+    for (size_t k = 0; k < 2; k++) {
+        safepdf_open_options o = { .deadline_ms = 1000, .test_stall_ms = 6000,
+                                   .test_stall_on = kinds[k] };
+        char *err = NULL;
+        double t0 = now_ms();
+        safepdf_document *d = safepdf_doc_open_file(p, &o, &err);
+        double dt = now_ms() - t0;
+        CHECK(d == NULL && err && strstr(err, "too long"), "open stalled in %s -> error (%s)",
+              kinds[k], err ? err : "");
+        CHECK(dt < 5000, "the open stalled in %s ended at the deadline (%.0f ms)", kinds[k], dt);
+        printf("stalled open (%s): %.0f ms: \"%s\"\n", kinds[k], dt, err ? err : "");
+        safepdf_doc_release(d);
+        free(err);
+    }
+    /* The asynchronous open: returns at once, calls back exactly once with the error. */
+    safepdf_open_options o = { .deadline_ms = 1000, .test_stall_ms = 6000, .test_stall_on = "docFacts" };
+    opened a = { .done = dispatch_semaphore_create(0) };
+    double t0 = now_ms();
+    CHECK(safepdf_doc_open_file_async(p, &o, q, on_open, &a) == 0, "async open submitted");
+    double dt = now_ms() - t0;
+    CHECK(dt < 200, "the asynchronous open returned at once (%.0f ms)", dt);
+    CHECK(dispatch_semaphore_wait(a.done, dispatch_time(DISPATCH_TIME_NOW, 30000000000L)) == 0,
+          "async open called back");
+    CHECK(a.calls == 1 && a.doc == NULL && strstr(a.error, "too long"), "async stalled open -> error (%s)",
+          a.error);
+    /* ... and opens a good file. */
+    opened b = { .done = dispatch_semaphore_create(0) };
+    CHECK(safepdf_doc_open_file_async(p, NULL, q, on_open, &b) == 0, "async open submitted");
+    CHECK(dispatch_semaphore_wait(b.done, dispatch_time(DISPATCH_TIME_NOW, 30000000000L)) == 0 &&
+              b.doc != NULL && safepdf_doc_page_count(b.doc) >= 1,
+          "async open of latin.pdf (%s)", b.error);
+    safepdf_doc_release(b.doc);
+    CHECK(safepdf_doc_open_file_async(NULL, NULL, q, on_open, &b) == -1, "async open without a path");
+    free(p);
+}
+
+/* ---- task 13.32: a page stopped by the render work allowance is delivered as partial ---- */
+static void test_partial(void) {
+    safepdf_open_options zero = { .test_zero_render_work = 1 };
+    safepdf_document *d = open_golden("text/latin.pdf", &zero);
+    CHECK(d != NULL, "open with a zero render work allowance");
+    if (!d) return;
+    reply r;
+    reply_init(&r);
+    safepdf_doc_render(d, 0, 1, 2, 0, NULL, 0, q, on_image, &r);
+    CHECK(wait_for(&r, 30000) == 0 && r.status == SAFEPDF_STATUS_OK, "partial render delivered (%s)", r.error);
+    safepdf_image *img = r.result;
+    CHECK(img && img->partial, "the page is marked partial");
+    safepdf_free_image(img);
+    safepdf_doc_release(d);
+    d = open_golden("text/latin.pdf", NULL);
+    if (!d) { CHECK(0, "open"); return; }
+    reply_init(&r);
+    safepdf_doc_render(d, 0, 1, 2, 0, NULL, 0, q, on_image, &r);
+    CHECK(wait_for(&r, 30000) == 0 && r.status == SAFEPDF_STATUS_OK, "render delivered (%s)", r.error);
+    img = r.result;
+    CHECK(img && !img->partial, "a complete page is not marked partial");
+    safepdf_free_image(img);
+    printf("partial: a zero allowance stops latin.pdf page 1; the default allowance does not\n");
+    safepdf_doc_release(d);
+}
+
 /* ---- the API from a callback (a GCD thread the runtime has not seen) ---- */
 typedef struct { safepdf_document *d; reply inner; dispatch_semaphore_t done; } chain;
 
@@ -577,6 +789,7 @@ static void test_errors(void) {
     p = path_of("text/latin.pdf");
     d = safepdf_doc_open_file(p, NULL, &err);
     CHECK(d != NULL, "open_file latin.pdf (%s)", err ? err : "");
+    CHECK(d && safepdf_doc_byte_count(d) > 0, "byte count");
     safepdf_doc_release(d);
     free(err);
     err = NULL;
@@ -758,6 +971,7 @@ int main(int argc, char **argv) {
     q = dispatch_queue_create("org.safe-pdf.core-test", DISPATCH_QUEUE_SERIAL);
     double t0 = now_ms();
     test_render_equal();
+    test_region();
     test_geom();
     test_text();
     test_nav();
@@ -765,6 +979,8 @@ int main(int argc, char **argv) {
     test_cancel();
     test_release_pending();
     test_deadline();
+    test_stalled_open();
+    test_partial();
     test_chain();
     test_errors();
     test_sidebar();

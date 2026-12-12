@@ -1,5 +1,7 @@
 import SafePdf.Core.Raster.Clip
 import SafePdf.Core.Content.Interp
+import SafePdf.Core.Raster.Glyph
+import Tests.CFFText
 
 /-!
 # Clipping and path rendering suite (task 7.2c)
@@ -17,7 +19,25 @@ The coverage bounds, buffer shape and work bound are theorems in
 * a content stream run through the interpreter (`Content.interpBytes`) renders to the expected
   small image (y flip of the view transform; hairline placeholder stroke);
 * `renderPaths` on a page with `/Rotate 90` swaps width and height;
-* timing of 1000 filled rectangles under one shared clip on a 612 × 792 page (printed).
+* timing of 1000 filled rectangles under one shared clip on a 612 × 792 page (printed);
+* the render work allowance (task 13.4b): 2,000 stacked clips stop inside the clip-mask
+  recursion within the allowance plus one clip level and paint nothing; full-page fills stop
+  after the item that spends the allowance, that item's fill is not rasterized when its own work
+  exceeds what is left (13.36, as a clip level) and the later items are not painted; an allowance
+  that covers the work changes nothing (same pixels, same steps as no limit); a stopped page of
+  `Glyph.renderPageR` is marked `exceeded` and keeps its `4 · w · h` bytes, its open group
+  composited.
+* stroked text (task 13.51, `long-stroked-text`): one `1 Tr` run of 16,000 glyphs (`tiny.ttf`
+  `A`, embedded, 700 pt, all on one spot) stops with the page marked `exceeded`, in seconds
+  (printed; at most 4 s × `SAFEPDF_TIME_SCALE`), because the fill of its stroke outline is
+  charged to the render work allowance; one stroked glyph and a 100-glyph run (modes 1 and 2)
+  render complete and identical under the default allowance and a 10⁶ times larger one.
+* outlines built against the room (task 13.54): a stroked zig-zag of 20,000 segments checked
+  with no limit (`Stroke.strokeDPathC`) runs to the end with exactly `strokeDPath`'s edges, and
+  with a room of 10⁶ it stops holding at most `room / S + 3·polyCap` edges; a `1 Tr` run of
+  64,000 glyphs and a `0 Tr` run of 64,000 glyphs (its fill group cut by
+  `Fill.fillEdgesCountedR`) stop with the page marked `exceeded` within 2 s ×
+  `SAFEPDF_TIME_SCALE` (printed).
 
 Set `SAFEPDF_PPM_DIR=<dir>` to also write the rendered test pages as PPM files there.
 -/
@@ -93,6 +113,35 @@ def mkPage (w h : Nat) (rot : Doc.Rotation) : Doc.Page :=
   let r := Doc.Rect.ofCorners ⟨0, 0⟩ ⟨0, 0⟩ ⟨w, 0⟩ ⟨h, 0⟩
   { num := 1, gen := 0, mediaBox := r, mediaBoxDefaulted := false, cropBox := r, rotate := rot,
     resources := none, contents := none, cropBox_sub := Doc.Rect.sub_refl r }
+
+/-- The adversarial page of task 13.51 (`long-stroked-text`): a Letter page showing one run of
+`n` glyphs `A` of `tiny.ttf` (embedded `/FontFile2`), 700 pt, `Tc -420` (zero advance: every
+glyph on the same spot) in render mode `mode`, stroked blue with a 2-unit line. -/
+def longStrokedText (ttf : ByteArray) (n : Nat) (mode : Nat := 1) : ByteArray :=
+  let c := s!"BT /F1 700 Tf -420 Tc {mode} Tr 2 w 0 0 1 RG 1 0 0 rg 100 100 Td (" ++
+    String.ofList (List.replicate n 'A') ++ ") Tj ET"
+  SafePdf.Tests.CFFText.doc
+    "<< /Type /Font /Subtype /TrueType /BaseFont /SafePdfTiny /FirstChar 65 /LastChar 65 /Widths [600] /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>"
+    c [ "<< /Type /FontDescriptor /FontName /SafePdfTiny /Flags 32 /FontFile2 7 0 R >>",
+        SafePdf.Tests.CFFText.strmObj "/Filter /ASCIIHexDecode" (SafePdf.Tests.CFFText.hex ttf) ]
+
+/-- Page 1 of `b` rendered at zoom 1 with `limits` (`Glyph.renderDocPagePartial`). -/
+def renderPartial (limits : Limits) (b : ByteArray) : Option Raster.Glyph.PageRender :=
+  match Doc.openDoc limits b with
+  | .ok d =>
+    match d.pages.toList with
+    | p :: _ =>
+      match (Raster.Glyph.renderDocPagePartial limits d p 1 .r0 (Filter.Budget.init limits)).1 with
+      | .ok r => some r
+      | .error _ => none
+    | [] => none
+  | .error _ => none
+
+/-- Multiplier for the wall-clock bound: `SAFEPDF_TIME_SCALE` (a whole number, default 1). -/
+def timeScale : IO Nat := do
+  match (← IO.getEnv "SAFEPDF_TIME_SCALE") with
+  | some s => pure ((s.toNat?.getD 1).max 1)
+  | none => pure 1
 
 /-- Run the suite; returns the number of failures. -/
 def run : IO Nat := do
@@ -191,6 +240,173 @@ def run : IO Nat := do
   dumps := dumps.push ("rects1000", ⟨612, 792, st9.buf⟩)
   if st9.cache.hits != 999 then
     failures := failures + 1; report s!"timing page: cache hits {st9.cache.hits}"
+  -- 10. Render work allowance (task 13.4b). 2,000 stacked identical clips on a 100 × 100 page,
+  -- default allowance `max 2²⁰ (128 · 100 · 100)` = 1,280,000 steps: the clip-mask recursion stops inside the clip (work at most the
+  -- allowance plus one clip level, `clipMaskC_steps_le_room`), the fill is not painted.
+  let rc : Clip := (List.range 2000).map fun _ => ⟨rectP 0 0 100 100, .nonzero⟩
+  let item10 := fillI (rectP 0 0 100 100) black rc
+  let cfg10 : Config := {}
+  let L10 := cfg10.renderAllowance 100 100
+  let U10 := pathCost cfg10 100 100 (rectP 0 0 100 100)
+  let st10 := renderItemsCounted cfg10 idm 100 100 #[item10]
+  if L10 != 1280000 || !st10.over || st10.steps > L10 + U10 || st10.steps ≤ L10 ||
+      st10.buf != (whiteBuf 100 100) then
+    failures := failures + 1
+    report s!"clip stack: steps {st10.steps}, allowance {L10}, unit {U10}, over {st10.over}"
+  -- The same 2,000 clips under an allowance that covers them: painted, not over.
+  let cost10 := (itemCost cfg10 100 100 item10)
+  let st10b := renderItemsCountedAt (cost10 + 5) cfg10 idm 100 100 #[item10]
+  let st10c := renderItemsCountedAt noLimit cfg10 idm 100 100 #[item10]
+  if st10b.over || st10b.buf == whiteBuf 100 100 || st10b.buf != st10c.buf ||
+      st10b.steps != st10c.steps then
+    failures := failures + 1
+    report s!"clip stack under a covering allowance: steps {st10b.steps} vs {st10c.steps}"
+  -- 10 full-page fills of 50 × 50 (gray 1, …, 10): each costs `F` steps. With allowance `3 F + 1`
+  -- the loop paints items 1-3; the fourth starts at `3 F ≤ L` with 1 step left, so its fill is
+  -- counted (`F`, ending at `4 F > L`) but not rasterized (task 13.36: `Fill.fillEdgesCountedR`,
+  -- the rule a clip level already followed); the loop stops there: the page shows the third
+  -- gray, steps = 4 F ≤ L + F.
+  let fills10 : DisplayList := (Array.range 10).map fun k =>
+    fillI (rectP 0 0 50 50) (.gray (comp (10 * (k + 1)))) []
+  let F10 := (renderItemsCountedAt noLimit cfg10 idm 50 50 #[fills10[0]!]).steps
+  let stF := renderItemsCountedAt (3 * F10 + 1) cfg10 idm 50 50 fills10
+  let stFall := renderItemsCountedAt noLimit cfg10 idm 50 50 fills10
+  let imgF : Image := ⟨50, 50, stF.buf⟩
+  let imgAll : Image := ⟨50, 50, stFall.buf⟩
+  if !stF.over || stF.steps != 4 * F10 || px imgF 10 10 != (compByte (comp 30), compByte (comp 30), compByte (comp 30)) ||
+      px imgAll 10 10 != (compByte (comp 100), compByte (comp 100), compByte (comp 100)) ||
+      stFall.over || imgF.data.size != 4 * 50 * 50 then
+    failures := failures + 1
+    report s!"full-page fills: steps {stF.steps} (unit {F10}), over {stF.over}, px {px imgF 10 10}"
+  -- 11. `Glyph.renderPageR` on a tiny page: an allowance of 0 stops after the first item (whose
+  -- fill, with no room left, is counted but not rasterized: task 13.36); the open group is
+  -- composited (the image keeps `4 · w · h` bytes, still white) and the page is `exceeded`;
+  -- the default allowance renders the same items completely.
+  let items11 : DisplayList := #[.groupBegin {}, fillI (rectP 0 0 8 8) black [], fillI (rectP 0 0 8 8) black [],
+    .groupEnd]
+  let pf11 : Raster.Glyph.PageFonts := { fonts := [], sources := [] }
+  let r11a := Raster.Glyph.renderPageR (mkPage 8 8 .r0) 1 .r0 pf11 items11
+  let r11b := Raster.Glyph.renderPageR (mkPage 8 8 .r0) 1 .r0 pf11 items11 { renderStepFloor := 0, renderStepFactor := 0 }
+  if r11a.exceeded || r11b.exceeded != true || r11b.image.data.size != 4 * 8 * 8 ||
+      px r11a.image 3 3 != (0, 0, 0) || px r11b.image 3 3 != (255, 255, 255) then
+    failures := failures + 1
+    report s!"renderPageR: exceeded {r11a.exceeded}/{r11b.exceeded}, px {px r11a.image 3 3}/{px r11b.image 3 3}"
+  -- The work of a soft mask's items is charged to the page (task 13.4b): 2,000 stacked clips
+  -- inside a soft mask spend the allowance (they are drawn into scratch buffers and discarded).
+  let items12 : DisplayList := #[.softMask 0 { kind := .alpha } #[item10], fillI (rectP 0 0 100 100) black []]
+  let r12 := Raster.Glyph.renderPageR (mkPage 100 100 .r0) 1 .r0 pf11 items12
+  let r12b := Raster.Glyph.renderPageR (mkPage 100 100 .r0) 1 .r0 pf11
+    (#[.softMask 0 { kind := .alpha } #[fillI (rectP 0 0 10 10) black []]])
+  if r12.exceeded != true || r12b.exceeded || r12.image.data.size != 4 * 100 * 100 then
+    failures := failures + 1
+    report s!"soft mask work: exceeded {r12.exceeded} (stacked), {r12b.exceeded} (small)"
+  -- 13. Stacked clips (task 13.4c). `clipEq` is `decide (a = b)` on equal, different and
+  -- shared-tail lists; an equal list rebuilt cell by cell is a hit; a different clip of the same
+  -- length is a miss.
+  let sq : Nat → ClipPath := fun k => ⟨rectP (k % 5) 0 64 64, .nonzero⟩
+  let shared : Clip := [sq 3, sq 2, sq 1]
+  let copyOf : Clip → Clip := fun l => l.map fun cp => ⟨⟨cp.path.segs.map id⟩, cp.rule⟩
+  if (clipEq shared shared).1 != true ||
+      (clipEq (sq 4 :: shared) (sq 4 :: copyOf shared)).1 != true ||
+      (clipEq (sq 4 :: shared) (sq 0 :: shared)).1 != false ||
+      (clipEq shared shared.tail).1 != false || (clipEq [] []).1 != true ||
+      (clipEq shared (sq 3 :: (copyOf shared).tail.reverse)).1 != false then
+    failures := failures + 1; report "clipEq"
+  let pg := 64
+  let stackItems : Nat → Bool → DisplayList := fun n fresh => Id.run do
+    let mut cl : Clip := []
+    let mut out : DisplayList := #[]
+    for k in [0:n] do
+      cl := sq k :: (if fresh then copyOf cl else cl)
+      out := out.push (fillI (rectP 0 0 4 4) black cl)
+    return out
+  let runS := fun (n : Nat) (fresh : Bool) =>
+    renderItemsCountedAt noLimit {} idm pg pg (stackItems n fresh)
+  let sA := runS 100 false
+  let sF := runS 100 true
+  -- sharing the tails or not: the same pixels, steps and hits
+  if sA.buf != sF.buf || sA.steps != sF.steps || sA.cache.hits != sF.cache.hits || sA.cache.hits != 99 then
+    failures := failures + 1
+    report s!"stacked clips shared/fresh: steps {sA.steps}/{sF.steps}, hits {sA.cache.hits}/{sF.cache.hits}"
+  -- the counted work is linear in the depth (the mask of cp :: rest is built from rest's)
+  let steps := fun n => (runS n false).steps
+  let (s1, s2, s4, s8) := (steps 100, steps 200, steps 400, steps 800)
+  IO.println s!"  raster-clip: stacked clips with a fill each: steps n=100/200/400/800: {s1}/{s2}/{s4}/{s8}"
+  if s2 * 10 > s1 * 21 || s4 * 10 > s2 * 21 || s8 * 10 > s4 * 21 then
+    failures := failures + 1; report s!"stacked clips: steps not linear {s1}/{s2}/{s4}/{s8}"
+  -- a stack of 2,000 clips and a second stack of the same depth, the same cells except the
+  -- bottom one (an empty intersection), built apart (no shared cells): never confused
+  let deep : Clip := (List.range 2000).foldl (fun cl k => sq k :: cl) []
+  let deepB : Clip := deep.dropLast ++ [⟨rectP 0 0 3 3, .nonzero⟩]
+  let big := rectP 0 0 64 64
+  let da := renderItemsCountedAt noLimit {} idm pg pg #[fillI big black deep]
+  let db := renderItemsCountedAt noLimit {} idm pg pg #[fillI big black deepB]
+  let dd := renderItemsCountedAt noLimit {} idm pg pg #[fillI big black deep, fillI big black deepB]
+  if da.buf == whiteBuf pg pg || db.buf != whiteBuf pg pg || dd.buf != da.buf ||
+      dd.cache.hits != 0 || deep.length != deepB.length then
+    failures := failures + 1
+    report s!"deep stacks: hits {dd.cache.hits}, steps {da.steps}/{db.steps}/{dd.steps}"
+  -- 14. Stroked text (task 13.51). Small runs render complete, the same under a 10⁶ times
+  -- larger allowance (so the stroke is painted as before); the stroke is visible (blue pixels).
+  let ttf ← IO.FS.readBinFile "Tests/fonts/tiny.ttf"
+  let big : Limits := { renderStepFactor := 128000000 }
+  for (n, mode) in [(1, 1), (100, 1), (100, 2)] do
+    let b := longStrokedText ttf n mode
+    match renderPartial {} b, renderPartial big b with
+    | some r, some rb =>
+      let blue := Id.run do
+        let mut k := 0
+        for y in [0:r.image.h] do
+          for x in [0:r.image.w] do
+            let (pr, _, pb) := px r.image x y
+            if pr < 128 && pb > 200 then k := k + 1
+        return k
+      if r.exceeded || rb.exceeded || r.image.data != rb.image.data || blue == 0 then
+        failures := failures + 1
+        report s!"stroked text n={n} mode={mode}: exceeded {r.exceeded}/{rb.exceeded}, same {r.image.data == rb.image.data}, blue {blue}"
+    | _, _ => failures := failures + 1; report s!"stroked text n={n} mode={mode}: no render"
+  -- `long-stroked-text`: 16,000 stroked glyphs on one spot stop on the allowance (before task 13.51
+  -- the page rendered `ok` in about 4.3 s at 72 dpi).
+  let scale ← timeScale
+  let bL := longStrokedText ttf 16000
+  let t0 ← IO.monoMsNow
+  let rL := renderPartial {} bL
+  let ok := match rL with
+    | some r => r.exceeded && r.image.data.size == 4 * 612 * 792
+    | none => false
+  let t1 ← IO.monoMsNow
+  IO.println s!"  raster-clip: long-stroked-text (16,000 glyphs, 1 Tr) at 72 dpi: {t1 - t0} ms, exceeded {ok}"
+  if !ok || t1 - t0 > 4000 * scale then
+    failures := failures + 1
+    report s!"long-stroked-text: exceeded {ok}, {t1 - t0} ms (bound {4000 * scale} ms)"
+  -- 15. Outlines built against the room (task 13.54).
+  let zz : DPath := (Array.range 20000).foldl (fun (d : DPath) j =>
+      d.push (.lineTo ⟨256 * (6 + (j * 37 % 600 : Nat) : Int), 256 * (6 + (j * 53 % 780 : Nat) : Int)⟩))
+    #[.moveTo ⟨256 * 6, 256 * 6⟩]
+  let scfg : Config := {}
+  let geo := Raster.Stroke.Geo.make (Raster.Stroke.userToSub Aff.id Content.Matrix.identity) 1 scfg
+  let sline : Content.LineStyle := {}
+  let swin : IRect := ⟨0, 0, 612, 792⟩
+  let sfull := Raster.Stroke.strokeDPath scfg geo sline zz
+  let sbig := Raster.Stroke.strokeDPathC scfg (.ofWin scfg noLimit swin) geo sline zz
+  let ssmall := Raster.Stroke.strokeDPathC scfg (.ofWin scfg 1000000 swin) geo sline zz
+  let held := 1000000 / scfg.samples + 3 * geo.pen.polyCap
+  IO.println s!"  raster-clip: checked stroke of 20,000 segments: {sfull.size} edges; room 10⁶: stop {ssmall.stop}, {ssmall.es.size} held (bound {held})"
+  if sbig.stop || sbig.es != sfull || !ssmall.stop || ssmall.es.size > held ||
+      ssmall.es.size ≥ sfull.size then
+    failures := failures + 1
+    report s!"checked stroke: big stop {sbig.stop} same {sbig.es == sfull}, small stop {ssmall.stop} held {ssmall.es.size}"
+  for (n, mode, label) in [(64000, 1, "1 Tr"), (64000, 0, "0 Tr")] do
+    let bT := longStrokedText ttf n mode
+    let t2 ← IO.monoMsNow
+    let okT := match renderPartial {} bT with
+      | some r => r.exceeded && r.image.data.size == 4 * 612 * 792
+      | none => false
+    let t3 ← IO.monoMsNow
+    IO.println s!"  raster-clip: {n} glyphs ({label}) at 72 dpi: {t3 - t2} ms, exceeded {okT}"
+    if !okT || t3 - t2 > 2000 * scale then
+      failures := failures + 1
+      report s!"{n} glyphs ({label}): exceeded {okT}, {t3 - t2} ms (bound {2000 * scale} ms)"
   if let some dir ← IO.getEnv "SAFEPDF_PPM_DIR" then
     IO.FS.createDirAll dir
     for (name, img) in dumps do

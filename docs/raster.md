@@ -560,3 +560,275 @@ magnifies it. `PartialNormLe K` states that hypothesis; no unconditional linear 
 | Image resampling | `bil_near`: 12-bit bilinear within (E−2, E] of the exact bilinear value at the 12-bit weights (`lerpU_toNat`: no wrap) | 12-bit fraction truncation, 32-bit stepping, `boxDown` (tested only) |
 | Stroke pen / arcs | — | outline vs exact offset curve and pen chord error: needs a rational cos/sin bound model (core `Rat` has no cos) |
 
+
+## Phase 13 start baseline and profiling (task 13.17)
+
+**Baseline commit `abfb5b97c004`** (`lake build inspect`, aarch64 sandbox, 8 cores).
+**Noisy: re-run on a quiet machine before M13's speed comparison.** Three other agents were
+building Lean in parallel; load average (`uptime`) was 12.6-14.1 at the profiling runs and
+5.8-8.3 around the corpus timing run. Corpus timing ran as `taskset -c 6 nice -n 10`, one
+process at a time (`--jobs 1`).
+
+    python3 -I scripts/corpus/timing.py --corpus <corpus/files> --json OUT   # 72 dpi
+
+| figure | value | load |
+|---|---|---|
+| corpus, 81 files, 2,450 pages, 72 dpi: median / p95 / p99 / max | **62.1 ms / 241.9 ms / 655.6 ms / 2,880 ms** (36 pages > 500 ms, none > 5 s, 0 errors, 0 timeouts; total 235.6 s) | 5.8-8.3 |
+| `arxiv-2307.09288` p25, 125 dpi | 2,789 ms (one run) | 14.1 |
+| `arxiv-0704.0001`, 37 pages, 72 dpi | 4.5 s whole file (timing.py) | 5.8 |
+
+The M13 part (5) comparison is median and p95 of the first row, on the same machine, quiet.
+
+**M13 part (5) result (2026-12-05, phase tip d0f3a06, quiet machine, load average 1.0–2.3).**
+Baseline `abfb5b97c004` rebuilt in its own worktree; both `inspect` binaries run alternately,
+twice each, as `taskset -c 6 nice -n 10 python3 -I scripts/corpus/timing.py --jobs 1`:
+
+| corpus, 81 files, 2,450 pages, 72 dpi | median | p95 | p99 | max | total | pages > 500 ms |
+|---|---|---|---|---|---|---|
+| baseline `abfb5b97c004`, run 1 / 2 | 60.0 / 60.5 ms | 219.4 / 218.3 ms | 416.6 / 417.6 ms | 2,533 / 2,523 ms | 207.1 / 208.0 s | 15 / 17 |
+| phase tip, run 1 / 2 | 34.7 / 34.6 ms | 138.7 / 138.4 ms | 362.1 / 355.1 ms | 1,264 / 1,260 ms | 132.3 / 131.8 s | 10 / 10 |
+
+0 errors and 0 timeouts in every run. Median 42 % and p95 37 % below the baseline.
+The older figures quoted in the 13.17 row (2.7 s, 4.1 s, median 106 ms) came from 031d779
+with 109 and 54 samples; the corpus figures above also supersede the 7.9 table (the tree has
+moved on since).
+
+### Profiling without `perf`
+
+`perf` does not run in the Linux sandbox. `scripts/profile.sh` samples with gdb
+(`gdb -p PID -batch -ex "thread apply all bt 12"`; Lean runs `main` on its own thread, so
+thread 1 is idle and all threads are dumped); `scripts/profile_agg.py` aggregates.
+
+    SAFEPDF_DPI=125 SAFEPDF_PAGE=25 scripts/profile.sh -n 600 -r -o OUT -- \
+        .lake/build/bin/inspect --view raster --json corpus/files/arxiv-2307.09288.pdf
+    python3 -I scripts/profile_agg.py OUT [--top N]
+
+`-r` reruns a short command in a loop and samples whichever run is current (a run of 3 s
+gives about 30 samples otherwise); `-p PID` attaches to a running process. `gdb` is a dev
+tool (`sudo apt-get install -y gdb`), not a project dependency; it was already installed
+here. Each sample stops the process briefly, so wall times while profiling mean nothing; the
+shares do. The aggregator ignores threads whose innermost frame is a wait, picks the active
+thread with a project frame, and reports the share of samples with a bignum frame
+(`lean_int_big_*`, `lean_nat_pow`, `__gmpz_*`, `lean_cstr_to_nat`, `lean_nat_gcd`, ...) or
+an allocator frame (`malloc`/`free`/`realloc`, `lean_alloc*`, `lean_dec_ref_cold`, ...),
+the leaf functions, inclusive `SafePdf.*` functions and the innermost project function above
+a bignum frame. Stacks are cut short where gdb cannot unwind Lean-compiled code (a few
+percent have no project frame within 12 frames).
+
+**Profile 1: `arxiv-2307.09288` p25, 125 dpi**, 600 samples (596 usable):
+bignum frame on the stack **44.0%**; allocator frame on the stack 25.5%, allocator as the
+leaf 17.1%. Leaves: `free` 5.5%, `mi_free` 4.2%, `lean_dec_ref_cold` 3.9%, `Fill.emitB`
+3.0%, `malloc` 2.9%, `lean_alloc_small_object_core` 2.7%, `__gmpz_realloc` 2.3%,
+`__gmpz_set_str` 2.2%. Innermost project caller of a bignum frame: `Stroke.sqrtQ` 8.6%,
+`Fill.roundDivI` 8.1%, `Matrix.apply` 5.0%, `Fill.IAff.ofAff?` 5.0%, `Stroke.mkSegExact`
+4.7%, `Content.roundDiv` 2.7%. Inclusive: `Clip.renderItem` 45.5%, `Stroke.strokePathT`
+39.6%, `Glyph.renderItemWith` 39.4%, `Stroke.mkSegs` 28.4%, `Stroke.mkSegExact` 24.7%.
+
+**Profile 2: `arxiv-0704.0001`, 37 pages, 72 dpi**, 600 samples (599 usable):
+bignum frame **53.6%**; allocator frame 24.7%, allocator as the leaf 19.2%. Leaves: `free`
+6.8%, `malloc` 5.0%, `tcache_free` 4.3%, `__gmpz_add` 4.0%, `lean_dec_ref_cold` 3.8%,
+`__gmpz_realloc` 3.2%. Innermost project caller of a bignum frame: `Image.sampleAt` 10.5%,
+`Geom.Aff.mul` 9.8%, `Content.roundDiv` 9.5%, `Matrix.apply` 3.2%, `Fixed.mul` 2.8%.
+Inclusive: `Type3.glyphStep` 20.9%, `Glyph.renderItemWith` 20.4%, `Image.rowRGBA` 15.5%,
+`Image.decodeCCITTOr` 15.0%.
+
+Compared with the row's earlier few-sample figures the bignum share is similar (44% vs 38%,
+54% vs 52%) and the same functions lead (`roundDiv*`, `sqrtQ`, `mkSegExact`, `ofAff?`,
+`sampleAt`, `Aff.mul`). The allocator share on the stack is 25%, leaf share 17-19% (the
+row had 37% of leaf samples for page 25, with 109 samples). The raw sample files were not
+kept in the repository.
+
+## Fixed-point products without bignums (task 13.19)
+
+A compiled `Int` is unboxed only while `|v| ≤ 2³¹ − 1`, and `Fixed.raw` is the value × 10⁶,
+so every product of two coordinates was a GMP number (allocate, multiply, divide, free). The
+exact definitions stay the specification; `@[csimp]` lemmas next to them (they only act on
+code compiled after them, so they cannot live in `Spec/`) make the compiler call a 64-bit
+version that takes the fast branch under a range guard and is the exact definition otherwise:
+
+| exact | compiled as | equality | 64-bit branch when |
+|---|---|---|---|
+| `Content.Fixed.clamp` | `clampW` | `clamp_eq_clampW` | raw `fits31` (then in range) |
+| `Content.Fixed.ofDecimal` | `ofDecimalW` | `ofDecimal_eq_ofDecimalW` | scale ≤ 6 (`pow10I` table) |
+| `Content.Fixed.mul`, `div` | `mulW`, `divW` | `mul_eq_mulW`, `div_eq_divW` | both raws `fits31` |
+| `Content.Matrix.apply` | `applyW` | `apply_eq_applyW` | all 8 raws `fits31` |
+| `Content.Matrix.mul` | `mulW` | `mul_eq_mulW` | all 12 raws `fits31` |
+| `Fill.IAff.ofAff?` | `ofAffW?` | `ofAff?_eq_ofAffW?` | always (lcm via 64-bit `gcdW`) |
+| `Fill.toSub` | `toSubW` | `toSub_eq_toSubW` | numerator and denominator `fits31` |
+| `Fill.bezAt` | `bezAtW` | `bezAt_eq_bezAtW` | `bezOk`: `0 < n ≤ 512`, controls `±2³⁰`, `k ≤ n` |
+| `Fill.cubicFD` | `cubicFDW` | `cubicFD_eq_cubicFDW` | `bezOk` |
+
+`fits31 v` is `|v| ≤ 2³¹ − 1`: such a value is already unboxed, and a raw outside it is a heap
+number whose conversion to `Int64` costs GMP calls of its own (`lean_int64_of_big_int` builds
+three `mpz` temporaries), so the guard covers exactly the operands that can gain. Kernels:
+`rd2W x₁ y₁ x₂ y₂ e = ⌊(x₁y₁ + x₂y₂ + 500000) / 10⁶⌋ + e` (`rd2W_toInt`: equals
+`roundDiv (x₁y₁ + x₂y₂ + e·10⁶) 10⁶`; `e` is added after the division, so the sum stays below
+2⁶³), `fdivW` (floor division from `Int64`'s truncating `/`, `fdivW_toInt`), `Fixed.ofW`
+(saturation with 64-bit compares, `ofW_eq`; `clamp` compares against the heap number 10¹⁸).
+The Bézier kernels use wrapping arithmetic: `Int64.ofInt` is a ring homomorphism, so the
+wrapped forward differences are `ofInt` of the exact ones (`bezNumW_ofInt`,
+`cubicLoopFDW_eq`), and every rounded numerator `bezNum n k` with `k ≤ n` is within
+`n³ · 2³⁰ ≤ 2⁵⁷` (`bezNum_bound`), so reading it back is exact. `Spec/FixedFast.lean`
+collects the equalities (`compiled_eq_exact`) and states the values computed inside the
+guards (`mul_fast`, `apply_fast`, `toSub_fast`, `bezAt_fast`, `apply_guard_of_small`).
+The 128-bit helpers of `Stroke` were not needed (and `Stroke` imports `Fill`, so `Fill` could
+not use them).
+
+**Evidence.** Suite `raster-tx-fast` (`Tests/RasterTxFast.lean`, section 13.19), compiled
+code against references spelled out with the exact operations: 100,000 random
+`Fixed.mul`/`div`/`Matrix.apply`/`Matrix.mul` cases with raws concentrated at the guard edges
+(`±(2³¹ − 1)`, just outside, `±10¹⁸`, zero; 39% take the 64-bit branch of `Fixed.mul`), 20,000
+matrices with every entry inside the guard (two thirds at the edge), 100,000
+`clamp`/`ofDecimal`, 20,000 `ofAff?` (42% `some`, denominators up to and beyond 2³²),
+100,000 `toSub`, 100,000 `bezAt` (`n` up to 513, controls at `±2³⁰` and just outside), 5,000
+whole cubics: 0 mismatches. Pixel identity: the 261 pages of arxiv-2307.09288,
+arxiv-1706.03762, arxiv-0812.0001, arxiv-1807.06209, arxiv-2210.00002 (the five heaviest
+pages of `docs/render-work-calibration.md` among them) and arxiv-0704.0001, rendered one page
+per process at 72 and 144 dpi before (74ec96f) and after: all 522 PPM SHA-256 identical.
+
+**Profiles** (`scripts/profile.sh -r -n 600`, same session, load 4-7):
+
+| page | bignum frame before → after | allocator frame | top bignum callers after |
+|---|---|---|---|
+| arxiv-2307.09288 p25, 125 dpi | **41.9% → 33.7%** | 26.3% → 25.1% | `Stroke.sqrtQ` 10.8%, `Fill.roundDivI` 10.1% (66 of 67 samples called from `Stroke.mkSegExact`), `Stroke.mkSegExact` 9.1%, `Stroke.ratW` 1.0% |
+| arxiv-0704.0001, 37 pages, 72 dpi | **45.2% → 38.8%** | 27.0% → 23.2% | `Geom.Aff.mul` 16.9%, `CCITT.peek` 4.7%, `Geom.Aff.ofMatrix` 3.2%, `Matrix.apply` fallback 1.7% |
+
+On the vector page every bignum caller in `Content` and `Fill` is gone (`Matrix.apply` 4.4%,
+`IAff.ofAff?` 4.2% — `lean_nat_gcd` goes through GMP even for small arguments —,
+`Content.roundDiv` 2.5%, `Fixed.ofDecimal` 2.0%, `Matrix.mul` 1.0% before); what remains
+(≈ 31% of samples) is the exact stroke geometry `Stroke.mkSegExact` (its `gridND` divisions
+reach `Fill.roundDivI` with operands beyond 64 bits) and `Stroke.sqrtQ`. **The row's target of
+at most 15% is therefore not met by this task alone**: it needs the stroker's chord
+geometry without big integers (task 13.20 owns `Stroke.lean`/`Geom.lean`). On
+arxiv-0704.0001 the remainder is `Geom.Aff.mul` (exact `Rat` glyph matrices, also 13.20's
+`Geom.lean`), the CCITT decoder, and `Matrix.apply` with user-space coordinates beyond 2147
+(raw above 2³¹: already heap numbers; a wider guard would need a cheaper big-to-`Int64`
+conversion). Reference page wall time (125 dpi, 3 runs each, alternating, load ≈ 6):
+2.77-2.90 s → 2.31-2.37 s.
+
+**Corpus timing** (`taskset -c 6 nice -n 10 python3 -I scripts/corpus/timing.py --corpus
+<corpus/files> --json OUT`, 72 dpi, `--jobs 1`, the 13.17 flags; before = 74ec96f, runs
+alternated before/after/before/after; load average 2.9-11.2 from other agents' builds,
+logged around each run):
+
+| run | median | p95 | p99 | max | pages > 500 ms | total |
+|---|---|---|---|---|---|---|
+| before, run 1 | 67.2 ms | 234.6 ms | 488.2 ms | 2,675 ms | 22 | 227.0 s |
+| before, run 2 | 66.3 ms | 261.5 ms | 444.6 ms | 2,431 ms | 17 | 229.3 s |
+| after, run 1 | **39.1 ms** | **202.6 ms** | 429.6 ms | 2,109 ms | 17 | 161.4 s |
+| after, run 2 | **39.2 ms** | **202.4 ms** | 433.2 ms | 2,010 ms | 17 | 163.5 s |
+
+All 2,450 pages ok, 0 errors, 0 timeouts in every run. The median falls by 41% (the content
+interpreter and text layout call `Fixed.mul`/`div`/`ofDecimal`/`Matrix.apply` on every operand), the total by
+29%; the heaviest pages are stroke-bound (see the profile above) and gain least.
+
+## Transform and stroke fallbacks (task 13.20)
+
+Carries 13.19's unmet target: the bignum share on the vector reference page
+(`arxiv-2307.09288` p25, 125 dpi) at most 15% of samples. Baseline for this task: b237381
+(13.19, 13.36 merged).
+
+**Why `mkSegExact` ran (the vector page).** An instrumented run of the page's 22,069 strokes
+(350,602 chords) found `Stroke.mkSegW` failing on **all but 74 chords**, always at the same
+guard: `mulOk pen.rD S`. The page's marker pen has radius `r = 126491/500000` (half of the
+`Fixed` line width 0.505964) and the inverse pen map `45/7894`, so the root `S ≈ |u|·qd·2²⁰`
+is about `2⁴⁶` and the divisor `S·r.den` about `2⁶⁵`: every chord fell back to `mkSegExact`
+(36.5% of samples inclusive, with `Stroke.sqrtQ` and `Fill.roundDivI` on 64–90-bit
+operands below it). Any line width with six significant digits does this. The quotients are
+small (below `2²⁶`), so the fix divides in two steps instead of widening a guard:
+`rdiv36f neg A S f = roundDivI (±A·2³⁶) (S·f)` takes `⌊A·2³⁶/S⌋ = q₁` (remainder `r₁`) by
+`rdiv36`'s chunked long division, then `q₁ = Q·f + r₂`; the remainder modulo `S·f` is
+`r₂·S + r₁`, and the half-up comparison `S·f ≤ 2(r₂·S + r₁)` reduces to comparing `f` with
+`2r₂` (and `S` with `2r₁` when `f = 2r₂ + 1`) without forming `S·f`. `mkSegW` now divides by
+`S·r.den`, `S·(r.den·k.den)` and `S·(den/g')` this way; the guard is `rfitf A S f`
+(`A/S < 2²⁶`, `0 < f ≤ 2⁶²`). Theorems (`Stroke.lean`): `rdivFin2_eq` (the rounding step),
+`shLoop2_eq` (long division then the step), `rdiv36f_eq`; statements of `mkSegExact`,
+`mkSegSpec` and every stroke theorem unchanged (`mkSeg` still tries `mkSegW` and falls back).
+After the change all 350,602 chords of the page take `mkSegW`; on 2210.00002 p31 all 314,865,
+on 1303.5076 p22 199,581 of 199,831 (the 250 others: radicand `≥ 2⁸²`, `sqrtW`), on
+1807.06209 p61 1,502 of 2,745 (radicand). The remaining fallbacks are the radicand guard and,
+on synthetic pens with CTM scales of four significant digits, `mulOk (r.num·qd) |dx|`
+(`qd ≈ den²` of the inverse map): neither shows in a profile, so neither was widened.
+
+**`Geom.Aff.mul` (the Type 3 paper).** Its entries are core `Rat` products and sums, which
+normalise with `Nat.gcd`; the compiled `lean_nat_gcd` builds GMP numbers even for small
+arguments. The glyph matrices of arxiv-0704.0001 are small (numerators and denominators of
+at most 28 bits: `FontMatrix` `[1 0 0 −1 0 0]`, text matrices with `Fixed` translations,
+quantised glyph positions), so `qmulW`/`qaddW` (`Geom.lean`) compute the same normalised
+rational in 64 bits when numerators and denominators are at most `2³¹ − 1` (`small31`;
+products below `2⁶²`, sums below `2⁶³`), with the gcd by Euclid on `UInt64` (`gcdQ`), and
+`Aff.mul` is compiled as `Aff.mulW` built from them: `@[csimp] Aff.mul_eq_mulW`, declared
+before the `Mul Aff` instance so that `m * n` uses it too (the generated C of `Type3`,
+`Glyph`, `Stroke`, ... calls `Aff_mulW`). Theorems: `gcdQ_eq`, `ratQ_eq`, `sratQ_eq`,
+`sratQ_abs`, `absQ64_toNat`, `small31_num`, `small31_den`, `qmulW_eq`, `qaddW_eq`,
+`Aff.mul_eq_mulW`; `Spec/FixedFast.lean` adds `aff_compiled_eq_exact`, `qmulW_fast`,
+`qaddW_fast`, `rdiv36f_exact`. No statement about `Aff` changed.
+
+**Not done (below 5% of samples after the changes):** `Geom.Aff.ofMatrix`/`Fixed.toRat`
+(3.5% + 0.8% on arxiv-0704.0001; `raw / 10⁶` is a `Rat.div` with a gcd), `Aff.det`,
+`Aff.apply`, `Type3.subpixelAdjust`/`quantAxis`/`placement` (≤ 1.3% each), `Stroke.ratW`
+(2.4% on the vector page: the `Nat → Int` conversion of a 46-bit length numerator),
+`Clip.strokeBound` (1.7%), `Stroke.dminOf` (0.8%), `Stroke.sqrtQ` on the fallback path (gone
+from both profiles with `mkSegExact`). Outside this task's files: `Quarantine.CCITT.peek`
+(5.0%) and `Content.Matrix.apply` beyond the `fits31` guard (2.0%).
+
+**Profiles** (`scripts/profile.sh -r -n 600`, same session, load 3.6–8.2; before =
+b237381, after = this branch):
+
+| workload | bignum frame before → after | allocator frame | top bignum callers after |
+|---|---|---|---|
+| arxiv-2307.09288 p25, 125 dpi | **34.8% → 5.5%** (target ≤ 15%: met) | 28.4% → 23.7% | `Stroke.ratW` 2.4%, `Clip.strokeBound` 1.7%, `Stroke.dminOf` 0.8% |
+| arxiv-0704.0001, 37 pages, 72 dpi | **37.1% → 24.7%** | 26.0% → 23.7% | `CCITT.peek` 5.0%, `Aff.ofMatrix` 3.5%, `Matrix.apply` 2.0%, `Aff.det` 1.3% |
+
+Before: `Stroke.mkSegExact` 36.5% inclusive (`roundDivI` 14.5%, `sqrtQ` 10.1%, `mkSegExact`
+6.7% innermost) on the vector page; `Geom.Aff.mul` 15.3% inclusive (14.6% innermost; 61
+samples in `Rat.mul`, 30 in `Rat.add`, mostly from `Type3.glyphStep`, `drawImagesC` and
+`glyphMasks`) on the Type 3 paper. After: neither appears.
+
+**Long stroked paths (13.36's early stop).** A stroked zig-zag of `n` `l` segments (as
+`long-path.pdf`, width 1, 72 dpi, this branch): 31k 0.81 s, 62k 2.15 s, 125k 4.47 s, 250k
+9.8 s, 500k 25.7 s, 1M 65.3 s (RSS 227 MB at 250k, 810 MB at 1M), every page `ok`. The
+profile at 250k: 99% in `Fill.fillEdges` of the stroke outline (`radixAct`, `insSort`,
+`crossAll`), under 1% in the stroker itself (`mkSegs`, `solidSub`, `emit`), no bignum. So the
+stroker's per-path cost is linear; the growth (×2.5 per doubling above 250k) is the
+rasterization of the outline, and the reason it is unbounded is that **a stroke's fill work is
+not counted at all**: `Clip.renderItem` charges a stroke its composite area only (the stroke
+bound of `renderItem_steps_le` is `clipCost + W·H`), so the allowance never stops it and there
+is nothing for a "skip when the item alone exceeds the remaining room" rule to compare against.
+Adding the rule means charging the outline's fill steps (`fillEdgesCountedR` instead of
+`fillEdges` in `Stroke.strokePath`/`strokePathT`, the room passed through `Clip.StrokeFn`,
+the stroke bounds of `renderItem_steps_le`/`renderItem_steps_le_room` restated), and it would
+newly cut strokes that render today within the allowance only because they are uncounted
+(31k segments already exceed it). That is a change of `Clip.lean`'s accounting and of
+theorem statements, recorded for the orchestrator rather than made here.
+
+**Evidence.** Suite `raster-tx-fast`, section 13.20: 100,000 `qmulW`/`qaddW` pairs against
+`Rat.mul`/`Rat.add` (numerators and denominators at `2³¹ − 1` and just above; 69% in 64
+bits), 100,000 `Aff.mul` against the product spelled out in `Rat`, 100,000 `rdiv36f` triples
+against `roundDivI` (`S` at the chunk thresholds and powers of two, where ties occur, `f` from
+1 to `2⁶²`, `A/S` at `2²⁶`; 86% within `rfitf`), 20,000 plot-like chords `mkSeg` vs
+`mkSegExact` and `mkSegSpec` (8,509 on `mkSegW`: the generator's four-digit CTM scales, long
+chords and `2³⁰` chords also reach the remaining guards): 0 mismatches. `raster-stroke-spec` unchanged and passing
+(16,000 chords, now 9,021 on the 64-bit path). Pixel identity: all pages of
+arxiv-2307.09288, arxiv-1706.03762, arxiv-0812.0001, arxiv-1807.06209, arxiv-2210.00002 (the
+five heaviest pages of `docs/render-work-calibration.md` among them), arxiv-0704.0001 and
+arxiv-1303.5076 — 330 pages — at 72 and 144 dpi before and after: all 660 PPM SHA-256
+identical.
+
+**Corpus timing** (`taskset -c 6 nice -n 10 python3 -I scripts/corpus/timing.py --corpus
+<corpus/files> --inspector BIN --json OUT`, 72 dpi, `--jobs 1`, the 13.17 flags; before =
+b237381, runs alternated before/after/before/after; load average 4.8 → 3.0 during run 1,
+3.0 → 2.4 during run 2, from other agents' builds — the run-1 pair is the noisier one, so
+compare within a pair):
+
+| run | median | p95 | p99 | max | pages > 500 ms | total |
+|---|---|---|---|---|---|---|
+| before, run 1 | 52.1 ms | 257.2 ms | 560.6 ms | 3,052 ms | 31 | 211.7 s |
+| after, run 1 | 49.2 ms | **197.5 ms** | 570.9 ms | 1,672 ms | 31 | 188.5 s |
+| before, run 2 | 38.3 ms | 196.4 ms | 419.4 ms | 2,113 ms | 16 | 157.6 s |
+| after, run 2 | 36.4 ms | **152.7 ms** | 431.7 ms | 1,223 ms | 16 | 142.2 s |
+
+All 2,450 pages ok, 0 errors, 0 timeouts in every run. Within each pair the median falls by
+5%, p95 by 22–23%, the total by 10–11%; the maximum (arxiv-2307.09288 p25 at 72 dpi) by 43–53%
+(3,052 → 1,430 ms, 2,113 → 1,199 ms); arxiv-0704.0001 4.0 → 3.6 s and 3.3 → 2.6 s;
+arxiv-1303.5076 13.6 → 12.4 s and 10.4 → 9.8 s.

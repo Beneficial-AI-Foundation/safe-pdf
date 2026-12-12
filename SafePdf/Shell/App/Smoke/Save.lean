@@ -55,7 +55,7 @@ def saveKit (st : IO.Ref State) : SaveKit where
   status := run [".status", "cget", "-text"]
 
 /-- Adds a note at page point `(x, y)` of the shown page through the context menu, with
-`text`. -/
+`text` (typed in edit mode, Save, then Escape closes the editor). -/
 def smokeNoteAt (st : IO.Ref State) (x y : Rat) (text : String) : IO Unit := do
   let some npos ← boxWindowPos st ⟨x, y, x, y⟩ | return
   sendEvent ".c" "<ButtonPress-3>" ["-x", npos.1, "-y", npos.2]
@@ -63,6 +63,8 @@ def smokeNoteAt (st : IO.Ref State) (x y : Rat) (text : String) : IO Unit := do
   discard <| run ["update", "idletasks"]
   discard <| run [".note.t", "insert", "end", text]
   discard <| run [".note.b.save", "invoke"]
+  -- Task 16.4: Save shows the note in view mode; Escape there closes the editor.
+  discard <| run ["::safepdf::noteEv", "escape"]
 
 /-- The note text of the save smoke steps (Tcl metacharacters and non-ASCII). -/
 def smokeNoteText : String := "Saved note [exit 7] $HOME {x\" ü ✓"
@@ -78,6 +80,42 @@ def fileMarks (path : String) : IO String := do
       return s!"{ms.length} {(ms.map (·.id)).eraseDups.length}"
     | .error e => return s!"error {e.message}"
   catch e => return s!"error {e}"
+
+/-! ### The smoke test's in-process comparisons (task 13.16)
+
+Only the test executable `viewer-test` contains these (the shipped `viewer` reaches no parser,
+interpreter or renderer: the reach guard, `scripts/envscan.lean --reach`): they compare the
+worker's answers with a parse of this process and read a saved file back. -/
+
+namespace SmokeLocal
+
+/-- **A parse of the open document in this process, for the smoke test's comparisons only**
+(task 13.14b): the in-process fallback's parse, else the open document's bytes parsed here
+(`SafePdf.Api.openBytes`, the worker's own call). -/
+def doc (st : IO.Ref State) : IO (Option Doc) := do
+  let s ← st.get
+  if let some d := s.parsed then return some d
+  let some o := s.doc | return none
+  match ← IO.lazyPure fun _ => SafePdf.Api.openBytes o.bytes { limits } with
+  | .ok d => return some d.doc
+  | .error _ => return none
+
+/-- Page `p` of `d` rendered in this process (`Fallback.InProcess.render`, the worker's call),
+its image. -/
+def render (d : Doc) (p : Nat) (zoom : Rat) (rot : SafePdf.Core.Doc.Rotation)
+    (subst : SafePdf.Core.Raster.Subst.SubstFonts)
+    (oc : Option SafePdf.Core.Doc.OptionalContent.State) : IO (Except SafePdf.Error Clip.Image) :=
+  IO.lazyPure fun _ => (Fallback.InProcess.render limits d p zoom rot subst oc).map (·.image)
+
+/-- Page `p`'s full text and number of links read in this process (`none`/0 when it fails). -/
+def textAndLinks (d : Doc) (p : Nat) (oc : Option SafePdf.Core.Doc.OptionalContent.State) :
+    Option String × Nat :=
+  let text := match Fallback.InProcess.pageText limits d p oc with
+    | .ok ix => some (Select.fullText ix.cells)
+    | .error _ => none
+  (text, (Links.pageLinks d limits p).size)
+
+end SmokeLocal
 
 /-- Smoke steps of the save flow (`SAFEPDF_VIEWER_SMOKE_MODE=save`, tasks 9.5c, 9.r2) on a copy
 of the text PDF of `smokeText` (substitute fonts off): nothing unsaved at first; a highlight on
@@ -299,7 +337,7 @@ def smokeEdit (st : IO.Ref State) (dir : String) : IO Unit := do
   k.clickAt wpos
   let selAll := (← st.get).markSel
   sendKey "Delete"
-  out := out.push s!"del-all: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {← k.star} {(← st.get).view.isSome} {(selAll.bind (← st.get).marks.find?).isNone}"
+  out := out.push s!"del-all: {(← st.get).marks.marks.size} {(← st.get).marks.dirty} {← k.star} {(← st.get).previewing} {(selAll.bind (← st.get).marks.find?).isNone}"
   -- 2. The world highlight: recoloured green, then a comment.
   discard <| run ["after", "600"]
   k.clickAt wpos
@@ -330,7 +368,7 @@ def smokeEdit (st : IO.Ref State) (dir : String) : IO Unit := do
   sendEvent ".c" "<Control-Key-s>"
   let s2 ← st.get
   let m2 := s2.marks.marks.toList
-  out := out.push s!"saved: {s2.path == some path} {m2.length} {s2.marks.dirty} {← k.star} {s2.view.isNone}"
+  out := out.push s!"saved: {s2.path == some path} {m2.length} {s2.marks.dirty} {← k.star} {!s2.previewing}"
   out := out.push s!"after-world: {((s2.marks.find? wid).map (·.color.name))} {← k.px (ctr world)}"
   out := out.push s!"after-safe: {(sid.bind s2.marks.find?).isNone} {decide ((← tinted safe) = 0)}"
   out := out.push s!"after-comment: {(cid.bind s2.marks.find?).map (·.text) == some "Comment ✓ [x]"} {((s2.marks.find? wid).bind s2.marks.commentOf).map (·.id) == cid} {decide ((← tagCount "note") > 0)}"

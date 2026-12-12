@@ -8,19 +8,26 @@
  * libsafepdfffi.a (`lake build macosFfi`) and Lean's runtime (see macos/build.sh).
  *
  * The store
- *   A safepdf_marks is the marks store of one document: created from the document's bytes
- *   (the bytes the GUI read through its capped read; Lean does no file I/O here), it lists the
- *   marks already saved in the file as saved. Edits are recorded for undo/redo. It is
+ *   A safepdf_marks is the marks store of one open document (safepdf_marks_create_doc; task
+ *   13.15): made from the worker's open-time facts — nothing is parsed in this process — it
+ *   lists the marks already saved in the file as saved, and keeps a reference to the document,
+ *   whose worker builds its saves and previews. Edits are recorded for undo/redo. It is
  *   reference counted (create = 1 reference; safepdf_marks_retain / safepdf_marks_release),
  *   and every call locks it, so it may be used from several threads (each registered with
- *   safepdf_thread_enter, see safepdf_core.h).
+ *   safepdf_thread_enter, see safepdf_core.h). Save and preview work on a snapshot taken under
+ *   the lock and run without it, so they may run on a background thread while the GUI edits.
  *
- * Save stays in the GUI process
- *   safepdf_marks_save_build returns the bytes of the incremental update (the original bytes
- *   are a prefix, C7; checked by a strict reopen and read-back of every mark). The GUI writes
- *   them (atomically), then creates a new store from the written bytes (the Tk viewer reopens
- *   the written file the same way; undo history starts afresh). The GUI owns the output
- *   budget: pass a ceiling (`max_output`), compare with safepdf_marks_output_estimate first.
+ * Save goes through the worker (task 13.15; docs/safety.md §2.4)
+ *   safepdf_marks_save_build asks the document's worker for the incremental update (Save.build's
+ *   plan, protection policy, writer with the caller's IV seed, C7 check, strict reopen and
+ *   read-back), appends it to the bytes the document was opened from (the original bytes are a
+ *   prefix by construction, C7), and has a FRESH worker run the strict check on the result
+ *   (strict reopen, read-back of every mark). It BLOCKS the calling thread for both, each at
+ *   most the document's deadline (a stalled worker: SAFEPDF_SAVE_ERR_BUILD "the document took
+ *   too long (…)"). The GUI writes the bytes (atomically), then reopens the written file and
+ *   creates a new store from it (the Tk viewer reopens the written file the same way; undo
+ *   history starts afresh). The GUI owns the output budget: pass a ceiling (`max_output`),
+ *   compare with safepdf_marks_output_estimate first.
  *
  * Ownership
  *   - Every struct a call fills is owned by the caller and released with its safepdf_free_*
@@ -100,6 +107,11 @@ typedef struct {
     size_t stroke_count;
     safepdf_point *points; /* ink: all strokes' points, in order */
     size_t point_count;
+    int icon_moved;        /* a note on quads whose icon the reader moved (Mark.iconMoved):
+                              draw its leader line, dashed */
+    int has_leader;        /* a note on quads: its leader line, page space, from the first
+                              quad to the icon box (the points nearest each other's centre) */
+    safepdf_point leader_from, leader_to;
 } safepdf_mark;
 
 /** A list of marks, oldest first (later ones are drawn on top). */
@@ -187,14 +199,89 @@ enum {
 /** Closing a note popup without Save (safepdf_marks_note_close). */
 enum { SAFEPDF_NOTE_KEEP = 0, SAFEPDF_NOTE_SAVE = 1, SAFEPDF_NOTE_DELETE = 2 };
 
+/** The note editor's modes (Note.Mode, task 16.5): closed, the note shown read-only (buttons
+    Edit and Delete), the note being edited (buttons Save and Cancel). */
+enum { SAFEPDF_NOTE_MODE_CLOSED = 0, SAFEPDF_NOTE_MODE_VIEW = 1, SAFEPDF_NOTE_MODE_EDIT = 2 };
+
+/** Events of the note editor (Note.Event.ofCode; safepdf_marks_note_event). `text` is the
+    editor's text where marked (T); `id` the note to open (OPEN only). */
+enum {
+    SAFEPDF_NOTE_EV_OPEN = 0,          /* open note `id` (T: the open editor's text) */
+    SAFEPDF_NOTE_EV_DOUBLE_CLICK = 1,  /* a double click in the text */
+    SAFEPDF_NOTE_EV_EDIT_BUTTON = 2,   /* the Edit button */
+    SAFEPDF_NOTE_EV_ENTER = 3,         /* Return (T) */
+    SAFEPDF_NOTE_EV_SAVE_BUTTON = 4,   /* the Save button (T) */
+    SAFEPDF_NOTE_EV_NEWLINE = 5,       /* Command-Return: the newline request */
+    SAFEPDF_NOTE_EV_ESCAPE = 6,        /* Escape (T) */
+    SAFEPDF_NOTE_EV_CANCEL_BUTTON = 7, /* the Cancel button (T) */
+    SAFEPDF_NOTE_EV_CLICK_AWAY = 8,    /* a press elsewhere, the transient dismissal (T) */
+    SAFEPDF_NOTE_EV_CLOSE_BUTTON = 9,  /* the window's close button (T; Store.onUnsavedClose) */
+    SAFEPDF_NOTE_EV_DELETE_BUTTON = 10,/* the Delete button */
+    SAFEPDF_NOTE_EV_CHANGED = 11       /* the store changed elsewhere (delete, undo, import) */
+};
+
+/** Effects of a note-editor step (Note.Effect.code), carried out in order. */
+enum {
+    SAFEPDF_NOTE_FX_SAVE = 0,    /* store `text` into note `id` (safepdf_marks_set_text) */
+    SAFEPDF_NOTE_FX_DELETE = 1,  /* delete note `id` (safepdf_marks_delete) */
+    SAFEPDF_NOTE_FX_RELOAD = 2,  /* the editor shows `text` again (edits discarded) */
+    SAFEPDF_NOTE_FX_NEWLINE = 3, /* insert a newline at the insertion point */
+    SAFEPDF_NOTE_FX_CLOSE = 4,   /* close the editor (idempotent) */
+    SAFEPDF_NOTE_FX_OPEN = 5,    /* open the editor of note `id` next to its icon, showing `text` */
+    SAFEPDF_NOTE_FX_RAISE = 6,   /* bring the open editor to the front, focus it */
+    SAFEPDF_NOTE_FX_VIEW = 7,    /* read-only: text selectable, buttons Edit + Delete */
+    SAFEPDF_NOTE_FX_EDIT = 8     /* editable and focused: buttons Save + Cancel */
+};
+
+/** One effect of a note-editor step. */
+typedef struct {
+    int effect;      /* SAFEPDF_NOTE_FX_* */
+    uint64_t id;     /* the note (SAVE, DELETE, OPEN), else 0 */
+    char *text;      /* SAVE, RELOAD, OPEN: the text (UTF-8, NUL-terminated); else "" */
+    size_t text_len; /* bytes, without the terminator */
+} safepdf_note_effect;
+
+/** What a note-editor step returned: the new mode and the effects, in order. */
+typedef struct {
+    int mode;        /* SAFEPDF_NOTE_MODE_* */
+    uint64_t id;     /* the note the editor shows (0 when closed) */
+    safepdf_note_effect *effects;
+    size_t count;
+} safepdf_note_step;
+
+/** The note icon's geometry (Core.Write.Annots.noteGlyph, the one geometry of the saved
+    appearance and both shells' icons). The paths are in the box [0, side] x [0, side] with y
+    UP, as text: segments separated by single spaces, `M x y` (move), `L x y` (line),
+    `C x1 y1 x2 y2 x y` (cubic Bezier), `Z` (close); numbers are decimals ("-"? digits
+    ("." digits)?). */
+typedef struct {
+    double side;          /* the icon's side in page units (Marks.noteSize, 14) */
+    double outline_width; /* the body's and the fold's outline (page units) */
+    double line_width;    /* the text lines' width */
+    double ink_r, ink_g, ink_b; /* outline and line colour, 0..1 (#3b3b44) */
+    double fold_shade;    /* the fold is filled with the note's colour times this */
+    char *body;           /* the rounded body: fill with the note's colour, stroke */
+    char *fold;           /* the folded corner: fill with the shaded colour, stroke */
+    char *lines;          /* the text lines: stroke (round caps) */
+} safepdf_note_glyph;
+
 /* ---- Lifetime ---------------------------------------------------------------------- */
 
 /** Initialise the marks module (calls safepdf_init first, which is idempotent). Once, on the
     main thread. 0 on success. Idempotent. */
 int safepdf_marks_init(void);
 
-/** Create the store of the PDF `bytes` (its saved marks listed as saved). NULL on failure
-    with `*error` set (the core's message). */
+/** Create the store of the open document `doc` (task 13.15): its saved marks, as the worker
+    read them at open, listed as saved; page count and page boxes from the same facts. The
+    store keeps a reference to `doc` (its worker builds saves and previews). NULL with `*error`
+    set only for a NULL document or when out of memory. */
+safepdf_marks *safepdf_marks_create_doc(safepdf_document *doc, char **error);
+
+/** Create the store of the PDF `bytes`: safepdf_doc_open_bytes (default options: the default
+    worker path, so a worker must be configured with safepdf_set_worker_path or sit next to the
+    executable; blocks for the worker's open) and safepdf_marks_create_doc. NULL on failure with
+    `*error` set (the worker's message). Tests and tools; the app creates the store from the
+    document it opened (one parse per open). */
 safepdf_marks *safepdf_marks_create(const uint8_t *bytes, size_t len, char **error);
 
 /** Add a reference; returns `m`. */
@@ -228,6 +315,28 @@ int safepdf_marks_note_anchor(const safepdf_box *sel, size_t sel_count, const sa
 /** What closing note `id`'s popup without Save does when it shows `shown`: SAFEPDF_NOTE_KEEP,
     _SAVE (call safepdf_marks_set_text with `shown`) or _DELETE (safepdf_marks_delete). */
 int safepdf_marks_note_close(safepdf_marks *m, uint64_t id, const char *shown);
+
+/** One step of the note editor (Note.step, task 16.5): event SAFEPDF_NOTE_EV_* with the note
+    `id` (OPEN only) and the editor's `text` (NULL: ""). The store keeps the editor's mode;
+    the store's marks are NOT changed: carry out `*out`'s effects in order (SAVE through
+    safepdf_marks_set_text, DELETE through safepdf_marks_delete, the others in the window).
+    0 with `*out` filled (release with safepdf_free_note_step), -1 with *error for an unknown
+    event (nothing changes) or out of memory (the mode has stepped; the effects are lost). */
+int safepdf_marks_note_event(safepdf_marks *m, int event, uint64_t id, const char *text,
+                             safepdf_note_step *out, char **error);
+
+/** Release a note step's contents and zero it. NULL is allowed. */
+void safepdf_free_note_step(safepdf_note_step *s);
+
+/** The note editor's mode (SAFEPDF_NOTE_MODE_*); `*id` (may be NULL) the note it shows. */
+int safepdf_marks_note_mode(safepdf_marks *m, uint64_t *id);
+
+/** The note icon's geometry. 0 with `*out` filled (release with safepdf_free_note_glyph), -1
+    on failure. Needs no store. */
+int safepdf_marks_note_glyph(safepdf_note_glyph *out);
+
+/** Release a note glyph's strings and zero it. NULL is allowed. */
+void safepdf_free_note_glyph(safepdf_note_glyph *g);
 
 /* ---- Edits (each one undo step; 0 on success, -1 with *error) ------------------------ */
 
@@ -273,7 +382,14 @@ int safepdf_marks_set_opacity(safepdf_marks *m, uint64_t id, uint32_t opacity, i
 int safepdf_marks_translate(safepdf_marks *m, uint64_t id, double dx, double dy, int merge,
                             char **error);
 
-/** Close the open merge step (slider released). */
+/** Move note `id` by (dx, dy) (task 16.5, dragging its icon; Store.moveNote): a note at a
+    point moves its point, a note on quads only its icon (its quads and its highlight stay;
+    dropped back on its default place it is unmoved again). Call safepdf_marks_seal on the
+    press and pass `merge` != 0 for every step of the drag: the drag is one undo step. */
+int safepdf_marks_move_note(safepdf_marks *m, uint64_t id, double dx, double dy, int merge,
+                            char **error);
+
+/** Close the open merge step (slider released; a note icon pressed). */
 void safepdf_marks_seal(safepdf_marks *m);
 
 /** A group of edits that Undo takes back as ONE step (task 11.6a: Paste re-creates a cut mark
@@ -297,7 +413,8 @@ int safepdf_marks_redo(safepdf_marks *m, char **error);
 /** Upper bound of the saved file's size (the GUI's budget reservation). */
 size_t safepdf_marks_output_estimate(safepdf_marks *m);
 
-/** Build the file Save writes for the store's changes. `iv_seed`: fresh random bytes for the
+/** Build the file Save writes for the store's changes, through the workers (see "Save goes
+    through the worker" above; blocks the calling thread). `iv_seed`: fresh random bytes for the
     AES IVs, at least 64 for an encrypted document (else SAFEPDF_SAVE_ERR_NEED_SEED), ignored
     otherwise. `date`: a PDF date "D:YYYYMMDDHHmmSSZ", or NULL / "" for now. `max_output`: 0
     for no ceiling. Returns SAFEPDF_SAVE_OK with `*out` filled, else a SAFEPDF_SAVE_ERR_*
@@ -458,9 +575,11 @@ uint32_t safepdf_marks_escape_closes(uint32_t opened);
 /* ---- Preview, save texts and dialogs (task 11.3e2) ------------------------------------- */
 
 /** The preview (Save.preview, task 9.5g): while saved marks are changed or deleted, the bytes of
-    the document with only those changes applied (an in-memory incremental update, reopened
-    strictly; never written), which the GUI opens (safepdf_doc_open_bytes) and renders its pages
-    from, as the Tk viewer does. `date` as for save (NULL: now). 0 with `*out` filled — empty
+    the document with only those changes applied (task 13.15: the document's worker builds the
+    update and reopens it strictly; the result is the opened bytes followed by it; never
+    written), which the GUI opens in a second session (safepdf_doc_open_bytes: another worker)
+    and renders its pages from, as the Tk viewer does. Blocks the calling thread for the worker
+    (at most the deadline). `date` as for save (NULL: now). 0 with `*out` filled — empty
     (`size` 0) when no saved mark is changed or deleted (render the document itself); -1 with
     `*error` (the pages stay as they are; Save would report the same error). Works on a
     snapshot of the store taken under its lock (its objects are marked thread-shared first), so

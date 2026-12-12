@@ -687,6 +687,9 @@ def smokeMarks (st : IO.Ref State) (dir : String) : IO Unit := do
   out := out.push s!"note-popup-text-ok: {shown == text1}"
   let text2 := "Edited: ünïcode ✓"
   try
+    -- Task 16.4: a reopened note is read-only until Edit (or a double click).
+    out := out.push s!"note-reopened-state: {← run [".note.t", "cget", "-state"]}"
+    discard <| run [".note.b.edit", "invoke"]
     discard <| run [".note.t", "delete", "1.0", "end"]
     discard <| run [".note.t", "insert", "end", text2]
     discard <| run [".note.b.save", "invoke"]
@@ -895,14 +898,16 @@ def smokeBubble (st : IO.Ref State) (dir : String) : IO Unit := do
   out := out.push s!"before-escape: {← kindName} {← run ["winfo", "ismapped", ".hlbar"]} {← count}"
   sendKey "Escape"
   out := out.push s!"after-escape: {← kindName} {← tagCount "bub"} {← run ["winfo", "ismapped", ".hlbar"]} {(← st.get).ui.tool}"
-  -- 13. Tool off (Edit menu); a selection's bubble goes on Escape and on a page change.
+  -- 13. Tool off (Edit menu); a selection's bubble goes on Escape and on a page change. The
+  -- drags run from the end of `world` back to its start: the `safe` comment's icon covers the
+  -- start of `world`, and since task 16.4 a press on a note icon drags the note.
   discard <| run [".menubar.edit", "invoke", Menu.Cmd.hlTool.label]
   out := out.push s!"tool-off: {(← st.get).ui.tool} {← run ["set", Menu.hlToolVar]}"
-  dragSel wa wb
+  dragSel (wb - 1) wa
   out := out.push s!"float-again: {← kindName} {← count}"
   sendKey "Escape"
   out := out.push s!"float-escape: {← kindName} {(← st.get).sel.isSome}"
-  dragSel wa wb
+  dragSel (wb - 1) wa
   sendKey "End"
   out := out.push s!"page-change: {(← st.get).page + 1} {← kindName} {← tagCount "bub"}"
   IO.FS.writeFile (file "bubble.txt") ("\n".intercalate out.toList ++ "\n")
