@@ -41,6 +41,12 @@ the interface contract in `SafePdf/Core/Token.lean`:
    it is `restAt` of its position (`restAt_of_suffix`); then `fun_induction` on the core
    loop, with the spec loop unfolded through equation lemmas (`lexAll_of_some`, …) rather
    than `split` on its dependent `match h : next l`.
+
+Task 13.64: the name bound in `Core.Lex.tokenOf` is a `regularFor` test; `regularFor_spec`
+(through `runList_eq`) turns it into the spec's `maxNameLen < (regularRun cs).1.length`. The
+spec's `nextAt` grew two `if`s, which pushed `split at h` on its whole `if` chain past `simp`'s
+step limit: the proofs that destructure it (`Spec.Lex.nextAt_consumes`, `nextAt_suffix`) settle the
+first byte test with `by_cases` and `simp only [c1, ↓reduceIte]` before splitting.
 -/
 
 namespace SafePdf.Spec.LexEquiv
@@ -224,6 +230,18 @@ theorem readRun_eq (bytes : ByteArray) (pos : Nat) (acc : List UInt8) (hp : pos 
   case case3 p acc h =>
     rw [restAt_nil (by omega)]
     simp [Spec.Lex.regularRun]; omega
+
+/-- The core run list is the spec's regular run (task 13.64). -/
+theorem runList_eq (bytes : ByteArray) (pos : Nat) (hp : pos ≤ bytes.size) :
+    Core.Lex.runList bytes pos = (Spec.Lex.regularRun (restAt bytes pos)).1 := by
+  have h := (Core.Lex.readRun_eq bytes pos []).symm.trans (readRun_eq bytes pos [] hp)
+  simpa using congrArg Prod.fst h
+
+/-- `regularFor` on the spec's regular run (task 13.64). -/
+theorem regularFor_spec (bytes : ByteArray) (pos n : Nat) (hp : pos ≤ bytes.size) :
+    Core.Lex.regularFor bytes pos n =
+      decide (n ≤ (Spec.Lex.regularRun (restAt bytes pos)).1.length) := by
+  rw [Core.Lex.regularFor_eq, runList_eq bytes pos hp]
 
 /-- `readDigits` is `digitRun` followed by a decimal fold of the digits. -/
 theorem readDigits_eq (l : List UInt8) (m n : Nat) :
@@ -656,7 +674,7 @@ theorem tokenAt_eq (bytes : ByteArray) (p off base : Nat) (hob : off + base = p)
   rw [restAt_cons h]
   unfold Core.Lex.tokenOf
   rw [hexStr_eq, nameRun_eq _ _ _ (by omega), litStr_eq _ _ _ _ (Nat.le_refl 1),
-    readRun_eq _ _ _ (by omega)]
+    readRun_eq _ _ _ (by omega), regularFor_spec _ _ _ (by omega)]
   generalize bytes[p] = b
   have g1 : bytes[p + 1]? = (restAt bytes (p + 1)).head? := getElem?_eq_head? _ _
   have r2 : restAt bytes (p + 2) = (restAt bytes (p + 1)).tail := restAt_succ _ _
@@ -708,9 +726,13 @@ theorem tokenAt_eq (bytes : ByteArray) (p off base : Nat) (hob : off + base = p)
   · simp at h41; subst h41; simp [tr, hob]
   by_cases h47 : (b == 47) = true
   · simp at h47; subst h47
-    cases Spec.Lex.decodeName (Spec.Lex.regularRun cs).1 with
-    | error k => simp [tr, Core.Lex.liftAt, hob]
-    | ok n => simp [tr, Core.Lex.liftAt]
+    by_cases hn : maxNameLen < (Spec.Lex.regularRun cs).1.length
+    · have hn' : maxNameLen + 1 ≤ (Spec.Lex.regularRun cs).1.length := hn
+      simp [tr, hn, hn', hob]
+    · have hn' : ¬ maxNameLen + 1 ≤ (Spec.Lex.regularRun cs).1.length := hn
+      cases Spec.Lex.decodeName (Spec.Lex.regularRun cs).1 with
+      | error k => simp [tr, Core.Lex.liftAt, hob, hn, hn']
+      | ok n => simp [tr, Core.Lex.liftAt, hn, hn']
   simp only [h91, h93, h123, h125, h60, h62, h40, h41, h47, Bool.false_eq_true, ite_false]
   simp only [Core.Lex.runToken, Core.Lex.classifyRun, List.reverse_cons, List.reverse_nil,
     List.nil_append, List.cons_append, parseNumber_eq]
@@ -724,7 +746,9 @@ theorem tokenAt_eq (bytes : ByteArray) (p off base : Nat) (hob : off + base = p)
       have : Spec.Lex.startsNumber b = false := by simpa using hs
       exact this
     simp only [hs, hs', core_isDigit, Bool.false_eq_true, ite_false]
-    simp [tr]
+    by_cases hk : maxKeywordLen < (Spec.Lex.regularRun cs).1.length + 1
+    · simp [tr, hk, hob]
+    · simp [tr, hk]
 
 /-- `tr` is the `match` in the statement of `next_eq`. -/
 theorem tr_eq (pos size : Nat) (r : Except LexError (Option (Token × List UInt8))) :
@@ -754,6 +778,23 @@ theorem next_eq (bytes : ByteArray) (pos : Nat) :
   have h1 := Core.Lex.le_skipWs bytes pos false
   have h2 := skipWs_bound bytes pos false
   omega
+
+/-! ## Bounded numbers in the spec (task 13.61) -/
+
+/-- Every number the spec's `lexNumber` returns fits `maxNumberLen` (`parseNumber_bounds`). -/
+theorem lexNumber_bounds {l : List UInt8} {t : Token} (h : Spec.Lex.lexNumber l = some t) :
+    Core.Lex.NumBounded t :=
+  Core.Lex.parseNumber_bounds (by rw [parseNumber_eq]; exact h)
+
+/-- **Every number the spec lexer returns fits `maxNumberLen`** (task 13.61): an integer has
+`|i| < 10 ^ maxNumberLen`, a real `scale ≤ maxNumberLen` and `|mantissa| < 10 ^ maxNumberLen`
+(through `next_eq` and `Core.Lex.next_bounds`). -/
+theorem spec_next_bounds {l : List UInt8} {t : Token} {r : List UInt8}
+    (h : Spec.Lex.next l = .ok (some (t, r))) : Core.Lex.NumBounded t := by
+  have he := next_eq ⟨l.toArray⟩ 0
+  have hl : (ByteArray.mk l.toArray).data.toList.drop 0 = l := by simp
+  rw [hl, h] at he
+  exact Core.Lex.next_bounds he
 
 /-! ## Suffixes: a spec rest is a position in the input -/
 
@@ -854,6 +895,10 @@ theorem nextAt_suffix (off : Nat) (l : List UInt8) (t : Token) (r : List UInt8)
     have hr := regularRun_suffix bs
     unfold Spec.Lex.nextAt at h
     simp only at h
+    by_cases c1 : (b == 91) = true
+    · simp only [c1, ↓reduceIte, Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at h
+      rw [← h.2]; exact List.suffix_cons _ _
+    simp only [c1, ↓reduceIte, Bool.false_eq_true] at h
     repeat' split at h
     all_goals first
       | (cases h; done)
@@ -972,5 +1017,13 @@ theorem lexAll_eq (bytes : ByteArray) :
   have : restAt bytes 0 = bytes.data.toList := by simp [restAt]
   rw [this]
   cases Spec.Lex.lexAll bytes.data.toList <;> simp
+
+/-- Every token of a successful spec `lexAll` fits `maxNumberLen` (task 13.61). -/
+theorem spec_lexAll_bounds {l : List UInt8} {ts : List Token} (h : Spec.Lex.lexAll l = .ok ts) :
+    ∀ t ∈ ts, Core.Lex.NumBounded t := by
+  have he := lexAll_eq ⟨l.toArray⟩
+  have hl : (ByteArray.mk l.toArray).data.toList = l := by simp
+  rw [hl, h] at he
+  exact Core.Lex.lexAll_bounds he
 
 end SafePdf.Spec.LexEquiv

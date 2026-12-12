@@ -93,6 +93,14 @@ All coordinates are exact rationals (`Rat`) in PDF page space (points, origin bo
 | `pageAnnotations d i` | `List Annotation`: `subtype`, `rect`, `contents`, `name` (`/NM`), `author` (`/T`), `flags`, `quadPoints`, `ref` (object number, a stable anchor key), `target` |
 | `textString bytes` | decode a PDF text string (UTF-16BE / UTF-8 with BOM, else PDFDocEncoding) |
 
+**Page labels (task 13.35).** `pageInfo d i` reads the label from the document's label index
+(`Document.labels`, built lazily on the first label request: one walk of the `/PageLabels`
+number tree and one sweep over the pages, `O(pages + ranges)`; `Document.pageLabel_eq` proves
+it equal to `Core.Doc.Nav.pageLabel`). `Core.Doc.Nav.pageLabel doc limits i` itself builds the
+label table on every call (walks the number tree, then scans the ranges): fine for one page,
+but labelling every page through it costs `O(pages × ranges)`. Label many pages through
+`pageInfo` (or `Document.pageLabel`), not through the core function.
+
 `Target`: `none`, `page index fit`, `danglingDest fit` (a destination whose page is not in the
 document), `unresolved name`, `uri uri`, `action kind` (other actions: never executed or
 followed). `Error`: `pdf e` (a core `SafePdf.Error`: malformed, limit exceeded,
@@ -114,11 +122,12 @@ highlighting.
 ## Guarantees
 
 Each is a theorem checked by Lean (axioms: `propext`, `Classical.choice`, `Quot.sound` only),
-stated over the API's own types or re-exported from the core:
+stated over the API's own types or re-exported from the core, except the first row, which
+is enforced by CI rather than stated as one theorem ([safety.md](safety.md) §2.2):
 
 | Property (Plan.md §4) | Theorem |
 |---|---|
-| S1/S3: every function is total and bounded by `Limits` | by construction: no `partial`, no `IO` but `openFile`; the core's work bounds (`Limits`, fuel proofs) |
+| S1/S3: every function is memory-safe, total, and bounded by `Limits` | S1: Lean's safe fragment with proof-carrying indexing, premises enforced by CI on the built environment (no `unsafe`, `partial`, `@[extern]`, `@[implemented_by]` or extra axiom; no `IO` but `openFile`); S3: proven on modelled steps and bytes (`Limits`: decode budget per call, ops per page, render work allowance; `limitExceeded` past a limit); wall-clock time measured (scaling suite, adversarial time budgets, long-input fuzzing), not proven — a library caller has no deadline |
 | S7: strict mode never yields a repaired document | `SafePdf.Api.openBytes_strict` |
 | C2: `toPage ∘ toScreen = id`, `toScreen ∘ toPage = id` (zoom > 0, every rotation) | `SafePdf.Api.toPage_toScreen`, `SafePdf.Api.toScreen_toPage` |
 | C2: `toScreen` is the renderer's view matrix | `SafePdf.Api.toScreen_eq` |

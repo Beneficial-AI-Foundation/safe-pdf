@@ -310,6 +310,17 @@ def kindOf (resolve : PdfObject → PdfObject) (ops : Array Content.Op) : Bool �
     else (false, boxOf (ratsOf resolve (some (.array (o.operands.drop 2)))))
   | none => (false, .empty)
 
+/-- The frame a charproc (object `n`, font resources `res`, owner `owner`) runs in: the
+charproc on the nesting path, identity base, with the category cache of `res` over `src`
+resolved in state `s` (task 13.35). -/
+def glyphFrame {σ : Type} (src : Source σ) (s : σ) (res : Dict) (owner n : Nat) : Frame :=
+  Content.Frame.mkC src s res [n] owner 0 Matrix.identity
+
+/-- A charproc frame's category cache is valid (`Frame.mkC_valid`). -/
+theorem glyphFrame_valid {σ : Type} (src : Source σ) (s : σ) (res : Dict) (owner n : Nat) :
+    (glyphFrame src s res owner n).cats.Valid src res :=
+  Content.Frame.mkC_valid src s res [n] owner 0 Matrix.identity
+
 /-- **Run one charproc** (object `n g`) under the budget: `ops` capped at
 `min bud.ops maxGlyphOps`, forms at `bud.forms`; the budget is charged what ran. -/
 def runGlyph {σ ω : Type} (env : Env σ ω) (s : σ) (obs : ω) (bud : Tiling.Budget)
@@ -327,7 +338,7 @@ def runGlyph {σ ω : Type} (env : Env σ ω) (s : σ) (obs : ω) (bud : Tiling.
                    maxForms := bud.forms }
       let t := Content.Ops.tokenize { lim with maxOpsPerPage := cap } bytes
       let (colored, d1) := kindOf (fun o => (Content.Run.resolve src s o).1) t.ops
-      let r := Content.Run.runOps env' lim.maxXObjectDepth ⟨res, [n], owner, 0, Matrix.identity⟩
+      let r := Content.Run.runOps env' lim.maxXObjectDepth (glyphFrame src s res owner n)
         (St.init s obs) t.ops
       (some { items := r.items, colored, bbox := glyphBox r.items d1 fbb,
               images := imageGlyph lim colored r.items }, r.s, r.obs,
@@ -1060,7 +1071,7 @@ def renderRun (cfg : Fill.Config) (paint : Tiling.CellPainter) (m : Aff) (W H : 
     (fi : FontInfo) (f : T3Font) (st : Clip.RState) (gc : GlyphCache) (r : GlyphRun)
     (clip : Content.Clip) : Clip.RState × GlyphCache :=
   if !r.renderMode.paints then (st, gc) else
-  let c := Clip.clipMaskC cfg m W H st.cache clip
+  let c := Clip.clipMaskC cfg m W H st.room st.cache clip
   let win := Clip.itemWindow W H c.1
   let winP := cfg.page.map fun P => Tiling.itemWindowIn cfg m P clip
   let fi' : FontInfo := { fi with width := fun code => truncWidth (fi.width code) }
@@ -1069,7 +1080,7 @@ def renderRun (cfg : Fill.Config) (paint : Tiling.CellPainter) (m : Aff) (W H : 
   let q := (passes r).foldl (fun (acc : ByteArray × Nat × GlyphCache) (pc : Color × Comp) =>
     entries.foldl (glyphStep paint W H win winP c.1 (Clip.compByte pc.2) (Clip.deviceRGB pc.1) f r rm)
       acc) (st.buf, 0, gc)
-  ({ buf := q.1, cache := c.2.1, steps := st.steps + c.2.2 + q.2.1 }, q.2.2)
+  ({ st with buf := q.1, cache := c.2.1, steps := st.steps + c.2.2 + q.2.1, smemo := none }, q.2.2)
 
 private theorem foldl_passes_size (paint : Tiling.CellPainter) (W H : Nat) (win : IRect)
     (winP : Option IRect) (cm : Option Mask) (f : T3Font) (r : GlyphRun) (rm : Aff)

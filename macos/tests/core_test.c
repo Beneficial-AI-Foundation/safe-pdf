@@ -8,6 +8,12 @@
  * Headless: no window, no AppKit. Every callback runs on a private serial dispatch queue and
  * signals a semaphore the main thread waits on (with a timeout, so a lost callback fails the
  * test instead of hanging it). Exit status 0 iff every check passed.
+ *
+ * Task 13.15: an open parses only in the worker; test_stalled_open checks that a worker
+ * stalled in its open or its facts fails the open at the deadline (synchronously and through
+ * safepdf_doc_open_file_async, which returns at once). The stalls use the worker hook's request
+ * names (`--test-stall-ms` with the request kinds of task 13.14a: openDoc, docFacts). Task
+ * 13.32: test_partial renders with a zero render work allowance (safepdf_image.partial).
  */
 #include "../safepdf_core.h"
 
@@ -646,6 +652,87 @@ static void test_deadline(void) {
     safepdf_doc_release(d);
 }
 
+/* ---- task 13.15: a stalled open fails at the deadline; the asynchronous open returns at once ---- */
+typedef struct {
+    dispatch_semaphore_t done;
+    safepdf_document *doc;
+    char error[512];
+    int calls;
+} opened;
+
+static void on_open(void *ctx, safepdf_document *doc, const char *err) {
+    opened *o = ctx;
+    o->doc = doc;
+    o->calls++;
+    if (err) snprintf(o->error, sizeof o->error, "%s", err);
+    dispatch_semaphore_signal(o->done);
+}
+
+static void test_stalled_open(void) {
+    char *p = path_of("text/latin.pdf");
+    const char *kinds[] = { "openDoc", "docFacts" };
+    for (size_t k = 0; k < 2; k++) {
+        safepdf_open_options o = { .deadline_ms = 1000, .test_stall_ms = 6000,
+                                   .test_stall_on = kinds[k] };
+        char *err = NULL;
+        double t0 = now_ms();
+        safepdf_document *d = safepdf_doc_open_file(p, &o, &err);
+        double dt = now_ms() - t0;
+        CHECK(d == NULL && err && strstr(err, "too long"), "open stalled in %s -> error (%s)",
+              kinds[k], err ? err : "");
+        CHECK(dt < 5000, "the open stalled in %s ended at the deadline (%.0f ms)", kinds[k], dt);
+        printf("stalled open (%s): %.0f ms: \"%s\"\n", kinds[k], dt, err ? err : "");
+        safepdf_doc_release(d);
+        free(err);
+    }
+    /* The asynchronous open: returns at once, calls back exactly once with the error. */
+    safepdf_open_options o = { .deadline_ms = 1000, .test_stall_ms = 6000, .test_stall_on = "docFacts" };
+    opened a = { .done = dispatch_semaphore_create(0) };
+    double t0 = now_ms();
+    CHECK(safepdf_doc_open_file_async(p, &o, q, on_open, &a) == 0, "async open submitted");
+    double dt = now_ms() - t0;
+    CHECK(dt < 200, "the asynchronous open returned at once (%.0f ms)", dt);
+    CHECK(dispatch_semaphore_wait(a.done, dispatch_time(DISPATCH_TIME_NOW, 30000000000L)) == 0,
+          "async open called back");
+    CHECK(a.calls == 1 && a.doc == NULL && strstr(a.error, "too long"), "async stalled open -> error (%s)",
+          a.error);
+    /* ... and opens a good file. */
+    opened b = { .done = dispatch_semaphore_create(0) };
+    CHECK(safepdf_doc_open_file_async(p, NULL, q, on_open, &b) == 0, "async open submitted");
+    CHECK(dispatch_semaphore_wait(b.done, dispatch_time(DISPATCH_TIME_NOW, 30000000000L)) == 0 &&
+              b.doc != NULL && safepdf_doc_page_count(b.doc) >= 1,
+          "async open of latin.pdf (%s)", b.error);
+    safepdf_doc_release(b.doc);
+    CHECK(safepdf_doc_open_file_async(NULL, NULL, q, on_open, &b) == -1, "async open without a path");
+    free(p);
+}
+
+/* ---- task 13.32: a page stopped by the render work allowance is delivered as partial ---- */
+static void test_partial(void) {
+    safepdf_open_options zero = { .test_zero_render_work = 1 };
+    safepdf_document *d = open_golden("text/latin.pdf", &zero);
+    CHECK(d != NULL, "open with a zero render work allowance");
+    if (!d) return;
+    reply r;
+    reply_init(&r);
+    safepdf_doc_render(d, 0, 1, 2, 0, NULL, 0, q, on_image, &r);
+    CHECK(wait_for(&r, 30000) == 0 && r.status == SAFEPDF_STATUS_OK, "partial render delivered (%s)", r.error);
+    safepdf_image *img = r.result;
+    CHECK(img && img->partial, "the page is marked partial");
+    safepdf_free_image(img);
+    safepdf_doc_release(d);
+    d = open_golden("text/latin.pdf", NULL);
+    if (!d) { CHECK(0, "open"); return; }
+    reply_init(&r);
+    safepdf_doc_render(d, 0, 1, 2, 0, NULL, 0, q, on_image, &r);
+    CHECK(wait_for(&r, 30000) == 0 && r.status == SAFEPDF_STATUS_OK, "render delivered (%s)", r.error);
+    img = r.result;
+    CHECK(img && !img->partial, "a complete page is not marked partial");
+    safepdf_free_image(img);
+    printf("partial: a zero allowance stops latin.pdf page 1; the default allowance does not\n");
+    safepdf_doc_release(d);
+}
+
 /* ---- the API from a callback (a GCD thread the runtime has not seen) ---- */
 typedef struct { safepdf_document *d; reply inner; dispatch_semaphore_t done; } chain;
 
@@ -702,6 +789,7 @@ static void test_errors(void) {
     p = path_of("text/latin.pdf");
     d = safepdf_doc_open_file(p, NULL, &err);
     CHECK(d != NULL, "open_file latin.pdf (%s)", err ? err : "");
+    CHECK(d && safepdf_doc_byte_count(d) > 0, "byte count");
     safepdf_doc_release(d);
     free(err);
     err = NULL;
@@ -891,6 +979,8 @@ int main(int argc, char **argv) {
     test_cancel();
     test_release_pending();
     test_deadline();
+    test_stalled_open();
+    test_partial();
     test_chain();
     test_errors();
     test_sidebar();

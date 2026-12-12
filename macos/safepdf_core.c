@@ -13,12 +13,21 @@
  * tables of 64-bit little-endian cells and a NUL-terminated string pool). The shim copies the
  * blob into the public structs, enqueues the caller's callback with dispatch_async_f and
  * decrements the document's outstanding count; the callback itself runs outside Lean.
+ *
+ * Task 13.15: an open no longer parses in this process. safepdf_lean_doc_open_bytes starts the
+ * document's worker session and waits (on the calling thread, at most the deadline per request)
+ * for the worker's `info` and `docFacts` answers; every synchronous accessor below is copied
+ * from those facts here, once. safepdf_doc_open_file_async runs the same open on a global
+ * dispatch queue and calls back on the caller's queue, so a GUI can open off its main thread.
  */
 #include "safepdf_core.h"
 
+/* Task 13.65: first, so that assert aborts instead of reading stdin (before lean.h). */
+#include "../c/safepdf_assert.h"
 #include <lean/lean.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -34,10 +43,12 @@ extern lean_object *safepdf_lean_error_text(lean_object *e);
 /* Lean exports (SafePdf/Shell/Ffi/V2.lean, v2). */
 extern lean_object *safepdf_lean_doc_open_bytes(lean_object *bytes, lean_object *worker,
                                                 size_t deadline_ms, uint8_t strict,
-                                                size_t stall_ms);
+                                                size_t stall_ms, lean_object *stall_on,
+                                                uint8_t zero_work);
 extern lean_object *safepdf_lean_doc_open_file(lean_object *path, lean_object *worker,
                                                size_t deadline_ms, uint8_t strict,
-                                               size_t stall_ms);
+                                               size_t stall_ms, lean_object *stall_on,
+                                               uint8_t zero_work);
 extern size_t safepdf_lean_doc_page_count(lean_object *d);
 extern lean_object *safepdf_lean_doc_page_size(lean_object *d, size_t i);
 extern lean_object *safepdf_lean_doc_page_geom(lean_object *d, size_t i);
@@ -45,6 +56,7 @@ extern lean_object *safepdf_lean_doc_test_render(lean_object *d, size_t i, size_
                                                  uint8_t rot);
 extern uint8_t safepdf_lean_doc_flags(lean_object *d);
 extern lean_object *safepdf_lean_doc_bytes(lean_object *d);
+extern size_t safepdf_lean_doc_byte_count(lean_object *d);
 extern lean_object *safepdf_lean_doc_submit(lean_object *d, size_t token, uint64_t cid,
                                             uint8_t kind, size_t page, size_t num, size_t den,
                                             uint8_t rot, lean_object *layers, uint8_t prio);
@@ -147,6 +159,7 @@ struct safepdf_document {
     double *sizes;         /* 2 * pages: width, height in points (-1 when unknown) */
     safepdf_page_geom *geoms; /* per page: CropBox and /Rotate (den 0 when unknown) */
     uint8_t flags;         /* bit 0 repaired, bit 1 encrypted */
+    size_t byte_count;     /* the bytes it was opened from */
     pthread_mutex_t mu;
     pthread_cond_t drained;
     size_t outstanding;    /* requests submitted and not yet delivered (under mu) */
@@ -210,6 +223,8 @@ static safepdf_document *doc_of_result(lean_object *r, char **error) {
     doc->pages = safepdf_lean_doc_page_count(h);
     lean_inc(h);
     doc->flags = safepdf_lean_doc_flags(h);
+    lean_inc(h);
+    doc->byte_count = safepdf_lean_doc_byte_count(h);
     doc->sizes = malloc(sizeof(double) * 2 * (doc->pages ? doc->pages : 1));
     for (size_t i = 0; i < doc->pages; i++) {
         lean_inc(h);
@@ -242,13 +257,44 @@ static safepdf_document *doc_of_result(lean_object *r, char **error) {
     return doc;
 }
 
+/* TESTS ONLY: the open options of an application's open (NULL options) taken from the
+   environment, so a scripted session of the app (scripts/macos-smoke.sh) can stall its worker,
+   shorten the deadline or zero the render work allowance without a Swift change:
+   SAFEPDF_TEST_WORKER_STALL_MS, SAFEPDF_TEST_WORKER_STALL_ON, SAFEPDF_TEST_DEADLINE_MS,
+   SAFEPDF_TEST_ZERO_RENDER_WORK. Each only slows the worker down, stops it sooner or stops
+   pages sooner; none changes its confinement. Returns `opts` itself when it is not NULL, NULL
+   when none of the variables is set. */
+static const safepdf_open_options *env_options(const safepdf_open_options *opts,
+                                               safepdf_open_options *fallback) {
+    if (opts) return opts;
+    const char *ms = getenv("SAFEPDF_TEST_WORKER_STALL_MS");
+    const char *on = getenv("SAFEPDF_TEST_WORKER_STALL_ON");
+    const char *dl = getenv("SAFEPDF_TEST_DEADLINE_MS");
+    const char *zw = getenv("SAFEPDF_TEST_ZERO_RENDER_WORK");
+    if (!ms && !on && !dl && !zw) return NULL;
+    memset(fallback, 0, sizeof *fallback);
+    if (ms) fallback->test_stall_ms = (uint32_t)strtoul(ms, NULL, 10);
+    if (on) fallback->test_stall_on = on;
+    if (dl) fallback->deadline_ms = (uint32_t)strtoul(dl, NULL, 10);
+    if (zw) fallback->test_zero_render_work = atoi(zw) != 0;
+    return fallback;
+}
+
+/* The stall's request names as a Lean string ("": the worker hook's default). */
+static lean_object *stall_on_arg(const safepdf_open_options *opts) {
+    return lean_mk_string(opts && opts->test_stall_on ? opts->test_stall_on : "");
+}
+
 safepdf_document *safepdf_doc_open_file(const char *path, const safepdf_open_options *opts,
                                         char **error) {
     if (!path) { set_error(error, strdup("no path")); return NULL; }
     ensure_thread();
+    safepdf_open_options env;
+    opts = env_options(opts, &env);
     lean_object *r = safepdf_lean_doc_open_file(
         lean_mk_string(path), worker_arg(opts), opts ? opts->deadline_ms : 0,
-        (uint8_t)(opts && opts->strict), opts ? opts->test_stall_ms : 0);
+        (uint8_t)(opts && opts->strict), opts ? opts->test_stall_ms : 0, stall_on_arg(opts),
+        (uint8_t)(opts && opts->test_zero_render_work));
     return doc_of_result(r, error);
 }
 
@@ -256,12 +302,83 @@ safepdf_document *safepdf_doc_open_bytes(const uint8_t *bytes, size_t len,
                                          const safepdf_open_options *opts, char **error) {
     if (!bytes && len) { set_error(error, strdup("no bytes")); return NULL; }
     ensure_thread();
+    safepdf_open_options env;
+    opts = env_options(opts, &env);
     lean_object *ba = lean_alloc_sarray(1, len, len);
     if (len) memcpy(lean_sarray_cptr(ba), bytes, len);
     lean_object *r = safepdf_lean_doc_open_bytes(
         ba, worker_arg(opts), opts ? opts->deadline_ms : 0, (uint8_t)(opts && opts->strict),
-        opts ? opts->test_stall_ms : 0);
+        opts ? opts->test_stall_ms : 0, stall_on_arg(opts),
+        (uint8_t)(opts && opts->test_zero_render_work));
     return doc_of_result(r, error);
+}
+
+/* An asynchronous open (safepdf_doc_open_file_async): its own copies of the path and options. */
+typedef struct {
+    char *path;
+    int has_opts;
+    safepdf_open_options opts;
+    char *worker_path;      /* copy of opts.worker_path */
+    char *stall_on;         /* copy of opts.test_stall_on */
+    dispatch_queue_t queue; /* retained */
+    safepdf_open_fn fn;
+    void *context;
+    safepdf_document *doc;  /* the result, handed to the callback */
+    char *error;            /* malloc'd; freed after the callback */
+} open_job;
+
+static void open_job_free(open_job *j) {
+    free(j->path);
+    free(j->worker_path);
+    free(j->stall_on);
+    free(j->error);
+    dispatch_release(j->queue);
+    free(j);
+}
+
+/* Runs on the caller's queue. */
+static void open_job_deliver(void *p) {
+    open_job *j = p;
+    j->fn(j->context, j->doc,
+          j->doc ? NULL : (j->error ? j->error : "the file could not be opened"));
+    open_job_free(j);
+}
+
+/* Runs on a global queue: the blocking open, then the callback on the caller's queue. */
+static void open_job_run(void *p) {
+    open_job *j = p;
+    j->doc = safepdf_doc_open_file(j->path, j->has_opts ? &j->opts : NULL, &j->error);
+    dispatch_async_f(j->queue, j, open_job_deliver);
+}
+
+int safepdf_doc_open_file_async(const char *path, const safepdf_open_options *opts,
+                                dispatch_queue_t queue, safepdf_open_fn fn, void *context) {
+    if (!path || !queue || !fn) return -1;
+    open_job *j = calloc(1, sizeof *j);
+    if (!j) return -1;
+    j->path = strdup(path);
+    if (opts) {
+        j->has_opts = 1;
+        j->opts = *opts;
+        if (opts->worker_path) j->worker_path = strdup(opts->worker_path);
+        if (opts->test_stall_on) j->stall_on = strdup(opts->test_stall_on);
+        j->opts.worker_path = j->worker_path;
+        j->opts.test_stall_on = j->stall_on;
+    }
+    if (!j->path || (opts && opts->worker_path && !j->worker_path) ||
+        (opts && opts->test_stall_on && !j->stall_on)) {
+        free(j->path);
+        free(j->worker_path);
+        free(j->stall_on);
+        free(j);
+        return -1;
+    }
+    j->queue = queue;
+    dispatch_retain(queue);
+    j->fn = fn;
+    j->context = context;
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), j, open_job_run);
+    return 0;
 }
 
 safepdf_document *safepdf_doc_retain(safepdf_document *doc) {
@@ -309,6 +426,13 @@ int safepdf_doc_page_geom(const safepdf_document *doc, size_t page, safepdf_page
 
 int safepdf_doc_is_repaired(const safepdf_document *doc) { return doc && (doc->flags & 1); }
 int safepdf_doc_is_encrypted(const safepdf_document *doc) { return doc && (doc->flags & 2); }
+
+size_t safepdf_doc_byte_count(const safepdf_document *doc) { return doc ? doc->byte_count : 0; }
+
+/* INTERNAL (safepdf_marks.c; not in a public header): the document's Lean handle, borrowed. */
+lean_object *safepdf_internal_doc_handle(const safepdf_document *doc) {
+    return doc ? doc->handle : NULL;
+}
 
 safepdf_bytes *safepdf_doc_bytes(const safepdf_document *doc) {
     if (!doc) return NULL;
@@ -772,11 +896,16 @@ static void finish(request *r) {
     pthread_mutex_unlock(&doc->mu);
 }
 
-/* The result struct of a request of kind `k` from its blob (NULL: malformed). */
-static void *build(int k, const uint8_t *p, size_t n, size_t w, size_t h) {
+/* The result struct of a request of kind `k` from its blob (NULL: malformed); `part`: a render
+   whose page is partial (task 13.32). */
+static void *build(int k, const uint8_t *p, size_t n, size_t w, size_t h, uint8_t part) {
     switch (k) {
     case K_RENDER:
-    case K_REGION: return copy_image(p, n, w, h);
+    case K_REGION: {
+        safepdf_image *img = copy_image(p, n, w, h);
+        if (img) img->partial = part != 0;
+        return img;
+    }
     case K_PAGE_INDEX: return build_page_index(p, n);
     case K_LINKS: return build_links(p, n);
     case K_OUTLINE: return build_outline(p, n);
@@ -790,10 +919,11 @@ static void *build(int k, const uint8_t *p, size_t n, size_t w, size_t h) {
 
 /* The @[extern] callback of SafePdf.Shell.Ffi.V2.deliver; runs on a Lean task thread. */
 LEAN_EXPORT lean_object *safepdf_c_deliver(size_t token, uint8_t status, b_lean_obj_arg msg,
-                                           b_lean_obj_arg blob, size_t w, size_t h) {
+                                           b_lean_obj_arg blob, size_t w, size_t h,
+                                           uint8_t part) {
     request *r = (request *)token;
     if (status == 0) {
-        r->result = build(r->kind, lean_sarray_cptr(blob), lean_sarray_size(blob), w, h);
+        r->result = build(r->kind, lean_sarray_cptr(blob), lean_sarray_size(blob), w, h, part);
         if (r->result) {
             r->status = SAFEPDF_STATUS_OK;
         } else {

@@ -2,6 +2,8 @@ import SafePdf
 import SafePdf.Core.Write.Annots
 import Tests.RasterSubst
 import SafePdf.Shell.App.Save
+-- task 13.42: the cap theorems (built here until `SafePdf.lean` imports the module)
+import SafePdf.Spec.WriteCap
 
 /-!
 # Annotation dictionaries for user marks (task 9.5b)
@@ -72,8 +74,30 @@ marks are rewritten, and that a file in the older form (20-unit icons, popup at 
 highlight's rect) reads back unmoved and is not rewritten. The note appearance's `/BBox` is
 `[0 0 14 14]` (task 16.1(b)).
 
+Dangling references (task 13.44, `runFresh`): new objects are numbered from
+`Write.Incremental.firstNew`, above every object number the original defines or refers to.
+`Tests/golden/pages/tree.pdf` (`/Size 11`, a dangling page-tree kid `99 0 R`) takes 45 and 60
+highlights (`writeMarks`; 45 was the first count whose new objects reached 99) and a save of
+45 highlights through `Shell.App.Save.build`; synthetic hosts refer to undefined objects 500
+(page tree) and 700 (catalog), with 250 highlights, and 900 (a content stream's dictionary).
+Checked: `firstNew`, the prefix, strict reopen not repaired, the dangling numbers still
+`null`, the page count, the marks read back (`Api.pageAnnotations`, `Save.readMarks`).
+
+The readers' cap (task 13.42, rule A16, fuzz finding F5, `runCap`): a synthetic host whose
+page holds `Annot.maxAnnots - 1` annotations (references to one `/Square`) accepts one
+highlight (`writeMarks`: the result reopens strictly, `Api.pageAnnotations` lists 4,096
+annotations, the mark among them, `Save.readMarks` reads it) and refuses the next on the
+written file (`Error.limitExceeded .objects`), as it refuses two highlights, or one highlight
+with a comment (two dictionaries), on the host; `capProblem` names the page and the count;
+an edit set that removes the mark and adds another stays at the cap and is written
+(`writeEdits`), one that adds two is refused. `Shell.App.Save.build` accepts a store of one
+highlight on the host and refuses two with `capText`; the viewers' check
+(`Marks.Store.overCap` with 4,095 other annotations) accepts the first mark and refuses the
+second.
+
 Environment: `SAFEPDF_WRITEANNOTS_CORPUS=FILE` also writes a highlight over the first text
-line of page 1 of `FILE` plus a note, and checks reopen, read-back and our render;
+line of page 1 of `FILE` plus a note, and checks reopen, read-back and our render (and prints
+the time of `Write.Incremental.firstNew` and of the whole `writeMarks`, task 13.44);
 `SAFEPDF_WRITE_OUT=DIR` keeps the written files (`DIR/annots-*.pdf`).
 -/
 
@@ -129,7 +153,7 @@ def rawByNm (doc : Doc.Doc) (lim : Limits) (page : Nat) (n : String) : Option Di
     | .ok xs => xs.findSome? fun a => match a with
       | .ref k g => match doc.file.getObject lim k g with
         | .ok (.obj (.dict d)) =>
-          if Dict.get? d kNM == some (.string (textBytes n)) then some d else none
+          if Dict.get? d kNM == some (.string (textBytes n).toByteArray) then some d else none
         | _ => none
       | _ => none
     | .error _ => none
@@ -275,7 +299,7 @@ def readBack (out : ByteArray) : IO Nat := do
         f := f + (← check "/P is the page" (Dict.get? h1 (nm "P") == pageRef 0 &&
           Dict.get? n3 (nm "P") == pageRef 0 && Dict.get? h5 (nm "P") == pageRef 1))
         f := f + (← check "/M is the caller's date" (Dict.get? h1 (nm "M") ==
-          some (.string date.toUTF8.toList)))
+          some (.string date.toUTF8)))
         f := f + (← check "no /CA at full opacity" (Dict.get? h1 (nm "CA") == none))
         f := f + (← check "/CA at half opacity"
           (Dict.get? h5 (nm "CA") == some (.real ⟨5, 1⟩)))
@@ -363,7 +387,16 @@ def corpus (file : String) : IO Nat := do
             { page := 0, kind := .note, quads := [Quad.ofBox b.llx b.lly b.urx b.ury],
               rect := ⟨b.urx, b.ury - 20, b.urx + 20, b.ury⟩, color := (83 / 255, 1, 188 / 255),
               id := 2, date := date, contents := "note ✓" } ]
-        match writeMarks Limits.default d.doc ms with
+        -- task 13.44: the cost of the first-new-number scan next to the whole write
+        let t0 ← IO.monoNanosNow
+        let fn ← IO.lazyPure fun _ => Write.Incremental.firstNew d.doc
+        let t1 ← IO.monoNanosNow
+        let res ← IO.lazyPure fun _ => writeMarks Limits.default d.doc ms
+        let t2 ← IO.monoNanosNow
+        IO.println s!"  corpus {file}: /Size {d.doc.file.trailer.size}, firstNew {fn} \
+          ({d.doc.file.xref.entries.length} entries) in {(t1 - t0) / 1000000} ms; \
+          writeMarks in {(t2 - t1) / 1000000} ms"
+        match res with
         | .error e => check s!"corpus {file}: writeMarks" false (Api.Error.message (.pdf e))
         | .ok out =>
           let mut f := 0
@@ -411,7 +444,7 @@ def refByNm (doc : Doc.Doc) (lim : Limits) (page : Nat) (n : String) :
     | .ok xs => xs.findSome? fun a => match a with
       | .ref k g => match doc.file.getObject lim k g with
         | .ok (.obj (.dict d)) =>
-          if Dict.get? d kNM == some (.string (textBytes n)) then some ((k, g), d) else none
+          if Dict.get? d kNM == some (.string (textBytes n).toByteArray) then some ((k, g), d) else none
         | _ => none
       | _ => none
     | .error _ => none
@@ -440,7 +473,7 @@ def runEdits (ctx : String) (orig : System.FilePath) (out1 : ByteArray) (enc : B
         get "safepdf-mark-5" 1, get "safepdf-mark-2-popup" 0)
     | return (← check s!"{ctx}: first write's annotations" false)
   let created := match Dict.get? n3 (nm "CreationDate") with
-    | some (.string bs) => String.fromUTF8? ⟨bs.toArray⟩ |>.getD ""
+    | some (.string bs) => String.fromUTF8? bs |>.getD ""
     | _ => ""
   let find (i : Nat) : Mark := (marks.find? (·.id == i)).getD default
   let green : Rat × Rat × Rat := (83 / 255, 1, 188 / 255)
@@ -482,9 +515,9 @@ def runEdits (ctx : String) (orig : System.FilePath) (out1 : ByteArray) (enc : B
       (q1 == r1 && q2 == r2 && q3 == r3 && qp2 == rp2))
     f := f + (← check s!"{ctx}: new colour" (Dict.get? e1 kC == some (colorObj green)))
     f := f + (← check s!"{ctx}: comments"
-      (Dict.get? e1 kContents == some (.string (textBytes "now commented ✓")) &&
-       Dict.get? e2 kContents == some (.string (textBytes "changed comment")) &&
-       Dict.get? e3 kContents == some (.string (textBytes "edited note"))))
+      (Dict.get? e1 kContents == some (.string (textBytes "now commented ✓").toByteArray) &&
+       Dict.get? e2 kContents == some (.string (textBytes "changed comment").toByteArray) &&
+       Dict.get? e3 kContents == some (.string (textBytes "edited note").toByteArray)))
     f := f + (← check s!"{ctx}: /Popup and /Parent link the new popup"
       (Dict.get? e1 (nm "Popup") == some (.ref qp1.1 qp1.2) &&
        Dict.get? p1 (nm "Parent") == some (.ref r1.1 r1.2) &&
@@ -617,8 +650,8 @@ def runEditors (ctx : String) (orig : System.FilePath) (enc : Bool) : IO Nat := 
       rawByNm doc lim 1 "safepdf-mark-13" with
   | some t, some i1, some i2 =>
     f := f + (← check s!"{ctx}: free text dictionary" (Dict.get? t kSubtype ==
-      some (.name (nm "FreeText")) && Dict.get? t kContents == some (.string (textBytes ftText)) &&
-      Dict.get? t kDA == some (.string (daBytes ft)) &&
+      some (.name (nm "FreeText")) && Dict.get? t kContents == some (.string (textBytes ftText).toByteArray) &&
+      Dict.get? t kDA == some (.string (daBytes ft).toByteArray) &&
       Dict.get? t kRect == some (rectObj ft.annotRect) && Dict.get? t (nm "F") == some (.int 4) &&
       Dict.get? t kC == none))
     f := f + (← check s!"{ctx}: /DA text" (daBytes ft == ascii "/Helv 20. Tf 0.8431 0. 0.1333 rg"))
@@ -888,6 +921,228 @@ def runEncrypted (name : String) : IO Nat := do
       | .error e => f := f + (← check s!"{ctx}: reopen for second update" false e.message)
       return f
 
+/-! ## Dangling references and the first new number (task 13.44) -/
+
+/-- Zero-padded ten-digit offset of a classic xref row. -/
+def pad10 (n : Nat) : String :=
+  let s := toString n
+  String.ofList (List.replicate (10 - s.length) '0') ++ s
+
+/-- A classic one-revision PDF with objects `1 …` (`objs`), `/Root 1 0 R`. -/
+def mkPdf (objs : List String) : ByteArray := Id.run do
+  let mut out := "%PDF-1.7\n"
+  let mut offs : Array Nat := #[]
+  for (o, i) in objs.zip (List.range objs.length) do
+    offs := offs.push out.utf8ByteSize
+    out := out ++ s!"{i + 1} 0 obj\n{o}\nendobj\n"
+  let x := out.utf8ByteSize
+  out := out ++ s!"xref\n0 {objs.length + 1}\n0000000000 65535 f\r\n"
+  for off in offs do
+    out := out ++ s!"{pad10 off} 00000 n\r\n"
+  out := out ++ s!"trailer\n<< /Size {objs.length + 1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n"
+  return out.toUTF8
+
+/-- `n` highlights on page `page`, ids from 1, each a 40 × 10 box in a grid. -/
+def manyHighlights (page n : Nat) : List Mark :=
+  (List.range n).map fun i =>
+    let x : Rat := 20 + 45 * (i % 10 : Nat)
+    let y : Rat := 20 + 15 * (i / 10 : Nat)
+    { page, kind := .highlight, quads := [Quad.ofBox x y (x + 40) (y + 10)],
+      rect := ⟨0, 0, 0, 0⟩, color := (1, 1, 0), id := i + 1, date := date }
+
+/-- One host with dangling references (task 13.44): `firstNew` is `want`; `writeMarks` of
+`n` highlights on page 0 succeeds, the result reopens strictly (not repaired) with the dangling
+numbers `dangling` still undefined (`null`), its page count is the original's, and the `n`
+marks read back by name and through `Save.readMarks`. -/
+def freshHost (ctx : String) (bytes : ByteArray) (want n : Nat) (dangling : List Nat) :
+    IO Nat := do
+  let lim := Limits.default
+  match Api.openBytes bytes { limits := lim, allowRepair := false } with
+  | .error e => check s!"{ctx}: strict open" false e.message
+  | .ok d =>
+    let mut f := 0
+    let fn := Write.Incremental.firstNew d.doc
+    f := f + (← check s!"{ctx}: firstNew" (fn == want) s!"{fn} (/Size {d.doc.file.trailer.size})")
+    match writeMarks lim d.doc (manyHighlights 0 n) with
+    | .error e =>
+      return f + (← check s!"{ctx}: writeMarks of {n} highlights" false
+        (Api.Error.message (.pdf e)))
+    | .ok out =>
+      f := f + (← check s!"{ctx}: original is a prefix" (out.extract 0 bytes.size == bytes))
+      match Open.openFile lim out with
+      | .error e => f := f + (← check s!"{ctx}: strict reopen" false (Api.Error.message (.pdf e)))
+      | .ok od =>
+        f := f + (← check s!"{ctx}: reopen not repaired" (!od.repaired))
+        f := f + (← check s!"{ctx}: dangling references stay undefined"
+          (dangling.all fun k => match od.getObject lim k 0 with
+            | .ok (.obj .null) => true
+            | _ => false))
+        f := f + (← check s!"{ctx}: new /Size above every new number"
+          (od.trailer.size ≥ want + 2 * n))
+      match Api.openBytes out { limits := lim, allowRepair := false } with
+      | .error e => f := f + (← check s!"{ctx}: Api reopen" false e.message)
+      | .ok d2 =>
+        f := f + (← check s!"{ctx}: page count kept" (d2.pageCount == d.pageCount)
+          s!"{d2.pageCount} vs {d.pageCount}")
+        match Api.pageAnnotations d2 0 with
+        | .ok as =>
+          let ours := as.filterMap (·.name) |>.filter (·.startsWith nmPrefix)
+          f := f + (← check s!"{ctx}: {n} marks read back" (ours.length == n)
+            s!"{ours.length}")
+        | .error e => f := f + (← check s!"{ctx}: pageAnnotations" false e.message)
+        f := f + (← check s!"{ctx}: Save.readMarks gives the {n} marks"
+          ((Shell.App.Save.readMarks d2.doc lim).length == n))
+      return f
+
+/-- `tree.pdf` through the viewer's save flow (`Save.build`, which reopens strictly and reads
+the marks back): 45 highlights on page 0, the number whose new objects reached the dangling
+kid `99 0 R` before task 13.44. -/
+def treeSave : IO Nat := do
+  let lim := Limits.default
+  let bytes ← IO.FS.readBinFile ("Tests" / "golden" / "pages" / "tree.pdf")
+  match Api.openBytes bytes with
+  | .error e => check "tree.pdf save: open" false e.message
+  | .ok d =>
+    let s := (List.range 45).foldl (init := ({} : Shell.App.Marks.Store)) fun s i =>
+      let x : Rat := 20 + 45 * (i % 10 : Nat)
+      let y : Rat := 20 + 15 * (i / 10 : Nat)
+      match s.addHighlight 0 .yellow [⟨x, y, x + 40, y + 10⟩] with
+      | some (s', _) => s'
+      | none => s
+    match Shell.App.Save.build lim d.doc s "D:20261205120000Z" .empty with
+    | .error e => check "tree.pdf: Save.build of 45 highlights" false e
+    | .ok (out, got, _) =>
+      let ok := match Open.openFile lim out with
+        | .ok od => !od.repaired
+        | .error _ => false
+      return (← check "tree.pdf: Save.build result reopens strictly" ok) +
+        (← check "tree.pdf: Save.build reads the 45 highlights back" (got.length == 45)
+          s!"{got.length}")
+
+/-- **Task 13.44**: new object numbers start above every number the original defines or
+refers to. `tree.pdf` (`/Size 11`, a dangling page-tree kid `99 0 R`) takes 45 and 60
+highlights (`writeMarks`) and a 45-highlight save (`Save.build`); synthetic hosts with
+dangling references to high numbers — in the page tree (`500 0 R`) and the catalog
+(`700 0 R`), 250 highlights (whose 500 new objects would cover 500 when numbered from
+`/Size`); and in a content stream's dictionary (`900 0 R`). -/
+def runFresh : IO Nat := do
+  let tree ← IO.FS.readBinFile ("Tests" / "golden" / "pages" / "tree.pdf")
+  let mut f := 0
+  f := f + (← freshHost "tree.pdf, 45" tree 100 45 [99])
+  f := f + (← freshHost "tree.pdf, 60" tree 100 60 [99])
+  f := f + (← treeSave)
+  let page := "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"
+  let high := mkPdf ["<< /Type /Catalog /Pages 2 0 R /Extra 700 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R 500 0 R] /Count 2 >>", page]
+  f := f + (← freshHost "dangling 500/700" high 701 250 [500, 700])
+  let inStream := mkPdf ["<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+    "<< /Length 7 /X 900 0 R >>\nstream\n0 0 m S\nendstream"]
+  f := f + (← freshHost "dangling 900 in a stream dictionary" inStream 901 3 [900])
+  return f
+
+/-! ## The readers' annotation cap (task 13.42) -/
+
+/-- A one-page host whose page holds `n` annotations: `n` references to one `/Square`. -/
+def capHost (n : Nat) : ByteArray :=
+  let refs := " ".intercalate (List.replicate n "4 0 R")
+  mkPdf ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    s!"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [{refs}] >>",
+    "<< /Type /Annot /Subtype /Square /Rect [10 10 20 20] >>"]
+
+/-- Whether a write was refused by the cap (`Error.limitExceeded .objects`, rule A16). -/
+def capRefused (r : Except Error ByteArray) : Bool :=
+  match r with
+  | .error (.limitExceeded .objects) => true
+  | _ => false
+
+/-- **Task 13.42**: a page at `Annot.maxAnnots - 1` accepts one mark and refuses the next —
+the writer (`writeMarks`, `writeEdits`, `capProblem`), the viewer's save (`Save.build`) and
+the viewers' add-time check (`Marks.Store.overCap`). -/
+def runCap : IO Nat := do
+  let lim := Limits.default
+  let cap := Annot.maxAnnots
+  let bytes := capHost (cap - 1)
+  let mut f := 0
+  match Api.openBytes bytes { limits := lim, allowRepair := false } with
+  | .error e => return (← check "cap host: strict open" false e.message)
+  | .ok d =>
+    let hs := manyHighlights 0 2
+    let (h1, h2) := (hs.headD default, hs.getLastD default)
+    let withComment := { h1 with contents := "a comment" }
+    f := f + (← check "cap: the host page holds cap - 1 annotations"
+      (match Api.pageAnnotations d 0 with
+       | .ok as => as.length == cap - 1
+       | .error _ => false))
+    f := f + (← check "cap: two highlights on the host are refused"
+      (capRefused (writeMarks lim d.doc [h1, h2])))
+    f := f + (← check "cap: a highlight with a comment (two dictionaries) is refused"
+      (capRefused (writeMarks lim d.doc [withComment])))
+    f := f + (← check "cap: capProblem names page index 0 and the count cap + 1"
+      (match build d.doc [h1, h2] with
+       | .ok (ms, _) =>
+         capProblem lim d.doc (ms.map Write.Incremental.PageEdit.ofMarks) == some (0, cap + 1)
+       | .error _ => false))
+    match writeMarks lim d.doc [h1] with
+    | .error e =>
+      f := f + (← check "cap: one highlight at cap - 1 is written" false
+        (Api.Error.message (.pdf e)))
+    | .ok out =>
+      f := f + (← check "cap: one highlight at cap - 1: original is a prefix"
+        (out.extract 0 bytes.size == bytes))
+      match Api.openBytes out { limits := lim, allowRepair := false } with
+      | .error e => f := f + (← check "cap: strict reopen" false e.message)
+      | .ok d2 =>
+        f := f + (← check "cap: the mark reads back among cap annotations"
+          (match Api.pageAnnotations d2 0 with
+           | .ok as => as.length == cap && (as.filterMap (·.name)).contains (nmOf h1.id)
+           | .error _ => false))
+        f := f + (← check "cap: Save.readMarks reads the mark"
+          ((Shell.App.Save.readMarks d2.doc lim).length == 1))
+        f := f + (← check "cap: the next highlight on the written file is refused"
+          (capRefused (writeMarks lim d2.doc [{ h2 with id := 3 }])))
+        match refByNm d2.doc lim 0 (nmOf h1.id) with
+        | none => f := f + (← check "cap: the mark's reference" false)
+        | some (ref, _) =>
+          let swap : EditSet := { adds := [{ h2 with id := 3 }], removes := removeMark 0 ref none }
+          let more : EditSet := { swap with adds := [{ h2 with id := 3 }, { h2 with id := 4 }] }
+          f := f + (← check "cap: remove one, add one at the cap is written (writeEdits)"
+            (match writeEdits lim d2.doc swap with
+             | .ok out2 => match Api.openBytes out2 { limits := lim, allowRepair := false } with
+               | .ok d3 => match Api.pageAnnotations d3 0 with
+                 | .ok as => as.length == cap && (as.filterMap (·.name)).contains (nmOf 3) &&
+                     !(as.filterMap (·.name)).contains (nmOf h1.id)
+                 | .error _ => false
+               | .error _ => false
+             | .error _ => false))
+          f := f + (← check "cap: remove one, add two is refused (writeEdits)"
+            (capRefused (writeEdits lim d2.doc more)))
+          f := f + (← check "cap: editCapProblem of the refused edit set"
+            (editCapProblem lim d2.doc more == some (0, cap + 1)))
+    -- the viewer's save flow
+    let store (n : Nat) : Shell.App.Marks.Store :=
+      (List.range n).foldl (init := {}) fun s (i : Nat) =>
+        match s.addHighlight 0 .yellow [⟨20 + 45 * (i : Rat), 20, 60 + 45 * (i : Rat), 30⟩] with
+        | some (s', _) => s'
+        | none => s
+    f := f + (← check "cap: Save.build of one highlight at cap - 1"
+      (match Shell.App.Save.build lim d.doc (store 1) date .empty with
+       | .ok (_, got, k) => got.length == 1 && k == 1
+       | .error _ => false))
+    match Shell.App.Save.build lim d.doc (store 2) date .empty with
+    | .ok _ => f := f + (← check "cap: Save.build of two highlights is refused" false)
+    | .error e =>
+      f := f + (← check "cap: Save.build of two highlights is refused with capText"
+        (e == capText 0 (cap + 1)) e)
+    -- the viewers' add-time check: 4,095 other annotations on the page
+    let others : Nat → Nat := fun p => if p == 0 then cap - 1 else 0
+    let over (s : Shell.App.Marks.Store) := s.overCap s.commentOf others [0]
+    f := f + (← check "cap: overCap accepts the first mark at cap - 1" ((over (store 1)).isNone))
+    f := f + (← check "cap: overCap refuses the second mark"
+      (over (store 2) == some (0, cap + 1)))
+    return f
+
 /-- **Suite entry point.** -/
 def run : IO Nat := do
   let lim := Limits.default
@@ -957,6 +1212,8 @@ def run : IO Nat := do
       | .error e => f := f + (← check "reopen for second update" false e.message)
   for name in encFixtures do
     f := f + (← runEncrypted name)
+  f := f + (← runFresh)
+  f := f + (← runCap)
   match ← IO.getEnv "SAFEPDF_WRITEANNOTS_CORPUS" with
   | some file => f := f + (← corpus file)
   | none => pure ()

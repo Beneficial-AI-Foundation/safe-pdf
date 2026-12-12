@@ -215,6 +215,12 @@ final class PageViewController: NSViewController {
             let text = PageText.of(labels: doc.labels, page: page, pages: doc.pageCount)
             self.pill.show("\(text): cannot render: \(error)")
         }
+        // Task 13.32: a page stopped by the render work allowance (Viewer.partialText).
+        canvas.onRenderPartial = { [weak self] page in
+            guard let self, let doc = self.canvas.document else { return }
+            let text = PageText.of(labels: doc.labels, page: page, pages: doc.pageCount)
+            self.pill.show("\(text): page drawn partly: render work limit reached")
+        }
     }
 
     /// The page area's visible size in points (below the toolbar's inset), as the layout's

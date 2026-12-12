@@ -117,7 +117,9 @@ def tileReport (st : IO.Ref State) (tag : String) (check : Nat := 12) : IO (Arra
   out := out.push s!"{tag}-fullres-bad: {fullBad}"
   -- Sharp: the tile is the region render of its window; the photo is that image with the
   -- page's highlights multiplied in at the tile's offset.
-  let d := s.view.getD doc
+  -- The core's own render of the open document in this process (`SmokeLocal.doc`; the viewer
+  -- holds no parse since the Phase 13 merge).
+  let some d ← SmokeLocal.doc st | out := out.push s!"{tag}-prepare-error: no local parse"; return out
   let mine := (okTiles.filter fun ts => ts.visible && ts.key.key.page == s.page).toList.take check
   let mut regionBad := 0
   let mut photoBad := 0
@@ -176,7 +178,7 @@ def smokeDeepZoom (st : IO.Ref State) (dir : String) : IO Unit := do
   let s ← st.get
   let some doc := s.doc | throw (IO.userError "no document")
   let some pg0 := doc.pages[0]? | throw (IO.userError "no page")
-  let bx := Box.ofRect pg0.cropBox
+  let bx := pg0.box
   let w := bx.urx - bx.llx
   let h := bx.ury - bx.lly
   -- A highlight across the upper left part of page 1 (several tiles wide at 800 %).

@@ -8,19 +8,26 @@
  * libsafepdfffi.a (`lake build macosFfi`) and Lean's runtime (see macos/build.sh).
  *
  * The store
- *   A safepdf_marks is the marks store of one document: created from the document's bytes
- *   (the bytes the GUI read through its capped read; Lean does no file I/O here), it lists the
- *   marks already saved in the file as saved. Edits are recorded for undo/redo. It is
+ *   A safepdf_marks is the marks store of one open document (safepdf_marks_create_doc; task
+ *   13.15): made from the worker's open-time facts — nothing is parsed in this process — it
+ *   lists the marks already saved in the file as saved, and keeps a reference to the document,
+ *   whose worker builds its saves and previews. Edits are recorded for undo/redo. It is
  *   reference counted (create = 1 reference; safepdf_marks_retain / safepdf_marks_release),
  *   and every call locks it, so it may be used from several threads (each registered with
- *   safepdf_thread_enter, see safepdf_core.h).
+ *   safepdf_thread_enter, see safepdf_core.h). Save and preview work on a snapshot taken under
+ *   the lock and run without it, so they may run on a background thread while the GUI edits.
  *
- * Save stays in the GUI process
- *   safepdf_marks_save_build returns the bytes of the incremental update (the original bytes
- *   are a prefix, C7; checked by a strict reopen and read-back of every mark). The GUI writes
- *   them (atomically), then creates a new store from the written bytes (the Tk viewer reopens
- *   the written file the same way; undo history starts afresh). The GUI owns the output
- *   budget: pass a ceiling (`max_output`), compare with safepdf_marks_output_estimate first.
+ * Save goes through the worker (task 13.15; docs/safety.md §2.4)
+ *   safepdf_marks_save_build asks the document's worker for the incremental update (Save.build's
+ *   plan, protection policy, writer with the caller's IV seed, C7 check, strict reopen and
+ *   read-back), appends it to the bytes the document was opened from (the original bytes are a
+ *   prefix by construction, C7), and has a FRESH worker run the strict check on the result
+ *   (strict reopen, read-back of every mark). It BLOCKS the calling thread for both, each at
+ *   most the document's deadline (a stalled worker: SAFEPDF_SAVE_ERR_BUILD "the document took
+ *   too long (…)"). The GUI writes the bytes (atomically), then reopens the written file and
+ *   creates a new store from it (the Tk viewer reopens the written file the same way; undo
+ *   history starts afresh). The GUI owns the output budget: pass a ceiling (`max_output`),
+ *   compare with safepdf_marks_output_estimate first.
  *
  * Ownership
  *   - Every struct a call fills is owned by the caller and released with its safepdf_free_*
@@ -264,8 +271,17 @@ typedef struct {
     main thread. 0 on success. Idempotent. */
 int safepdf_marks_init(void);
 
-/** Create the store of the PDF `bytes` (its saved marks listed as saved). NULL on failure
-    with `*error` set (the core's message). */
+/** Create the store of the open document `doc` (task 13.15): its saved marks, as the worker
+    read them at open, listed as saved; page count and page boxes from the same facts. The
+    store keeps a reference to `doc` (its worker builds saves and previews). NULL with `*error`
+    set only for a NULL document or when out of memory. */
+safepdf_marks *safepdf_marks_create_doc(safepdf_document *doc, char **error);
+
+/** Create the store of the PDF `bytes`: safepdf_doc_open_bytes (default options: the default
+    worker path, so a worker must be configured with safepdf_set_worker_path or sit next to the
+    executable; blocks for the worker's open) and safepdf_marks_create_doc. NULL on failure with
+    `*error` set (the worker's message). Tests and tools; the app creates the store from the
+    document it opened (one parse per open). */
 safepdf_marks *safepdf_marks_create(const uint8_t *bytes, size_t len, char **error);
 
 /** Add a reference; returns `m`. */
@@ -397,7 +413,8 @@ int safepdf_marks_redo(safepdf_marks *m, char **error);
 /** Upper bound of the saved file's size (the GUI's budget reservation). */
 size_t safepdf_marks_output_estimate(safepdf_marks *m);
 
-/** Build the file Save writes for the store's changes. `iv_seed`: fresh random bytes for the
+/** Build the file Save writes for the store's changes, through the workers (see "Save goes
+    through the worker" above; blocks the calling thread). `iv_seed`: fresh random bytes for the
     AES IVs, at least 64 for an encrypted document (else SAFEPDF_SAVE_ERR_NEED_SEED), ignored
     otherwise. `date`: a PDF date "D:YYYYMMDDHHmmSSZ", or NULL / "" for now. `max_output`: 0
     for no ceiling. Returns SAFEPDF_SAVE_OK with `*out` filled, else a SAFEPDF_SAVE_ERR_*
@@ -558,9 +575,11 @@ uint32_t safepdf_marks_escape_closes(uint32_t opened);
 /* ---- Preview, save texts and dialogs (task 11.3e2) ------------------------------------- */
 
 /** The preview (Save.preview, task 9.5g): while saved marks are changed or deleted, the bytes of
-    the document with only those changes applied (an in-memory incremental update, reopened
-    strictly; never written), which the GUI opens (safepdf_doc_open_bytes) and renders its pages
-    from, as the Tk viewer does. `date` as for save (NULL: now). 0 with `*out` filled — empty
+    the document with only those changes applied (task 13.15: the document's worker builds the
+    update and reopens it strictly; the result is the opened bytes followed by it; never
+    written), which the GUI opens in a second session (safepdf_doc_open_bytes: another worker)
+    and renders its pages from, as the Tk viewer does. Blocks the calling thread for the worker
+    (at most the deadline). `date` as for save (NULL: now). 0 with `*out` filled — empty
     (`size` 0) when no saved mark is changed or deleted (render the document itself); -1 with
     `*error` (the pages stay as they are; Save would report the same error). Works on a
     snapshot of the store taken under its lock (its objects are marked thread-shared first), so

@@ -4,9 +4,10 @@
 // Lean code (SafePdf/Shell/App/Marks.lean, Bubble.lean, Toolbar.lean through FfiMarks); this
 // file only moves values between Swift and the C API. Unverified shell code (Plan.md §8).
 //
-// The store is created from the bytes the document was opened from (safepdf_doc_bytes: the
-// capped read's bytes, kept by the core), so the marks already saved in the file are listed as
-// saved, exactly as the Tk viewer restores them on open.
+// The store is created from the open document itself (safepdf_marks_create_doc, task 13.15:
+// the worker's open-time facts — nothing is parsed in the app process), so the marks already
+// saved in the file are listed as saved, exactly as the Tk viewer restores them on open; the
+// document's worker builds its saves and previews.
 
 import AppKit
 import SafePdfC
@@ -181,22 +182,19 @@ struct NoteStep {
     /// Why the store could not be created.
     struct CreateError: Error { let message: String }
 
-    /// The store of `doc`, from the bytes it was opened from.
+    /// The store of `doc` (safepdf_marks_create_doc: the worker's open-time facts; task 13.15).
     init(document doc: Document) throws(CreateError) {
-        guard let bytes = safepdf_doc_bytes(doc.handle) else {
-            throw CreateError(message: "the document's bytes are not available")
-        }
-        defer { safepdf_free_bytes(bytes) }
         var err: UnsafeMutablePointer<CChar>? = nil
-        guard let data = bytes.pointee.data,
-              let m = safepdf_marks_create(data, bytes.pointee.len, &err) else {
+        guard let m = safepdf_marks_create_doc(doc.handle, &err) else {
             throw CreateError(message: Core.take(err) ?? "the marks could not be read")
         }
+        if let err { free(err) }
         handle = m
-        originalSize = bytes.pointee.len
+        originalSize = safepdf_doc_byte_count(doc.handle)
     }
 
-    /// A store of PDF bytes (the self-test's reopen of a saved file).
+    /// A store of PDF bytes (the self-test's reopen of a saved file): safepdf_marks_create opens
+    /// them through a worker of their own (it blocks for that open).
     init(bytes: Data) throws(CreateError) {
         var err: UnsafeMutablePointer<CChar>? = nil
         let m: OpaquePointer? = bytes.withUnsafeBytes { raw in

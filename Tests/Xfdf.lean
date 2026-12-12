@@ -23,6 +23,10 @@ what needs files or large inputs:
 * the samples under `Tests/xfdf/` in the styles of Acrobat, Foxit, an Okular-style and a
   PDF.js-style variant (each file's header comment says where its conventions come from and
   what it must import): marks, colours, pages, quads, comments, skipped and ignored counts;
+* notes near the page edge (task 13.41, finding F1): a note clicked within 20 pt of the right
+  or bottom edge, and the off-page note of `Tests/Fuzz/findings/xfdf-offpage-note.xfdf`,
+  export at their own point (not moved into the page box) and export → file → import into the
+  same store adds nothing;
 * hostile inputs, each refused with the expected error and within `quickMs`: billion laughs
   and XXE (`<!DOCTYPE`), an undeclared entity, 1,000,000 nested elements, a 7 MiB attribute,
   a 9 MiB file, 100,000 attributes, 300,000 elements.
@@ -243,6 +247,44 @@ def run : IO Nat := do
   | .ok rep => failures := failures + (← check "page bound" (rep.count == 4 &&
       rep.skippedCount == 1 && rep.skipped.all (·.reason == "page 3 is not in the document")))
   | .error e => failures := failures + (← check "page bound" false e.message)
+  -- 1c. Notes near the page edge (task 13.41, finding F1): export → file → import into the
+  -- same store adds nothing, and the note keeps its point.
+  let letterBox : Box := ⟨0, 0, 612, 792⟩
+  let edge : Store :=
+    let s : Store := {}
+    let (s, _) := s.addNote 0 .yellow "near the right edge" (.point ⟨600, 400⟩)
+    let (s, _) := s.addNote 0 .green "near the bottom edge" (.point ⟨300, 12.5⟩)
+    let (s, _) := s.addNote 1 .blue "in the corner" (.point ⟨611, 1⟩)
+    s
+  let xmlEdge := toXfdf edge (fun _ => some letterBox) "D:20261205000000Z" (some "paper.pdf")
+  let (h, pathEdge) ← IO.FS.createTempFile
+  h.putStr xmlEdge
+  h.flush
+  let rEdge ← readFile {} pathEdge.toString (pages := some 2)
+  IO.FS.removeFile pathEdge
+  match rEdge with
+  | .error e => failures := failures + (← check "edge notes read back" false e)
+  | .ok rep =>
+    let (s, ids, dups) := importItems edge rep.items
+    failures := failures + (← check "edge notes: re-import adds nothing"
+      (ids.isEmpty && dups == 3 && s.marks.size == 3 && sameMarks s edge) xmlEdge)
+    let (s0, _, _) := importItems {} rep.items
+    failures := failures + (← check "edge notes: same points" (sameMarks s0 edge))
+  failures := failures + (← check "edge note rect is its own box"
+    ((xmlEdge.splitOn "rect=\"600,386,614,400\"").length == 2 &&
+      (xmlEdge.splitOn "rect=\"300,-1.5,314,12.5\"").length == 2) xmlEdge)
+  -- The minimised fuzz input of F1: a note right of the page box.
+  match ← readFile {} "Tests/Fuzz/findings/xfdf-offpage-note.xfdf"
+      (pages := some 1) with
+  | .error e => failures := failures + (← check "F1 input imports" false e)
+  | .ok rep =>
+    let (s, _, _) := importItems {} rep.items
+    match readXfdf {} (toXfdf s (fun _ => some letterBox) "").toUTF8 (pages := some 1) with
+    | .error e => failures := failures + (← check "F1 export reads back" false e.message)
+    | .ok rep2 =>
+      let (s2, ids2, dups2) := importItems s rep2.items
+      failures := failures + (← check "F1: re-import adds nothing"
+        (s.marks.size == 1 && ids2.isEmpty && dups2 == 1 && s2.marks.size == 1))
   -- 2. Samples.
   for e in samples do
     match ← readFile {} (dir / e.file).toString (pages := some 10) with

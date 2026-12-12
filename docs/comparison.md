@@ -2,44 +2,46 @@
 
 How safe-pdf's guarantees (Plan.md §4: S1–S8 security, C1–C6 correctness) compare with the
 other formal-methods work on PDF and with the deployed defenses that share our threat model
-(reading a hostile PDF safely). Status date: 2026-11-23 — milestones M0–M8 met their
+(reading a hostile PDF safely). Status date: 2026-12-05 — milestones M0–M12 met their
 recorded exit criteria, a mix of machine-checked proofs and measurements (see progress.md
-for which is which); M9's remaining clause (Acrobat/Okular validation) is open. Revised
-2026-11-30: the rows on features (annotations are saved) and compromise containment (the
-confined worker, Phase 12).
+for which is which); Phase 13 (M13) is in progress. Revised 2026-11-30: the rows on features
+(annotations are saved) and compromise containment (the confined worker, Phase 12). Revised
+2026-12-05 (task 13.21): the memory-safety, resource-bound, repair and containment rows say
+what is proven, what CI enforces and what is measured ([safety.md](safety.md) §2.2).
 
 Legend: **proven** = machine-checked proof; **by construction** = follows from the
-architecture or language, no separate proof artifact; **tested** = empirical evidence
-(fuzzing, differential testing, red-teaming); **—** = not provided / out of scope.
+architecture or language, no separate proof artifact; **enforced** = checked by CI on every build (not a theorem); **tested** /
+**measured** = empirical evidence (fuzzing, differential testing, timing, red-teaming);
+**—** = not provided / out of scope.
 
 ## Table 1 — formal-methods work on PDF
 
 | | **safe-pdf** (Lean 4) | **Bogk & Schöpl 2014** (Coq) | **Li et al. 2021** (ACL2) | **Caradoc** (ANSSI, OCaml) | **SafeDocs / DaeDaLus** (Galois) |
 |---|---|---|---|---|---|
 | Scope | Full read path: parse → document → interpret → rasterize → positioned text; viewer shell | Subset parser only | Reference parser + semantic validator (proof of concept) | Strict/relaxed parser, formal grammar for a restricted syntax, object type checker | Declarative format spec → generated parsers; PDF reference implementation + Arlington object model |
-| Memory safety (S1) | Proven environment: Lean type system; CI forbids `unsafe`/`partial`/`panic!`/`!`-indexing in `Core/`, axioms audited | By construction (Coq) | By construction (ACL2/Lisp) | By construction (OCaml) | By construction: generated "safe-by-construction" parsers (C++/Haskell) |
+| Memory safety (S1) | Lean's safe fragment with proof-carrying indexing; premises **enforced** by CI on the built environment (no `unsafe`, `partial`, `@[extern]`, `@[implemented_by]` or extra axiom in the strict modules); the Lean→C toolchain exercised by an assertions build, our C by sanitizers | By construction (Coq) | By construction (ACL2/Lisp) | By construction (OCaml) | By construction: generated "safe-by-construction" parsers (C++/Haskell) |
 | Termination on **any** input (S2) | **Proven**, incl. xref `/Prev` cycles (`loadChain_terminates`, no fuel), cyclic `/Length`, self-containing object streams, `/Kids` cycles — all rejected via `Error.cycle` in < 0.01 ms | **Proven** for their subset (the result that showed xref cycles hang real readers) | Proven (ACL2 admits only terminating functions) | — (engineered, not proven) | — (language has formal semantics, but termination of the PDF driver's xref walk is hand-written Haskell, not proven) |
-| Resource bounds (S3) | **Proven**: decode bounds (`decodeStream_size_le`), document-wide decode budget, Flate work bound, ops/page bound; 74 decompression-bomb cases rejected with `limitExceeded` | — | — | — | — |
+| Resource bounds (S3) | **Proven** on modelled steps and bytes: decode bounds (`decodeStream_size_le`), a decode budget per call, Flate work bound, ops/page bound, render work allowance; 74 decompression-bomb cases rejected with `limitExceeded`. Wall-clock time **measured** (scaling suite, adversarial time budgets, long-input fuzzing) and contained by the worker's deadline | — | — | — | — |
 | No ambient authority (S4) | Core has no `IO` in its type; checked by compiler | n/a (parser study) | n/a | n/a (CLI validator) | n/a (parser library) |
 | Unambiguity (S6) | **Proven**: one winner per object id across incremental updates, newest-revision-wins (`Spec.Unambiguous`, prefix-stability) | — | Validator checks semantics, no unambiguity theorem | Restricted grammar reduces ambiguity (paper argument) | Core program goal — deterministic parsing is a language design property, not a machine-checked theorem about PDF |
-| Malformed files (S7, C4) | Strict path first; repair path proven total + bounded; strict *precedence* proven (a successful strict open wins) — full C4 equivalence is open: a golden fixture (`repair-diff.pdf`) shows an independent repair scan diverging on a strict-valid file; result flagged `repaired` | Rejects | Rejects | Strict + relaxed pair (the architecture we adopted), no proofs | Strictness profiles in the driver |
+| Malformed files (S7, C4) | Strict path first; repair path proven total + bounded; strict *precedence* proven (a successful strict open wins); C4 as first sketched is false (`repair-diff.pdf`: an independent repair scan diverges on a strict-valid file), so agreement with the strict parser is proven under explicit hypotheses (`Spec/RepairAgree*.lean`); result flagged `repaired` | Rejects | Rejects | Strict + relaxed pair (the architecture we adopted), no proofs | Strictness profiles in the driver |
 | Spec conformance (C5) | **Proven**: impl ≡ denotational spec for lexer (`LexEquiv`), objects (`ObjEquiv`, round-trip `parseObject_print`), interpreter (`step_iff_exec`, `steps_iff_runOps`) | Spec is the implementation | Spec is the implementation (reference-level) | — | By construction: parser generated from the spec; the *generator* is trusted, not verified |
 | Rendering + text (C2, C3, C6) | C2 coordinate round-trips proven (`toPage_toScreen`); C3 glyph provenance/positions proven (`glyph_provenance`); C6 same-pass provenance (`pageText_glyphs`, stated with annotations off; invisible OCR text kept by default — provenance, not visibility); raster faithfulness **tested** vs MuPDF (by design) | — | — | — | — |
 | Device and network capabilities | **Proven** for the shipped Lean executables: no `Op` reaches the camera, the microphone or the network; every file read and write is justified by an open/save dialog, the command line or the inspector's output variables; complete files-touched list of issued operations (`no_network`, `fs_ops_user_justified`, `filesTouched_eq_fsOps`; safety.md §2.6). The Swift/Tcl layers are CI-scanned | — | — | — | — |
 | Scripting/forms surface | Excluded by design (no JS, no AcroForm/XFA, no launch actions) | n/a | n/a | Detects/reports | n/a |
 | Encryption | RC4-40/128, AES-128/256 open and decrypt (M4, tested against gov't corpus) | — | — | Partial (detects) | In the driver |
 | Evidence | Machine-checked proofs (axioms: `propext`/`Classical.choice`/`Quot.sound` only) + fuzzing + differential vs qpdf/MuPDF/pdftotext + adversarial suite + corpus dashboard | Coq proofs | ACL2 proofs | Formal grammar on paper, corpus testing | Formal language semantics + red team: the only PDF parser found **free of defects** in SafeDocs red-teaming |
-| Trusted base | Lean kernel + Lean→C compiler + limits config; shell/Tk outside the core | Coq kernel + extraction | ACL2 | OCaml toolchain | DaeDaLus compiler + host toolchain (C++/Haskell) |
+| Trusted base | Lean kernel (re-checked by lean4lean) + Lean→C compiler and runtime (exercised, not proven) + limits config + OS sandbox of the worker; shell/Tk outside the core | Coq kernel + extraction | ACL2 | OCaml toolchain | DaeDaLus compiler + host toolchain (C++/Haskell) |
 
 ## Table 2 — deployed readers and isolation defenses
 
 | | **safe-pdf** | **pdf.js** (Mozilla) | **MuPDF / pdfium / Poppler** | **Dangerzone** (FPF) |
 |---|---|---|---|---|
 | Approach | Prove the core correct and total | Memory-safe language (JS/WASM) inside the browser sandbox | Native C/C++ engines, hardened by fuzzing; pdfium sandboxed in Chrome | Don't trust the parser at all: convert to pixels inside a disposable sandbox, rebuild a clean file |
-| Memory safety | Proven environment (Lean, hygiene CI) | Inherited from the JS runtime | — (decades of parser CVEs; mitigated by OSS-Fuzz + process sandbox) | Inherited from containment |
+| Memory safety | Lean's safe fragment with proof-carrying indexing; premises enforced by CI on the built environment; toolchain exercised by an assertions build, our C by sanitizers | Inherited from the JS runtime | — (decades of parser CVEs; mitigated by OSS-Fuzz + process sandbox) | Inherited from containment |
 | Termination / DoS | Proven total; cyclic files rejected in bounded time | — (ad hoc; hangs historically possible — the 2014 cyclic-xref file class) | — (ad hoc limits) | Bounded by sandbox timeouts |
-| Resource bounds | Proven limits, structured `limitExceeded` | Ad hoc | Ad hoc | Sandbox quotas |
-| Compromise containment | Core: nothing to contain (no IO by type); document processing runs in a separate worker confined by the OS sandbox (macOS seatbelt, Linux seccomp) with an empty environment, killed on deadline or memory/CPU limits (safety.md §2.4); the GUI process itself (Tk or AppKit, file and clipboard access) is not sandboxed | Browser origin sandbox | OS process sandbox (Chrome) or none (library use) | **The** guarantee: compromise stays in the container/VM; trusts kernel/container runtime |
+| Resource bounds | Proven on modelled steps and bytes, structured `limitExceeded`; wall-clock time measured (scaling suite, adversarial budgets, long-input fuzzing) and contained by the worker's deadline | Ad hoc | Ad hoc | Sandbox quotas |
+| Compromise containment | Core: nothing to contain (no IO by type); all document processing — open, render, text, save — runs in a separate worker confined by the OS sandbox (macOS seatbelt, Linux seccomp) with an empty environment, killed on deadline or memory/CPU limits (safety.md §2.4); a CI scan shows the release GUI code does not reach the parser, renderer or writer; the GUI process itself (Tk or AppKit, file and clipboard access) is not sandboxed | Browser origin sandbox | OS process sandbox (Chrome) or none (library use) | **The** guarantee: compromise stays in the container/VM; trusts kernel/container runtime |
 | Fidelity & text | Extracted text provably from the rendering pass (C6, annotations off; invisible OCR text kept by default); positions proven (C3) | Text layer is a separate pass from rendering (poisoning mismatch possible) | High fidelity, no guarantees | Lossy: pixels only; text restored by OCR ≠ original text |
 | Scripting/forms | Excluded by design | AcroForm JS executed (sandboxed interpreter) — surface present | Optional JS engines (V8/mujs) — surface present | Stripped by reconstruction |
 | Features | Viewing plus annotations (highlights, notes, free text, ink) saved as an incremental update; academic/office corpus (target); no JS/forms/multimedia | Full-featured | Full-featured, fastest | Read-only output |
@@ -72,16 +74,21 @@ architecture or language, no separate proof artifact; **tested** = empirical evi
    no other viewer ties them together (visibility is separate: invisible OCR text is kept by
    default).
 5. A **proven-total, bounded repair path** that never overrides a successful strict parse
-   (full conservativity, C4, remains open).
+   and agrees with it under explicit hypotheses (C4).
 
 ## Honest gaps (ours)
 
 * Raster pixel faithfulness and font quality are **tested** (differential vs MuPDF), not
   proven — deliberate (Plan.md §4 "Tested, not proven").
 * Crypto primitives tested against vectors, not proven.
-* Reading-order heuristic for text extraction is tested, not proven; M6 similarity is 0.97
-  vs MuPDF against a 0.98 target (task 6.8 open).
-* M7/M8 milestones not yet ticked; the viewer shell and inspector are unverified by design.
+* Reading-order heuristic for text extraction is tested, not proven (M6: text similarity
+  0.9949 vs MuPDF).
+* Wall-clock time and memory of the compiled code are measured, not proven: the S3 theorems
+  bound modelled steps and bytes; the Lean→C compiler and runtime are exercised (assertions
+  build, compiled-vs-interpreted differential), not verified.
+* The viewer shell and inspector are unverified by design; the GUI process is not sandboxed,
+  only the document worker is.
+* All testing is self-run: no in-the-wild exploit corpus, no OSS-Fuzz, no external review yet.
 * Proofs are against *our* spec of ISO 32000; differential testing is what ties that spec to
   the world (deviations recorded in `docs/deviations-from-spec.md`).
 

@@ -15,8 +15,13 @@ tokenizer through `LexEquiv.lexAll_eq`.
 The round trip holds for objects that are `PdfObject.Canonical` (canonical reals, NUL-free
 names, distinct keys) **and** `Print.RefsInRange` (every reference `n g R` has `1 ≤ n` and
 `g ≤ 65535`; `Canonical` does not include this, but the grammar's G1 rejects other
-references), parsed with fuel `F ≥ o.depth`. All three are decidable. The `#guard`s at the
-end show the round trip failing outside them.
+references), parsed with fuel `F ≥ o.depth`, and (task 13.61) `NumbersFit` (every printed
+number token is at most `maxNumberLen` bytes long, and since task 13.64 every printed name at
+most `maxNameLen` bytes after its `/`: the lexer refuses longer number and name tokens, so this
+is the weakest hypothesis on them; it is new in task 13.61 and was added to `lexAll_print`,
+`roundTrip_spec`, `roundTrip_core`, `roundTrip_core_spec` and, downstream,
+`RoundTripCore.parseObject_print` and `Write.serialize_roundtrip`). All are decidable. The
+`#guard`s at the end show the round trip failing outside them.
 
 ## Proof structure
 
@@ -158,7 +163,7 @@ def sgnVal (neg : Bool) (v : Nat) : Int := if neg then -(v : Int) else v
 
 /-- `lexNumber` on an optionally signed, non-empty digit string: an integer. -/
 theorem lexNumber_int (neg : Bool) (ds : List UInt8) (hd : ds.all isDigit = true)
-    (hne : ds ≠ []) :
+    (hne : ds ≠ []) (hl : (signBytes neg ++ ds).length ≤ maxNumberLen) :
     lexNumber (signBytes neg ++ ds) = some (.int (sgnVal neg (digitsVal ds))) := by
   obtain ⟨d, ds', rfl⟩ : ∃ d ds', ds = d :: ds' := by
     cases ds with
@@ -167,12 +172,15 @@ theorem lexNumber_int (neg : Bool) (ds : List UInt8) (hd : ds.all isDigit = true
   have hdr := digitRun_all _ hd
   have hdd : isDigit d = true := by simp only [List.all_cons, Bool.and_eq_true] at hd; exact hd.1
   obtain ⟨-, h43, h45, -⟩ := digit_facts d hdd
-  cases neg <;> simp [lexNumber, signBytes, sgnVal, h43, h45, hdr]
+  cases neg <;> simp only [signBytes, Bool.false_eq_true, ↓reduceIte, List.nil_append,
+    List.cons_append, List.length_cons] at hl <;>
+    simp [lexNumber, signBytes, sgnVal, h43, h45, hdr] <;> omega
 
 /-- `lexNumber` on an optionally signed `ip.frac` with a non-empty digit string `ip`: a
 normalized real. -/
 theorem lexNumber_real (neg : Bool) (ip frac : List UInt8) (hip : ip.all isDigit = true)
-    (hne : ip ≠ []) (hfrac : frac.all isDigit = true) :
+    (hne : ip ≠ []) (hfrac : frac.all isDigit = true)
+    (hl : (signBytes neg ++ (ip ++ 46 :: frac)).length ≤ maxNumberLen) :
     lexNumber (signBytes neg ++ (ip ++ 46 :: frac)) =
       some (.real (Decimal.normalize ⟨sgnVal neg (digitsVal (ip ++ frac)), frac.length⟩)) := by
   obtain ⟨d, ip', rfl⟩ : ∃ d ip', ip = d :: ip' := by
@@ -185,7 +193,9 @@ theorem lexNumber_real (neg : Bool) (ip frac : List UInt8) (hip : ip.all isDigit
   have hdd : isDigit d = true := by
     simp only [List.all_cons, Bool.and_eq_true] at hip; exact hip.1
   obtain ⟨-, h43, h45, -⟩ := digit_facts d hdd
-  cases neg <;> simp [lexNumber, signBytes, sgnVal, h43, h45, hdr] <;> exact hfrac'
+  cases neg <;> simp only [signBytes, Bool.false_eq_true, ↓reduceIte, List.nil_append,
+    List.cons_append, List.length_cons, List.length_append] at hl <;>
+    simp [lexNumber, signBytes, sgnVal, h43, h45, hdr] <;> exact ⟨by omega, hfrac'⟩
 
 /-! ## One token -/
 
@@ -194,7 +204,8 @@ theorem skipWs_head (b : UInt8) (l : List UInt8) (hw : isWhite b = false) (h37 :
     skipWs (b :: l) = b :: l := by
   simp [skipWs, hw, h37]
 
-/-- `nextAt` on a regular run `b :: w` ended by `rest`: a number or a keyword. -/
+/-- `nextAt` on a regular run `b :: w` ended by `rest`: a number, or a keyword if it has at most
+`maxKeywordLen` bytes (task 13.64). -/
 theorem nextAt_run (off : Nat) (b : UInt8) (w rest : List UInt8) (hb : isRegular b = true)
     (hw : w.all isRegular = true) (hs : StopsRun rest) :
     nextAt off (b :: (w ++ rest)) =
@@ -202,6 +213,7 @@ theorem nextAt_run (off : Nat) (b : UInt8) (w rest : List UInt8) (hb : isRegular
         (match lexNumber (b :: w) with
           | some t => .ok (some (t, rest))
           | none => .error ⟨off, .badNumber⟩)
+      else if maxKeywordLen < (b :: w).length then .error ⟨off, .badNumber⟩
       else .ok (some (.keyword (b :: w), rest)) := by
   obtain ⟨h91, h93, h123, h125, h41, h62, h60, h40, h47, -, -⟩ := regular_facts b hb
   simp only [nextAt, h91, h93, h123, h125, h41, h62, h60, h40, h47, regularRun_append w rest hw hs,
@@ -240,7 +252,8 @@ theorem sgnVal_int (i : Int) : sgnVal (decide (i < 0)) i.natAbs = i := by
   · simp [sgnVal, h]; omega
 
 /-- An integer token lexes back. -/
-theorem lex_int (i : Int) (rest : List UInt8) (hs : StopsRun rest) :
+theorem lex_int (i : Int) (hf : (tokBytes (.int i)).length ≤ maxNumberLen) (rest : List UInt8)
+    (hs : StopsRun rest) :
     (∀ off, nextAt off (tokBytes (.int i) ++ rest) = .ok (some (.int i, rest))) ∧
       skipWs (tokBytes (.int i) ++ rest) = tokBytes (.int i) ++ rest := by
   obtain ⟨hd, hv, hne⟩ := natDigits_spec i.natAbs
@@ -250,7 +263,7 @@ theorem lex_int (i : Int) (rest : List UInt8) (hs : StopsRun rest) :
     cases h : natDigits i.natAbs with
     | nil => exact absurd h hne
     | cons d r => rw [h] at hd; simp only [List.all_cons, Bool.and_eq_true] at hd; exact ⟨d, r, rfl, hd.1⟩
-  have hlex := lexNumber_int (decide (i < 0)) _ hd hne
+  have hlex := lexNumber_int (decide (i < 0)) _ hd hne (by simpa [tokBytes, intBytes] using hf)
   rw [hv, sgnVal_int] at hlex
   exact lex_signed _ _ rest _ hreg hhead hlex hs
 
@@ -267,11 +280,16 @@ theorem paddedDigits_spec (d : Decimal) :
   · simp only [paddedDigits, digitsVal_zeros, hv]
 
 /-- A canonical real token lexes back. -/
-theorem lex_real (d : Decimal) (hc : d.IsCanonical) (rest : List UInt8) (hs : StopsRun rest) :
+theorem lex_real (d : Decimal) (hc : d.IsCanonical)
+    (hf : (tokBytes (.real d)).length ≤ maxNumberLen) (rest : List UInt8) (hs : StopsRun rest) :
     (∀ off, nextAt off (tokBytes (.real d) ++ rest) = .ok (some (.real d, rest))) ∧
       skipWs (tokBytes (.real d) ++ rest) = tokBytes (.real d) ++ rest := by
   obtain ⟨hd, hlen, hv⟩ := paddedDigits_spec d
-  generalize hp : paddedDigits d = p at hd hlen hv
+  have hf' : (signBytes (decide (d.mantissa < 0)) ++ ((paddedDigits d).take
+      ((paddedDigits d).length - d.scale) ++ 46 :: (paddedDigits d).drop
+      ((paddedDigits d).length - d.scale))).length ≤ maxNumberLen := by
+    simpa only [tokBytes, realBytes] using hf
+  generalize hp : paddedDigits d = p at hd hlen hv hf'
   have hip : (p.take (p.length - d.scale)).all isDigit = true := by
     rw [List.all_eq_true] at hd ⊢; exact fun x hx => hd x (List.mem_of_mem_take hx)
   have hfr : (p.drop (p.length - d.scale)).all isDigit = true := by
@@ -283,7 +301,7 @@ theorem lex_real (d : Decimal) (hc : d.IsCanonical) (rest : List UInt8) (hs : St
     have := congrArg List.length h
     simp only [List.length_take, List.length_nil] at this
     omega
-  have hlex := lexNumber_real (decide (d.mantissa < 0)) _ _ hip hne hfr
+  have hlex := lexNumber_real (decide (d.mantissa < 0)) _ _ hip hne hfr hf'
   rw [List.take_append_drop, hv, sgnVal_int, hfl] at hlex
   have hnorm : Decimal.normalize ⟨d.mantissa, d.scale⟩ = d :=
     Decimal.normalize_of_isCanonical d hc
@@ -351,15 +369,21 @@ theorem decodeName_body (bytes : List UInt8) (h : (0 : UInt8) ∉ bytes) :
       conv => lhs; rw [decodeName.eq_def]
       simp [h35, h0, ih', Except.map]
 
-/-- A canonical name token lexes back. -/
-theorem lex_name (n : Name) (hc : n.isCanonical = true) (rest : List UInt8) (hs : StopsRun rest) :
+/-- A canonical name token whose spelling has at most `maxNameLen` bytes after the `/` (task
+13.64) lexes back. -/
+theorem lex_name (n : Name) (hc : n.isCanonical = true)
+    (hf : (tokBytes (.name n)).length ≤ maxNameLen + 1) (rest : List UInt8) (hs : StopsRun rest) :
     (∀ off, nextAt off (tokBytes (.name n) ++ rest) = .ok (some (.name n, rest))) ∧
       skipWs (tokBytes (.name n) ++ rest) = tokBytes (.name n) ++ rest := by
   have h0 : (0 : UInt8) ∉ n.bytes := by
     simpa [Name.isCanonical] using hc
+  have hl : ¬ maxNameLen < (n.bytes.flatMap nameByte).length := by
+    simp only [tokBytes, nameBytes, List.length_cons] at hf
+    omega
   refine ⟨fun off => ?_, skipWs_head _ _ (by decide) (by decide)⟩
   simp only [tokBytes, nameBytes, List.cons_append]
   simp [nextAt, regularRun_append _ rest (nameBody_regular n.bytes) hs, decodeName_body _ h0]
+  simpa [List.length_flatMap] using Nat.not_lt.mp hl
 
 /-- The nibbles of a byte string, as `hexBody` reads them. -/
 def nibbles (s : List UInt8) : List Nat := s.flatMap fun b => [b.toNat / 16, b.toNat % 16]
@@ -386,51 +410,65 @@ theorem packNibbles_nibbles (s : List UInt8) : packNibbles (nibbles s) = s := by
     simp [packNibbles, hb, ih]
 
 /-- A hex-string token lexes back. -/
-theorem lex_hex (s rest : List UInt8) :
+theorem lex_hex (s : ByteArray) (rest : List UInt8) :
     (∀ off, nextAt off (tokBytes (.hexString s) ++ rest) = .ok (some (.hexString s, rest))) ∧
       skipWs (tokBytes (.hexString s) ++ rest) = tokBytes (.hexString s) ++ rest := by
   refine ⟨fun off => ?_, skipWs_head _ _ (by decide) (by decide)⟩
   simp only [tokBytes, List.cons_append, List.append_assoc, List.nil_append]
-  obtain ⟨c, cs, hc, hc60⟩ : ∃ c cs, hexBytes s ++ 62 :: rest = c :: cs ∧ (c == 60) = false := by
-    cases s with
+  obtain ⟨c, cs, hc, hc60⟩ : ∃ c cs, hexBytes (byteList s) ++ 62 :: rest = c :: cs ∧
+      (c == 60) = false := by
+    cases byteList s with
     | nil => exact ⟨62, rest, rfl, by decide⟩
     | cons b bs =>
       obtain ⟨-, -, rh, -, -, -⟩ := hexDigit_facts b
       obtain ⟨-, -, -, -, -, -, h60, -, -, -, -⟩ := regular_facts _ rh
       exact ⟨_, _, by simp [hexBytes, hexPair]; rfl, h60⟩
-  have hb := hexBody_print s rest
+  have hb := hexBody_print (byteList s) rest
   rw [hc] at hb ⊢
-  simp [nextAt, hc60, hb, packNibbles_nibbles]
+  simp [nextAt, hc60, hb, packNibbles_nibbles, toByteArray_byteList]
 
-/-- A keyword (a regular run not starting like a number) lexes back. -/
+/-- A keyword (a regular run not starting like a number) of at most `maxKeywordLen` bytes (task
+13.64) lexes back. -/
 theorem lex_keyword (b : UInt8) (w : List UInt8) (hb : isRegular b = true)
-    (hw : w.all isRegular = true) (hsn : startsNumber b = false) (rest : List UInt8)
-    (hs : StopsRun rest) :
+    (hw : w.all isRegular = true) (hsn : startsNumber b = false)
+    (hk : (b :: w).length ≤ maxKeywordLen) (rest : List UInt8) (hs : StopsRun rest) :
     (∀ off, nextAt off (b :: w ++ rest) = .ok (some (.keyword (b :: w), rest))) ∧
       skipWs (b :: w ++ rest) = b :: w ++ rest := by
   obtain ⟨-, -, -, -, -, -, -, -, -, hw', h37⟩ := regular_facts b hb
   refine ⟨fun off => ?_, skipWs_head _ _ hw' h37⟩
   rw [List.cons_append, nextAt_run off b w rest hb hw hs]
   simp [hsn]
+  simpa using hk
 
-/-- **One token.** Every printable token, followed by input that ends a regular run, is read
-back by `nextAt` (at any offset), and `skipWs` does not move before it. -/
-theorem lex_tok (t : Token) (ht : printableTok t = true) (rest : List UInt8)
-    (hs : StopsRun rest) :
+/-- A token whose printed spelling the lexer accepts as a whole (task 13.61): a number token is
+spelled in at most `maxNumberLen` bytes (longer number runs are a `badNumber`), and (task 13.64)
+a name token in at most `maxNameLen` bytes after its `/` (longer name runs are a `badNumber`);
+every other token qualifies. -/
+def fitTok : Token → Bool
+  | .int i => decide ((tokBytes (.int i)).length ≤ maxNumberLen)
+  | .real d => decide ((tokBytes (.real d)).length ≤ maxNumberLen)
+  | .name n => decide ((tokBytes (.name n)).length ≤ maxNameLen + 1)
+  | _ => true
+
+/-- **One token.** Every printable token whose spelling fits (`fitTok`), followed by input that
+ends a regular run, is read back by `nextAt` (at any offset), and `skipWs` does not move before
+it. -/
+theorem lex_tok (t : Token) (ht : printableTok t = true) (hf : fitTok t = true)
+    (rest : List UInt8) (hs : StopsRun rest) :
     (∀ off, nextAt off (tokBytes t ++ rest) = .ok (some (t, rest))) ∧
       skipWs (tokBytes t ++ rest) = tokBytes t ++ rest := by
   cases t with
-  | int i => exact lex_int i rest hs
-  | real d => exact lex_real d ht rest hs
+  | int i => exact lex_int i (by simpa [fitTok] using hf) rest hs
+  | real d => exact lex_real d ht (by simpa [fitTok] using hf) rest hs
   | hexString s => exact lex_hex s rest
-  | name n => exact lex_name n ht rest hs
+  | name n => exact lex_name n ht (by simpa [fitTok] using hf) rest hs
   | keyword kw =>
     simp only [printableTok, Bool.or_eq_true, beq_iff_eq] at ht
     rcases ht with ((rfl | rfl) | rfl) | rfl
-    · exact lex_keyword 82 [] (by decide) rfl (by decide) rest hs
-    · exact lex_keyword 116 _ (by decide) rfl (by decide) rest hs
-    · exact lex_keyword 102 _ (by decide) rfl (by decide) rest hs
-    · exact lex_keyword 110 _ (by decide) rfl (by decide) rest hs
+    · exact lex_keyword 82 [] (by decide) rfl (by decide) (by decide) rest hs
+    · exact lex_keyword 116 _ (by decide) rfl (by decide) (by decide) rest hs
+    · exact lex_keyword 102 _ (by decide) rfl (by decide) (by decide) rest hs
+    · exact lex_keyword 110 _ (by decide) rfl (by decide) (by decide) rest hs
   | arrayOpen =>
     exact ⟨fun off => by simp [tokBytes, nextAt], skipWs_head _ _ (by decide) (by decide)⟩
   | arrayClose =>
@@ -442,16 +480,17 @@ theorem lex_tok (t : Token) (ht : printableTok t = true) (rest : List UInt8)
   | litString _ | braceOpen | braceClose => simp [printableTok] at ht
 
 /-- `next` reads a printable token at the start of the input. -/
-theorem next_tok (t : Token) (ht : printableTok t = true) (rest : List UInt8)
-    (hs : StopsRun rest) : next (tokBytes t ++ rest) = .ok (some (t, rest)) := by
-  obtain ⟨h1, h2⟩ := lex_tok t ht rest hs
+theorem next_tok (t : Token) (ht : printableTok t = true) (hf : fitTok t = true)
+    (rest : List UInt8) (hs : StopsRun rest) : next (tokBytes t ++ rest) = .ok (some (t, rest)) := by
+  obtain ⟨h1, h2⟩ := lex_tok t ht hf rest hs
   unfold next
   rw [h2, h1]
 
 /-- `next` skips one space and reads a printable token. -/
-theorem next_sp_tok (t : Token) (ht : printableTok t = true) (rest : List UInt8)
-    (hs : StopsRun rest) : next (32 :: (tokBytes t ++ rest)) = .ok (some (t, rest)) := by
-  obtain ⟨h1, h2⟩ := lex_tok t ht rest hs
+theorem next_sp_tok (t : Token) (ht : printableTok t = true) (hf : fitTok t = true)
+    (rest : List UInt8) (hs : StopsRun rest) :
+    next (32 :: (tokBytes t ++ rest)) = .ok (some (t, rest)) := by
+  obtain ⟨h1, h2⟩ := lex_tok t ht hf rest hs
   have hsk : skipWs (32 :: (tokBytes t ++ rest)) = tokBytes t ++ rest := by
     have h32 : ∀ l, skipWs (32 :: l) = skipWs l := fun l => by simp [skipWs, isWhite]
     rw [h32, h2]
@@ -467,24 +506,25 @@ theorem stopsRun_renderTail (ts : List Token) : StopsRun (renderTail ts) := by
   | cons t ts => simp only [renderTail, StopsRun]; decide
 
 /-- Lexing the tokens after the first one (each preceded by a space) gives them back. -/
-theorem lexAll_renderTail (ts : List Token) (h : ts.all printableTok = true) :
-    Spec.Lex.lexAll (renderTail ts) = .ok ts := by
+theorem lexAll_renderTail (ts : List Token) (h : ts.all printableTok = true)
+    (hf : ts.all fitTok = true) : Spec.Lex.lexAll (renderTail ts) = .ok ts := by
   induction ts with
   | nil => exact LexEquiv.lexAll_of_none rfl
   | cons t ts ih =>
-    simp only [List.all_cons, Bool.and_eq_true] at h
-    rw [renderTail, LexEquiv.lexAll_of_some (next_sp_tok t h.1 _ (stopsRun_renderTail ts)),
-      ih h.2]
+    simp only [List.all_cons, Bool.and_eq_true] at h hf
+    rw [renderTail, LexEquiv.lexAll_of_some (next_sp_tok t h.1 hf.1 _ (stopsRun_renderTail ts)),
+      ih h.2 hf.2]
 
-/-- **Lexing half for token lists.** Lexing a rendered list of printable tokens gives it back. -/
-theorem lexAll_render (ts : List Token) (h : ts.all printableTok = true) :
-    Spec.Lex.lexAll (render ts) = .ok ts := by
+/-- **Lexing half for token lists.** Lexing a rendered list of printable tokens whose number
+spellings fit (`fitTok`) gives it back. -/
+theorem lexAll_render (ts : List Token) (h : ts.all printableTok = true)
+    (hf : ts.all fitTok = true) : Spec.Lex.lexAll (render ts) = .ok ts := by
   cases ts with
   | nil => exact LexEquiv.lexAll_of_none rfl
   | cons t ts =>
-    simp only [List.all_cons, Bool.and_eq_true] at h
-    rw [render, LexEquiv.lexAll_of_some (next_tok t h.1 _ (stopsRun_renderTail ts)),
-      lexAll_renderTail ts h.2]
+    simp only [List.all_cons, Bool.and_eq_true] at h hf
+    rw [render, LexEquiv.lexAll_of_some (next_tok t h.1 hf.1 _ (stopsRun_renderTail ts)),
+      lexAll_renderTail ts h.2 hf.2]
 
 /-! ## Printed tokens are printable -/
 
@@ -523,11 +563,27 @@ theorem printEntries_printable : (es : List (Name × PdfObject)) →
       printTokens_printable v h.1, printEntries_printable es hk.2 h.2, Bool.and_self]
 end
 
-/-- **(A) Lexing half.** The spec lexer reads the printed bytes of a canonical object back as
-exactly the printed tokens. -/
-theorem lexAll_print (o : PdfObject) (hc : o.Canonical) :
+/-- **The round trip's token-length hypothesis** (task 13.61): every number the printer writes for
+`o` (integers, reals, and both numbers of each reference) is spelled in at most `maxNumberLen`
+bytes, and (task 13.64) every name it writes (dictionary keys included) in at most
+`maxNameLen` bytes after the `/`, `#xx` escapes counted as written. Decidable (`numbersFit`). It
+is exactly what the lexer needs: a printed number or name token that is longer is a
+`badNumber` (`Spec.Lex.lexNumber`, `Spec.Lex.nextAt`), so no weaker hypothesis on the numbers
+and names gives the round trip. The name is kept from task 13.61 so that the statements using
+it are unchanged in text. -/
+def NumbersFit (o : PdfObject) : Prop := (printTokens o).all fitTok = true
+
+/-- `NumbersFit` as a Boolean. -/
+def numbersFit (o : PdfObject) : Bool := (printTokens o).all fitTok
+
+instance (o : PdfObject) : Decidable (NumbersFit o) :=
+  inferInstanceAs (Decidable ((printTokens o).all fitTok = true))
+
+/-- **(A) Lexing half.** The spec lexer reads the printed bytes of a canonical object whose
+numbers fit (`NumbersFit`, task 13.61) back as exactly the printed tokens. -/
+theorem lexAll_print (o : PdfObject) (hc : o.Canonical) (hf : NumbersFit o) :
     Spec.Lex.lexAll (printObj o) = .ok (printTokens o) :=
-  lexAll_render _ (printTokens_printable o hc)
+  lexAll_render _ (printTokens_printable o hc) hf
 
 /-! ## Parsing the printed tokens -/
 
@@ -660,23 +716,23 @@ theorem parse_printTokens (o : PdfObject) (F : Nat) (hc : o.Canonical) (hr : Ref
 canonical object (references in range, depth at most `F`) with the spec lexer and parsing the
 tokens with the spec parser gives the object back, with no tokens left over. -/
 theorem roundTrip_spec (o : PdfObject) (F : Nat) (hc : o.Canonical) (hr : RefsInRange o)
-    (hd : o.depth ≤ F) :
+    (hd : o.depth ≤ F) (hf : NumbersFit o) :
     Spec.Object.parse F <$> Spec.Lex.lexAll (printObj o) = .ok (.ok (o, [])) := by
-  rw [lexAll_print o hc]
+  rw [lexAll_print o hc hf]
   exact congrArg Except.ok (parse_printTokens o F hc hr hd)
 
 /-- **Lexing half for the efficient tokenizer.** `Core.Lex.lexAll` reads the printed bytes of a
 canonical object back as exactly the printed tokens (via `LexEquiv.lexAll_eq`). -/
-theorem roundTrip_core (o : PdfObject) (hc : o.Canonical) :
+theorem roundTrip_core (o : PdfObject) (hc : o.Canonical) (hf : NumbersFit o) :
     Core.Lex.lexAll (print o) = .ok (printTokens o) := by
   rw [LexEquiv.lexAll_eq]
-  simpa [print] using lexAll_print o hc
+  simpa [print] using lexAll_print o hc hf
 
 /-- **Round trip through the efficient tokenizer and the spec parser.** -/
 theorem roundTrip_core_spec (o : PdfObject) (F : Nat) (hc : o.Canonical) (hr : RefsInRange o)
-    (hd : o.depth ≤ F) :
+    (hd : o.depth ≤ F) (hf : NumbersFit o) :
     Spec.Object.parse F <$> Core.Lex.lexAll (print o) = .ok (.ok (o, [])) := by
-  rw [roundTrip_core o hc]
+  rw [roundTrip_core o hc hf]
   exact congrArg Except.ok (parse_printTokens o F hc hr hd)
 
 /-! ## Executable checks -/
@@ -701,7 +757,7 @@ private def nm (s : String) : Name := Name.ofString s
 private def samples : List PdfObject :=
   [ .null, .bool true, .bool false, .int 0, .int (-1), .int 12345678901234567890,
     .real ⟨0, 0⟩, .real ⟨5, 0⟩, .real ⟨-35, 1⟩, .real ⟨5, 3⟩, .real ⟨-123456789, 9⟩,
-    .string [], .string [0, 40, 41, 92, 255], .name ⟨[]⟩, .name (nm "A B#/c%(x)"),
+    .string [].toByteArray, .string [0, 40, 41, 92, 255].toByteArray, .name ⟨[]⟩, .name (nm "A B#/c%(x)"),
     .name ⟨[1, 0x23, 0x7F, 0x80, 0xFF]⟩, .ref 1 0, .ref 4294967296 65535,
     .array [], .dict [],
     .array [.int 1, .int 2, .ref 3 0, .int 4, .int 5],
@@ -718,6 +774,22 @@ private def samples : List PdfObject :=
 #guard rtSpec (.dict [(nm "A", .int 1), (nm "B", .int 0)])
 -- deep nesting within the fuel
 #guard rtSpec ((List.range 100).foldl (fun o _ => .array [o]) (.int 0))
+-- numbers up to `maxNumberLen` bytes round-trip; one byte more is a `badNumber` (task 13.61)
+#guard numbersFit (.int (10 ^ 255 - 1)) && rtSpec (.int (10 ^ 255 - 1)) &&
+  rtCore (.int (10 ^ 255 - 1))
+#guard !numbersFit (.int (-(10 ^ 255 - 1))) && !rtSpec (.int (-(10 ^ 255 - 1)))
+#guard numbersFit (.real ⟨-1, 252⟩) && rtCore (.real ⟨-1, 252⟩)
+#guard !numbersFit (.real ⟨1, 254⟩) && !rtCore (.real ⟨1, 254⟩)
+#guard !numbersFit (.ref (10 ^ 256) 0) && !rtSpec (.array [.ref (10 ^ 256) 0])
+-- names up to `maxNameLen` bytes after the `/` round-trip, escapes counted as written; one byte
+-- more is a `badNumber` (task 13.64)
+#guard numbersFit (.name ⟨List.replicate 255 65⟩) && rtSpec (.name ⟨List.replicate 255 65⟩) &&
+  rtCore (.name ⟨List.replicate 255 65⟩)
+#guard !numbersFit (.name ⟨List.replicate 256 65⟩) && !rtSpec (.name ⟨List.replicate 256 65⟩) &&
+  !rtCore (.name ⟨List.replicate 256 65⟩)
+#guard numbersFit (.name ⟨List.replicate 85 32⟩) && rtCore (.name ⟨List.replicate 85 32⟩)
+#guard !numbersFit (.dict [(⟨List.replicate 86 32⟩, .null)]) &&
+  !rtCore (.dict [(⟨List.replicate 86 32⟩, .null)])
 -- outside the theorem's hypotheses the round trip may fail
 #guard !rtSpec (.ref 0 0)
 #guard !rtSpec (.real ⟨50, 1⟩)

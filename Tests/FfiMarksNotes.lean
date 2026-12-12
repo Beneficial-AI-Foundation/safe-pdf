@@ -12,6 +12,9 @@ text.pdf`, two 300 × 200 pages: not US Letter, so the page boxes matter):
   point, a quad note only its icon (`Mark.iconMoved`, the listed leader line); a highlight is
   not moved as a note; undo puts the icon back;
 * the moved notes survive `saveBuild` and a new store of the saved bytes (the C7 read-back);
+  since the Phase 13 merge the handles are the macOS app's: a document opened through the
+  worker (`Ffi.V2.openBytes`, the store from its facts, `createDoc`) and Save through the
+  workers (`saveBuild` then `strictCheck`); the suite is skipped without a built worker;
 * XFDF export and `xfdfImport` round-trip a moved note, and an unmoved quad note near the
   page's right edge imports unmoved — the import places icons in the document's page boxes
   (without them, US Letter, it would come back moved);
@@ -62,12 +65,27 @@ def step (h : Handle) (code : UInt8) (id : USize := 0) (text : String := "") :
   let ps := pairs (ns.drop 2)
   return (h', ns.take 2, (ps.zip texts.toList).map fun ((c, i), t) => (c, i, t))
 
+/-- The worker executable (absolute: the worker runs with `/` as working directory). -/
+def workerExe : IO (Option System.FilePath) := do
+  let p : System.FilePath := ".lake/build/bin/worker"
+  if ← p.pathExists then return some (← IO.FS.realPath p) else return none
+
+/-- A store handle of `bytes` as the macOS app makes it: the document opened through the worker
+`exe` (`Ffi.V2.openBytes`), the store from its facts (`createDoc`). -/
+def create (exe : System.FilePath) (bytes : ByteArray) : IO (Except String Handle) := do
+  try
+    let d ← Shell.Ffi.V2.openBytes bytes exe.toString 0 0 0 "" 0
+    return .ok (createDoc d)
+  catch e => return .error (toString e)
+
 /-- The suite (see the module doc). -/
 def run : IO Nat := do
+  let some exe ← workerExe
+    | IO.println "  skip ffi-marks-notes: no worker (lake build worker)"; return 0
   let bytes ← IO.FS.readBinFile fixture
-  let .ok h0 := create bytes | check "create" false
+  let .ok h0 ← create exe bytes | check "create" false
   let mut f := 0
-  let some pb0 := Shell.App.Save.pageBox h0.doc.doc 0 | check "page box" false
+  let some pb0 := pageBoxOf h0 0 | check "page box" false
   f := f + (← check "the fixture's page is not US Letter" (pb0 == ⟨0, 0, 300, 200⟩))
   -- a point note, a highlight with its comment, and a note on quads near the right edge
   let pt : FloatArray := ⟨#[50, 150]⟩
@@ -106,7 +124,9 @@ def run : IO Nat := do
   match markOf h cm with
   | none => f := f + (← check "the comment is listed" false)
   | some c =>
-    let cmNums := (markNums h (h.store.changedSaved.map (·.id)) c).toList
+    let mf := h.store.markFacts (Shell.App.Xfdf.CommentIndex.ofStore h.store).commentOf
+    let changed : Std.TreeSet Nat compare := h.store.changedSaved.foldl (fun t m => t.insert m.id) ∅
+    let cmNums := (markNums h mf changed c).toList
     f := f + (← check "the comment's listed numbers end with moved and its leader"
       (cmNums.drop (cmNums.length - 6) == [1, 1, 210, 136, 250, 152])
       (reprStr (cmNums.drop (cmNums.length - 6))))
@@ -119,7 +139,7 @@ def run : IO Nat := do
   match ← saveBuild h ByteArray.empty date 0 with
   | .error (_, e) => f := f + (← check "save" false e)
   | .ok (out, _, _) =>
-    match create out with
+    match ← create exe out with
     | .error e => f := f + (← check "reopen" false e)
     | .ok h2 =>
       let ns := notesOf h2
@@ -132,6 +152,7 @@ def run : IO Nat := do
         (cnote.any (·.iconMoved) && cnote.bind (·.iconBox pb0) == some ⟨250, 152, 264, 166⟩ &&
           cnote.any (h2.store.isComment ·)))
       f := f + (← check "reopen: the edge note unmoved" (enote.any (!·.iconMoved)))
+      Shell.Ffi.V2.shutdown h2.doc
   -- XFDF: export, import into a fresh store of the same document
   match ← xfdfExport h "text.pdf" date 0 with
   | .error e => f := f + (← check "export" false e)
@@ -193,6 +214,7 @@ def run : IO Nat := do
   let g := Core.Write.Annots.noteGlyph
   f := f + (← check "the glyph's path texts have the glyph's segments"
     (paths.toList.map segs == [g.body.length, g.fold.length, 2 * g.lines.length]))
+  Shell.Ffi.V2.shutdown h0.doc
   return f
 
 end SafePdf.Tests.FfiMarksNotes

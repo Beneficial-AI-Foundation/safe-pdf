@@ -443,28 +443,35 @@ def median (xs : List Nat) : Nat :=
   ys.getD (ys.length / 2) 0
 
 /-- Times the render of page `p` at its current zoom and rotation three times in this process
-(`renderPage`) and three times through the document worker (request to answer, the image
+(`SmokeLocal.render`) and three times through the document worker (request to answer, the image
 sent over the pipe and decoded), and returns the medians (task 12.2c's measurement; blocks the
 event loop: smoke mode only). -/
 def measureRender (st : IO.Ref State) (p : Nat) : IO String := do
+  let some doc ← SmokeLocal.doc st | return "no document"
+  let some opened := (← st.get).doc | return "no document"
   let s ← st.get
-  let some doc := s.doc | return "no document"
   let some sl := slotOf s p | return "no slot"
   let key := keyOf s sl
   let mut here : List Nat := []
   for _ in [0:3] do
     let t0 ← IO.monoNanosNow
-    let r ← renderPage doc p key.zoom key.rot s.subst s.oc
+    let r ← SmokeLocal.render doc p key.zoom key.rot s.subst s.oc
     let ok := match r with | .ok _ => true | .error _ => false
     let t1 ← IO.monoNanosNow
     if ok then here := (t1 - t0) :: here
-  let some (ses, src) ← workerFor st doc | return "no worker"
+  let some (ses, src) ← workerFor st opened | return "no worker"
   let mut viaWorker : List Nat := []
   for _ in [0:3] do
     let (_, t) ← ses.submit src (.render p key.zoom (Worker.rotationToNat key.rot) (← st.get).oc) 0
     if let .response (.image ..) ns ← IO.wait t then viaWorker := ns :: viaWorker
   return s!"page {p + 1} {sl.place.w}x{sl.place.h} px: in-process {formatMs (median here)} ms, \
     worker {formatMs (median viaWorker)} ms (medians of {here.length} and {viaWorker.length})"
+
+/-- Smoke runs only (task 13.c5): `SAFEPDF_TIME_SCALE`, a whole number ≥ 1 (default 1;
+`scripts/sanitize.sh` sets it for the slower sanitizer build), which multiplies the step
+bounds of the worker smoke cases and the m9 wait for the imported highlight. -/
+def smokeTimeScale : IO Nat := do
+  return max 1 (((← IO.getEnv "SAFEPDF_TIME_SCALE").bind String.toNat?).getD 1)
 
 /-- What page `p` shows: `image WxH`, `error: …` or `none`. -/
 def photoKind (s : State) (p : Nat) : String :=
@@ -513,7 +520,8 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
   let status : IO String := run [".status", "cget", "-text"]
   let phase ← Run.Tk.eval "expr {[info exists ::safepdf::wkPhase] ? $::safepdf::wkPhase : {}}"
   let setPhase (p : String) : IO Unit := discard <| run ["set", "::safepdf::wkPhase", p]
-  let waiting : Bool := !s.jobs.isEmpty && s.smokeStep < 200
+  let scale ← smokeTimeScale
+  let waiting : Bool := (!s.jobs.isEmpty || s.opening.isSome) && s.smokeStep < 200 * scale
   match phase with
   | "" =>
     append s!"open: page {s.page + 1} {photoKind s s.page} worker-renders {s.workerRenders} \
@@ -526,16 +534,11 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
     let ls ← linksOf st s.page
     let t1 ← IO.monoNanosNow
     let s1 ← st.get
-    let here := match s1.doc with
-      | some d => match d.pages[s.page]? with
-        | some pg => match (SafePdf.Core.Annot.extractDocPageAnnots limits d pg
-            (SafePdf.Core.Filter.Budget.init limits) (oc := s1.oc)).1 with
-          | .ok pt => some (Select.fullText (Select.PageIndex.ofText pt).cells)
-          | .error _ => none
-        | none => none
-      | none => none
+    let loc ← SmokeLocal.doc st
+    let (here, hereLinks) := match loc with
+      | some d => SmokeLocal.textAndLinks d s.page s1.oc
+      | none => (none, 0)
     let wtext := match ix with | .ok i => some (Select.fullText i.cells) | .error _ => none
-    let hereLinks := (s1.doc.map fun d => (Links.pageLinks d limits s.page).size).getD 0
     append s!"text: worker-texts {s1.workerTexts} worker-links {s1.workerLinks} \
       same-text {decide (wtext.isSome && wtext == here)} chars {(wtext.map (·.length)).getD 0} \
       links {ls.size} same-links {decide (ls.size == hereLinks)} \
@@ -601,6 +604,291 @@ def smokeWorker (st : IO.Ref State) (dir : String) : IO Unit := do
     append s!"next-status: {← status}"
     append s!"measure-b: {← measureRender st s.page}"
     append s!"cancelled: {s.cancelledRenders} stale {s.staleDropped}"
+    finish
+
+/-- Smoke steps of the open through the document worker (`SAFEPDF_VIEWER_SMOKE_MODE=open`, task
+13.14a; run with `SAFEPDF_WORKER_DEADLINE_MS`, e.g. 4000, and `stall.pdf`, `next.pdf`,
+`wide.pdf`, `long.pdf` in the output directory). Every open here returns at once
+(`openWaitMs := some 0`) while a 10 ms Tcl heartbeat records its largest gap: (stall) workers
+that sleep ten minutes before `openDoc`/`docFacts` (`Worker.TestHooks`,
+`SAFEPDF_WORKER_TEST_STALL_ON=openDoc,docFacts`): the open ends after
+the deadline with `cannot open: the document took too long` and no document; (next) the next
+file opens in a fresh worker, its outline arrives asynchronously; (wide, long) the
+wide-dictionary and long-path adversarial files open. Results in `open.txt`. -/
+def smokeOpen (st : IO.Ref State) (dir : String) : IO Unit := do
+  let file : System.FilePath := (dir : System.FilePath) / "open.txt"
+  let append (l : String) : IO Unit := do
+    let old ← try IO.FS.readFile file catch _ => pure ""
+    IO.FS.writeFile file (old ++ l ++ "\n")
+  let s ← st.get
+  st.modify ({ · with smokeStep := s.smokeStep + 1 })
+  let next (ms : Nat) : IO Unit := discard <| run ["after", toString ms, "::safepdf::emit smoke"]
+  let finish : IO Unit := do
+    append "done"
+    discard <| run ["destroy", "."]
+  let some ses := s.worker | do
+    append "error: no worker session"
+    finish
+  let stats : IO String := do
+    let w ← ses.state.get
+    return s!"spawns {w.spawns} timeouts {w.timeouts}"
+  let nowMs : IO Nat := return (← IO.monoNanosNow) / 1000000
+  let hbReset : IO Unit := do
+    discard <| run ["set", "::safepdf::hbMax", "0"]
+    discard <| Run.Tk.eval "set ::safepdf::hbLast [clock milliseconds]"
+  let status : IO String := run [".status", "cget", "-text"]
+  let phase ← Run.Tk.eval "expr {[info exists ::safepdf::opPhase] ? $::safepdf::opPhase : {}}"
+  let setPhase (p : String) : IO Unit := discard <| run ["set", "::safepdf::opPhase", p]
+  -- An open (or its outline, or its first renders) still running: look again later.
+  let scale ← smokeTimeScale
+  let busy : Bool := (s.opening.isSome || s.outlineTask.isSome || !s.jobs.isEmpty) &&
+    s.smokeStep < 400 * scale
+  -- Opens `name` from the output directory without waiting, the heartbeat reset.
+  let startOpen (name : String) (p : String) : IO Unit := do
+    hbReset
+    discard <| run ["set", "::safepdf::opT0", toString (← nowMs)]
+    let t0 ← nowMs
+    openPath st ((dir : System.FilePath) / name).toString
+    append s!"{p}-event-ms: {(← nowMs) - t0}"
+    setPhase p
+    next 100
+  let report (p : String) : IO Unit := do
+    let s ← st.get
+    let t0 := ((← run ["set", "::safepdf::opT0"]).toNat?).getD 0
+    append s!"{p}: doc {s.doc.isSome} pages {s.pageCount} {photoKind s s.page} \
+      outline {s.outline.size} elapsed-ms {(← nowMs) - t0} \
+      max-gap-ms {← run ["set", "::safepdf::hbMax"]} {← stats}"
+    append s!"{p}-status: {← status}"
+  match phase with
+  | "" =>
+    append s!"open: doc {s.doc.isSome} pages {s.pageCount} {photoKind s s.page} {← stats}"
+    discard <| Run.Tk.eval "proc ::safepdf::hb {} {
+  set n [clock milliseconds]
+  set d [expr {$n - $::safepdf::hbLast}]
+  if {$d > $::safepdf::hbMax} { set ::safepdf::hbMax $d }
+  set ::safepdf::hbLast $n
+  after 10 ::safepdf::hb
+}"
+    hbReset
+    discard <| run ["::safepdf::hb"]
+    st.modify ({ · with openWaitMs := some 0, syncWaitMs := some 0 })
+    -- (stall) the open of a worker that never answers.
+    ses.setStall 600000
+    ses.setStallOn ["openDoc", "docFacts"]
+    startOpen "stall.pdf" "stall"
+  | "stall" =>
+    if busy then next 100; return
+    report "stall"
+    -- (next) the next file, in a fresh worker; its outline arrives on its own.
+    ses.setStall 0
+    ses.setStallOn []
+    startOpen "next.pdf" "next"
+  | "next" =>
+    if busy then next 100; return
+    report "next"
+    startOpen "wide.pdf" "wide"
+  | "wide" =>
+    if busy then next 100; return
+    report "wide"
+    startOpen "long.pdf" "long"
+  | _ =>
+    if busy then next 100; return
+    report "long"
+    finish
+
+/-- Smoke step of the fallback switch (`SAFEPDF_VIEWER_SMOKE_MODE=fallback`, task 13.14a): the
+opened document, whether a worker session exists and everything runs in this process, the
+renders done here and by the worker, and the status line. Results in `fallback.txt`. -/
+def smokeFallback (st : IO.Ref State) (dir : String) : IO Unit := do
+  settle st
+  let s ← st.get
+  let status ← run [".status", "cget", "-text"]
+  IO.FS.writeFile ((dir : System.FilePath) / "fallback.txt")
+    s!"state: doc {s.doc.isSome} worker {s.worker.isSome} in-process {s.inProcess} \
+      parsed {s.parsed.isSome} pages {s.pageCount} {photoKind s s.page} \
+      worker-renders {s.workerRenders}\nstatus: {status}\ndone\n"
+  discard <| run ["destroy", "."]
+
+/-- Smoke steps of Save and the preview through the document worker
+(`SAFEPDF_VIEWER_SMOKE_MODE=savewk`, task 13.14b; run with `SAFEPDF_WORKER_DEADLINE_MS`, e.g.
+4000, on `doc.pdf` of the output directory, with `doc.orig.pdf` (its pristine copy),
+`cap.pdf`/`cap.orig.pdf`, `a.pdf` and `b.pdf` next to it). A 10 ms Tcl heartbeat records its
+largest gap while each step runs. (stall-build) a highlight on page 1, then Save (into the opened
+file) with workers that sleep ten minutes before `saveBuild` (`Worker.TestHooks`,
+`SAFEPDF_WORKER_TEST_STALL_ON=saveBuild`, a fresh document worker): after the deadline the status
+says why, the file is byte-identical to `doc.orig.pdf`, no temporary file is left and the marks
+are still unsaved; (stall-check) the same with `strictCheck` stalled (the fresh worker of the
+check); (saved) without a stall the save succeeds and the file is reopened; (preview) the saved
+highlight recoloured: the document worker's `preview`, rendered by the second session (its
+spawns), while the page text still comes from the document's session (no new worker there), the
+pixel colour under the highlight before and after; (refused) `cap.pdf` (a page over the
+4,096-annotation cap) with a highlight: Save is refused with the message and the file is
+untouched; (open-b) `a.pdf` opened by workers that sleep before `openDoc`/`docFacts`, then
+`b.pdf` opened while A's open is stalled: B opens well before A's deadline. Results in
+`savewk.txt`. -/
+def smokeSaveWk (st : IO.Ref State) (dir : String) : IO Unit := do
+  let file (n : String) : String := ((dir : System.FilePath) / n).toString
+  let out : System.FilePath := file "savewk.txt"
+  let append (l : String) : IO Unit := do
+    let old ← try IO.FS.readFile out catch _ => pure ""
+    IO.FS.writeFile out (old ++ l ++ "\n")
+  let s ← st.get
+  st.modify ({ · with smokeStep := s.smokeStep + 1 })
+  let next (ms : Nat) : IO Unit := discard <| run ["after", toString ms, "::safepdf::emit smoke"]
+  let finish : IO Unit := do
+    append "done"
+    discard <| run ["destroy", "."]
+  let some ses := s.worker | do
+    append "error: no worker session"
+    finish
+  let stats (w : Worker.ClientApp.Session) : IO String := do
+    let x ← w.state.get
+    return s!"spawns {x.spawns} timeouts {x.timeouts}"
+  let spawnsOf (w : Option Worker.ClientApp.Session) : IO Nat := do
+    match w with
+    | some w => return (← w.state.get).spawns
+    | none => return 0
+  let nowMs : IO Nat := return (← IO.monoNanosNow) / 1000000
+  let hbReset : IO Unit := do
+    discard <| run ["set", "::safepdf::hbMax", "0"]
+    discard <| Run.Tk.eval "set ::safepdf::hbLast [clock milliseconds]"
+  let hbMax : IO String := run ["set", "::safepdf::hbMax"]
+  let status : IO String := run [".status", "cget", "-text"]
+  let same (a b : String) : IO Bool := do
+    try return (← IO.FS.readBinFile (file a)).data == (← IO.FS.readBinFile (file b)).data
+    catch _ => return false
+  let tmps : IO Nat := do
+    let es ← (dir : System.FilePath).readDir
+    return (es.filter fun e => e.fileName.endsWith ".tmp" && (e.fileName.splitOn ".safepdf-").length == 2).size
+  let phase ← Run.Tk.eval "expr {[info exists ::safepdf::swPhase] ? $::safepdf::swPhase : {}}"
+  let setPhase (p : String) : IO Unit := discard <| run ["set", "::safepdf::swPhase", p]
+  -- A highlight on page 1 near the CropBox's upper-left corner (no text needed).
+  let addMark : IO (Option Nat) := do
+    let s ← st.get
+    let some o := s.doc | return none
+    let some pg := o.pages[0]? | return none
+    let b := pg.box
+    let q : Box := ⟨b.llx + 72, b.ury - 120, b.llx + 252, b.ury - 96⟩
+    let some (marks, id) := s.marks.addHighlight 0 .yellow [q] | return none
+    st.modify ({ · with marks })
+    marksChanged st
+    repaint st
+    return some id
+  -- The pixel under the middle of mark `id`'s first quad (`R G B`).
+  let pxOf (id : Nat) : IO String := do
+    settle st
+    let s ← st.get
+    let some m := s.marks.find? id | return "<no mark>"
+    let some q := m.quads.head? | return "<no quad>"
+    (saveKit st).px ⟨(q.llx + q.urx) / 2, (q.lly + q.ury) / 2⟩
+  -- Save into the opened file, timed, with the heartbeat. Since the Phase 17 merge the
+  -- overwrite question is answered as a user would (`::safepdf::autoAnswer overwrite`: the
+  -- confirmation mints the write grant, `Op.askChoice`), not skipped.
+  let timedSave (tag name orig : String) : IO Unit := do
+    hbReset
+    discard <| run ["set", "::safepdf::autoAnswer", "overwrite"]
+    let t0 ← nowMs
+    let ok ← save st
+    let el := (← nowMs) - t0
+    discard <| run ["set", "::safepdf::autoAnswer", ""]
+    append s!"{tag}: ok {ok} elapsed-ms {el} max-gap-ms {← hbMax} \
+      same-file {← same name orig} tmp-files {← tmps} dirty {(← st.get).marks.dirty} {← stats ses}"
+    append s!"{tag}-status: {← status}"
+  let scale ← smokeTimeScale
+  let busy : Bool := ((← st.get).opening.isSome || (← st.get).outlineTask.isSome) &&
+    s.smokeStep < 400 * scale
+  match phase with
+  | "" =>
+    append s!"open: doc {s.doc.isSome} pages {s.pageCount} {photoKind s s.page} {← stats ses}"
+    discard <| Run.Tk.eval "proc ::safepdf::hb {} {
+  set n [clock milliseconds]
+  set d [expr {$n - $::safepdf::hbLast}]
+  if {$d > $::safepdf::hbMax} { set ::safepdf::hbMax $d }
+  set ::safepdf::hbLast $n
+  after 10 ::safepdf::hb
+}"
+    hbReset
+    discard <| run ["::safepdf::hb"]
+    let some _ ← addMark | do append "error: no highlight added"; finish
+    -- (stall-build) a document worker that never answers `saveBuild` (a fresh one: new id).
+    ses.setStall 600000
+    ses.setStallOn ["saveBuild"]
+    st.modify fun s => { s with srcSerial := s.srcSerial + 1 }
+    timedSave "stall-build" "doc.pdf" "doc.orig.pdf"
+    -- (stall-check) the fresh worker of the strict check never answers.
+    ses.setStall 600000
+    ses.setStallOn ["strictCheck"]
+    timedSave "stall-check" "doc.pdf" "doc.orig.pdf"
+    -- (saved) no stall: the save goes through and the file is reopened.
+    ses.setStall 0
+    ses.setStallOn []
+    st.modify fun s => { s with srcSerial := s.srcSerial + 1 }
+    timedSave "saved" "doc.pdf" "doc.orig.pdf"
+    setPhase "saved"
+    next 300
+  | "saved" =>
+    if busy then next 100; return
+    let s ← st.get
+    append s!"reopened: doc {s.doc.isSome} marks {s.marks.marks.size} saved {s.marks.saved.length} \
+      dirty {s.marks.dirty} {← stats ses}"
+    -- (preview) the saved highlight recoloured.
+    let some m := s.marks.marks[0]? | do append "error: no saved mark"; finish
+    let before ← pxOf m.id
+    let mainBefore ← spawnsOf s.worker
+    st.modify fun s => { s with marks := s.marks.recolor m.id .blue }
+    marksChanged st
+    let changed ← updatePreview st
+    let s2 ← st.get
+    let isPre := match s2.preview, s2.doc with
+      | some pb, some o => Save.isPrefix o.bytes pb && pb.size > o.bytes.size
+      | _, _ => false
+    let after ← pxOf m.id
+    -- The page text still comes from the document's own session.
+    let ix ← pageIndex st 0
+    let s3 ← st.get
+    append s!"preview: changed {changed} previewing {s3.preview.isSome} prefix {isPre} \
+      preview-spawns {← spawnsOf s3.previewWorker} main-spawns {mainBefore} {← spawnsOf s3.worker} \
+      text {match ix with | .ok _ => "ok" | .error e => e}"
+    append s!"preview-px: before {before} after {after}"
+    append s!"preview-status: {← status}"
+    -- (refused) a page over the 4,096-annotation cap.
+    openPath st (file "cap.pdf")
+    setPhase "refused"
+    next 300
+  | "refused" =>
+    if busy then next 100; return
+    let s ← st.get
+    append s!"cap: doc {s.doc.isSome} pages {s.pageCount} previewing {s.previewing}"
+    -- Task 13.59: the add-time check counts the page's other annotations from the facts, so the
+    -- viewer refuses the add that Save refuses below (`addMark` adds without the check).
+    let probe := (s.marks.addHighlight 0 .yellow [⟨72, 600, 252, 624⟩]).bind fun (m, _) =>
+      capCheck s m "highlight" 0
+    append s!"cap-check: others {othersOn s 0} refused {probe.isSome} {probe.getD ""}"
+    let some _ ← addMark | do append "error: no highlight on cap.pdf"; finish
+    timedSave "refused" "cap.pdf" "cap.orig.pdf"
+    -- (open-b) an open that stalls, then the next file.
+    st.modify ({ · with openWaitMs := some 0 })
+    ses.setStall 600000
+    ses.setStallOn ["openDoc", "docFacts"]
+    openPath st (file "a.pdf")
+    setPhase "open-a"
+    next 500
+  | "open-a" =>
+    let s ← st.get
+    append s!"open-a: opening {s.opening.isSome} {← stats ses}"
+    ses.setStall 0
+    ses.setStallOn []
+    discard <| run ["set", "::safepdf::swT0", toString (← nowMs)]
+    openPath st (file "b.pdf")
+    setPhase "open-b"
+    next 20
+  | _ =>
+    if busy then next 20; return
+    let s ← st.get
+    let t0 := ((← run ["set", "::safepdf::swT0"]).toNat?).getD 0
+    append s!"open-b: doc {s.doc.isSome} pages {s.pageCount} elapsed-ms {(← nowMs) - t0} \
+      {← stats ses}"
+    append s!"open-b-status: {← status}"
     finish
 
 /-- Tcl probes of the outline-toggle check of `smokeR4` (task 9.r4): `r4sample WHY` appends

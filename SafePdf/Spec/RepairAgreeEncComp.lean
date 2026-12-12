@@ -513,7 +513,7 @@ def strs (bytes : ByteArray) (num : Nat) (key : String) : Option (List UInt8 × 
     match r with
     | .ok (.obj (.dict d)) =>
       match Dict.get? d (Name.ofString key) with
-      | some (.string s) => s
+      | some (.string s) => s.data.toList
       | _ => []
     | _ => []
   match strictOpen Limits.default bytes, repairOpen Limits.default bytes with

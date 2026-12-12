@@ -20,12 +20,20 @@ Task 16.11 (issue #38): `Session.submitRegion` queues a window of a page (a tile
 `App.View.tilesFor`) as a `renderRegion` request with a render's priority, cancellation and
 deadline; the viewer reserves it in its work pool as `regionOp w h` (`workBytes w h`, never
 refused: `region_fits_pool`) before submitting, as it does for a page.
+
+Phase 13 on this client (merged with Phase 17 on 2026-12-11): the test stall can be moved to
+named requests (`--test-stall-on`, tasks 13.14a/13.15); the `openDoc` of a spawn is abandoned
+as soon as the document changes (13.14b); a worker that misses its deadline is stopped by
+`Op.workerStopOverdue` with a description of the request (13.c7: the test executable's backend
+adds the `SIGABRT` diagnostics); and Save runs through the workers (13.14b: `saveBuild` in the
+document's worker, `strictCheck` in a fresh one, `askFresh`).
 -/
 
 namespace SafePdf.Shell.Worker.ClientApp
 
 open SafePdf SafePdf.Shell.Effect
-open SafePdf.Shell.Worker (ClientError Reply Queued SessionState bestIndex Abort presizeMax)
+open SafePdf.Shell.Worker (ClientError Reply Queued SessionState bestIndex Abort presizeMax
+  describeRequest SaveUpdate)
 
 /-- A running worker: the interpreter's handle and the limits that set the frame caps. -/
 structure Client where
@@ -36,9 +44,12 @@ structure Client where
 
 /-- **Start a worker** with the startup configuration `start` (its `limits` replaced by
 `limits`; `stallMs`: the worker's test stall, `SAFEPDF_WORKER_TEST_STALL_MS` of the test
-hooks). -/
-def spawn (limits : Limits) (start : Protocol.StartConfig) (stallMs : Nat) : App Client := do
-  let w ← App.perform (.workerSpawn { start with limits, stallMs }.toArgs)
+hooks; `stallOn`: the requests it applies to, `SAFEPDF_WORKER_TEST_STALL_ON`, the worker's
+`--test-stall-on=`, tasks 13.14a/13.15; empty: `render` only). -/
+def spawn (limits : Limits) (start : Protocol.StartConfig) (stallMs : Nat)
+    (stallOn : List String := []) : App Client := do
+  let extra := if stallOn.isEmpty then #[] else #["--test-stall-on=" ++ ",".intercalate stallOn]
+  let w ← App.perform (.workerSpawn ({ start with limits, stallMs }.toArgs ++ extra))
   return { w, limits }
 
 /-- Whether the worker has exited (its status; reaps it). -/
@@ -46,6 +57,12 @@ def Client.exited? (c : Client) : App (Option UInt32) := App.perform (.workerPol
 
 /-- Kill the worker (unless it has exited) and reap it. -/
 def Client.kill (c : Client) : App (Option UInt32) := App.perform (.workerKill c.w)
+
+/-- **Stop a worker that missed its deadline** (task 13.c7) after `waitedMs` ms on `what` (a
+description of the request, `describeRequest`): `Op.workerStopOverdue`, a plain kill in the
+shipped viewer; the test executable may add diagnostics. -/
+def Client.stopOverdue (c : Client) (what : String) (waitedMs : Nat) : App Unit :=
+  discard <| App.perform (.workerStopOverdue c.w what waitedMs)
 
 /-- Read exactly `n` bytes of the worker's output (fewer only at its end); `presize`: one
 buffer allocated at once. -/
@@ -81,8 +98,10 @@ def Client.sendRaw (c : Client) (bytes : ByteArray) : App (Except ClientError Un
   App.tryCatch (do App.perform (.workerSend c.w bytes); return .ok ())
     fun e => return .error (.exited (toString e))
 
-/-- Wait for a response, killing the worker after `ms` milliseconds. -/
-def Client.awaitResponse (c : Client) (ms : Nat) :
+/-- Wait for a response, stopping the worker after `ms` milliseconds (`stop`: default the plain
+kill; `askFresh` passes `Client.stopOverdue`, task 13.c7). -/
+def Client.awaitResponse (c : Client) (ms : Nat)
+    (stop : Client → App Unit := fun c => discard c.kill) :
     App (Except ClientError Protocol.Response) := do
   let task ← App.asTask c.readResponse (dedicated := true)
   let deadline := (← App.monoMsNow) + ms
@@ -94,7 +113,7 @@ def Client.awaitResponse (c : Client) (ms : Nat) :
       break
     App.sleep 1
   if timedOut then
-    discard c.kill
+    stop c
     discard <| App.wait task
     return .error .timeout
   match ← App.wait task with
@@ -102,15 +121,16 @@ def Client.awaitResponse (c : Client) (ms : Nat) :
   | .error e => return .error (.exited (toString e))
 
 /-- Send a request and read its response within `ms` milliseconds (else the worker is
-killed). -/
-def Client.request (c : Client) (req : Protocol.Request) (ms : Nat) :
+stopped: `stop`, see `Client.awaitResponse`). -/
+def Client.request (c : Client) (req : Protocol.Request) (ms : Nat)
+    (stop : Client → App Unit := fun c => discard c.kill) :
     App (Except ClientError Protocol.Response) := do
   match Protocol.frameRequest c.limits req with
   | none => return .error .notEncodable
   | some f =>
     match ← c.sendRaw f with
     | .error e => return .error e
-    | .ok () => c.awaitResponse ms
+    | .ok () => c.awaitResponse ms stop
 
 /-- How a session runs its workers (`Worker.SessionConfig` without the executable, which the
 interpreter fixes). -/
@@ -139,6 +159,8 @@ structure Session where
   client : IO.Ref (Option (Client × Nat))
   /-- The test stall (ms) of the workers spawned next (test hooks only; 0 otherwise). -/
   stall : IO.Ref Nat
+  /-- The requests that stall applies to (test hooks only; empty: `render`). -/
+  stallOn : IO.Ref (List String)
   /-- The dispatcher task. -/
   task : IO.Ref (Option (Task (Except IO.Error Unit)))
 
@@ -175,22 +197,57 @@ def Session.dropClient (s : Session) : App Unit := do
   if let some (c, _) ← App.getRef s.client then discard c.kill
   App.setRef s.client none
 
-/-- The worker for document `d` (`Worker.Session.ensureClient`). -/
-def Session.ensureClient (s : Session) (d : Nat × ByteArray × Bool) :
+/-- The worker for document `d` (`Worker.Session.ensureClient`). Task 13.14b: the wait for
+the `openDoc` answer ends as soon as `d` is no longer the session's document (another `setDoc`,
+or `shutdown`): the half-opened worker is killed at once (`exited "superseded"`). Task 13.c7: an
+open past the deadline is stopped by `Client.stopOverdue`, described with `forWhat`. -/
+def Session.ensureClient (s : Session) (d : Nat × ByteArray × Bool) (forWhat : String := "") :
     App (Except ClientError Client) := do
   if let some (c, id) ← App.getRef s.client then
     if id == d.1 && (← c.exited?).isNone then return .ok c
     s.dropClient
   let stall ← App.getRef s.stall
+  let stallOn ← App.getRef s.stallOn
   let r ← App.tryCatch (do
-      let c ← spawn s.cfg.limits s.cfg.start stall
+      let c ← spawn s.cfg.limits s.cfg.start stall stallOn
       pure (Except.ok c))
     fun e => pure (Except.error s!"cannot start the document worker: {e}")
   match r with
   | .error m => return .error (.exited m)
   | .ok c =>
     App.modifyRef s.state fun st => { st with spawns := st.spawns + 1 }
-    match ← c.request (.openDoc d.2.1 d.2.2) s.cfg.deadlineMs with
+    let some f := Protocol.frameRequest c.limits (.openDoc d.2.1 d.2.2)
+      | discard c.kill; return .error .notEncodable
+    if let .error e ← c.sendRaw f then
+      discard c.kill
+      return .error e
+    let task ← App.asTask c.readResponse (dedicated := true)
+    let start ← App.monoMsNow
+    let mut stop : Option ClientError := none
+    repeat
+      if ← App.hasFinished task then break
+      if (← App.monoMsNow) - start ≥ s.cfg.deadlineMs then
+        stop := some .timeout
+        break
+      let st ← App.getRef s.state
+      if st.closed || st.doc.map (·.1) != some d.1 then
+        stop := some (.exited "superseded")
+        break
+      App.sleep 1
+    if let some e := stop then
+      if let .timeout := e then
+        let st ← App.getRef s.state
+        c.stopOverdue s!"the openDoc ({d.2.1.size} bytes) of document {d.1} in a newly spawned \
+          worker{forWhat} (session: {st.spawns} spawns, {st.timeouts} timeouts, {st.kills} \
+          kills, {st.queue.size} queued)" ((← App.monoMsNow) - start)
+        App.modifyRef s.state fun st => { st with timeouts := st.timeouts + 1 }
+      else discard c.kill
+      discard <| App.wait task
+      return .error e
+    let reply ← match ← App.wait task with
+      | .ok r => pure r
+      | .error e => pure (.error (.exited (toString e)))
+    match reply with
     | .ok (.docInfo ..) =>
       App.setRef s.client (some (c, d.1))
       return .ok c
@@ -202,14 +259,16 @@ def Session.ensureClient (s : Session) (d : Nat × ByteArray × Bool) :
       return .error (.exited "the document worker answered the open with another message")
     | .error e =>
       discard c.kill
-      if let .timeout := e then
-        App.modifyRef s.state fun st => { st with timeouts := st.timeouts + 1 }
       return .error e
 
 /-- Answers `q` for document `d` (`Worker.Session.serve`). -/
 def Session.serve (s : Session) (q : Queued) (d : Nat × ByteArray × Bool) : App Unit := do
-  match ← s.ensureClient d with
-  | .error e => App.resolve q.promise (.failed e)
+  match ← s.ensureClient d s!", for {describeRequest q.req} (request {q.id})" with
+  | .error e =>
+    -- Task 13.14b: an open abandoned for another document answers nothing.
+    let st ← App.getRef s.state
+    if st.closed || st.doc.map (·.1) != some q.doc then App.resolve q.promise .cancelled
+    else App.resolve q.promise (.failed e)
   | .ok c =>
     match Protocol.frameRequest c.limits q.req with
     | none => App.resolve q.promise (.failed .notEncodable)
@@ -235,7 +294,15 @@ def Session.serve (s : Session) (q : Queued) (d : Nat × ByteArray × Bool) : Ap
             break
           App.sleep 1
         if timedOut || abort.isSome then
-          s.dropClient
+          if timedOut then
+            -- Task 13.c7: the overdue request is described to `Op.workerStopOverdue`.
+            let st ← App.getRef s.state
+            c.stopOverdue s!"{describeRequest q.req} (request {q.id}, document {q.doc}, \
+              priority {q.prio}, queued {start - q.submitted} ms before it was sent; session: \
+              {st.spawns} spawns, {st.timeouts} timeouts, {st.kills} kills, {st.queue.size} \
+              queued)" ((← App.monoMsNow) - start)
+            App.setRef s.client none
+          else s.dropClient
           discard <| App.wait task
           if timedOut then
             App.modifyRef s.state fun st => { st with timeouts := st.timeouts + 1 }
@@ -277,7 +344,8 @@ def Session.run (s : Session) : App Unit := do
 /-- **Starts a session** (no worker yet: the first request spawns it). -/
 def Session.start (cfg : Config) : App Session := do
   let s : Session := { cfg, state := ← App.mkRef {}, client := ← App.mkRef none,
-                       stall := ← App.mkRef 0, task := ← App.mkRef none }
+                       stall := ← App.mkRef 0, stallOn := ← App.mkRef [],
+                       task := ← App.mkRef none }
   let t ← App.asTask s.run (dedicated := true)
   App.setRef s.task (some t)
   return s
@@ -347,6 +415,11 @@ def Session.setDoc (s : Session) (doc : Option (Nat × ByteArray × Bool)) : App
 /-- Sets the test stall of the workers spawned from now on (test hooks). -/
 def Session.setStall (s : Session) (ms : Nat) : App Unit := App.setRef s.stall ms
 
+/-- Sets the requests the test stall applies to, for the workers spawned from now on (test
+hooks, `SAFEPDF_WORKER_TEST_STALL_ON`; empty: `render`). -/
+def Session.setStallOn (s : Session) (names : List String) : App Unit :=
+  App.setRef s.stallOn names
+
 /-- **Closes** the session (`Worker.Session.shutdown`): every request dropped, the worker
 killed, the dispatcher waited for at most `waitMs`. -/
 def Session.shutdown (s : Session) (waitMs : Nat := 2000) : App Unit := do
@@ -357,5 +430,66 @@ def Session.shutdown (s : Session) (waitMs : Nat := 2000) : App Unit := do
     repeat
       if (← App.hasFinished t) || (← App.monoMsNow) ≥ deadline then break
       App.sleep 2
+
+/-! ## Save through the workers (task 13.14b)
+
+`saveBuild` in the **document's** worker answers the update only; the viewer appends it to the
+bytes it read (`bytes ++ update`: the C7 prefix by construction); a **fresh** worker, spawned
+for that one request with no document, runs `strictCheck` on the result (`askFresh`). The
+caller chooses how a reply is waited for (`await`: the Tk viewer keeps its window running). -/
+
+/-- **Asks a fresh worker** `req` (task 13.14b; no document: the `strictCheck` of a Save's
+output): spawned with the session's limits, font search and test stall, stopped after the
+deadline (`Client.stopOverdue`), closed afterwards. -/
+def Session.askFresh (s : Session) (req : Protocol.Request) : App Reply := do
+  let stall ← App.getRef s.stall
+  let stallOn ← App.getRef s.stallOn
+  let c ← App.tryCatch (do
+      let c ← spawn s.cfg.limits s.cfg.start stall stallOn
+      pure (Except.ok c))
+    fun e => pure (Except.error s!"cannot start the document worker: {e}")
+  match c with
+  | .error m => return .failed (.exited m)
+  | .ok c =>
+    let t0 ← App.monoNanosNow
+    let stop (c : Client) : App Unit :=
+      c.stopOverdue s!"{describeRequest req} (a fresh worker)" s.cfg.deadlineMs
+    match ← c.request req s.cfg.deadlineMs stop with
+    | .ok r =>
+      let ns := (← App.monoNanosNow) - t0
+      discard c.kill
+      return .response r ns
+    | .error e =>
+      discard c.kill
+      return .failed e
+
+/-- `askFresh` on a dedicated task: the task of the reply (never blocks). -/
+def Session.freshTask (s : Session) (req : Protocol.Request) : App (Task Reply) := do
+  let t ← App.asTask (s.askFresh req) (dedicated := true)
+  return t.map (sync := true) fun
+    | .ok r => r
+    | .error e => .failed (.exited s!"client error: {e}")
+
+/-- **Step 1 of a Save** (task 13.14b): `saveBuild store date ivSeed` to the session's worker
+for document `doc` (priority 0), its reply waited for with `await`; the update, or the refusal
+or failure as text (`Reply.text`). -/
+def Session.saveBuild (s : Session) (doc : Nat) (store : App.Marks.Store) (date : String)
+    (ivSeed : ByteArray) (await : Task Reply → Effect.App Reply := fun t => App.wait t) :
+    Effect.App (Except String SaveUpdate) := do
+  let (_, t) ← s.submit doc (.saveBuild store date ivSeed) 0
+  match ← await t with
+  | .response (.saveUpdate update written gone) _ => return .ok { update, written, gone }
+  | r => return .error (r.text s.cfg.deadlineMs)
+
+/-- **Step 2 of a Save** (task 13.14b): `strictCheck out store written gone` in a fresh worker
+(`freshTask`), waited for with `await`: the marks read back from `out`, or the refusal or
+failure as text. -/
+def Session.strictCheck (s : Session) (out : ByteArray) (store : App.Marks.Store)
+    (written gone : List Nat) (await : Task Reply → Effect.App Reply := fun t => App.wait t) :
+    Effect.App (Except String (List App.Marks.Mark)) := do
+  let t ← s.freshTask (.strictCheck out store written gone)
+  match ← await t with
+  | .response (.checked got) _ => return .ok got
+  | r => return .error (r.text s.cfg.deadlineMs)
 
 end SafePdf.Shell.Worker.ClientApp

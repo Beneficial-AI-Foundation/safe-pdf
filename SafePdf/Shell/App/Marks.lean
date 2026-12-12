@@ -1,3 +1,5 @@
+import Std.Data.TreeMap
+import Std.Data.TreeSet
 import SafePdf.Core.Raster.Geom
 import SafePdf.Core.Write.Annots
 
@@ -44,6 +46,17 @@ the PDF and restores them from it.
   (`Store.removeWithComment`). Operations: add, remove, recolour, edit the
   text, find, the marks of a page, hit-testing (`Store.hitAt`: the topmost mark whose icon
   or quads contain a page point; icons are above highlights).
+* **Cost** (task 13.45): the whole-store queries run at open (`load`), on every title or
+  menu update (`dirty`, `pending`), on undo and on every page drawn (`isComment` per drawn
+  note). `load` / `restoreAll` (one pass with an ordered set of ids), `unsaved`,
+  `changedSaved`, `deletedSaved` and `dirty` (ordered sets and maps keyed by id, `Std.TreeSet`
+  / `Std.TreeMap`) are `O(n log n)`; `isComment` is one scan of its page per mark with the
+  note's id (once for unique ids), no longer a `commentOf` scan per highlight of the page. The
+  scan-based originals are kept as `loadSpec`, `unsavedSpec`, `changedSavedSpec`,
+  `deletedSavedSpec`, `dirtySpec` and `isCommentSpec`, and `#guard`s (and the `writer` fuzz
+  target) check that both agree on varied stores. Task 13.55: code that asks `isSaved` /
+  `isComment` of every mark it draws or lists computes `Store.markFacts` (the saved ids and
+  the comment notes as ordered sets) once per draw instead.
 * **Free text and ink** (task 9.9, PDF.js's "Add text" and "Draw" editors): a free-text mark
   holds its text, the page point of its box's upper-left corner, the font size (5–100, PDF.js
   default 10) and a text colour of its own (any RGB, `Rgb`); its box is
@@ -435,11 +448,74 @@ def Store.restore (s : Store) (m : Mark) : Store :=
   { s with marks := (s.marks.filter (·.id != m.id)).push m,
            nextId := max s.nextId (m.id + 1) }
 
+/-- `ms.foldl Store.restore s` in one pass (task 13.45; `restore` filters the whole store per
+mark, so the fold was quadratic): a mark of `ms` stays when no later mark of `ms` has its id, a
+mark of `s` when no mark of `ms` has its id; the kept marks of `s` come first, then those of
+`ms`, each in their order. `O((|s| + |ms|) log |ms|)`. -/
+def Store.restoreAll (s : Store) (ms : List Mark) : Store :=
+  -- Newest first: the ids seen so far are those of later marks.
+  let (seen, kept) := ms.reverse.foldl (fun (acc : Std.TreeSet Nat compare × List Mark) m =>
+      if acc.1.contains m.id then acc else (acc.1.insert m.id, m :: acc.2)) (∅, [])
+  { s with marks := s.marks.filter (!seen.contains ·.id) ++ kept.toArray,
+           nextId := ms.foldl (fun n m => max n (m.id + 1)) s.nextId }
+
 /-- Whether mark `id` is stored in the open file (task 9.5c). -/
 def Store.isSaved (s : Store) (id : Nat) : Bool := s.saved.contains id
 
-/-- The marks not yet stored in the file, oldest first (what Save writes, task 9.5c). -/
+/-- The saved ids as an ordered set (task 13.45: `isSaved` for every mark at once). -/
+def Store.savedSet (s : Store) : Std.TreeSet Nat compare :=
+  s.saved.foldl (fun t i => t.insert i) ∅
+
+/-- The comment notes of the store as `(page, id)` pairs (task 13.55): `(h.page, c.id)` for
+every non-note `h` with `cm h = some c`. With `cm` = `commentOf` (or the one-pass
+`Xfdf.CommentIndex.ofStore s |>.commentOf`, which agrees with it) note `m` is a comment
+(`isCommentSpec`: some non-note of `m`'s page has `m` as its comment) iff the pair
+`(m.page, m.id)` is in the set (`MarkFacts.isComment`). One pass, `O(n log n)` plus `cm`. -/
+def Store.commentPairs (s : Store) (cm : Mark → Option Mark) :
+    Std.TreeSet (Nat × Nat) lexOrd.compare :=
+  s.marks.foldl (fun t h =>
+    if h.isNote then t
+    else match cm h with
+      | some c => t.insert (h.page, c.id)
+      | none => t) ∅
+
+/-- What drawing or listing the marks of a page asks of each mark (task 13.55: once per draw,
+instead of `isSaved`, a scan of `saved`, and `isComment`, a scan of the page, per mark). -/
+structure MarkFacts where
+  /-- `Store.savedSet`. -/
+  saved : Std.TreeSet Nat compare
+  /-- `Store.commentPairs`. -/
+  comments : Std.TreeSet (Nat × Nat) lexOrd.compare
+
+/-- The `MarkFacts` of a store, given its `commentOf` lookup `cm` (`commentPairs`). -/
+def Store.markFacts (s : Store) (cm : Mark → Option Mark) : MarkFacts :=
+  ⟨s.savedSet, s.commentPairs cm⟩
+
+/-- `Store.isSaved` from the facts. -/
+def MarkFacts.isSaved (f : MarkFacts) (id : Nat) : Bool := f.saved.contains id
+
+/-- `Store.isComment` from the facts. -/
+def MarkFacts.isComment (f : MarkFacts) (m : Mark) : Bool :=
+  m.isNote && f.comments.contains (m.page, m.id)
+
+/-- The ids of the store's marks as an ordered set (task 13.45). -/
+def Store.idSet (s : Store) : Std.TreeSet Nat compare :=
+  s.marks.foldl (fun t m => t.insert m.id) ∅
+
+/-- The file state of each saved mark by id: the first entry of `base` with that id (what
+`base.find?` returns; task 13.45). -/
+def Store.baseIndex (s : Store) : Std.TreeMap Nat Mark compare :=
+  s.base.foldl (fun t b => t.insertIfNew b.id b) ∅
+
+/-- The marks not yet stored in the file, oldest first (what Save writes, task 9.5c).
+`O(n log n)` (task 13.45); `unsavedSpec` is the scan-based definition. -/
 def Store.unsaved (s : Store) : List Mark :=
+  let sv := s.savedSet
+  (s.marks.filter (!sv.contains ·.id)).toList
+
+/-- The specification of `unsaved` (the original definition: `isSaved` scans `saved` per
+mark). Kept for the equality guards. -/
+def Store.unsavedSpec (s : Store) : List Mark :=
   (s.marks.filter (!s.isSaved ·.id)).toList
 
 /-- The mark with id `id`. -/
@@ -465,29 +541,61 @@ text, quads, position, strokes, sizes and colours). -/
 def Mark.same (a b : Mark) : Bool :=
   a.id == b.id && a.page == b.page && a.color == b.color && a.kind.same b.kind
 
-/-- Saved marks that differ from their state in the file (recoloured, text edited; 9.5g). -/
+/-- Saved marks that differ from their state in the file (recoloured, text edited; 9.5g).
+`O(n log n)` (task 13.45: `savedSet`, `baseIndex`); `changedSavedSpec` is the scan-based
+definition. -/
 def Store.changedSaved (s : Store) : List Mark :=
+  let sv := s.savedSet
+  let bx := s.baseIndex
+  (s.marks.filter fun m => sv.contains m.id &&
+    match bx.get? m.id with
+    | some b => !m.same b
+    | none => false).toList
+
+/-- The specification of `changedSaved` (the original definition: `saved` and `base` scanned
+per mark). Kept for the equality guards. -/
+def Store.changedSavedSpec (s : Store) : List Mark :=
   (s.marks.filter fun m => s.isSaved m.id &&
     match s.base.find? (·.id == m.id) with
     | some b => !m.same b
     | none => false).toList
 
-/-- Ids of saved marks that were deleted (9.5g). -/
+/-- Ids of saved marks that were deleted (9.5g). `O(n log n)` (task 13.45: `idSet`);
+`deletedSavedSpec` is the scan-based definition. -/
 def Store.deletedSaved (s : Store) : List Nat :=
+  let ids := s.idSet
+  s.saved.filter (!ids.contains ·)
+
+/-- The specification of `deletedSaved` (the original definition: `find?` per saved id). Kept
+for the equality guards. -/
+def Store.deletedSavedSpec (s : Store) : List Nat :=
   s.saved.filter fun id => (s.find? id).isNone
 
 /-- Whether there are unsaved changes: new marks, or saved marks changed or deleted (the
-title's `*`, the prompt on close/quit/open). -/
+title's `*`, the prompt on close/quit/open). `O(n log n)` (task 13.45); `dirtySpec` is the
+scan-based definition. -/
 def Store.dirty (s : Store) : Bool :=
-  s.marks.any (!s.isSaved ·.id) || !s.changedSaved.isEmpty || !s.deletedSaved.isEmpty
+  let sv := s.savedSet
+  s.marks.any (!sv.contains ·.id) || !s.changedSaved.isEmpty || !s.deletedSaved.isEmpty
+
+/-- The specification of `dirty` (the original definition). Kept for the equality guards. -/
+def Store.dirtySpec (s : Store) : Bool :=
+  s.marks.any (!s.isSaved ·.id) || !s.changedSavedSpec.isEmpty || !s.deletedSavedSpec.isEmpty
 
 /-- The number of unsaved changes (new, changed and deleted marks). -/
 def Store.pending (s : Store) : Nat :=
   s.unsaved.length + s.changedSaved.length + s.deletedSaved.length
 
 /-- The store of the marks read back from a file (task 9.5c): each restored with its own id
-(`restore`, later duplicates of an id replace earlier ones), all of them saved. -/
+(`restore`, later duplicates of an id replace earlier ones), all of them saved. One pass
+(`restoreAll`, task 13.45); `loadSpec` is the original fold of `restore`. -/
 def Store.load (ms : List Mark) : Store :=
+  let s := ({} : Store).restoreAll ms
+  { s with saved := (s.marks.map (·.id)).toList, base := s.marks.toList }
+
+/-- The specification of `load` (the original definition: `restore` per mark, each filtering
+the store). Kept for the equality guards. -/
+def Store.loadSpec (ms : List Mark) : Store :=
   let s := ms.foldl Store.restore {}
   { s with saved := (s.marks.map (·.id)).toList, base := s.marks.toList }
 
@@ -517,8 +625,32 @@ def Store.commentOf (s : Store) (h : Mark) : Option Mark :=
     | some n => if n.text.isEmpty then none else some n
     | none => none
 
-/-- Whether note `m` is the comment of a highlight of the store (`commentOf`). -/
+/-- Whether note `m` is the comment of a highlight of the store (`commentOf`; `isCommentSpec`).
+Task 13.45: the viewer asks this for every saved note it draws, and the original ran
+`commentOf` (a scan of the store) for every highlight of the page. Here: the first mark with
+`m`'s id has a text (what `commentOf` checks of the note it finds), and some note of the page
+with `m`'s id is anchored to quads `qs` (not empty) such that the newest note of the page on
+`qs` has `m`'s id (`noteOn`) and a non-note of the page has exactly the quads `qs` (a
+highlight). One scan of the page per mark of the page with `m`'s id (one for unique ids). -/
 def Store.isComment (s : Store) (m : Mark) : Bool :=
+  m.isNote && (match s.find? m.id with
+    | some n => !n.text.isEmpty
+    | none => false) &&
+    let ms := (s.marks.filter (·.page == m.page)).toList
+    let rev := ms.reverse
+    ms.any fun n => n.id == m.id &&
+      match n.kind with
+      | .note _ (.quads qs _) =>
+        !qs.isEmpty &&
+        ((rev.find? fun k => match k.kind with
+            | .note _ (.quads qs' _) => qs' == qs
+            | _ => false).map (·.id)) == some m.id &&
+        ms.any fun h => !h.isNote && h.quads == qs
+      | _ => false
+
+/-- The specification of `isComment` (the original definition: `commentOf` of every non-note
+of the page). Kept for the equality guards. -/
+def Store.isCommentSpec (s : Store) (m : Mark) : Bool :=
   m.isNote && s.marks.any fun h => !h.isNote && h.page == m.page &&
     ((s.commentOf h).map (·.id)) == some m.id
 
@@ -717,6 +849,93 @@ def Store.hitAt (s : Store) (pb : Box) (page : Nat) (pt : Pt) : Option Nat :=
   let quad := quad.map fun m =>
     if m.isNote then (ms.find? fun h => !h.isNote && h.quads == m.quads).getD m else m
   (icon <|> quad).map (·.id)
+
+/-! ## The readers' annotation cap at add time (task 13.42, fuzz finding F5) -/
+
+/-- **The annotation dictionaries Save writes per page** for the store's marks (task 13.42),
+as `Save.edits` → `Core.Write.Annots.writeEdits` writes them: a highlight with a comment 2
+(`/Highlight` and its `/Popup`, rule A3), a comment note 0 (it is written into its highlight),
+every other mark 1. `cm` is the store's `commentOf` lookup (`Store.commentOf`, or the one-pass
+`Xfdf.CommentIndex.ofStore s |>.commentOf` that agrees with it). One pass, `O(n log n)` plus
+`cm`. -/
+def Store.slotsByPage (s : Store) (cm : Mark → Option Mark) : Std.TreeMap Nat Nat compare :=
+  let pairs := s.commentPairs cm
+  s.marks.foldl (fun t m =>
+    let k := if m.isNote then (if pairs.contains (m.page, m.id) then 0 else 1)
+      else if (cm m).isSome then 2 else 1
+    t.insert m.page (t.getD m.page 0 + k)) ∅
+
+/-- `slotsByPage` of one page. -/
+def Store.pageSlots (s : Store) (cm : Mark → Option Mark) (p : Nat) : Nat :=
+  (s.slotsByPage cm).getD p 0
+
+/-- **The add-time cap check** (task 13.42): the first page of `pages` on which the store's
+marks (`slotsByPage`) plus the page's `others` (annotations of the file on that page that the
+store does not write: other programs' annotations) exceed the readers' cap `Annot.maxAnnots`
+(`Core.Write.Annots.fitsCap`, the writer's own arithmetic, rule A16), with that total; `none`
+when they all fit. The viewers call it on the store *after* an add, with the added mark's page,
+and refuse the add when it answers. -/
+def Store.overCap (s : Store) (cm : Mark → Option Mark) (others : Nat → Nat)
+    (pages : List Nat) : Option (Nat × Nat) :=
+  let t := s.slotsByPage cm
+  pages.findSome? fun p =>
+    let n := t.getD p 0
+    if Write.Annots.fitsCap (others p) n then none else some (p, others p + n)
+
+/-- The pages of the marks with ids `ids`, each once, ascending (the pages an import adds to,
+for `overCap`). `O(n log n)`. -/
+def Store.pagesOf (s : Store) (ids : List Nat) : List Nat :=
+  let idT : Std.TreeSet Nat compare := ids.foldl (fun t i => t.insert i) ∅
+  (s.marks.foldl (fun (t : Std.TreeSet Nat compare) m =>
+    if idT.contains m.id then t.insert m.page else t) ∅).toList
+
+/-- Why an add past the cap (`overCap`) is refused: page index `p` would hold `n`
+annotations. -/
+def capReason (p n : Nat) : String :=
+  s!"page {p + 1} would hold {n} annotations, more than the {Annot.maxAnnots} a PDF reader \
+    here reads back (Save would refuse it)"
+
+/-- The status-line refusal of an add past the cap (`overCap`): `what` was not added
+(`capReason`). -/
+def capRefusal (what : String) (p n : Nat) : String := s!"{what} not added: {capReason p n}"
+
+/-- **The add-time cap check of both shells** (tasks 13.42, 13.59): `none` when the store `s`
+(the store *after* adding `what` on page `p`) stays within the readers' cap on that page
+(`overCap` with `cm` and the page's annotations the store does not write, `others` — the worker
+facts' `DocFacts.othersOn`), else the refusal text (`capRefusal`). The Tk viewer
+(`Viewer.capCheck`) and the C API (`FfiMarks.added`) call exactly this, so tests check the
+viewers' decision through it. -/
+def Store.capCheck (s : Store) (cm : Mark → Option Mark) (others : Nat → Nat) (what : String)
+    (p : Nat) : Option String :=
+  (s.overCap cm others [p]).map fun (q, n) => capRefusal what q n
+
+#guard capRefusal "note" 0 4097 =="note not added: page 1 would hold 4097 annotations, more \
+  than the 4096 a PDF reader here reads back (Save would refuse it)"
+
+/-- A store of `n` highlights on page 0 (for the guards below). -/
+private def capStore (n : Nat) : Store :=
+  (List.range n).foldl (fun s (i : Nat) =>
+    (s.add 0 .yellow (.highlight [⟨(i : Rat), 0, (i : Rat) + 1, 1⟩])).1) {}
+
+-- A highlight with its comment takes two slots, the comment note none; a free note one.
+#guard
+  let s := (capStore 1).addNote 0 .green "hi" (.quads [⟨0, 0, 1, 1⟩] none) |>.1
+  let s := s.addNote 0 .green "free" (.point ⟨5, 5⟩) |>.1
+  s.pageSlots s.commentOf 0 == 3 && s.pageSlots s.commentOf 1 == 0
+-- An empty comment note is no comment: written on its own (the highlight has no popup).
+#guard
+  let s := (capStore 1).addNote 0 .green "" (.quads [⟨0, 0, 1, 1⟩] none) |>.1
+  s.pageSlots s.commentOf 0 == 2
+-- At cap − 1 one more mark fits, the next does not (others on the page count too).
+#guard (capStore (Annot.maxAnnots - 1)).overCap (fun _ => none) (fun _ => 0) [0] == none
+#guard (capStore Annot.maxAnnots).overCap (fun _ => none) (fun _ => 0) [0] == none
+#guard (capStore (Annot.maxAnnots + 1)).overCap (fun _ => none) (fun _ => 0) [0] ==
+  some (0, Annot.maxAnnots + 1)
+#guard (capStore 2).overCap (fun _ => none) (fun _ => Annot.maxAnnots - 1) [0] ==
+  some (0, Annot.maxAnnots + 1)
+#guard (capStore 2).overCap (fun _ => none) (fun _ => Annot.maxAnnots - 1) [1] == none
+-- The pages an import adds to: each once, ascending.
+#guard ((capStore 3).add 2 .yellow (.highlight [⟨0, 0, 1, 1⟩])).1.pagesOf [4, 1, 9] == [0, 2]
 
 /-! ## Undo and redo (task 10.7) -/
 
@@ -1188,6 +1407,99 @@ private def edits150 : History × Store :=
     some (true, 100, some "49")
 -- A point note's point counts for `sameMarks` (`Mark.same` ignores it).
 #guard !sameMarks #[⟨1, 0, .yellow, .note "" (.point ⟨1, 1⟩)⟩] #[⟨1, 0, .yellow, .note "" (.point ⟨2, 1⟩)⟩]
+-- Task 13.45: the indexed queries agree with the scan-based specifications.
+private def q3 : Box := ⟨10, 10, 20, 20⟩
+
+/-- The fields of a store as text (`Store` has no `Repr`). -/
+private def storeText (s : Store) : String :=
+  s!"{reprStr s.marks} {s.nextId} {s.saved} {reprStr s.base}"
+
+/-- Step of a linear congruential generator (deterministic guard stores). -/
+private def lcg (x : Nat) : Nat := (x * 1103515245 + 12345) % 2147483648
+
+/-- A deterministic store of `n` marks from seed `k`: ids from a small range (so duplicates),
+pages 0–2, highlights and notes over a few quad lists (one empty), notes with and without a
+text, point notes, free text and ink; `saved` with ids not in the store and duplicates;
+`base` with recoloured and duplicate entries. -/
+private def genStore (k n : Nat) : Store := Id.run do
+  let quads : Array (List Box) := #[[q1], [q2], [q1, q2], [], [q3]]
+  let texts : Array String := #["", "c", "d"]
+  let mut x := lcg (k + 1)
+  let mut ms : Array Mark := #[]
+  for _ in [0:n] do
+    x := lcg x
+    let id := x / 7 % (n / 2 + 2) + 1
+    let page := x / 11 % 3
+    let qs := quads.getD (x / 13 % quads.size) []
+    let t := texts.getD (x / 17 % texts.size) ""
+    let kind : Kind := match x / 19 % 6 with
+      | 0 | 1 => .highlight qs
+      | 2 | 3 => .note t (.quads qs none)
+      | 4 => .note t (.point ⟨1, 2⟩)
+      | _ => if x / 23 % 2 == 0 then .freeText t ⟨3, 4⟩ 10 (1, 2, 3)
+        else .ink [[⟨1, 1⟩]] 2 50 (0, 0, 0)
+    ms := ms.push ⟨id, page, if x / 29 % 2 == 0 then .yellow else .red, kind⟩
+  let mut saved : List Nat := []
+  let mut base : List Mark := []
+  for m in ms do
+    x := lcg x
+    if x / 7 % 3 != 0 then saved := saved ++ [m.id]
+    if x / 11 % 4 == 0 then saved := saved ++ [m.id + 100]
+    match x / 13 % 4 with
+    | 0 => base := base ++ [m]
+    | 1 => base := base ++ [{ m with color := .green }]
+    | 2 => base := base ++ [m, { m with color := .blue }]
+    | _ => pure ()
+  return { marks := ms, nextId := n + 3, saved, base }
+
+/-- Hand-made stores: duplicate saved ids, a duplicate base entry whose first copy differs, a
+comment before its highlight, two notes with one id on different quads, a comment on another
+page than its highlight, an empty comment, a note on no quads. -/
+private def handStores : List Store :=
+  let hl (id page : Nat) (qs : List Box) : Mark := ⟨id, page, .yellow, .highlight qs⟩
+  let nt (id page : Nat) (t : String) (qs : List Box) : Mark := ⟨id, page, .green, .note t (.quads qs none)⟩
+  [{}, sample, ed,
+    { marks := #[nt 2 0 "c" [q1], hl 1 0 [q1]], saved := [1, 2, 2, 1], base := [hl 1 0 [q1]] },
+    { marks := #[hl 1 0 [q1], nt 2 0 "a" [q1], nt 2 0 "b" [q2], hl 3 0 [q2]], saved := [2],
+      base := [{ nt 2 0 "a" [q1] with color := .red }, nt 2 0 "a" [q1]] },
+    { marks := #[hl 1 0 [q1], nt 2 1 "c" [q1], nt 3 0 "" [q1], nt 4 0 "x" []], saved := [9, 1],
+      base := [hl 1 0 [q2]] },
+    { marks := #[hl 1 0 [q1], nt 2 0 "x" [q1], nt 3 0 "y" [q1], nt 2 0 "z" [q2], hl 4 0 [q2]] }]
+
+/-- Every store the agreement guards check. -/
+private def agreeStores : List Store :=
+  handStores ++ ((List.range 200).map fun k => genStore k (k % 17))
+
+-- `unsaved`, `changedSaved`, `deletedSaved`, `dirty`, `pending`, `isComment` (for the marks of
+-- the store and for notes that are not in it).
+#guard agreeStores.all fun s =>
+  reprStr s.unsaved == reprStr s.unsavedSpec &&
+  reprStr s.changedSaved == reprStr s.changedSavedSpec &&
+  s.deletedSaved == s.deletedSavedSpec && s.dirty == s.dirtySpec &&
+  s.pending == s.unsavedSpec.length + s.changedSavedSpec.length + s.deletedSavedSpec.length &&
+  (s.marks.toList ++ ([⟨77, 0, .yellow, .note "q" (.quads [q1] none)⟩, ⟨1, 0, .yellow, .note "" (.quads [q2] none)⟩] : List Mark)).all
+    fun m => s.isComment m == s.isCommentSpec m
+-- Task 13.55: `MarkFacts` (computed once per draw) answers `isSaved` and `isComment` for the
+-- marks of the store, notes that are not in it and ids that are only in `saved`.
+#guard agreeStores.all fun s =>
+  let f := s.markFacts s.commentOf
+  (s.marks.toList ++ ([⟨77, 0, .yellow, .note "q" (.quads [q1] none)⟩, ⟨1, 0, .yellow, .note "" (.quads [q2] none)⟩,
+      ⟨2, 1, .yellow, .note "c" (.quads [q1] none)⟩] : List Mark)).all
+    (fun m => f.isComment m == s.isComment m && f.isComment m == s.isCommentSpec m &&
+      f.isSaved m.id == s.isSaved m.id) &&
+  ((List.range 210).all fun i => f.isSaved i == s.isSaved i)
+-- `load` and `restoreAll` (a fold of `restore`), from the empty store and from stores with
+-- marks of their own; the marks forwards, backwards and twice.
+#guard agreeStores.all fun s =>
+  [s.marks.toList, s.marks.toList.reverse, s.marks.toList ++ s.marks.toList].all fun ms =>
+    storeText (Store.load ms) == storeText (Store.loadSpec ms) &&
+    storeText (s.restoreAll ms) == storeText (ms.foldl Store.restore s) &&
+    storeText (sample.restoreAll ms) == storeText (ms.foldl Store.restore sample)
+-- The guard stores do cover the interesting cases.
+#guard (agreeStores.filter fun s => s.marks.any s.isComment).length > 10 &&
+  (agreeStores.filter fun s => !s.changedSaved.isEmpty).length > 10 &&
+  (agreeStores.filter fun s => !s.deletedSaved.isEmpty).length > 10 &&
+  (agreeStores.filter fun s => (Store.load s.marks.toList).marks.size < s.marks.size).length > 10
 -- Multiply: white takes the colour, black stays black, alpha is kept.
 #guard mul8 255 0x98 == 0x98 && mul8 0 0xFF == 0 && mul8 128 128 == 64
 #guard (multiplyRect (ByteArray.mk #[255, 255, 255, 255, 0, 0, 0, 255]) 2 0 0 2 1
